@@ -1,0 +1,3 @@
+# Contributing
+
+Read [scope](docs/README.md) and [engineering policy](docs/engineering-policy.md); discuss an existing or proposed requirement before substantial work. Submit a scoped specification, reuse analysis, test baseline and reviewable PR with actual evidence and limitations. Engineering issues use one description with equivalent Chinese and English sections; use one stable ID and public-safe technical content. Maintain compatibility, third-party attribution and separate rights for code/data/models. Never include real credentials or confidential materials. Report security problems privately via [security policy](SECURITY.md). Maintainer review and approval are required before acceptance or merge.
