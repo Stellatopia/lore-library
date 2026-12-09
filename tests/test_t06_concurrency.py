@@ -15,7 +15,7 @@ def _send(libraries, method, path, body=None, if_match=None):
     headers = {} if if_match is None else {"If-Match": if_match}
     suffix = path if method == "patch" else path + "/" + method
     verb = "PATCH" if method == "patch" else "POST"
-    return libraries.c.request(verb, suffix, json=body, headers=headers)
+    return libraries.c.request(verb, suffix, json=body if method == "patch" else None, headers=headers)
 
 
 @pytest.mark.parametrize(
@@ -86,7 +86,8 @@ def _race(libraries, requests):
             barrier.wait(timeout=10)
             headers = {"If-Match": etag}
             suffix = path if method == "PATCH" else f"{path}/{method.lower()}"
-            return c.request(method, suffix, json=body, headers=headers)
+            verb = "PATCH" if method == "PATCH" else "POST"
+            return c.request(verb, suffix, json=body, headers=headers)
 
     with ThreadPoolExecutor(max_workers=2) as pool:
         return list(pool.map(send, requests))
@@ -104,10 +105,11 @@ def test_concurrent_writers_from_one_revision_change_state_exactly_once(librarie
         rename = ("PATCH", path, {"name": PREFIX + f"race-{round_}-renamed"}, f'"{revision}"')
         other = {
             "rename": ("PATCH", path, {"description": "changed"}),
-            "archive": ("POST", path, None),
-            "restore": ("POST", path, None),
+            "archive": ("ARCHIVE", path, None),
+            "restore": ("RESTORE", path, None),
         }[second]
-        requests = [rename, (*other, f'"{revision}"')]
+        first = (*other, f'"{revision}"') if second == "restore" else rename
+        requests = [first, (*other, f'"{revision}"')]
         responses = _race(libraries, requests)
         statuses = sorted(r.status_code for r in responses)
         assert statuses == [200, 412], [(r.status_code, r.text) for r in responses]
@@ -118,13 +120,14 @@ def test_concurrent_writers_from_one_revision_change_state_exactly_once(librarie
         # Exactly one actual state change: one revision, the winner's effect, none of the loser's.
         winner_index = next(i for i, r in enumerate(responses) if r.status_code == 200)
         if second == "restore":
-            status = "active" if winner_index == 1 else "archived"  # the round starts archived
+            status = "active"  # both competing commands restore the same archived library
         else:
             status = "archived" if second == "archive" and winner_index == 1 else "active"
         final = libraries.c.get(path).json()
         assert_etag(responses[winner_index], revision + 1)
         assert_library(final, id=created["id"], revision=revision + 1, status=status)
-        assert final["name"] == (PREFIX + f"race-{round_}-renamed" if winner_index == 0 else created["name"])
+        renamed = second != "restore" and winner_index == 0
+        assert final["name"] == (PREFIX + f"race-{round_}-renamed" if renamed else created["name"])
         assert final["description"] == ("changed" if second == "rename" and winner_index == 1 else "orig")
         row = libraries.row(created["id"])
         assert (row[1], row[2], row[3], row[4]) == (
