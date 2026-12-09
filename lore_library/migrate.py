@@ -83,27 +83,7 @@ def apply(conninfo, migrations_dir=None):
             conn.execute(
                 "CREATE TABLE IF NOT EXISTS public.schema_migration ("
                 "version text PRIMARY KEY, "
-                "checksum text NOT NULL CHECK (checksum ~ '^[0-9a-f]{64}
-    return completed
-
-
-def main():
-    conninfo = os.environ.get("LORE_LIBRARY_MIGRATION_URL")
-    if not conninfo:
-        print("Migration connection is required", file=sys.stderr)
-        return 1
-    try:
-        completed = apply(conninfo)
-    except (psycopg.Error, ValueError, OSError):
-        print("Migration failed: database, migration history or content validation", file=sys.stderr)
-        return 1
-    print(f"Applied {len(completed)} migration(s)")
-    return 0
-
-
-if __name__ == "__main__":
-    sys.exit(main())
-), "
+                "checksum text NOT NULL CHECK (checksum ~ '^[0-9a-f]{64}$'), "
                 "applied_at timestamptz NOT NULL DEFAULT now())"
             )
             conn.execute("LOCK TABLE public.schema_migration IN EXCLUSIVE MODE")
@@ -132,7 +112,7 @@ def main():
     try:
         completed = apply(conninfo)
     except (psycopg.Error, ValueError, OSError):
-        print("Migration failed", file=sys.stderr)
+        print("Migration failed: database, migration history or content validation", file=sys.stderr)
         return 1
     print(f"Applied {len(completed)} migration(s)")
     return 0
