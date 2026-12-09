@@ -155,7 +155,17 @@ class Libraries:
     def __init__(self, client, conn):
         self.c = client
         self.conn = conn
-        self.created = []
+        self.created = set()
+        self.c.event_hooks["response"].append(self._track_creation)
+
+    def _track_creation(self, response):
+        if (
+            response.request.method == "POST"
+            and response.request.url.path == "/v1/libraries"
+            and response.status_code == 201
+        ):
+            response.read()
+            self.created.add(uuid.UUID(response.json()["id"]))
 
     def create(self, name=..., description=..., expect=201):
         body = {}
@@ -163,10 +173,8 @@ class Libraries:
             body["name"] = name
         if description is not ...:
             body["description"] = description
-        r = self.c.post("/v1/libraries", content=_json(body))
+        r = self.c.post("/v1/libraries", json=body)
         assert r.status_code == expect, r.text
-        if expect == 201:
-            self.created.append(r.json()["id"])
         return r
 
     def seed(self, name=None, status="active", created_at=None, description=None):
@@ -181,7 +189,7 @@ class Libraries:
                 "UPDATE library SET created_at = %s, updated_at = %s WHERE id = %s",
                 (created_at, created_at, library_id),
             )
-        self.created.append(library_id)
+        self.created.add(uuid.UUID(library_id))
         return library_id
 
     def row(self, library_id):
@@ -209,22 +217,23 @@ class Libraries:
     def cleanup(self):
         if self.created:
             try:
-                self.conn.execute("DELETE FROM library WHERE id = ANY(%s)", (self.created,))
+                self.conn.execute("DELETE FROM library WHERE id = ANY(%s)", (list(self.created),))
             except psycopg.errors.UndefinedTable:
                 pass
 
 
-def _json(body):
-    import json
-
-    return json.dumps(body)
-
-
 @pytest.fixture(scope="session")
 def db(run_dsn):
-    conn = psycopg.connect(run_dsn, autocommit=True)
-    yield conn
-    conn.close()
+    with psycopg.connect(run_dsn, autocommit=True) as conn:
+        expected = env("LORELIBRARY_TEST_DATABASE_NAME", "lore_library_test")
+        identity = conn.execute("SELECT current_database(), current_user").fetchone()
+        assert expected == "lore_library_test", "Shared fixture must use the dedicated test database"
+        assert identity == (expected, expected), "Unexpected test database or runtime role"
+        privileges = conn.execute(
+            "SELECT rolsuper, rolcreatedb, rolcreaterole FROM pg_roles WHERE rolname = current_user"
+        ).fetchone()
+        assert privileges == (False, False, False), "Unexpected privileged test login"
+        yield conn
 
 
 @pytest.fixture(scope="session")
