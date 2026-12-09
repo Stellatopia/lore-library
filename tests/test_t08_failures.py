@@ -9,10 +9,14 @@ from fastapi.testclient import TestClient
 from psycopg import sql
 
 from conftest import UNAVAILABLE_TYPES, Service, assert_etag, assert_problem
-from lore_library.app import create_app
-from lore_library.migrate import apply
 
 pytestmark = pytest.mark.admin
+
+
+def apply(*args, **kwargs):
+    from lore_library.migrate import apply as migrate
+
+    return migrate(*args, **kwargs)
 
 
 def _count_named(d, name):
@@ -72,20 +76,28 @@ def test_unknown_commit_outcome_is_distinct_and_not_replayed(disposable, monkeyp
     d = disposable()
     apply(d.admin_dsn)
     monkeypatch.setenv("LORE_LIBRARY_DATABASE_URL", d.runtime_dsn)
+    from lore_library.app import create_app
+
     lost = []
+    armed = False
 
     def connect():
-        wrapper = _CommitIsLost(psycopg.connect(d.runtime_dsn))
+        conn = psycopg.connect(d.runtime_dsn)
+        if not armed:
+            return conn
+        wrapper = _CommitIsLost(conn)
         lost.append(wrapper)
         return wrapper
 
     with TestClient(create_app(connect=connect)) as client:
+        armed = True
         r = client.post("/v1/libraries", json={"name": "unknown-outcome"})
         problem = assert_problem(r, 503)
         assert problem["type"] == "urn:lorelibrary:problem:commit-outcome-unknown"
         time.sleep(0.5)
-        # Executed once, on one connection; not replayed on another connection.
-        assert len(lost) == 1 and lost[0].commits == 1
+        # The mutation commit was attempted once; connection counts are not an oracle.
+        assert sum(wrapper.commits for wrapper in lost) == 1
+        armed = False
         # The outcome is genuinely unknown: zero or one committed row, never two.
         count = _count_named(d, "unknown-outcome")
         assert count in (0, 1)
