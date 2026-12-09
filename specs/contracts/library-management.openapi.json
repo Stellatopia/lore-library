@@ -252,7 +252,7 @@
             }
           },
           "503": {
-            "description": "Persistence unavailable or commit outcome unknown",
+            "description": "Persistence unavailable",
             "content": {
               "application/problem+json": {
                 "schema": {
@@ -262,14 +262,7 @@
                   "standard": {
                     "value": {
                       "type": "urn:lorelibrary:problem:persistence-unavailable",
-                      "title": "Persistence unavailable or commit outcome unknown",
-                      "status": 503
-                    }
-                  },
-                  "unknown_commit": {
-                    "value": {
-                      "type": "urn:lorelibrary:problem:commit-outcome-unknown",
-                      "title": "Commit outcome unknown",
+                      "title": "Persistence unavailable",
                       "status": 503
                     }
                   }
@@ -382,7 +375,7 @@
             }
           },
           "503": {
-            "description": "Persistence unavailable or commit outcome unknown",
+            "description": "Persistence unavailable",
             "content": {
               "application/problem+json": {
                 "schema": {
@@ -392,14 +385,7 @@
                   "standard": {
                     "value": {
                       "type": "urn:lorelibrary:problem:persistence-unavailable",
-                      "title": "Persistence unavailable or commit outcome unknown",
-                      "status": 503
-                    }
-                  },
-                  "unknown_commit": {
-                    "value": {
-                      "type": "urn:lorelibrary:problem:commit-outcome-unknown",
-                      "title": "Commit outcome unknown",
+                      "title": "Persistence unavailable",
                       "status": 503
                     }
                   }

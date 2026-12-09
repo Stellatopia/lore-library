@@ -3,4 +3,6 @@
 - [Product overview](product/overview.md)
 - [Typical user stories](product/user-stories.md)
 
+Technical design is maintained as Living Architecture under `docs/technical/architecture/` and testable capability behavior as Living Specifications under `specs/`, as those documents are approved and needed. See the [repository instructions](../AGENTS.md) for approval and verification requirements.
+
 [Repository instructions](../AGENTS.md) · [Project home](../README.md)
