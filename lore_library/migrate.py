@@ -21,10 +21,7 @@ def migration_files(migrations_dir=None):
 
 
 def versions(conn):
-    return [
-        row[0]
-        for row in conn.execute("SELECT version FROM public.schema_migration ORDER BY version")
-    ]
+    return [row[0] for row in conn.execute("SELECT version FROM public.schema_migration ORDER BY version")]
 
 
 def expected_versions(migrations_dir=None):
@@ -74,9 +71,7 @@ def apply(conninfo, migrations_dir=None):
                 if path.stem in current:
                     continue
                 conn.execute(path.read_text(encoding="utf-8"), prepare=False)
-                conn.execute(
-                    "INSERT INTO public.schema_migration (version) VALUES (%s)", (path.stem,)
-                )
+                conn.execute("INSERT INTO public.schema_migration (version) VALUES (%s)", (path.stem,))
             completed.append(path.stem)
     return completed
 

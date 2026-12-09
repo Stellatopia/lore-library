@@ -1,0 +1,68 @@
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+# One isolated, synthetic PostgreSQL per job: no repository secrets and no shared cluster.
+# The job runs inside the PostgreSQL image so the migration authority uses the local Unix socket,
+# as the protected baseline requires; the runtime login uses TCP with a throwaway password.
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    container:
+      image: postgres:16
+      env:
+        POSTGRES_HOST_AUTH_METHOD: trust
+        POSTGRES_PASSWORD: ci
+    steps:
+      - name: Install tooling
+        run: apt-get update && apt-get install -y --no-install-recommends ca-certificates curl git
+      - name: Start PostgreSQL
+        run: |
+          su postgres -c "/usr/local/bin/docker-entrypoint.sh postgres" > /tmp/postgres.log 2>&1 &
+          for _ in $(seq 1 60); do su postgres -c "pg_isready -h /var/run/postgresql" && break; sleep 1; done
+          su postgres -c "psql -h /var/run/postgresql -v ON_ERROR_STOP=1" <<'SQL'
+          REVOKE ALL ON DATABASE postgres FROM PUBLIC;
+          REVOKE ALL ON DATABASE template1 FROM PUBLIC;
+          CREATE ROLE lore_library_test LOGIN PASSWORD 'ci' CONNECTION LIMIT 5
+            NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION NOBYPASSRLS;
+          CREATE DATABASE lore_library_test OWNER postgres ENCODING 'UTF8' TEMPLATE template0
+            LC_COLLATE 'C.UTF-8' LC_CTYPE 'C.UTF-8';
+          CREATE DATABASE lore_library_dev OWNER postgres ENCODING 'UTF8' TEMPLATE template0
+            LC_COLLATE 'C.UTF-8' LC_CTYPE 'C.UTF-8';
+          CREATE DATABASE ai_compose_kit_dev OWNER postgres ENCODING 'UTF8' TEMPLATE template0
+            LC_COLLATE 'C.UTF-8' LC_CTYPE 'C.UTF-8';
+          CREATE DATABASE ai_compose_kit_test OWNER postgres ENCODING 'UTF8' TEMPLATE template0
+            LC_COLLATE 'C.UTF-8' LC_CTYPE 'C.UTF-8';
+          REVOKE ALL ON DATABASE lore_library_test FROM PUBLIC;
+          GRANT CONNECT ON DATABASE lore_library_test TO lore_library_test;
+          REVOKE ALL ON SCHEMA public FROM PUBLIC;
+          GRANT USAGE ON SCHEMA public TO lore_library_test;
+          ALTER DEFAULT PRIVILEGES IN SCHEMA public GRANT SELECT, INSERT, UPDATE, DELETE
+            ON TABLES TO lore_library_test;
+          ALTER ROLE lore_library_test SET search_path = public;
+          SQL
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v5
+        with:
+          python-version: "3.12"
+      - name: Sync locked dependencies
+        run: uv sync --frozen
+      - name: Lint
+        run: |
+          uv run ruff check .
+          uv run ruff format --check .
+      - name: Migrate the test database
+        env:
+          LORE_LIBRARY_MIGRATION_URL: host=/var/run/postgresql user=postgres dbname=lore_library_test
+        run: uv run python -m lore_library.migrate
+      - name: Test
+        env:
+          LORELIBRARY_TEST_DATABASE_URL: postgresql://lore_library_test:ci@127.0.0.1:5432/lore_library_test
+          LORELIBRARY_TEST_ADMIN_URL: host=/var/run/postgresql user=postgres
+        run: uv run pytest -q

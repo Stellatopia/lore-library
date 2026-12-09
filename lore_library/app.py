@@ -103,7 +103,7 @@ def integer_parameter(request, name, default, minimum, maximum):
 def library_response(body, *, created=False):
     headers = {"ETag": f'"{body["revision"]}"'}
     if created:
-        headers["Location"] = f'{COLLECTION}/{body["id"]}'
+        headers["Location"] = f"{COLLECTION}/{body['id']}"
     return JSONResponse(body, status_code=201 if created else 200, headers=headers)
 
 
@@ -160,9 +160,7 @@ def create_app(*, connect=None):
 
     @app.patch(ITEM, operation_id="updateLibrary")
     def update_library(request: Request, library_id: str, values: Metadata):
-        body = request.app.state.repository.change(
-            parse_id(library_id), precondition(request), values=values
-        )
+        body = request.app.state.repository.change(parse_id(library_id), precondition(request), values=values)
         return library_response(body)
 
     @app.post(ITEM + "/archive", operation_id="archiveLibrary")

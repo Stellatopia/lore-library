@@ -24,6 +24,7 @@ package = false
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 addopts = "-ra --strict-markers"
+pythonpath = ["."]
 markers = [
   "admin: needs LORELIBRARY_TEST_ADMIN_URL (migration authority on the local socket)",
 ]

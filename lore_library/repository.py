@@ -115,8 +115,7 @@ class Repository:
     def create(self, values):
         with self.transaction(mutation=True) as conn:
             row = conn.execute(
-                f"INSERT INTO public.library (id, name, description) VALUES (%s, %s, %s) "
-                f"RETURNING {COLUMNS}",
+                f"INSERT INTO public.library (id, name, description) VALUES (%s, %s, %s) RETURNING {COLUMNS}",
                 (uuid4(), values["name"], values.get("description")),
             ).fetchone()
             return serialize(row)
