@@ -43,4 +43,4 @@ def test_partial_update_clear_noop_and_isolation(libraries):
 
     # The second library is untouched, through the API and in storage.
     assert libraries.c.get(f"/v1/libraries/{b['id']}").json() == b_before
-    assert libraries.row(b["id"])[1:] == (b_before["name"], "untouched", "active", 1)
+    assert_matches_row(b_before, libraries.row(b["id"]))
