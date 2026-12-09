@@ -291,7 +291,10 @@ def test_upgrade_from_f17_preserves_library_and_history(disposable, tmp_path):
     assert apply(d.admin_dsn) == []
     with d.admin_connect() as conn:
         assert conn.execute("SELECT * FROM library WHERE id = %s", (library_id,)).fetchone() == before
-        assert conn.execute("SELECT * FROM schema_migration WHERE version='0001_library'").fetchone() == ledger
+        after_ledger = conn.execute(
+            "SELECT * FROM schema_migration WHERE version='0001_library'"
+        ).fetchone()
+        assert after_ledger == ledger
     service = Service(d.runtime_dsn)
     service.start()
     try:
