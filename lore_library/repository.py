@@ -1,5 +1,6 @@
 """Library persistence and transactional behavior."""
 
+import threading
 from contextlib import contextmanager, suppress
 from datetime import UTC
 from uuid import uuid4
@@ -9,6 +10,7 @@ import psycopg
 from lore_library.migrate import expected_versions, versions
 from lore_library.problems import Problem
 
+MAX_CONNECTIONS = 4  # below the environment's runtime login limit; excess requests wait, not fail
 COLUMNS = "id, name, description, status, revision, created_at, updated_at"
 EXPECTED_COLUMNS = {
     "id": ("uuid", "NO"),
@@ -42,9 +44,15 @@ def serialize(row):
 class Repository:
     def __init__(self, connect):
         self.connect = connect
+        self._connections = threading.BoundedSemaphore(MAX_CONNECTIONS)
 
     @contextmanager
     def transaction(self, *, mutation=False):
+        with self._connections, self._transact(mutation) as conn:
+            yield conn
+
+    @contextmanager
+    def _transact(self, mutation):
         conn = None
         try:
             conn = self.connect()
