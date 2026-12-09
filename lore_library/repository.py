@@ -1,0 +1,183 @@
+"""Library persistence and transactional behavior."""
+
+import threading
+from contextlib import contextmanager, suppress
+from datetime import UTC
+from uuid import uuid4
+
+import psycopg
+
+from lore_library.migrate import expected_history, validate_history
+from lore_library.problems import Problem
+
+MAX_CONNECTIONS = 4  # below the environment's runtime login limit
+ADMISSION_TIMEOUT = 5  # seconds
+COLUMNS = "id, name, description, status, revision, created_at, updated_at"
+EXPECTED_COLUMNS = {
+    "id": ("uuid", "NO"),
+    "name": ("text", "NO"),
+    "description": ("text", "YES"),
+    "status": ("text", "NO"),
+    "revision": ("bigint", "NO"),
+    "created_at": ("timestamp with time zone", "NO"),
+    "updated_at": ("timestamp with time zone", "NO"),
+}
+UNAVAILABLE = (
+    psycopg.OperationalError,
+    psycopg.InterfaceError,
+    psycopg.errors.QueryCanceled,
+    psycopg.errors.LockNotAvailable,
+)
+
+
+def serialize(row):
+    return {
+        "id": str(row[0]),
+        "name": row[1],
+        "description": row[2],
+        "status": row[3],
+        "revision": row[4],
+        "created_at": row[5].astimezone(UTC).isoformat(timespec="microseconds").replace("+00:00", "Z"),
+        "updated_at": row[6].astimezone(UTC).isoformat(timespec="microseconds").replace("+00:00", "Z"),
+    }
+
+
+class Repository:
+    def __init__(self, connect):
+        self.connect = connect
+        self._connections = threading.BoundedSemaphore(MAX_CONNECTIONS)
+
+    @contextmanager
+    def transaction(self, *, mutation=False):
+        if not self._connections.acquire(timeout=ADMISSION_TIMEOUT):
+            raise Problem("persistence-unavailable")
+        try:
+            with self._transact(mutation) as conn:
+                yield conn
+        finally:
+            self._connections.release()
+
+    @contextmanager
+    def _transact(self, mutation):
+        conn = None
+        try:
+            conn = self.connect()
+            yield conn
+            if mutation:
+                try:
+                    conn.commit()
+                except (psycopg.OperationalError, psycopg.InterfaceError) as exc:
+                    state = exc.sqlstate
+                    if state is None or state.startswith("08") or state in ("57P01", "57P02"):
+                        raise Problem("commit-outcome-unknown") from None
+                    raise
+            else:
+                conn.rollback()
+        except Problem:
+            raise
+        except UNAVAILABLE:
+            raise Problem("persistence-unavailable") from None
+        except psycopg.Error:
+            raise Problem("internal-error") from None
+        finally:
+            if conn is not None:
+                with suppress(psycopg.Error):
+                    conn.close()
+
+    def check_ready(self):
+        with self.transaction() as conn:
+            privileges = conn.execute(
+                "SELECT rolsuper, rolcreatedb, rolcreaterole, rolreplication, rolbypassrls "
+                "FROM pg_roles WHERE rolname = current_user"
+            ).fetchone()
+            if privileges != (False, False, False, False, False):
+                raise ValueError("Runtime login is privileged")
+            ddl = conn.execute(
+                "SELECT has_database_privilege(current_database(), 'CREATE'), "
+                "has_schema_privilege('public', 'CREATE')"
+            ).fetchone()
+            if ddl != (False, False):
+                raise ValueError("Runtime login has DDL authority")
+            validate_history(conn, expected_history(), complete=True)
+            columns = {
+                name: (data_type, nullable)
+                for name, data_type, nullable in conn.execute(
+                    "SELECT column_name, data_type, is_nullable FROM information_schema.columns "
+                    "WHERE table_schema = 'public' AND table_name = 'library'"
+                )
+            }
+            if columns != EXPECTED_COLUMNS:
+                raise ValueError("Incompatible library schema")
+            if not conn.execute(
+                "SELECT EXISTS (SELECT 1 FROM pg_constraint "
+                "WHERE conrelid = 'public.library'::regclass AND contype = 'p' "
+                "AND pg_get_constraintdef(oid) = 'PRIMARY KEY (id)')"
+            ).fetchone()[0]:
+                raise ValueError("Incompatible library identity constraint")
+            if conn.execute(
+                "SELECT has_table_privilege('public.schema_migration', 'INSERT, UPDATE, DELETE, TRUNCATE')"
+            ).fetchone()[0]:
+                raise ValueError("Runtime login may modify migration history")
+            # Verify that the expected runtime privileges are actually available.
+            for privilege in ("SELECT", "INSERT", "UPDATE", "DELETE"):
+                if not conn.execute(
+                    "SELECT has_table_privilege('public.library', %s)", (privilege,)
+                ).fetchone()[0]:
+                    raise ValueError("Missing runtime table privilege")
+
+    def create(self, values):
+        with self.transaction(mutation=True) as conn:
+            row = conn.execute(
+                f"INSERT INTO public.library (id, name, description) VALUES (%s, %s, %s) RETURNING {COLUMNS}",
+                (uuid4(), values["name"], values.get("description")),
+            ).fetchone()
+            return serialize(row)
+
+    def get(self, library_id):
+        with self.transaction() as conn:
+            row = self._find(conn, library_id)
+            return serialize(row)
+
+    @staticmethod
+    def _find(conn, library_id, *, lock=False):
+        suffix = " FOR UPDATE" if lock else ""
+        row = conn.execute(
+            f"SELECT {COLUMNS} FROM public.library WHERE id = %s{suffix}", (library_id,)
+        ).fetchone()
+        if row is None:
+            raise Problem("library-not-found")
+        return row
+
+    def list(self, status, limit, offset):
+        with self.transaction() as conn:
+            rows = conn.execute(
+                f"SELECT {COLUMNS} FROM public.library WHERE (%s = 'all' OR status = %s) "
+                "ORDER BY created_at, id LIMIT %s OFFSET %s",
+                (status, status, limit + 1, offset),
+            ).fetchall()
+            return {
+                "items": [serialize(row) for row in rows[:limit]],
+                "next_offset": offset + limit if len(rows) > limit else None,
+            }
+
+    def change(self, library_id, etag, *, values=None, target=None):
+        with self.transaction(mutation=True) as conn:
+            row = self._find(conn, library_id, lock=True)
+            if etag != f'"{row[4]}"':
+                raise Problem("stale-revision")
+            name, description, status = row[1:4]
+            if values is not None:
+                if status == "archived":
+                    raise Problem("library-archived")
+                name = values.get("name", name)
+                description = values.get("description", description)
+            else:
+                status = target
+            if (name, description, status) != row[1:4]:
+                row = conn.execute(
+                    "UPDATE public.library SET name = %s, description = %s, status = %s, "
+                    "revision = revision + 1, updated_at = greatest(updated_at, clock_timestamp()) "
+                    f"WHERE id = %s RETURNING {COLUMNS}",
+                    (name, description, status, library_id),
+                ).fetchone()
+            return serialize(row)
