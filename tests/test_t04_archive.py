@@ -22,7 +22,7 @@ def test_archive_restore_lifecycle(libraries):
     )
 
     # Archived libraries are excluded from the default listing but remain readable.
-    assert created["id"] not in [item["id"] for item in libraries.list_all()]
+    assert created["id"] not in [item["id"] for item in libraries.list_all("active")]
     got = libraries.c.get(url)
     assert got.status_code == 200
     assert_etag(got, 2)
