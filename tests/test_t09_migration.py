@@ -1,5 +1,6 @@
 """F17-T09 (LIB-09): migration authority, runtime privileges, startup validation, resource release."""
 
+import importlib.util
 import time
 
 import httpx
@@ -80,9 +81,12 @@ def test_failed_migration_leaves_no_partial_schema(disposable, tmp_path):
 
 
 def _refuses(service):
+    assert importlib.util.find_spec("lore_library") is not None, "Product not implemented"
     status, output = service.start_expecting_failure()
-    assert status != 0, output
+    assert status > 0, output
     assert "traceback" not in output.lower(), output
+    assert "no module named" not in output.lower(), output
+    assert "modulenotfounderror" not in output.lower(), output
     with httpx.Client(timeout=1.0) as c:
         with pytest.raises(httpx.ConnectError):
             c.get(service.base_url)
@@ -98,7 +102,13 @@ def _refuses(service):
         "postgresql://user:secret@127.0.0.1:1/none",  # nothing is listening
     ],
 )
-def test_startup_refuses_invalid_configuration_or_unavailable_database(url):
+def test_startup_refuses_invalid_configuration_or_unavailable_database(url, disposable):
+    # A successful startup with the same installed product distinguishes invalid input from a broken entry point.
+    valid = disposable()
+    apply(valid.admin_dsn)
+    control = Service(valid.runtime_dsn)
+    control.start()
+    control.stop()
     overrides = {} if url is None else {URL: url}
     service = Service("unused", env_overrides=overrides, drop_config=url is None)
     _refuses(service)

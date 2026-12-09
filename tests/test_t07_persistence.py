@@ -1,40 +1,25 @@
 """F17-T07 (LIB-07/09): durable identity, test-database authority and environment separation."""
 
-import psycopg
-import pytest
-
-from conftest import PREFIX, assert_etag, assert_library, env
+from conftest import PREFIX, assert_connect_denied, assert_etag, assert_library, assert_runtime_identity
 
 
-def test_runtime_login_is_the_expected_least_privilege_test_login(run_dsn):
-    expected = env("LORELIBRARY_TEST_DATABASE_NAME", "lore_library_test")
-    with psycopg.connect(run_dsn, autocommit=True) as conn:
-        row = conn.execute(
-            "SELECT current_database(), current_user, rolsuper, rolcreatedb, rolcreaterole, "
-            "rolreplication, rolbypassrls FROM pg_roles WHERE rolname = current_user"
-        ).fetchone()
-        assert row[0] == expected, row
-        assert row[2:] == (False, False, False, False, False), row
-        assert conn.execute("SHOW search_path").fetchone()[0] == "public"
-        # The runtime login works with data only; DDL and other logins are outside its authority.
-        for statement in (
-            "CREATE TABLE f17_forbidden (id int)",
-            "CREATE SCHEMA f17_forbidden",
-            "CREATE ROLE f17_forbidden",
-            "CREATE DATABASE f17_forbidden",
-        ):
-            with pytest.raises(psycopg.errors.InsufficientPrivilege):
-                conn.execute(statement)
+def test_runtime_login_is_the_expected_least_privilege_test_login(db):
+    assert_runtime_identity(db)
+    assert db.execute("SHOW search_path").fetchone()[0] == "public"
+    assert db.execute(
+        "SELECT has_database_privilege(current_database(), 'CREATE'), "
+        "has_database_privilege(current_database(), 'TEMP'), "
+        "has_schema_privilege('public', 'CREATE')"
+    ).fetchone() == (False, False, False)
+    # Actual negative DDL is exercised on owned disposable resources in T09.
+    # Shared environments use read-only checks and the accepted F51 evidence.
 
 
-def test_other_environment_databases_are_not_reachable(run_dsn):
-    others = env("LORELIBRARY_TEST_OTHER_DATABASE_URLS", "").split()
-    if not others:
-        pytest.skip("LORELIBRARY_TEST_OTHER_DATABASE_URLS is not set")
-    assert others, "at least one other environment is required for this check"
-    for other in others:
-        with pytest.raises(psycopg.OperationalError):
-            psycopg.connect(other, connect_timeout=5)
+def test_other_environment_databases_are_not_reachable(run_dsn, db):
+    assert_runtime_identity(db)
+    # Keep the known working endpoint and credential; change only the target database.
+    for other in ("lore_library_dev", "ai_compose_kit_dev", "ai_compose_kit_test"):
+        assert_connect_denied(run_dsn, other)
 
 
 def test_state_and_identity_survive_a_new_service_process(libraries, server):

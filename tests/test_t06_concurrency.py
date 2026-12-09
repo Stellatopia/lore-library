@@ -20,7 +20,9 @@ def _send(libraries, method, path, body=None, if_match=None):
 
 @pytest.mark.parametrize(
     "value",
-    ["1", 'W/"1"', '"1", "1"', '"1", "2"', "*", '"0"', '"abc"', '""', ' "1"', '"1" ', '"01"', '"-1"'],
+    # HTTP transport rejects/normalizes outer header whitespace before API validation.
+    # Exercise malformed field values that reach the application, including whitespace inside the tag.
+    ["1", 'W/"1"', '"1", "1"', '"1", "2"', "*", '"0"', '"abc"', '""', '" 1"', '"1 "', '"01"', '"-1"'],
 )
 @pytest.mark.parametrize("method", COMMANDS)
 def test_malformed_if_match_is_invalid_input(libraries, value, method):

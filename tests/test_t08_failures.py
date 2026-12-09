@@ -8,7 +8,7 @@ import pytest
 from fastapi.testclient import TestClient
 from psycopg import sql
 
-from conftest import UNAVAILABLE_TYPES, Service, assert_etag, assert_problem
+from conftest import Service, assert_etag, assert_problem
 
 pytestmark = pytest.mark.admin
 
@@ -109,16 +109,15 @@ def test_unknown_commit_outcome_is_distinct_and_not_replayed(disposable, monkeyp
         # The mutation commit was attempted once; connection counts are not an oracle.
         assert sum(wrapper.commits for wrapper in lost) == 1
         armed = False
-        # The outcome is genuinely unknown: zero or one committed row, never two.
-        count = _count_named(d, "unknown-outcome")
-        assert count in (0, 1)
+        # The application sees an unknown outcome; this controlled fault actually rolled back.
+        assert _count_named(d, "unknown-outcome") == 0
         time.sleep(0.3)
-        assert _count_named(d, "unknown-outcome") == count
+        assert _count_named(d, "unknown-outcome") == 0
         # A read afterwards uses a fresh connection and reports the real state.
         listed = client.get("/v1/libraries", params={"status": "all", "limit": 100})
         assert listed.status_code == 200
         matching = [i["name"] for i in listed.json()["items"] if i["name"] == "unknown-outcome"]
-        assert matching == (["unknown-outcome"] if count else [])
+        assert matching == []
 
 
 def test_unavailable_database_is_reported_and_recovers(disposable):
@@ -138,7 +137,7 @@ def test_unavailable_database_is_reported_and_recovers(disposable):
                 (d.role,),
             )
             problem = assert_problem(c.post("/v1/libraries", json={"name": "while-down"}), 503)
-            assert problem["type"] in UNAVAILABLE_TYPES
+            assert problem["type"] == "urn:lorelibrary:problem:persistence-unavailable"
             problem = assert_problem(c.get("/v1/libraries", params={"limit": 1}), 503)
             assert problem["type"] == "urn:lorelibrary:problem:persistence-unavailable"
             assert c.get("/v1/libraries/not-a-uuid").status_code == 422  # input errors still mapped
@@ -155,7 +154,7 @@ def test_unavailable_database_is_reported_and_recovers(disposable):
                 raise AssertionError("service did not recover after the database became reachable")
             created = c.post("/v1/libraries", json={"name": "after-recovery"})
             assert created.status_code == 201, created.text
-            assert _count_named(d, "while-down") in (0, 1)
+            assert _count_named(d, "while-down") == 0
             assert _count_named(d, "after-recovery") == 1
     finally:
         service.stop()

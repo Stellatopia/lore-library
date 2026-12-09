@@ -3,16 +3,15 @@
 Environment:
   LORELIBRARY_TEST_DATABASE_URL        runtime login for the dedicated test database (required)
   LORELIBRARY_TEST_DATABASE_NAME       expected current_database() (default lore_library_test)
-  LORELIBRARY_TEST_OTHER_DATABASE_URLS space-separated DSNs of other environments; connecting must fail
   LORELIBRARY_TEST_ADMIN_URL           migration authority as a libpq conninfo over the local Unix
                                        socket, e.g. ``host=/path/to/run port=5432 user=postgres``;
                                        enables ``admin`` tests
 
-Tests use synthetic records only and never reset the shared database. Records created by a
-run are removed at the end of the session by ID. Names created through this harness start with
-a per-run prefix, so the suite tolerates records left by other runs.
+Tests use synthetic records only and never reset the shared database. Known run-owned IDs
+are removed at session teardown. Unattributed new rows are reported, never deleted.
 """
 
+import json
 import os
 import secrets
 import socket
@@ -162,7 +161,17 @@ class Libraries:
         self.c = client
         self.conn = conn
         self.created = set()
+        self.initial_ids = self._ids()
+        self.before_create = set()
+        self.c.event_hooks["request"].append(self._before_creation)
         self.c.event_hooks["response"].append(self._track_creation)
+
+    def _ids(self):
+        return {row[0] for row in self.conn.execute("SELECT id FROM library")}
+
+    def _before_creation(self, request):
+        if request.method == "POST" and request.url.path == "/v1/libraries":
+            self.before_create = self._ids()
 
     def _track_creation(self, response):
         if (
@@ -171,7 +180,22 @@ class Libraries:
             and response.status_code == 201
         ):
             response.read()
-            self.created.add(uuid.UUID(response.json()["id"]))
+            try:
+                library_id = uuid.UUID(response.json()["id"])
+                request = json.loads(response.request.content)
+                name = request["name"].strip()
+                description = request.get("description")
+            except (ValueError, KeyError, TypeError, AttributeError):
+                # Teardown reports any unattributed residue, without guessing ownership.
+                return
+            row = self.row(str(library_id))
+            if (
+                library_id not in self.initial_ids
+                and library_id not in self.before_create
+                and row is not None
+                and row[1:3] == (name, description)
+            ):
+                self.created.add(library_id)
 
     def create(self, name=..., description=..., expect=201):
         body = {}
@@ -186,16 +210,22 @@ class Libraries:
     def seed(self, name=None, status="active", created_at=None, description=None):
         """Insert a committed library row directly (runtime row privilege)."""
         library_id = str(uuid.uuid4())
-        self.conn.execute(
-            "INSERT INTO library (id, name, description, status, revision) VALUES (%s, %s, %s, %s, %s)",
-            (library_id, name if name is not None else PREFIX + "seed", description, status, 1),
-        )
+        owned_id = uuid.UUID(library_id)
+        assert owned_id not in self._ids(), "Seed ID already exists"
+        self.created.add(owned_id)
+        try:
+            self.conn.execute(
+                "INSERT INTO library (id, name, description, status, revision) VALUES (%s, %s, %s, %s, %s)",
+                (library_id, name if name is not None else PREFIX + "seed", description, status, 1),
+            )
+        except psycopg.errors.UniqueViolation:
+            self.created.discard(owned_id)
+            raise
         if created_at is not None:
             self.conn.execute(
                 "UPDATE library SET created_at = %s, updated_at = %s WHERE id = %s",
                 (created_at, created_at, library_id),
             )
-        self.created.add(uuid.UUID(library_id))
         return library_id
 
     def row(self, library_id):
@@ -222,23 +252,40 @@ class Libraries:
 
     def cleanup(self):
         if self.created:
-            try:
-                self.conn.execute("DELETE FROM library WHERE id = ANY(%s)", (list(self.created),))
-            except psycopg.errors.UndefinedTable:
-                pass
+            self.conn.execute("DELETE FROM library WHERE id = ANY(%s)", (list(self.created),))
+        remaining = self._ids() - self.initial_ids
+        assert not remaining, f"New rows remain; unknown ownership, not deleted: {sorted(remaining)}"
+
+
+def assert_runtime_identity(conn):
+    expected = "lore_library_test"
+    assert env("LORELIBRARY_TEST_DATABASE_NAME", expected) == expected
+    identity = conn.execute("SELECT current_database(), current_user").fetchone()
+    assert identity == (expected, expected), "Unexpected test database or runtime role"
+    privileges = conn.execute(
+        "SELECT rolsuper, rolcreatedb, rolcreaterole, rolreplication, rolbypassrls "
+        "FROM pg_roles WHERE rolname = current_user"
+    ).fetchone()
+    assert privileges == (False, False, False, False, False), "Unexpected privileged test login"
+
+
+def assert_connect_denied(conninfo, database):
+    # F51 verify.py classifies connection-time rejection by the server message:
+    # psycopg does not reliably expose SQLSTATE for a failed connection.
+    target = make_conninfo(conninfo, dbname=database, connect_timeout=5)
+    try:
+        with psycopg.connect(target):
+            pytest.fail(f"Unexpected CONNECT access to {database}")
+    except psycopg.OperationalError as exc:
+        assert f'permission denied for database "{database}"' in str(exc).lower(), (
+            f"CONNECT denial not established for {database} ({type(exc).__name__})"
+        )
 
 
 @pytest.fixture(scope="session")
 def db(run_dsn):
     with psycopg.connect(run_dsn, autocommit=True) as conn:
-        expected = env("LORELIBRARY_TEST_DATABASE_NAME", "lore_library_test")
-        identity = conn.execute("SELECT current_database(), current_user").fetchone()
-        assert expected == "lore_library_test", "Shared fixture must use the dedicated test database"
-        assert identity == (expected, expected), "Unexpected test database or runtime role"
-        privileges = conn.execute(
-            "SELECT rolsuper, rolcreatedb, rolcreaterole FROM pg_roles WHERE rolname = current_user"
-        ).fetchone()
-        assert privileges == (False, False, False), "Unexpected privileged test login"
+        assert_runtime_identity(conn)
         yield conn
 
 
@@ -272,7 +319,9 @@ def admin_url():
     parameters = conninfo_to_dict(value)
     host = parameters.get("host", "")
     assert parameters.get("user") == "postgres", "migration authority must be the postgres login"
-    assert host.startswith("/"), "migration authority must use the local Unix socket directory"
+    assert host.startswith("/") and "," not in host and not parameters.get("hostaddr"), (
+        "migration authority must use the local Unix socket directory"
+    )
     assert not parameters.get("password"), "socket authority must not carry a password"
     return make_conninfo(**parameters)
 
@@ -280,9 +329,10 @@ def admin_url():
 @pytest.fixture(scope="session")
 def admin(admin_url):
     with psycopg.connect(f"{admin_url} dbname=postgres", autocommit=True) as conn:
-        assert conn.execute("SELECT rolsuper FROM pg_roles WHERE rolname = current_user").fetchone() == (
-            True,
-        )
+        assert conn.execute(
+            "SELECT current_database(), current_user, inet_server_addr() IS NULL, rolsuper "
+            "FROM pg_roles WHERE rolname = current_user"
+        ).fetchone() == ("postgres", "postgres", True, True), "Unexpected migration authority"
         yield conn
 
 
@@ -325,19 +375,13 @@ def _verify_disposable_isolation(d):
             "SELECT rolsuper, rolcreatedb, rolcreaterole, rolbypassrls FROM pg_roles "
             "WHERE rolname = current_user"
         ).fetchone() == (False, False, False, False)
-    denied = []
     for other in ("postgres", "lore_library_test", "lore_library_dev", "template1"):
-        try:
-            with psycopg.connect(dsn(other, d.role, d.password, "127.0.0.1", d.port), connect_timeout=5):
-                pass
-        except psycopg.OperationalError:
-            denied.append(other)
-    assert denied == ["postgres", "lore_library_test", "lore_library_dev", "template1"]
+        assert_connect_denied(d.runtime_dsn, other)
 
 
 @pytest.fixture
 def disposable(admin, admin_url):
-    """Yields a factory; every resource is tracked from before its creation and dropped after."""
+    """Yield a factory; only successfully created resources are eligible for teardown."""
     port = int(conninfo_to_dict(admin_url).get("port", 5432))
     made = []
 
@@ -345,16 +389,16 @@ def disposable(admin, admin_url):
         d = Disposable(
             admin_url=admin_url,
             port=port,
-            name=f"lore_library_f17_{uuid.uuid4().hex[:8]}",
-            role=f"f17_{uuid.uuid4().hex[:8]}",
+            name=f"lore_library_f17_{uuid.uuid4().hex}",
+            role=f"f17_{uuid.uuid4().hex}",
             password=secrets.token_urlsafe(32),
             connection_limit=connection_limit,
         )
+        assert not admin.execute("SELECT 1 FROM pg_roles WHERE rolname = %s", (d.role,)).fetchone()
+        assert not admin.execute("SELECT 1 FROM pg_database WHERE datname = %s", (d.name,)).fetchone()
         made.append(d)
         d.admin = admin
-        # CREATE ROLE takes no bind parameters: the password is passed as a server-side
-        # string literal composed by psycopg, never interpolated into the statement text.
-        d.role_created = True
+        # CREATE ROLE takes no bind parameters: compose the password with sql.Literal.
         admin.execute(
             sql.SQL(
                 "CREATE ROLE {} LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION NOBYPASSRLS "
@@ -365,13 +409,14 @@ def disposable(admin, admin_url):
                 sql.Literal(d.password),
             )
         )
-        d.database_created = True
+        d.role_created = True
         admin.execute(
             sql.SQL(
                 "CREATE DATABASE {} OWNER postgres ENCODING 'UTF8' TEMPLATE template0 "
                 "LC_COLLATE 'C.UTF-8' LC_CTYPE 'C.UTF-8'"
             ).format(sql.Identifier(d.name))
         )
+        d.database_created = True
         with d.admin_connect() as c:
             c.execute(sql.SQL("REVOKE ALL ON DATABASE {} FROM PUBLIC").format(sql.Identifier(d.name)))
             c.execute(
@@ -411,10 +456,20 @@ def disposable(admin, admin_url):
                 d.role_created = bool(
                     admin.execute("SELECT 1 FROM pg_roles WHERE rolname = %s", (d.role,)).fetchone()
                 )
+            # A failed CREATE may have an ambiguous outcome. Detect but never drop an
+            # unconfirmed resource, including one created by a competing owner.
+            database_present = admin.execute(
+                "SELECT 1 FROM pg_database WHERE datname = %s", (d.name,)
+            ).fetchone() is not None
+            role_present = admin.execute(
+                "SELECT 1 FROM pg_roles WHERE rolname = %s", (d.role,)
+            ).fetchone() is not None
+            if database_present or role_present:
+                failures.append(
+                    f"{d.name}: resource remains (database={database_present}, role={role_present})"
+                )
         except psycopg.Error as e:
-            failures.append(f"{d.name}: {type(e).__name__}")
-        if d.database_created or d.role_created:
-            failures.append(f"{d.name}: still present (database={d.database_created}, role={d.role_created})")
+            failures.append(f"{d.name}: cleanup/ownership verification failed ({type(e).__name__})")
     assert not failures, f"disposable resources not removed: {failures}"
 
 

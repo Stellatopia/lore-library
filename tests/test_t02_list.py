@@ -57,15 +57,20 @@ def test_filters_and_order_match_database(libraries):
 
 
 def test_default_limit_and_continuation(libraries):
-    libraries.seed(PREFIX + "page-a")
-    libraries.seed(PREFIX + "page-b")
-    full, _ = _walk(libraries)
+    for i in range(51):
+        libraries.seed(PREFIX + f"default-page-{i}")
+    expected_ids = [row[0] for row in libraries.rows() if row[3] == "active"]
+    assert len(expected_ids) > 50
     first = libraries.c.get("/v1/libraries")
     assert first.status_code == 200, first.text
     page = first.json()
     assert_page(page, 50, 0)
-    assert page["items"] == full[:50]
-    assert page["next_offset"] == (50 if len(full) > 50 else None)
+    assert [item["id"] for item in page["items"]] == expected_ids[:50]
+    assert page["next_offset"] == 50
+    next_page = libraries.c.get("/v1/libraries", params={"offset": 50})
+    assert next_page.status_code == 200
+    assert_page(next_page.json(), 50, 50)
+    assert [item["id"] for item in next_page.json()["items"]] == expected_ids[50:100]
     explicit = libraries.c.get("/v1/libraries", params={"status": "active", "limit": 50, "offset": 0}).json()
     assert explicit == page
 
