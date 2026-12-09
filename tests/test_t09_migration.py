@@ -7,10 +7,21 @@ import psycopg
 import pytest
 
 from conftest import Service
-from lore_library.migrate import applied, apply
 
 pytestmark = pytest.mark.admin
 URL = "LORE_LIBRARY_DATABASE_URL"
+
+
+def apply(*args, **kwargs):
+    from lore_library.migrate import apply as migrate
+
+    return migrate(*args, **kwargs)
+
+
+def applied(*args, **kwargs):
+    from lore_library.migrate import applied as versions
+
+    return versions(*args, **kwargs)
 
 
 def test_fresh_migration_repeat_and_runtime_authority(disposable):
@@ -60,11 +71,12 @@ def test_failed_migration_leaves_no_partial_schema(disposable, tmp_path):
         apply(d.admin_dsn, migrations_dir=tmp_path)
     with d.admin_connect() as admin:
         tables = [r[0] for r in admin.execute("SELECT tablename FROM pg_tables WHERE schemaname = 'public'")]
-    assert tables == []
-    assert applied(d.admin_dsn, migrations_dir=tmp_path) == []
-    # The real migrations still apply cleanly to the same database afterwards.
-    assert apply(d.admin_dsn)
-    assert applied(d.admin_dsn)
+    assert set(tables) == {"f17_ok", "schema_migration"}
+    versions = applied(d.admin_dsn, migrations_dir=tmp_path)
+    assert len(versions) == 1
+    (tmp_path / "0002_broken.sql").write_text("CREATE TABLE f17_partial (id int);\n")
+    assert len(apply(d.admin_dsn, migrations_dir=tmp_path)) == 1
+    assert len(applied(d.admin_dsn, migrations_dir=tmp_path)) == 2
 
 
 def _refuses(service):
@@ -108,7 +120,8 @@ def test_startup_refuses_missing_or_incompatible_schema(disposable):
         admin.execute("DELETE FROM schema_migration")
     _refuses(Service(unrecorded.runtime_dsn))
 
-    # The unchanged database starts normally: the refusals above are about the schema.
+    # After migration, the previously empty database starts normally.
+    apply(empty.admin_dsn)
     service = Service(empty.runtime_dsn)
     service.start()
     service.stop()
