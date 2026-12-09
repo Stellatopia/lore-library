@@ -6,7 +6,7 @@ Independent knowledge libraries, evidence-grounded retrieval and authorized know
 
 [Product overview](docs/product/overview.md) · [Typical user stories](docs/product/user-stories.md)
 
-The project is in early development. The initial library-management service implements the LL-F17 capability; see [local development](docs/technical/local-development.md) for setup and verification.
+The project is in early development. The initial library-management service is under development for LL-F17; see [local development](docs/technical/local-development.md) for setup and verification.
 
 [Documentation](docs/README.md) · [Contributing](CONTRIBUTING.md) · [Security](SECURITY.md)
 

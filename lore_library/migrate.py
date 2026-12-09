@@ -5,6 +5,7 @@ import sys
 from pathlib import Path
 
 import psycopg
+from psycopg import sql
 
 from lore_library.config import connect_database
 
@@ -35,6 +36,24 @@ def applied(conninfo, migrations_dir=None):
         return versions(conn)
 
 
+def protect_history(conn):
+    """Keep migration history read-only for runtime roles receiving F51 default grants."""
+    conn.execute("REVOKE INSERT, UPDATE, DELETE, TRUNCATE ON public.schema_migration FROM PUBLIC")
+    roles = conn.execute(
+        "SELECT DISTINCT r.rolname FROM pg_class c "
+        "CROSS JOIN LATERAL aclexplode(c.relacl) a "
+        "JOIN pg_roles r ON r.oid = a.grantee "
+        "WHERE c.oid = 'public.schema_migration'::regclass AND a.grantee <> c.relowner "
+        "AND a.privilege_type IN ('INSERT', 'UPDATE', 'DELETE', 'TRUNCATE')"
+    ).fetchall()
+    for (role,) in roles:
+        conn.execute(
+            sql.SQL("REVOKE INSERT, UPDATE, DELETE, TRUNCATE ON public.schema_migration FROM {}").format(
+                sql.Identifier(role)
+            )
+        )
+
+
 def apply(conninfo, migrations_dir=None):
     paths = migration_files(migrations_dir)
     expected = [path.stem for path in paths]
@@ -45,11 +64,12 @@ def apply(conninfo, migrations_dir=None):
                 "CREATE TABLE IF NOT EXISTS public.schema_migration ("
                 "version text PRIMARY KEY, applied_at timestamptz NOT NULL DEFAULT now())"
             )
+            protect_history(conn)
         for path in paths:
             with conn.transaction():
                 conn.execute("LOCK TABLE public.schema_migration IN EXCLUSIVE MODE")
                 current = versions(conn)
-                if current != expected[:len(current)]:
+                if current != expected[: len(current)]:
                     raise ValueError("Incompatible migration history")
                 if path.stem in current:
                     continue

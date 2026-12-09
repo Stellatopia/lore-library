@@ -40,7 +40,7 @@ async def metadata_body(request: Request):
         raise invalid()
     try:
         values = json.loads(raw.decode("utf-8"), parse_constant=reject_constant)
-    except (ValueError, UnicodeError):
+    except ValueError:
         raise Problem("malformed-json") from None
     if not isinstance(values, dict) or not values or set(values) - {"name", "description"}:
         raise invalid()

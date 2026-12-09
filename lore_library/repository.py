@@ -11,13 +11,13 @@ from lore_library.problems import Problem
 
 COLUMNS = "id, name, description, status, revision, created_at, updated_at"
 EXPECTED_COLUMNS = {
-    "id": "uuid",
-    "name": "text",
-    "description": "text",
-    "status": "text",
-    "revision": "bigint",
-    "created_at": "timestamp with time zone",
-    "updated_at": "timestamp with time zone",
+    "id": ("uuid", "NO"),
+    "name": ("text", "NO"),
+    "description": ("text", "YES"),
+    "status": ("text", "NO"),
+    "revision": ("bigint", "NO"),
+    "created_at": ("timestamp with time zone", "NO"),
+    "updated_at": ("timestamp with time zone", "NO"),
 }
 UNAVAILABLE = (
     psycopg.OperationalError,
@@ -52,8 +52,11 @@ class Repository:
             if mutation:
                 try:
                     conn.commit()
-                except (psycopg.OperationalError, psycopg.InterfaceError):
-                    raise Problem("commit-outcome-unknown") from None
+                except (psycopg.OperationalError, psycopg.InterfaceError) as exc:
+                    state = exc.sqlstate
+                    if state is None or state.startswith("08") or state in ("57P01", "57P02"):
+                        raise Problem("commit-outcome-unknown") from None
+                    raise
             else:
                 conn.rollback()
         except Problem:
@@ -83,12 +86,25 @@ class Repository:
                 raise ValueError("Runtime login has DDL authority")
             if versions(conn) != expected_versions():
                 raise ValueError("Incompatible schema version")
-            columns = dict(conn.execute(
-                "SELECT column_name, data_type FROM information_schema.columns "
-                "WHERE table_schema = 'public' AND table_name = 'library'"
-            ).fetchall())
+            columns = {
+                name: (data_type, nullable)
+                for name, data_type, nullable in conn.execute(
+                    "SELECT column_name, data_type, is_nullable FROM information_schema.columns "
+                    "WHERE table_schema = 'public' AND table_name = 'library'"
+                )
+            }
             if columns != EXPECTED_COLUMNS:
                 raise ValueError("Incompatible library schema")
+            if not conn.execute(
+                "SELECT EXISTS (SELECT 1 FROM pg_constraint "
+                "WHERE conrelid = 'public.library'::regclass AND contype = 'p' "
+                "AND pg_get_constraintdef(oid) = 'PRIMARY KEY (id)')"
+            ).fetchone()[0]:
+                raise ValueError("Incompatible library identity constraint")
+            if conn.execute(
+                "SELECT has_table_privilege('public.schema_migration', 'INSERT, UPDATE, DELETE, TRUNCATE')"
+            ).fetchone()[0]:
+                raise ValueError("Runtime login may modify migration history")
             # Verify that the expected runtime privileges are actually available.
             for privilege in ("SELECT", "INSERT", "UPDATE", "DELETE"):
                 if not conn.execute(

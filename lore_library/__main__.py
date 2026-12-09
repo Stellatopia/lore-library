@@ -17,7 +17,10 @@ def main():
         Repository(lambda: connect_database(settings.database_url)).check_ready()
         app = create_app()
     except (Problem, psycopg.Error, ValueError, OSError):
-        print("Service startup refused: invalid configuration or unavailable schema/database", file=sys.stderr)
+        print(
+            "Service startup refused: invalid configuration or unavailable schema/database",
+            file=sys.stderr,
+        )
         return 1
     uvicorn.run(app, host=settings.host, port=settings.port, access_log=False)
     return 0

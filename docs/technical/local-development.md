@@ -14,7 +14,8 @@ mechanism. Never commit credentials or copy them to execution reports.
 - `LORE_LIBRARY_MIGRATION_URL`: explicit migration authority connection to the intended
   LoreLibrary database. Run `uv run python -m lore_library.migrate` once per schema change.
   Migration versions are recorded in `schema_migration`; each SQL migration and its
-  version record commit together. Repeating the command is a no-op for applied versions.
+  version record commit together. Runtime logins can read but not modify migration history.
+  Repeating the command is a no-op for applied versions.
 - `LORE_LIBRARY_DATABASE_URL`: runtime connection to the migrated database. This login
   must not have schema/database creation authority. The service never runs migrations.
 - `LORE_LIBRARY_HOST`: loopback only, default `127.0.0.1`.
