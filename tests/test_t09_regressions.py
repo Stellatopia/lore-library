@@ -71,9 +71,7 @@ def test_applied_sql_checksum_blocks_changed_history_and_later_migrations(dispos
     assert apply(d.admin_dsn, migrations_dir=tmp_path) == [migration.stem]
     assert apply(d.admin_dsn, migrations_dir=tmp_path) == []
     with d.admin_connect() as conn:
-        recorded = conn.execute(
-            "SELECT version, checksum FROM schema_migration ORDER BY version"
-        ).fetchall()
+        recorded = conn.execute("SELECT version, checksum FROM schema_migration ORDER BY version").fetchall()
     assert recorded == [(migration.stem, sha256(original_bytes).hexdigest())]
 
     migration.write_bytes(original_bytes + b"\n-- altered applied migration\n")
