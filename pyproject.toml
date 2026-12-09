@@ -1,0 +1,39 @@
+[project]
+name = "lore-library"
+version = "0.1.0"
+description = "Independent knowledge libraries with evidence-grounded retrieval."
+license = "Apache-2.0"
+requires-python = ">=3.12"
+dependencies = [
+  "fastapi>=0.165.2,<0.166",
+  "psycopg[binary]>=3.3.10,<3.4",
+  "uvicorn>=0.56.0,<0.57",
+]
+
+[dependency-groups]
+dev = [
+  "httpx>=0.29.0,<0.30",
+  "openapi-spec-validator>=0.9.0,<0.10",
+  "pytest>=9.2.0,<10",
+  "ruff>=0.17.6,<0.18",
+]
+
+[tool.uv]
+package = false
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-ra --strict-markers"
+markers = [
+  "admin: needs LORELIBRARY_TEST_ADMIN_URL (migration authority on the local socket)",
+]
+
+[tool.ruff]
+line-length = 110
+target-version = "py312"
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "B", "UP"]
+
+[tool.ruff.lint.isort]
+known-first-party = ["conftest", "lore_library"]
