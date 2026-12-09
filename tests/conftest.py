@@ -4,7 +4,9 @@ Environment:
   LORELIBRARY_TEST_DATABASE_URL        runtime login for the dedicated test database (required)
   LORELIBRARY_TEST_DATABASE_NAME       expected current_database() (default lore_library_test)
   LORELIBRARY_TEST_OTHER_DATABASE_URLS space-separated DSNs of other environments; connecting must fail
-  LORELIBRARY_TEST_ADMIN_URL           migration authority (local socket); enables ``admin`` tests
+  LORELIBRARY_TEST_ADMIN_URL           migration authority as a libpq conninfo over the local Unix
+                                       socket, e.g. ``host=/path/to/run port=5432 user=postgres``;
+                                       enables ``admin`` tests
 
 Tests use synthetic records only and never reset the shared database. Records created by a
 run are removed at the end of the session by ID. Names created through this harness start with
@@ -12,18 +14,20 @@ a per-run prefix, so the suite tolerates records left by other runs.
 """
 
 import os
+import secrets
 import socket
 import subprocess
 import sys
 import time
 import urllib.parse
 import uuid
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 
 import httpx
 import psycopg
 import pytest
 from psycopg import sql
+from psycopg.conninfo import conninfo_to_dict, make_conninfo
 
 RUN = uuid.uuid4().hex[:10]
 PREFIX = f"f17-{RUN}-"
@@ -145,7 +149,9 @@ class Service:
 def run_dsn():
     value = env("LORELIBRARY_TEST_DATABASE_URL")
     if not value:
-        pytest.skip("LORELIBRARY_TEST_DATABASE_URL is not set")
+        # The runtime test database is required by every behavioral criterion: an unset value
+        # is an environment error, not a result, so the run must not exit 0 with everything skipped.
+        pytest.fail("LORELIBRARY_TEST_DATABASE_URL is not set", pytrace=False)
     return value
 
 
@@ -259,41 +265,50 @@ def libraries(client, db):
 
 @pytest.fixture(scope="session")
 def admin_url():
+    """The migration authority as a libpq conninfo or URL; it must be the local-socket superuser."""
     value = env("LORELIBRARY_TEST_ADMIN_URL")
     if not value:
         pytest.skip("LORELIBRARY_TEST_ADMIN_URL is not set")
-    return value
+    parameters = conninfo_to_dict(value)
+    host = parameters.get("host", "")
+    assert parameters.get("user") == "postgres", "migration authority must be the postgres login"
+    assert host.startswith("/"), "migration authority must use the local Unix socket directory"
+    assert not parameters.get("password"), "socket authority must not carry a password"
+    return make_conninfo(**parameters)
 
 
 @pytest.fixture(scope="session")
 def admin(admin_url):
-    parts = urllib.parse.urlparse(admin_url)
-    conn = psycopg.connect(
-        dbname="postgres", user="postgres", host=parts.hostname, port=parts.port or 5432, autocommit=True
-    )
-    yield conn
-    conn.close()
+    with psycopg.connect(f"{admin_url} dbname=postgres", autocommit=True) as conn:
+        assert conn.execute("SELECT rolsuper FROM pg_roles WHERE rolname = current_user").fetchone() == (
+            True,
+        )
+        yield conn
 
 
 @dataclass
 class Disposable:
-    """A fresh database with its own least-privilege login, mirroring the F51 isolation contract."""
+    """A fresh database with its own least-privilege login, mirroring the F51 isolation contract.
 
+    Migration/admin access goes through the Unix socket; the runtime login uses TCP like F51.
+    """
+
+    admin_url: str
+    port: int
     name: str
     role: str
     password: str
-    host: str
-    port: int
     connection_limit: int = 5
-    made: list = field(default_factory=list)
+    database_created: bool = False
+    role_created: bool = False
 
     @property
     def admin_dsn(self):
-        return f"postgresql://postgres@{self.host}:{self.port}/{self.name}"
+        return f"{self.admin_url} dbname={self.name}"
 
     @property
     def runtime_dsn(self):
-        return dsn(self.name, self.role, self.password, self.host, self.port)
+        return dsn(self.name, self.role, self.password, "127.0.0.1", self.port)
 
     def admin_connect(self):
         return psycopg.connect(self.admin_dsn, autocommit=True)
@@ -302,39 +317,61 @@ class Disposable:
         return psycopg.connect(self.runtime_dsn, autocommit=True)
 
 
+def _verify_disposable_isolation(d):
+    """The intended login reaches its own database and no other, with its own credentials."""
+    with d.runtime_connect() as own:
+        assert own.execute("SELECT current_database(), current_user").fetchone() == (d.name, d.role)
+        assert own.execute(
+            "SELECT rolsuper, rolcreatedb, rolcreaterole, rolbypassrls FROM pg_roles "
+            "WHERE rolname = current_user"
+        ).fetchone() == (False, False, False, False)
+    denied = []
+    for other in ("postgres", "lore_library_test", "lore_library_dev", "template1"):
+        try:
+            with psycopg.connect(dsn(other, d.role, d.password, "127.0.0.1", d.port), connect_timeout=5):
+                pass
+        except psycopg.OperationalError:
+            denied.append(other)
+    assert denied == ["postgres", "lore_library_test", "lore_library_dev", "template1"]
+
+
 @pytest.fixture
 def disposable(admin, admin_url):
-    """Yields a factory; everything created is dropped afterwards."""
-    parts = urllib.parse.urlparse(admin_url)
-    host, port = parts.hostname, parts.port or 5432
+    """Yields a factory; every resource is tracked from before its creation and dropped after."""
+    port = int(conninfo_to_dict(admin_url).get("port", 5432))
     made = []
 
     def make(connection_limit=5):
-        import secrets
-
         d = Disposable(
+            admin_url=admin_url,
+            port=port,
             name=f"lore_library_f17_{uuid.uuid4().hex[:8]}",
             role=f"f17_{uuid.uuid4().hex[:8]}",
             password=secrets.token_urlsafe(32),
-            host=host,
-            port=port,
             connection_limit=connection_limit,
         )
+        made.append(d)
+        d.admin = admin
+        # CREATE ROLE takes no bind parameters: the password is passed as a server-side
+        # string literal composed by psycopg, never interpolated into the statement text.
+        d.role_created = True
         admin.execute(
             sql.SQL(
                 "CREATE ROLE {} LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION NOBYPASSRLS "
-                "CONNECTION LIMIT {} PASSWORD %s"
-            ).format(sql.Identifier(d.role), sql.Literal(connection_limit)),
-            (d.password,),
+                "CONNECTION LIMIT {} PASSWORD {}"
+            ).format(
+                sql.Identifier(d.role),
+                sql.Literal(connection_limit),
+                sql.Literal(d.password),
+            )
         )
+        d.database_created = True
         admin.execute(
             sql.SQL(
                 "CREATE DATABASE {} OWNER postgres ENCODING 'UTF8' TEMPLATE template0 "
                 "LC_COLLATE 'C.UTF-8' LC_CTYPE 'C.UTF-8'"
             ).format(sql.Identifier(d.name))
         )
-        made.append(d)
-        d.admin = admin
         with d.admin_connect() as c:
             c.execute(sql.SQL("REVOKE ALL ON DATABASE {} FROM PUBLIC").format(sql.Identifier(d.name)))
             c.execute(
@@ -351,18 +388,34 @@ def disposable(admin, admin_url):
                 ).format(sql.Identifier(d.role))
             )
             c.execute(sql.SQL("ALTER ROLE {} SET search_path = public").format(sql.Identifier(d.role)))
+        _verify_disposable_isolation(d)
         return d
 
     yield make
+
+    failures = []
     for d in reversed(made):
         try:
-            admin.execute(
-                "SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE datname = %s", (d.name,)
-            )
-            admin.execute(sql.SQL("DROP DATABASE IF EXISTS {}").format(sql.Identifier(d.name)))
-            admin.execute(sql.SQL("DROP ROLE IF EXISTS {}").format(sql.Identifier(d.role)))
+            if d.database_created:
+                admin.execute(
+                    "SELECT pg_terminate_backend(pid) FROM pg_stat_activity "
+                    "WHERE datname = %s AND pid <> pg_backend_pid()",
+                    (d.name,),
+                )
+                admin.execute(sql.SQL("DROP DATABASE IF EXISTS {}").format(sql.Identifier(d.name)))
+                d.database_created = bool(
+                    admin.execute("SELECT 1 FROM pg_database WHERE datname = %s", (d.name,)).fetchone()
+                )
+            if d.role_created:
+                admin.execute(sql.SQL("DROP ROLE IF EXISTS {}").format(sql.Identifier(d.role)))
+                d.role_created = bool(
+                    admin.execute("SELECT 1 FROM pg_roles WHERE rolname = %s", (d.role,)).fetchone()
+                )
         except psycopg.Error as e:
-            print(f"\n[f17] cleanup of {d.name} failed: {type(e).__name__}")
+            failures.append(f"{d.name}: {type(e).__name__}")
+        if d.database_created or d.role_created:
+            failures.append(f"{d.name}: still present (database={d.database_created}, role={d.role_created})")
+    assert not failures, f"disposable resources not removed: {failures}"
 
 
 # ---- oracles -----------------------------------------------------------------

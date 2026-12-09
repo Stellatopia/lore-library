@@ -60,7 +60,6 @@ class _CommitIsLost:
     def __init__(self, conn):
         self._conn = conn
         self.commits = 0
-        self.rollbacks = 0
 
     def __getattr__(self, name):
         return getattr(self._conn, name)
@@ -70,6 +69,18 @@ class _CommitIsLost:
         self._conn.rollback()
         self._conn.close()
         raise psycopg.OperationalError("connection lost during commit")
+
+    # An implementation may manage the transaction with ``with connection:``; psycopg commits
+    # on a clean exit, so the fault must apply there too and not bypass the wrapper.
+    def __enter__(self):
+        return self
+
+    def __exit__(self, exc_type, exc, tb):
+        if exc_type is None:
+            self.commit()
+        else:
+            self._conn.__exit__(exc_type, exc, tb)
+        return False
 
 
 def test_unknown_commit_outcome_is_distinct_and_not_replayed(disposable, monkeypatch):
