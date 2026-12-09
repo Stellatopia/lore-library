@@ -653,7 +653,7 @@
                   "type": "string",
                   "pattern": "^\"[1-9][0-9]*\"$"
                 },
-                "example": "\"1\""
+                "example": "\"2\""
               }
             },
             "content": {
@@ -665,10 +665,10 @@
                   "id": "95c4f9df-1fbe-49d9-8275-f330287cc956",
                   "name": "Research",
                   "description": null,
-                  "status": "active",
-                  "revision": 1,
+                  "status": "archived",
+                  "revision": 2,
                   "created_at": "2026-01-01T00:00:00Z",
-                  "updated_at": "2026-01-01T00:00:00Z"
+                  "updated_at": "2026-01-01T00:01:00Z"
                 }
               }
             }
@@ -835,7 +835,7 @@
                   "type": "string",
                   "pattern": "^\"[1-9][0-9]*\"$"
                 },
-                "example": "\"1\""
+                "example": "\"3\""
               }
             },
             "content": {
@@ -848,9 +848,9 @@
                   "name": "Research",
                   "description": null,
                   "status": "active",
-                  "revision": 1,
+                  "revision": 3,
                   "created_at": "2026-01-01T00:00:00Z",
-                  "updated_at": "2026-01-01T00:00:00Z"
+                  "updated_at": "2026-01-01T00:02:00Z"
                 }
               }
             }
