@@ -458,12 +458,13 @@ def disposable(admin, admin_url):
                 )
             # A failed CREATE may have an ambiguous outcome. Detect but never drop an
             # unconfirmed resource, including one created by a competing owner.
-            database_present = admin.execute(
-                "SELECT 1 FROM pg_database WHERE datname = %s", (d.name,)
-            ).fetchone() is not None
-            role_present = admin.execute(
-                "SELECT 1 FROM pg_roles WHERE rolname = %s", (d.role,)
-            ).fetchone() is not None
+            database_present = (
+                admin.execute("SELECT 1 FROM pg_database WHERE datname = %s", (d.name,)).fetchone()
+                is not None
+            )
+            role_present = (
+                admin.execute("SELECT 1 FROM pg_roles WHERE rolname = %s", (d.role,)).fetchone() is not None
+            )
             if database_present or role_present:
                 failures.append(
                     f"{d.name}: resource remains (database={database_present}, role={role_present})"

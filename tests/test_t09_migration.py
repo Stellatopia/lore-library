@@ -103,7 +103,8 @@ def _refuses(service):
     ],
 )
 def test_startup_refuses_invalid_configuration_or_unavailable_database(url, disposable):
-    # A successful startup with the same installed product distinguishes invalid input from a broken entry point.
+    # A successful startup with the same installed product separates invalid input
+    # from a broken entry point.
     valid = disposable()
     apply(valid.admin_dsn)
     control = Service(valid.runtime_dsn)
