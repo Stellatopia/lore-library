@@ -40,7 +40,12 @@ jobs:
           CREATE DATABASE ai_compose_kit_test OWNER postgres ENCODING 'UTF8' TEMPLATE template0
             LC_COLLATE 'C.UTF-8' LC_CTYPE 'C.UTF-8';
           REVOKE ALL ON DATABASE lore_library_test FROM PUBLIC;
+          REVOKE ALL ON DATABASE lore_library_dev FROM PUBLIC;
+          REVOKE ALL ON DATABASE ai_compose_kit_dev FROM PUBLIC;
+          REVOKE ALL ON DATABASE ai_compose_kit_test FROM PUBLIC;
           GRANT CONNECT ON DATABASE lore_library_test TO lore_library_test;
+          -- Schema privileges are per database; apply them inside the test database.
+          \c lore_library_test
           REVOKE ALL ON SCHEMA public FROM PUBLIC;
           GRANT USAGE ON SCHEMA public TO lore_library_test;
           ALTER DEFAULT PRIVILEGES IN SCHEMA public GRANT SELECT, INSERT, UPDATE, DELETE
