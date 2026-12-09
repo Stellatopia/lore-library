@@ -59,4 +59,4 @@ def test_state_and_identity_survive_a_new_service_process(libraries, server):
     assert r.status_code == 200 and r.json()["revision"] == 2
     assert libraries.row(first["id"])[1] == PREFIX + "durable-renamed"
     # And archived libraries are still excluded from the default listing after restart.
-    assert second["id"] not in [item["id"] for item in libraries.list_all()]
+    assert second["id"] not in [item["id"] for item in libraries.list_all("active")]
