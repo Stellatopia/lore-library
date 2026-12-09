@@ -22,7 +22,13 @@ def main():
             file=sys.stderr,
         )
         return 1
-    uvicorn.run(app, host=settings.host, port=settings.port, access_log=False)
+    uvicorn.run(
+        app,
+        host=settings.host,
+        port=settings.port,
+        access_log=False,
+        timeout_graceful_shutdown=30,
+    )
     return 0
 
 

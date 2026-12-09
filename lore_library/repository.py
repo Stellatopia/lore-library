@@ -7,10 +7,11 @@ from uuid import uuid4
 
 import psycopg
 
-from lore_library.migrate import expected_versions, versions
+from lore_library.migrate import expected_history, validate_history
 from lore_library.problems import Problem
 
-MAX_CONNECTIONS = 4  # below the environment's runtime login limit; excess requests wait, not fail
+MAX_CONNECTIONS = 4  # below the environment's runtime login limit
+ADMISSION_TIMEOUT = 5  # seconds
 COLUMNS = "id, name, description, status, revision, created_at, updated_at"
 EXPECTED_COLUMNS = {
     "id": ("uuid", "NO"),
@@ -48,8 +49,13 @@ class Repository:
 
     @contextmanager
     def transaction(self, *, mutation=False):
-        with self._connections, self._transact(mutation) as conn:
-            yield conn
+        if not self._connections.acquire(timeout=ADMISSION_TIMEOUT):
+            raise Problem("persistence-unavailable")
+        try:
+            with self._transact(mutation) as conn:
+                yield conn
+        finally:
+            self._connections.release()
 
     @contextmanager
     def _transact(self, mutation):
@@ -92,8 +98,7 @@ class Repository:
             ).fetchone()
             if ddl != (False, False):
                 raise ValueError("Runtime login has DDL authority")
-            if versions(conn) != expected_versions():
-                raise ValueError("Incompatible schema version")
+            validate_history(conn, expected_history(), complete=True)
             columns = {
                 name: (data_type, nullable)
                 for name, data_type, nullable in conn.execute(

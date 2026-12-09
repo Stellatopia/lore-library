@@ -2,6 +2,7 @@
 
 import os
 import sys
+from hashlib import sha256
 from pathlib import Path
 
 import psycopg
@@ -20,17 +21,39 @@ def migration_files(migrations_dir=None):
     return paths
 
 
-def versions(conn):
-    return [row[0] for row in conn.execute("SELECT version FROM public.schema_migration ORDER BY version")]
+def migration_plan(migrations_dir=None):
+    # Hash and execute the same bytes, without newline normalization.
+    plan = []
+    for path in migration_files(migrations_dir):
+        content = path.read_bytes()
+        plan.append((path.stem, sha256(content).hexdigest(), content.decode("utf-8")))
+    return plan
 
 
-def expected_versions(migrations_dir=None):
-    return [path.stem for path in migration_files(migrations_dir)]
+def expected_history(migrations_dir=None):
+    return [(version, checksum) for version, checksum, _ in migration_plan(migrations_dir)]
+
+
+def validate_history(conn, expected, *, complete=False):
+    try:
+        current = conn.execute(
+            "SELECT version, checksum FROM public.schema_migration ORDER BY version"
+        ).fetchall()
+    except psycopg.errors.UndefinedColumn:
+        raise ValueError("Migration history lacks checksums; verified ledger transition required") from None
+    prefix = expected[: len(current)]
+    if [version for version, _ in current] != [version for version, _ in prefix]:
+        raise ValueError("Incompatible migration history")
+    if current != prefix:
+        raise ValueError("Migration checksum mismatch")
+    if complete and current != expected:
+        raise ValueError("Incompatible schema version")
+    return current
 
 
 def applied(conninfo, migrations_dir=None):
     with connect_database(conninfo) as conn:
-        return versions(conn)
+        return [version for version, _ in validate_history(conn, expected_history(migrations_dir))]
 
 
 def protect_history(conn):
@@ -52,27 +75,52 @@ def protect_history(conn):
 
 
 def apply(conninfo, migrations_dir=None):
-    paths = migration_files(migrations_dir)
-    expected = [path.stem for path in paths]
+    plan = migration_plan(migrations_dir)
+    expected = [(version, checksum) for version, checksum, _ in plan]
     completed = []
     with connect_database(conninfo) as conn:
         with conn.transaction():
             conn.execute(
                 "CREATE TABLE IF NOT EXISTS public.schema_migration ("
-                "version text PRIMARY KEY, applied_at timestamptz NOT NULL DEFAULT now())"
+                "version text PRIMARY KEY, "
+                "checksum text NOT NULL CHECK (checksum ~ '^[0-9a-f]{64}
+    return completed
+
+
+def main():
+    conninfo = os.environ.get("LORE_LIBRARY_MIGRATION_URL")
+    if not conninfo:
+        print("Migration connection is required", file=sys.stderr)
+        return 1
+    try:
+        completed = apply(conninfo)
+    except (psycopg.Error, ValueError, OSError):
+        print("Migration failed: database, migration history or content validation", file=sys.stderr)
+        return 1
+    print(f"Applied {len(completed)} migration(s)")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
+), "
+                "applied_at timestamptz NOT NULL DEFAULT now())"
             )
+            conn.execute("LOCK TABLE public.schema_migration IN EXCLUSIVE MODE")
+            validate_history(conn, expected)
             protect_history(conn)
-        for path in paths:
+        for version, checksum, content in plan:
             with conn.transaction():
                 conn.execute("LOCK TABLE public.schema_migration IN EXCLUSIVE MODE")
-                current = versions(conn)
-                if current != expected[: len(current)]:
-                    raise ValueError("Incompatible migration history")
-                if path.stem in current:
+                current = validate_history(conn, expected)
+                if (version, checksum) in current:
                     continue
-                conn.execute(path.read_text(encoding="utf-8"), prepare=False)
-                conn.execute("INSERT INTO public.schema_migration (version) VALUES (%s)", (path.stem,))
-            completed.append(path.stem)
+                conn.execute(content, prepare=False)
+                conn.execute(
+                    "INSERT INTO public.schema_migration (version, checksum) VALUES (%s, %s)",
+                    (version, checksum),
+                )
+            completed.append(version)
     return completed
 
 
