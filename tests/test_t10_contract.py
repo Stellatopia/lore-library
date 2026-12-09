@@ -13,6 +13,9 @@ CONTRACT_PATH = (
     pathlib.Path(__file__).resolve().parents[1] / "specs/contracts/library-management.openapi.json"
 )
 CONTRACT = json.loads(CONTRACT_PATH.read_text(encoding="utf-8"))
+SOURCE_CONTRACT = json.loads(
+    (CONTRACT_PATH.parent / "raw-source-ingestion.openapi.json").read_text(encoding="utf-8")
+)
 METHODS = {"get", "post", "put", "patch", "delete", "head", "options", "trace"}
 COLLECTION = "/v1/libraries"
 ITEM = "/v1/libraries/{library_id}"
@@ -97,9 +100,9 @@ def test_served_routes_match_the_contract(libraries):
     from lore_library.app import create_app
 
     assert served.json() == create_app().openapi()  # the served document is the application's
-    assert set(served.json()["paths"]) == set(CONTRACT["paths"])
+    assert set(served.json()["paths"]) == set(CONTRACT["paths"]) | set(SOURCE_CONTRACT["paths"])
     actual = operation_summaries(served.json())
-    expected = operation_summaries(CONTRACT)
+    expected = operation_summaries(CONTRACT) | operation_summaries(SOURCE_CONTRACT)
     assert set(actual) == set(expected)
     for operation, facts in expected.items():
         assert actual[operation] == facts, operation
