@@ -1,0 +1,1767 @@
+{
+  "openapi": "3.1.0",
+  "info": {
+    "title": "LoreLibrary knowledge pipeline API",
+    "description": "Derived knowledge per library: AI Wiki generation (LL-F19), QMD BM25 retrieval (LL-F20), source resolution (LL-F22) and evidence-grounded answers.",
+    "version": "1.0.0"
+  },
+  "servers": [
+    {
+      "url": "http://127.0.0.1:8000",
+      "description": "Trusted local development service"
+    }
+  ],
+  "security": [],
+  "paths": {
+    "/v1/libraries/{library_id}/wiki": {
+      "parameters": [
+        {
+          "name": "library_id",
+          "in": "path",
+          "required": true,
+          "schema": {
+            "type": "string",
+            "format": "uuid"
+          }
+        }
+      ],
+      "get": {
+        "operationId": "listWiki",
+        "description": "List the generated AI Wiki articles of a library.",
+        "responses": {
+          "200": {
+            "description": "Stored articles with citation verification counts",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/WikiPage"
+                },
+                "example": {
+                  "items": [
+                    {
+                      "filename": "01-notes.md",
+                      "title": "Notes",
+                      "sha256": "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad",
+                      "citations": 1,
+                      "unverified": 0,
+                      "created_at": "2026-01-01T00:00:00Z"
+                    }
+                  ]
+                }
+              }
+            }
+          },
+          "404": {
+            "$ref": "#/components/responses/LibraryNotFound"
+          },
+          "422": {
+            "$ref": "#/components/responses/InvalidInput"
+          },
+          "500": {
+            "description": "Unexpected internal failure",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                },
+                "examples": {
+                  "internal-error": {
+                    "value": {
+                      "type": "urn:lorelibrary:problem:internal-error",
+                      "title": "Unexpected internal failure",
+                      "status": 500
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "503": {
+            "$ref": "#/components/responses/PersistenceUnavailable"
+          }
+        }
+      }
+    },
+    "/v1/libraries/{library_id}/wiki/generate": {
+      "parameters": [
+        {
+          "name": "library_id",
+          "in": "path",
+          "required": true,
+          "schema": {
+            "type": "string",
+            "format": "uuid"
+          }
+        }
+      ],
+      "post": {
+        "operationId": "generateWiki",
+        "description": "Validate entire plan; do not publish incomplete Wiki. Archive winning before publication returns 409 and preserves prior Wiki/index. QMD is optional for post-publication indexing.",
+        "responses": {
+          "200": {
+            "description": "Generation report",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/GenerationReport"
+                },
+                "examples": {
+                  "complete": {
+                    "value": {
+                      "model": "provider/model",
+                      "status": "complete",
+                      "published": true,
+                      "planned_count": 1,
+                      "completed_count": 1,
+                      "articles": [
+                        {
+                          "filename": "01-notes.md",
+                          "title": "Notes",
+                          "sources": [
+                            "c6c484b5-baa5-4282-a766-7fc5bce368f4"
+                          ],
+                          "citations": 1,
+                          "unverified": 0,
+                          "attempts": 1,
+                          "degraded": false
+                        }
+                      ],
+                      "unverified_before_repair": 0,
+                      "runs": [
+                        {
+                          "name": "wiki-plan",
+                          "steps": 1,
+                          "tool_calls": 1,
+                          "input_tokens": 100,
+                          "output_tokens": 20,
+                          "reasoning_tokens": 0,
+                          "duration_s": 1
+                        }
+                      ],
+                      "duration_s": 2,
+                      "index": {
+                        "engine": "qmd",
+                        "mode": "bm25",
+                        "collection": "lib-95c4f9df-1fbe-49d9-8275-f330287cc956",
+                        "files_indexed": 1,
+                        "wiki_articles": 1,
+                        "current": true
+                      },
+                      "saved_count": 1
+                    }
+                  },
+                  "incomplete": {
+                    "value": {
+                      "model": "provider/model",
+                      "status": "incomplete",
+                      "published": false,
+                      "planned_count": 2,
+                      "saved_count": 0,
+                      "completed_count": 0,
+                      "articles": [],
+                      "unverified_before_repair": 0,
+                      "runs": [],
+                      "duration_s": 1,
+                      "failure_reason": "invalid_plan"
+                    }
+                  },
+                  "index_unavailable": {
+                    "value": {
+                      "model": "provider/model",
+                      "status": "complete",
+                      "published": true,
+                      "planned_count": 1,
+                      "completed_count": 1,
+                      "articles": [
+                        {
+                          "filename": "01-notes.md",
+                          "title": "Notes",
+                          "sources": [
+                            "c6c484b5-baa5-4282-a766-7fc5bce368f4"
+                          ],
+                          "citations": 1,
+                          "unverified": 0,
+                          "attempts": 1,
+                          "degraded": false
+                        }
+                      ],
+                      "unverified_before_repair": 0,
+                      "runs": [
+                        {
+                          "name": "wiki-plan",
+                          "steps": 1,
+                          "tool_calls": 1,
+                          "input_tokens": 100,
+                          "output_tokens": 20,
+                          "reasoning_tokens": 0,
+                          "duration_s": 1
+                        }
+                      ],
+                      "duration_s": 2,
+                      "saved_count": 1,
+                      "index_error": "runtime-unavailable"
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "404": {
+            "$ref": "#/components/responses/LibraryNotFound"
+          },
+          "409": {
+            "$ref": "#/components/responses/LibraryArchived"
+          },
+          "422": {
+            "$ref": "#/components/responses/InvalidInput"
+          },
+          "500": {
+            "description": "Unexpected internal failure",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                },
+                "examples": {
+                  "internal-error": {
+                    "value": {
+                      "type": "urn:lorelibrary:problem:internal-error",
+                      "title": "Unexpected internal failure",
+                      "status": 500
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Required runtime or persistence unavailable; busy or uncertain commit where applicable",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                },
+                "examples": {
+                  "runtime": {
+                    "value": {
+                      "type": "urn:lorelibrary:problem:runtime-unavailable",
+                      "title": "Runtime unavailable",
+                      "status": 503
+                    }
+                  },
+                  "persistence": {
+                    "value": {
+                      "type": "urn:lorelibrary:problem:persistence-unavailable",
+                      "title": "Persistence unavailable",
+                      "status": 503
+                    }
+                  },
+                  "busy": {
+                    "value": {
+                      "type": "urn:lorelibrary:problem:runtime-busy",
+                      "title": "Runtime busy",
+                      "status": 503
+                    }
+                  },
+                  "unknown": {
+                    "value": {
+                      "type": "urn:lorelibrary:problem:commit-outcome-unknown",
+                      "title": "Commit outcome unknown",
+                      "status": 503
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/libraries/{library_id}/wiki/{filename}": {
+      "parameters": [
+        {
+          "name": "library_id",
+          "in": "path",
+          "required": true,
+          "schema": {
+            "type": "string",
+            "format": "uuid"
+          }
+        },
+        {
+          "name": "filename",
+          "in": "path",
+          "required": true,
+          "schema": {
+            "type": "string",
+            "pattern": "^[0-9]{2}-[a-z0-9]+(-[a-z0-9]+)*\\.md$"
+          },
+          "example": "01-procurement.md"
+        }
+      ],
+      "get": {
+        "operationId": "readWikiArticle",
+        "description": "Read one generated article as Markdown. Unverified citations are marked UNVERIFIED in the text.",
+        "responses": {
+          "200": {
+            "description": "Article",
+            "content": {
+              "text/markdown": {
+                "schema": {
+                  "type": "string"
+                },
+                "example": "# Notes\n\nThe source contains abc. [[src:c6c484b5-baa5-4282-a766-7fc5bce368f4#L1]]\n"
+              }
+            }
+          },
+          "404": {
+            "$ref": "#/components/responses/WikiNotFound"
+          },
+          "422": {
+            "$ref": "#/components/responses/InvalidInput"
+          },
+          "500": {
+            "description": "Unexpected internal failure",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                },
+                "examples": {
+                  "internal-error": {
+                    "value": {
+                      "type": "urn:lorelibrary:problem:internal-error",
+                      "title": "Unexpected internal failure",
+                      "status": 500
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Persistence or runtime unavailable",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                },
+                "examples": {
+                  "persistence-unavailable": {
+                    "value": {
+                      "type": "urn:lorelibrary:problem:persistence-unavailable",
+                      "title": "Persistence unavailable",
+                      "status": 503
+                    }
+                  },
+                  "runtime-unavailable": {
+                    "value": {
+                      "type": "urn:lorelibrary:problem:runtime-unavailable",
+                      "title": "Runtime unavailable",
+                      "status": 503
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/libraries/{library_id}/index": {
+      "parameters": [
+        {
+          "name": "library_id",
+          "in": "path",
+          "required": true,
+          "schema": {
+            "type": "string",
+            "format": "uuid"
+          }
+        }
+      ],
+      "get": {
+        "operationId": "getIndex",
+        "description": "Requires QMD, not model runtime or credentials.",
+        "responses": {
+          "200": {
+            "description": "Index status",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/IndexStatus"
+                },
+                "example": {
+                  "engine": "qmd",
+                  "mode": "bm25",
+                  "collection": "lib-95c4f9df-1fbe-49d9-8275-f330287cc956",
+                  "files_indexed": 2,
+                  "wiki_articles": 2,
+                  "current": true
+                }
+              }
+            }
+          },
+          "404": {
+            "$ref": "#/components/responses/LibraryNotFound"
+          },
+          "422": {
+            "$ref": "#/components/responses/InvalidInput"
+          },
+          "500": {
+            "description": "Unexpected internal failure",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                },
+                "examples": {
+                  "internal-error": {
+                    "value": {
+                      "type": "urn:lorelibrary:problem:internal-error",
+                      "title": "Unexpected internal failure",
+                      "status": 500
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Required runtime or persistence unavailable; busy or uncertain commit where applicable",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                },
+                "examples": {
+                  "runtime": {
+                    "value": {
+                      "type": "urn:lorelibrary:problem:runtime-unavailable",
+                      "title": "Runtime unavailable",
+                      "status": 503
+                    }
+                  },
+                  "persistence": {
+                    "value": {
+                      "type": "urn:lorelibrary:problem:persistence-unavailable",
+                      "title": "Persistence unavailable",
+                      "status": 503
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
+      },
+      "post": {
+        "operationId": "buildIndex",
+        "description": "Requires QMD, not model runtime or credentials.",
+        "responses": {
+          "200": {
+            "description": "Index status after the refresh",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/IndexStatus"
+                },
+                "example": {
+                  "engine": "qmd",
+                  "mode": "bm25",
+                  "collection": "lib-95c4f9df-1fbe-49d9-8275-f330287cc956",
+                  "files_indexed": 2,
+                  "wiki_articles": 2,
+                  "current": true,
+                  "duration_s": 1.5
+                }
+              }
+            }
+          },
+          "404": {
+            "$ref": "#/components/responses/LibraryNotFound"
+          },
+          "409": {
+            "$ref": "#/components/responses/LibraryArchived"
+          },
+          "422": {
+            "$ref": "#/components/responses/InvalidInput"
+          },
+          "500": {
+            "description": "Unexpected internal failure",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                },
+                "examples": {
+                  "internal-error": {
+                    "value": {
+                      "type": "urn:lorelibrary:problem:internal-error",
+                      "title": "Unexpected internal failure",
+                      "status": 500
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Required runtime or persistence unavailable; busy or uncertain commit where applicable",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                },
+                "examples": {
+                  "runtime": {
+                    "value": {
+                      "type": "urn:lorelibrary:problem:runtime-unavailable",
+                      "title": "Runtime unavailable",
+                      "status": 503
+                    }
+                  },
+                  "persistence": {
+                    "value": {
+                      "type": "urn:lorelibrary:problem:persistence-unavailable",
+                      "title": "Persistence unavailable",
+                      "status": 503
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/libraries/{library_id}/search": {
+      "parameters": [
+        {
+          "name": "library_id",
+          "in": "path",
+          "required": true,
+          "schema": {
+            "type": "string",
+            "format": "uuid"
+          }
+        }
+      ],
+      "post": {
+        "operationId": "search",
+        "description": "Requires current QMD and original-source storage, not model runtime or credentials.",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/SearchRequest"
+              },
+              "example": {
+                "query": "abc",
+                "top_k": 5
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Ranked hits with verified source references",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SearchResponse"
+                },
+                "example": {
+                  "query": "abc",
+                  "engine": "qmd",
+                  "mode": "bm25",
+                  "hits": [
+                    {
+                      "hit_id": "qmd:1",
+                      "original_rank": 1,
+                      "score": {
+                        "value": 0.66,
+                        "semantics": "bm25"
+                      },
+                      "title": "Notes",
+                      "snippet": "The source contains abc. [[src:c6c484b5-baa5-4282-a766-7fc5bce368f4#L1]]",
+                      "document": {
+                        "filename": "01-notes.md",
+                        "start_line": 3,
+                        "end_line": 3
+                      },
+                      "mapping_status": "mapped",
+                      "source_refs": [
+                        {
+                          "library_id": "95c4f9df-1fbe-49d9-8275-f330287cc956",
+                          "source_id": "c6c484b5-baa5-4282-a766-7fc5bce368f4",
+                          "version": 1,
+                          "filename": "notes.md",
+                          "start_line": 1,
+                          "end_line": 1,
+                          "content_sha256": "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+                        }
+                      ]
+                    }
+                  ]
+                }
+              }
+            }
+          },
+          "404": {
+            "$ref": "#/components/responses/LibraryNotFound"
+          },
+          "409": {
+            "$ref": "#/components/responses/IndexMissing"
+          },
+          "422": {
+            "$ref": "#/components/responses/InvalidInput"
+          },
+          "500": {
+            "description": "Unexpected internal failure",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                },
+                "examples": {
+                  "internal-error": {
+                    "value": {
+                      "type": "urn:lorelibrary:problem:internal-error",
+                      "title": "Unexpected internal failure",
+                      "status": 500
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Required runtime or persistence unavailable; busy or uncertain commit where applicable",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                },
+                "examples": {
+                  "runtime": {
+                    "value": {
+                      "type": "urn:lorelibrary:problem:runtime-unavailable",
+                      "title": "Runtime unavailable",
+                      "status": 503
+                    }
+                  },
+                  "persistence": {
+                    "value": {
+                      "type": "urn:lorelibrary:problem:persistence-unavailable",
+                      "title": "Persistence unavailable",
+                      "status": 503
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/libraries/{library_id}/sources/resolve": {
+      "parameters": [
+        {
+          "name": "library_id",
+          "in": "path",
+          "required": true,
+          "schema": {
+            "type": "string",
+            "format": "uuid"
+          }
+        }
+      ],
+      "post": {
+        "operationId": "resolveSource",
+        "description": "Resolve entire verified span up to 400 lines. Malformed input is 422; schema-valid unresolved reference is HTTP 200 failed; unavailable persistence is 503.",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ResolutionRequest"
+              },
+              "example": {
+                "source_ref": {
+                  "library_id": "95c4f9df-1fbe-49d9-8275-f330287cc956",
+                  "source_id": "c6c484b5-baa5-4282-a766-7fc5bce368f4",
+                  "version": 1,
+                  "filename": "notes.md",
+                  "start_line": 1,
+                  "end_line": 1,
+                  "content_sha256": "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+                },
+                "context_lines": 0
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Resolution result; status is failed when the reference is not valid evidence",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Resolution"
+                },
+                "example": {
+                  "library_id": "95c4f9df-1fbe-49d9-8275-f330287cc956",
+                  "source_id": "c6c484b5-baa5-4282-a766-7fc5bce368f4",
+                  "version": 1,
+                  "filename": "notes.md",
+                  "start_line": 1,
+                  "end_line": 1,
+                  "content_sha256": "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad",
+                  "status": "resolved",
+                  "line_count": 1,
+                  "content_hash_verified": true,
+                  "text": "abc"
+                }
+              }
+            }
+          },
+          "404": {
+            "$ref": "#/components/responses/LibraryNotFound"
+          },
+          "422": {
+            "$ref": "#/components/responses/InvalidInput"
+          },
+          "500": {
+            "description": "Unexpected internal failure",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                },
+                "examples": {
+                  "internal-error": {
+                    "value": {
+                      "type": "urn:lorelibrary:problem:internal-error",
+                      "title": "Unexpected internal failure",
+                      "status": 500
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Persistence unavailable",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                },
+                "examples": {
+                  "persistence-unavailable": {
+                    "value": {
+                      "type": "urn:lorelibrary:problem:persistence-unavailable",
+                      "title": "Persistence unavailable",
+                      "status": 503
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/libraries/{library_id}/ask": {
+      "parameters": [
+        {
+          "name": "library_id",
+          "in": "path",
+          "required": true,
+          "schema": {
+            "type": "string",
+            "format": "uuid"
+          }
+        }
+      ],
+      "post": {
+        "operationId": "ask",
+        "description": "Requires an active library, authorized model, current QMD and original-source storage. Archived libraries reject new ask with 409.",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/AskRequest"
+              },
+              "example": {
+                "question": "What does the source say?"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Answer with verified references",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Answer"
+                },
+                "example": {
+                  "question": "What does the source say?",
+                  "answer": "The source says abc.",
+                  "references": [
+                    {
+                      "library_id": "95c4f9df-1fbe-49d9-8275-f330287cc956",
+                      "source_id": "c6c484b5-baa5-4282-a766-7fc5bce368f4",
+                      "version": 1,
+                      "filename": "notes.md",
+                      "start_line": 1,
+                      "end_line": 1,
+                      "content_sha256": "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+                    }
+                  ],
+                  "model_calls": 2,
+                  "run_ok": true,
+                  "grounding_status": "grounded",
+                  "usage": {
+                    "input": 100,
+                    "output": 20,
+                    "reasoning": 0
+                  },
+                  "duration_s": 2
+                }
+              }
+            }
+          },
+          "404": {
+            "$ref": "#/components/responses/LibraryNotFound"
+          },
+          "409": {
+            "description": "Archived library or missing/stale index",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                },
+                "examples": {
+                  "archived": {
+                    "value": {
+                      "type": "urn:lorelibrary:problem:library-archived",
+                      "title": "Archived library metadata conflict",
+                      "status": 409
+                    }
+                  },
+                  "index_missing": {
+                    "value": {
+                      "type": "urn:lorelibrary:problem:index-missing",
+                      "title": "Index missing",
+                      "status": 409
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "422": {
+            "$ref": "#/components/responses/InvalidInput"
+          },
+          "500": {
+            "description": "Unexpected internal failure",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                },
+                "examples": {
+                  "internal-error": {
+                    "value": {
+                      "type": "urn:lorelibrary:problem:internal-error",
+                      "title": "Unexpected internal failure",
+                      "status": 500
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Required runtime or persistence unavailable; busy or uncertain commit where applicable",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                },
+                "examples": {
+                  "runtime": {
+                    "value": {
+                      "type": "urn:lorelibrary:problem:runtime-unavailable",
+                      "title": "Runtime unavailable",
+                      "status": 503
+                    }
+                  },
+                  "persistence": {
+                    "value": {
+                      "type": "urn:lorelibrary:problem:persistence-unavailable",
+                      "title": "Persistence unavailable",
+                      "status": 503
+                    }
+                  },
+                  "busy": {
+                    "value": {
+                      "type": "urn:lorelibrary:problem:runtime-busy",
+                      "title": "Runtime busy",
+                      "status": 503
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  },
+  "components": {
+    "responses": {
+      "LibraryNotFound": {
+        "description": "Library not found",
+        "content": {
+          "application/problem+json": {
+            "schema": {
+              "$ref": "#/components/schemas/Problem"
+            },
+            "example": {
+              "type": "urn:lorelibrary:problem:library-not-found",
+              "title": "Library not found",
+              "status": 404
+            }
+          }
+        }
+      },
+      "WikiNotFound": {
+        "description": "Wiki article not found",
+        "content": {
+          "application/problem+json": {
+            "schema": {
+              "$ref": "#/components/schemas/Problem"
+            },
+            "example": {
+              "type": "urn:lorelibrary:problem:wiki-not-found",
+              "title": "Wiki article not found",
+              "status": 404
+            }
+          }
+        }
+      },
+      "LibraryArchived": {
+        "description": "Archived library metadata conflict",
+        "content": {
+          "application/problem+json": {
+            "schema": {
+              "$ref": "#/components/schemas/Problem"
+            },
+            "example": {
+              "type": "urn:lorelibrary:problem:library-archived",
+              "title": "Archived library metadata conflict",
+              "status": 409
+            }
+          }
+        }
+      },
+      "IndexMissing": {
+        "description": "Index missing",
+        "content": {
+          "application/problem+json": {
+            "schema": {
+              "$ref": "#/components/schemas/Problem"
+            },
+            "example": {
+              "type": "urn:lorelibrary:problem:index-missing",
+              "title": "Index missing",
+              "status": 409
+            }
+          }
+        }
+      },
+      "InvalidInput": {
+        "description": "Invalid input",
+        "content": {
+          "application/problem+json": {
+            "schema": {
+              "$ref": "#/components/schemas/Problem"
+            },
+            "example": {
+              "type": "urn:lorelibrary:problem:invalid-input",
+              "title": "Invalid input",
+              "status": 422
+            }
+          }
+        }
+      },
+      "RuntimeUnavailable": {
+        "description": "Runtime unavailable",
+        "content": {
+          "application/problem+json": {
+            "schema": {
+              "$ref": "#/components/schemas/Problem"
+            },
+            "example": {
+              "type": "urn:lorelibrary:problem:runtime-unavailable",
+              "title": "Runtime unavailable",
+              "status": 503
+            }
+          }
+        }
+      },
+      "PersistenceUnavailable": {
+        "description": "Persistence unavailable",
+        "content": {
+          "application/problem+json": {
+            "schema": {
+              "$ref": "#/components/schemas/Problem"
+            },
+            "example": {
+              "type": "urn:lorelibrary:problem:persistence-unavailable",
+              "title": "Persistence unavailable",
+              "status": 503
+            }
+          }
+        }
+      }
+    },
+    "schemas": {
+      "Problem": {
+        "type": "object",
+        "required": [
+          "type",
+          "title",
+          "status"
+        ],
+        "properties": {
+          "type": {
+            "type": "string",
+            "format": "uri-reference"
+          },
+          "title": {
+            "type": "string"
+          },
+          "status": {
+            "type": "integer",
+            "minimum": 400,
+            "maximum": 599
+          },
+          "detail": {
+            "type": "string"
+          },
+          "instance": {
+            "type": "string",
+            "format": "uri-reference"
+          }
+        }
+      },
+      "WikiPage": {
+        "type": "object",
+        "required": [
+          "items"
+        ],
+        "properties": {
+          "items": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "required": [
+                "filename",
+                "title",
+                "sha256",
+                "citations",
+                "unverified",
+                "created_at"
+              ],
+              "properties": {
+                "filename": {
+                  "type": "string"
+                },
+                "title": {
+                  "type": "string"
+                },
+                "sha256": {
+                  "type": "string",
+                  "pattern": "^[0-9a-f]{64}$"
+                },
+                "citations": {
+                  "type": "integer",
+                  "minimum": 0
+                },
+                "unverified": {
+                  "type": "integer",
+                  "minimum": 0
+                },
+                "created_at": {
+                  "type": "string"
+                }
+              }
+            }
+          }
+        }
+      },
+      "GenerationReport": {
+        "type": "object",
+        "required": [
+          "model",
+          "articles",
+          "unverified_before_repair",
+          "runs",
+          "duration_s",
+          "status",
+          "published",
+          "planned_count",
+          "completed_count",
+          "saved_count"
+        ],
+        "properties": {
+          "model": {
+            "type": "string"
+          },
+          "articles": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "required": [
+                "filename",
+                "title",
+                "citations",
+                "unverified",
+                "attempts",
+                "degraded"
+              ],
+              "properties": {
+                "filename": {
+                  "type": "string"
+                },
+                "title": {
+                  "type": "string"
+                },
+                "sources": {
+                  "type": "array",
+                  "items": {
+                    "type": "string",
+                    "format": "uuid"
+                  }
+                },
+                "citations": {
+                  "type": "integer",
+                  "minimum": 0
+                },
+                "unverified": {
+                  "type": "integer",
+                  "minimum": 0
+                },
+                "attempts": {
+                  "type": "integer",
+                  "minimum": 1
+                },
+                "degraded": {
+                  "type": "boolean"
+                }
+              }
+            }
+          },
+          "unverified_before_repair": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "runs": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "required": [
+                "name",
+                "steps",
+                "duration_s"
+              ],
+              "properties": {
+                "name": {
+                  "type": "string"
+                },
+                "steps": {
+                  "type": "integer",
+                  "minimum": 0
+                },
+                "tool_calls": {
+                  "type": "integer",
+                  "minimum": 0
+                },
+                "input_tokens": {
+                  "type": "integer",
+                  "minimum": 0
+                },
+                "output_tokens": {
+                  "type": "integer",
+                  "minimum": 0,
+                  "description": "Reported ordinary output tokens, separately from reasoning when observable."
+                },
+                "duration_s": {
+                  "type": "number"
+                },
+                "reasoning_tokens": {
+                  "type": "integer",
+                  "minimum": 0
+                },
+                "cache_read_tokens": {
+                  "type": "integer",
+                  "minimum": 0
+                },
+                "cache_write_tokens": {
+                  "type": "integer",
+                  "minimum": 0
+                },
+                "finish_reason": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "duration_s": {
+            "type": "number"
+          },
+          "status": {
+            "enum": [
+              "complete",
+              "degraded",
+              "incomplete"
+            ],
+            "description": "Incomplete includes empty or invalid plan, missing article, or known required-scope omission. Degraded is limited to reduced optional detail with required scope delivered."
+          },
+          "published": {
+            "type": "boolean"
+          },
+          "planned_count": {
+            "type": "integer",
+            "minimum": 0,
+            "description": "Count of original plan entries before validation; zero for absent or unparseable plan."
+          },
+          "completed_count": {
+            "type": "integer",
+            "minimum": 0,
+            "description": "Number of planned articles meeting required delivery checks, excluding known mandatory omissions."
+          },
+          "failure_reason": {
+            "type": "string"
+          },
+          "index": {
+            "$ref": "#/components/schemas/IndexStatus"
+          },
+          "index_error": {
+            "type": "string",
+            "description": "Post-publication indexing failure or runtime-unavailable when QMD is not configured/available."
+          },
+          "saved_count": {
+            "type": "integer",
+            "minimum": 0,
+            "description": "Number of distinct planned article drafts saved; a draft with missing mandatory scope counts here but not in completed_count."
+          }
+        },
+        "allOf": [
+          {
+            "if": {
+              "properties": {
+                "status": {
+                  "const": "incomplete"
+                }
+              }
+            },
+            "then": {
+              "properties": {
+                "published": {
+                  "const": false
+                }
+              }
+            },
+            "else": {
+              "properties": {
+                "published": {
+                  "const": true
+                }
+              }
+            }
+          }
+        ]
+      },
+      "IndexStatus": {
+        "type": "object",
+        "required": [
+          "engine",
+          "mode",
+          "collection",
+          "files_indexed",
+          "wiki_articles",
+          "current"
+        ],
+        "properties": {
+          "engine": {
+            "const": "qmd"
+          },
+          "mode": {
+            "const": "bm25"
+          },
+          "collection": {
+            "type": "string"
+          },
+          "files_indexed": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "wiki_articles": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "current": {
+            "type": "boolean"
+          },
+          "duration_s": {
+            "type": "number"
+          }
+        }
+      },
+      "SearchRequest": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "query"
+        ],
+        "properties": {
+          "query": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 500
+          },
+          "top_k": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 20
+          }
+        }
+      },
+      "SourceRef": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "library_id",
+          "source_id",
+          "version",
+          "filename",
+          "start_line",
+          "end_line",
+          "content_sha256"
+        ],
+        "properties": {
+          "library_id": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "source_id": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "version": {
+            "type": "integer",
+            "const": 1
+          },
+          "filename": {
+            "type": "string"
+          },
+          "start_line": {
+            "type": "integer",
+            "minimum": 1
+          },
+          "end_line": {
+            "type": "integer",
+            "minimum": 1
+          },
+          "content_sha256": {
+            "type": "string",
+            "pattern": "^[0-9a-f]{64}$"
+          }
+        },
+        "description": "Verified inclusive range within original line_count, at most 400 lines; library, version and SHA-256 verified. All emitted references are fully resolvable under REF-03."
+      },
+      "SearchResponse": {
+        "type": "object",
+        "required": [
+          "query",
+          "engine",
+          "mode",
+          "hits"
+        ],
+        "properties": {
+          "query": {
+            "type": "string"
+          },
+          "engine": {
+            "const": "qmd"
+          },
+          "mode": {
+            "const": "bm25"
+          },
+          "hits": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "required": [
+                "hit_id",
+                "original_rank",
+                "score",
+                "title",
+                "snippet",
+                "document",
+                "mapping_status",
+                "source_refs"
+              ],
+              "properties": {
+                "hit_id": {
+                  "type": "string"
+                },
+                "original_rank": {
+                  "type": "integer",
+                  "minimum": 1
+                },
+                "score": {
+                  "type": "object",
+                  "required": [
+                    "value",
+                    "semantics"
+                  ],
+                  "properties": {
+                    "value": {
+                      "type": "number"
+                    },
+                    "semantics": {
+                      "const": "bm25"
+                    }
+                  }
+                },
+                "title": {
+                  "type": "string"
+                },
+                "snippet": {
+                  "type": "string"
+                },
+                "document": {
+                  "type": "object",
+                  "required": [
+                    "filename",
+                    "start_line",
+                    "end_line"
+                  ],
+                  "properties": {
+                    "filename": {
+                      "type": "string"
+                    },
+                    "start_line": {
+                      "type": "integer"
+                    },
+                    "end_line": {
+                      "type": "integer"
+                    }
+                  }
+                },
+                "mapping_status": {
+                  "enum": [
+                    "mapped",
+                    "partial",
+                    "missing"
+                  ],
+                  "description": "Missing when the hit's own Wiki span contains no verified source mapping; source_refs is empty for a missing mapping."
+                },
+                "source_refs": {
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/components/schemas/SourceRef"
+                  }
+                }
+              }
+            }
+          }
+        }
+      },
+      "ResolutionRequest": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "source_ref"
+        ],
+        "properties": {
+          "source_ref": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "source_id",
+              "start_line",
+              "end_line"
+            ],
+            "properties": {
+              "library_id": {
+                "type": "string",
+                "format": "uuid"
+              },
+              "source_id": {
+                "type": "string",
+                "format": "uuid"
+              },
+              "version": {
+                "type": "integer",
+                "minimum": 1
+              },
+              "filename": {
+                "type": "string"
+              },
+              "start_line": {
+                "type": "integer",
+                "minimum": 1
+              },
+              "end_line": {
+                "type": "integer",
+                "minimum": 1
+              },
+              "content_sha256": {
+                "type": "string",
+                "pattern": "^[0-9a-f]{64}$"
+              }
+            },
+            "description": "Schema-invalid input (including nonpositive lines or malformed UUID/hash) returns 422. Schema-valid but reversed/out-of-bounds/over-400 range, mismatched version/hash or unresolved source returns HTTP 200 status failed. Explicit library_id must match path."
+          },
+          "context_lines": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 20,
+            "default": 0
+          }
+        }
+      },
+      "Resolution": {
+        "oneOf": [
+          {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "library_id",
+              "source_id",
+              "version",
+              "filename",
+              "start_line",
+              "end_line",
+              "content_sha256",
+              "status",
+              "line_count",
+              "content_hash_verified",
+              "text"
+            ],
+            "properties": {
+              "library_id": {
+                "type": "string",
+                "format": "uuid"
+              },
+              "source_id": {
+                "type": "string",
+                "format": "uuid"
+              },
+              "version": {
+                "type": "integer",
+                "const": 1
+              },
+              "filename": {
+                "type": "string"
+              },
+              "start_line": {
+                "type": "integer",
+                "minimum": 1
+              },
+              "end_line": {
+                "type": "integer",
+                "minimum": 1
+              },
+              "content_sha256": {
+                "type": "string",
+                "pattern": "^[0-9a-f]{64}$"
+              },
+              "status": {
+                "const": "resolved"
+              },
+              "line_count": {
+                "type": "integer",
+                "minimum": 1
+              },
+              "content_hash_verified": {
+                "const": true
+              },
+              "text": {
+                "type": "string"
+              },
+              "context": {
+                "type": "string"
+              },
+              "context_start_line": {
+                "type": "integer",
+                "minimum": 1
+              },
+              "context_end_line": {
+                "type": "integer",
+                "minimum": 1
+              }
+            }
+          },
+          {
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+              "status",
+              "library_id",
+              "content_hash_verified",
+              "error"
+            ],
+            "properties": {
+              "status": {
+                "const": "failed"
+              },
+              "library_id": {
+                "type": "string",
+                "format": "uuid"
+              },
+              "content_hash_verified": {
+                "const": false
+              },
+              "error": {
+                "enum": [
+                  "source_not_found",
+                  "invalid_line_range",
+                  "line_range_out_of_bounds",
+                  "range_too_large",
+                  "version_mismatch",
+                  "content_hash_mismatch",
+                  "source_integrity_failure"
+                ]
+              },
+              "message": {
+                "type": "string"
+              }
+            }
+          }
+        ]
+      },
+      "AskRequest": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "question"
+        ],
+        "properties": {
+          "question": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 2000
+          }
+        }
+      },
+      "Answer": {
+        "type": "object",
+        "required": [
+          "question",
+          "answer",
+          "references",
+          "model_calls",
+          "run_ok",
+          "grounding_status"
+        ],
+        "properties": {
+          "question": {
+            "type": "string"
+          },
+          "answer": {
+            "type": "string"
+          },
+          "references": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/SourceRef"
+            }
+          },
+          "model_calls": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "usage": {
+            "type": "object"
+          },
+          "duration_s": {
+            "type": "number"
+          },
+          "run_ok": {
+            "type": "boolean"
+          },
+          "grounding_status": {
+            "enum": [
+              "grounded",
+              "insufficient_evidence",
+              "failed"
+            ]
+          }
+        },
+        "allOf": [
+          {
+            "if": {
+              "properties": {
+                "grounding_status": {
+                  "const": "grounded"
+                }
+              }
+            },
+            "then": {
+              "properties": {
+                "run_ok": {
+                  "const": true
+                },
+                "references": {
+                  "minItems": 1
+                }
+              }
+            },
+            "else": {
+              "properties": {
+                "references": {
+                  "maxItems": 0
+                }
+              }
+            }
+          },
+          {
+            "if": {
+              "properties": {
+                "grounding_status": {
+                  "const": "failed"
+                }
+              }
+            },
+            "then": {
+              "properties": {
+                "run_ok": {
+                  "const": false
+                }
+              }
+            },
+            "else": {
+              "properties": {
+                "run_ok": {
+                  "const": true
+                }
+              }
+            }
+          }
+        ]
+      }
+    }
+  }
+}

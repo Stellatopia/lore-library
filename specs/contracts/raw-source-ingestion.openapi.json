@@ -26,7 +26,7 @@
       ],
       "post": {
         "operationId": "createSource",
-        "description": "Upload a single file. See SRC-02/03/08 for validation and limits.",
+        "description": "Upload one managed original; maximum 1 MiB and 15-second total body-receipt deadline. Original bytes are stored under the configured local source root.",
         "parameters": [
           {
             "name": "filename",
@@ -159,14 +159,14 @@
             }
           },
           "415": {
-            "description": "Unsupported media type",
+            "description": "Unsupported media, encoding or extension",
             "content": {
               "application/problem+json": {
                 "schema": {
                   "$ref": "#/components/schemas/Problem"
                 },
                 "examples": {
-                  "standard": {
+                  "unsupported-media-type": {
                     "value": {
                       "type": "urn:lorelibrary:problem:unsupported-media-type",
                       "title": "Unsupported media type",
@@ -583,24 +583,24 @@
             }
           },
           "500": {
-            "description": "Unexpected internal failure",
+            "description": "Integrity or internal failure",
             "content": {
               "application/problem+json": {
                 "schema": {
                   "$ref": "#/components/schemas/Problem"
                 },
                 "examples": {
-                  "standard": {
-                    "value": {
-                      "type": "urn:lorelibrary:problem:internal-error",
-                      "title": "Unexpected internal failure",
-                      "status": 500
-                    }
-                  },
-                  "integrity": {
+                  "source-integrity-failure": {
                     "value": {
                       "type": "urn:lorelibrary:problem:source-integrity-failure",
                       "title": "Source integrity failure",
+                      "status": 500
+                    }
+                  },
+                  "internal-error": {
+                    "value": {
+                      "type": "urn:lorelibrary:problem:internal-error",
+                      "title": "Unexpected internal failure",
                       "status": 500
                     }
                   }
