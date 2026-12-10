@@ -76,4 +76,7 @@ jobs:
           case "$cluster_id" in ''|*[!0-9]*) echo 'Invalid test cluster identity' >&2; exit 1;; esac
           export LORELIBRARY_TEST_CLUSTER_ID="$cluster_id"
           unset LORE_LIBRARY_TEST_LLM
-          uv run pytest -q
+          # Permission-based refusals (an unwritable source root) are real only for a user that is
+          # not root, so the tests run as the image's unprivileged PostgreSQL user.
+          exec su postgres --whitelist-environment -c "$PWD/.venv/bin/python -m pytest -q \
+            -p no:cacheprovider --rootdir='$PWD' -c '$PWD/pyproject.toml' '$PWD/tests'"
