@@ -78,5 +78,5 @@ jobs:
           unset LORE_LIBRARY_TEST_LLM
           # Permission-based refusals (an unwritable source root) are real only for a user that is
           # not root, so the tests run as the image's unprivileged PostgreSQL user.
-          exec su postgres --whitelist-environment -c "$PWD/.venv/bin/python -m pytest -q \
+          exec su --preserve-environment postgres -c "$PWD/.venv/bin/python -m pytest -q \
             -p no:cacheprovider --rootdir='$PWD' -c '$PWD/pyproject.toml' '$PWD/tests'"
