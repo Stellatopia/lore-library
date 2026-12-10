@@ -6,7 +6,7 @@ Independent knowledge libraries, evidence-grounded retrieval and authorized know
 
 [Product overview](docs/product/overview.md) · [Typical user stories](docs/product/user-stories.md)
 
-The project is in early development. The initial library-management service is under development for LL-F17; see [local development](docs/technical/local-development.md) for setup and verification.
+The project is in early development. The library-management service (LL-F17) and the knowledge pipeline for raw sources, Wiki generation, lexical search and evidence-grounded answers (LL-F18/F19/F20/F22) are under development; see [local development](docs/technical/local-development.md) for setup and verification.
 
 [Documentation](docs/README.md) · [Contributing](CONTRIBUTING.md) · [Security](SECURITY.md)
 

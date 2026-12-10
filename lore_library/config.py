@@ -6,6 +6,8 @@ from dataclasses import dataclass
 import psycopg
 from psycopg.conninfo import conninfo_to_dict, make_conninfo
 
+from lore_library.source_store import SourceStore
+
 CONNECTION_TIMEOUT = 5
 STATEMENT_TIMEOUT = 5000
 
@@ -15,6 +17,7 @@ class Settings:
     database_url: str
     host: str
     port: int
+    source_root: SourceStore | None
 
     @classmethod
     def from_env(cls):
@@ -28,7 +31,7 @@ class Settings:
         port = int(os.environ.get("LORE_LIBRARY_PORT", "8000"))
         if not 1 <= port <= 65535:
             raise ValueError("Invalid service port")
-        return cls(url, host, port)
+        return cls(url, host, port, SourceStore.configured(os.environ.get("LORE_LIBRARY_SOURCE_ROOT")))
 
 
 def connect_database(conninfo):

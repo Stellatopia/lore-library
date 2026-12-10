@@ -30,6 +30,34 @@ mechanism. Never commit credentials or copy them to execution reports.
 - `LORE_LIBRARY_HOST`: loopback only, default `127.0.0.1`.
 - `LORE_LIBRARY_PORT`: default `8000`.
 
+  Migration `0002` withdraws `UPDATE`, `DELETE` and `TRUNCATE` on `raw_source` from every
+  non-owner grantee of the migrated database: originals are immutable for the runtime login,
+  which keeps `SELECT` and `INSERT` only. Startup refuses a runtime login that could modify
+  originals or migration history.
+
+The knowledge pipeline ([specification](../../specs/knowledge-pipeline.md),
+[raw source ingestion](../../specs/raw-source-ingestion.md)) adds these optional settings.
+Each capability checks only what it needs; a missing dependency answers `503`.
+
+- `LORE_LIBRARY_SOURCE_ROOT`: service-owned local directory for original source bytes,
+  keyed `<library UUID>/<source UUID>`. Without it, library management and metadata reads
+  work while upload, content reads, resolution, search, generation and answers answer
+  `503 persistence-unavailable`. A configured root that is missing, not a directory, a
+  symlink or not writable refuses startup. Back it up together with the database, service
+  stopped. Orphan files of interrupted requests are invisible; inspect and remove them
+  offline only after proving no committed metadata references them.
+- `LORE_LIBRARY_RUNTIME_DIR`: private directory for the model runtime, its run traces and
+  the lexical index. Without it, generation, answers, index and search answer
+  `503 runtime-unavailable`.
+- `LORE_LIBRARY_QMD_BIN`: QMD executable for index status, build and lexical search.
+- `LORE_LIBRARY_OPENCODE_BIN`, `LORE_LIBRARY_MODEL` (`provider/model`),
+  `LORE_LIBRARY_LLM_BASE_URL`, `LORE_LIBRARY_TOKEN_COMMAND`: the model adapter and the
+  explicitly authorized provider. All four are required for generation and answers; the
+  product has no provider default. The credential command runs once per model run and its
+  output reaches the model process only through its environment. `LORE_LIBRARY_MODEL_VARIANT`
+  optionally selects a provider reasoning variant and `LORE_LIBRARY_API_URL` names this
+  service for the model's loopback tools (default `http://127.0.0.1:8000`).
+
 Run `uv run python -m lore_library`. The service refuses startup when the required
 configuration, database or schema is unavailable or incompatible. Connection attempts
 are bounded to five seconds per host; statement and lock waits are bounded to five
@@ -54,7 +82,13 @@ product migrations with separate, authorized migration authority before running
 the shared runtime tests. Set `LORELIBRARY_TEST_DATABASE_URL` to the test runtime
 connection. For the required migration/failure tests, use the approved local Unix
 socket migration authority in `LORELIBRARY_TEST_ADMIN_URL`; obtain applicable authority
-for disposable database/role operations. Do not reset shared stores.
+for disposable database/role operations. Do not reset shared stores. Tests that remove
+run-owned content also need `LORELIBRARY_TEST_CLUSTER_ID`, the `pg_control_system()`
+system identifier of that private cluster; the suite proves both logins are on it before
+any write and never falls back to the runtime login. Set `LORE_LIBRARY_TEST_QMD_BIN` to
+run the real-QMD tests; without it they are skipped and that coverage is not established.
+The real-model tests run only with `LORE_LIBRARY_TEST_LLM=1` and every explicit setting
+they refuse to guess; leave it unset for deterministic runs.
 
 Run `uv run ruff check .`, `uv run ruff format --check .`, and `uv run pytest`.
 Missing inputs or unexecuted required tests do not establish acceptance. Preserve actual
