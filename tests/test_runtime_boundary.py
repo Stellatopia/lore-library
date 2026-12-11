@@ -36,6 +36,7 @@ pytestmark = pytest.mark.usefixtures("fresh")
 SENSITIVE = ("TOKEN", "SECRET", "PASSWORD", "KEY", "DSN", "DATABASE_URL", "GH_", "AUTH")
 MODEL_ONLY = {"LORE_RUNTIME_TOKEN", "LORE_LIBRARY_LLM_API_KEY"}
 XDG = ("XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_CACHE_HOME", "XDG_STATE_HOME")
+NATIVE_FLAGS = {"OPENCODE_DISABLE_PROJECT_CONFIG": "1", "OPENCODE_DISABLE_MODELS_FETCH": "1"}
 RUNTIME_ENDPOINTS = {
     "GET /inputs": ("GET", "/runtime/inputs", None),
     "POST /inputs/read": ("POST", "/runtime/inputs/read", {"start_line": 1, "end_line": 1}),
@@ -76,6 +77,9 @@ def assert_explicit_child_environment(observed, runtime, base_url, *, expected_m
     cwd = observed["cwd"]
     assert cwd.startswith(str(runtime) + os.sep) and not cwd.startswith(str(ROOT)), cwd
     assert not os.path.exists(os.path.join(cwd, "AGENTS.md"))
+    assert {
+        name: env.get(name) for name in NATIVE_FLAGS
+    } == NATIVE_FLAGS  # fixed by the product, not inherited
 
 
 def tokens(fake):

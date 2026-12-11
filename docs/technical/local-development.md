@@ -55,8 +55,14 @@ Each capability checks only what it needs; a missing dependency answers `503`.
   explicitly authorized provider. All four are required for generation and answers; the
   product has no provider default. The credential command runs once per model run and its
   output reaches the model process only through its environment. `LORE_LIBRARY_MODEL_VARIANT`
-  optionally selects a provider reasoning variant and `LORE_LIBRARY_API_URL` names this
-  service for the model's loopback tools (default `http://127.0.0.1:8000`).
+  optionally selects a provider reasoning variant (`low`) and `LORE_LIBRARY_MODEL_OUTPUT_LIMIT`
+  optionally bounds the output tokens (1–32000); an invalid value refuses the model capability.
+  `LORE_LIBRARY_API_URL` names this service for the model's loopback tools (default
+  `http://127.0.0.1:8000`).
+  The runtime's public model catalog cache (`<runtime>/opencode/cache/opencode/models.json`)
+  must be preinstalled by the deployment: without it the runtime fetches a public catalog at
+  start, so a model run is refused while it is missing or while the runtime configuration
+  directory holds an unexpected entry.
 
 Run `uv run python -m lore_library`. The service refuses startup when the required
 configuration, database or schema is unavailable or incompatible. Connection attempts
