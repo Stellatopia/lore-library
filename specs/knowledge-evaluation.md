@@ -8,6 +8,34 @@ Enable an operator or developer to evaluate a knowledge library reproducibly, in
 
 Scope includes recording and inspecting local model run summaries, preparing a versioned dataset, executing an explicitly authorized benchmark, evaluating recorded results against independent evidence, and replaying evaluation without executing the model again. It does not include automated knowledge repair, online monitoring, distributed tracing, cross-library evaluation, a generic experiment platform, automatic model selection, an LLM-as-judge requirement, external telemetry export, user-facing UI or production quality/latency guarantees.
 
+## Quality assessment model
+
+The quality of a knowledge system is multidimensional and relative to a declared use. The initial quality model distinguishes four assessment objects. They may be assessed separately: evaluating a source or a published Wiki snapshot does not require an answer-generation run. Execution outcome, reproducibility, latency, usage and cost describe how an assessment subject was produced or evaluated; they do not substitute for quality judgments.
+
+| Assessment object | Primary concern | Evidence |
+| --- | --- | --- |
+| Source quality | Integrity, identity, provenance, reliability, freshness and applicability to the declared scope. A source is not necessarily true merely because its bytes and provenance are verified. | Versioned source identities, digests, provenance and applicable reference evidence. |
+| Knowledge quality | Correctness, required semantic coverage, coherence, organization, evidence support and temporal/scope applicability of the derived knowledge (including Wiki articles or a published snapshot). | Original sources and an independently declared semantic scope, required topics/claims and evidence; adjudication of the actual derived knowledge. |
+| Retrieval quality | Relevance and ranking of returned results, original-evidence coverage and correct source identity. | A query, ranked results, relevance judgments and expected original evidence. |
+| Answer quality | Correctness, relevance, completeness, evidence grounding and appropriate abstention for an answer to a declared question. | The actual answer, resolved original evidence, independently defined expectations and assessment of supported/unsupported claims. |
+
+Assess source-grounded fidelity separately from independently established real-world correctness. Quality assertions apply to the identified subject, revision, scope and as-of context; missing evidence or an unassessed dimension must not imply a pass. Do not collapse these objects into one composite score.
+
+### Initial assessment terminology
+
+The following vocabulary is a design candidate for review, not a requirement to build an ontology, generic evaluation engine or persistent claim store.
+
+- **Assessment object:** the kind of subject evaluated (source, knowledge, retrieval or answer); an assessment identifies the concrete source, snapshot, ranked response or answer and its revision.
+- **Assessment scope:** the question, use case, population, required semantic scope, applicable source set and time context for which a judgment is meaningful.
+- **Quality dimension:** the property under assessment, such as correctness, completeness, relevance or grounding.
+- **Metric:** an explicitly defined measure of a dimension, including unit, denominator, missing-evidence rules and applicable scope.
+- **Evaluator:** the deterministic calculation or semantic adjudication method, with its applicable implementation/rubric revision and provenance.
+- **Evidence:** the observed subject, relevant source references and independent expectations that support a measurement or judgment.
+- **Assessment result:** the metric value or judgment, underlying counts and evidence, status, subject and scope identity, evaluator revision and limitations.
+- **Assessment profile:** a candidate reusable selection of dimensions, metrics, evaluators and applicable scopes for a stated purpose. No universal weights, scoring threshold or mandatory external judge are assumed.
+
+The theory and generalization of knowledge quality assessment are a related research concern, distinct from implementing the minimum usable local evaluation capability. For R0, prioritize a small declared assessment scope, deterministic measurements and human or deterministic semantic adjudication. Specific dimensions, metrics, schema and acceptance examples for each object remain subject to detailed requirements review; the following existing MET requirements are a starting slice, not a complete quality model.
+
 ## Ownership and dependencies
 
 The knowledge service owns source and Wiki data and operation outcomes; the runtime adapter owns observed model/tool events. The local evidence writer owns the sanitized run record. The evaluation runner owns dataset identity, case selection, measurement and adjudication; the evaluator never supplies reference answers or rubrics to the knowledge service or model. An operator owns the evaluation data and explicitly authorizes any model execution.
