@@ -70,12 +70,14 @@ class RuntimeSettings:
         # An absent variable keeps the default; a present value is taken as written, never defaulted.
         variant = os.environ.get("LORE_LIBRARY_MODEL_VARIANT", "")
         raw_limit = os.environ.get("LORE_LIBRARY_MODEL_OUTPUT_LIMIT")
-        if raw_limit is None or not re.fullmatch(r"[0-9]+", raw_limit):
-            output_limit = raw_limit  # absent, or present but not decimal digits
-        elif 1 <= int(raw_limit) <= MODEL_OUTPUT_CEILING:
-            output_limit = int(raw_limit)
-        else:
-            output_limit = raw_limit
+        output_limit = raw_limit  # absent, or invalid unless proven to be a supported integer
+        if raw_limit is not None and re.fullmatch(r"[0-9]+", raw_limit):
+            # Strip leading zeros before conversion; never parse an unbounded integer.
+            digits = raw_limit.lstrip("0")
+            if digits and len(digits) <= len(str(MODEL_OUTPUT_CEILING)):
+                candidate = int(digits)
+                if candidate <= MODEL_OUTPUT_CEILING:
+                    output_limit = candidate
         return cls(
             runtime_dir=Path(directory).resolve(),
             opencode_bin=Path(opencode).resolve() if opencode else None,
