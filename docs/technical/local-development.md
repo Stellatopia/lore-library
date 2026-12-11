@@ -55,14 +55,22 @@ Each capability checks only what it needs; a missing dependency answers `503`.
   explicitly authorized provider. All four are required for generation and answers; the
   product has no provider default. The credential command runs once per model run and its
   output reaches the model process only through its environment. `LORE_LIBRARY_MODEL_VARIANT`
-  optionally selects a provider reasoning variant (`low`) and `LORE_LIBRARY_MODEL_OUTPUT_LIMIT`
-  optionally bounds the output tokens (1–32000); an invalid value refuses the model capability.
+  optionally selects the exact provider reasoning variant `low` and `LORE_LIBRARY_MODEL_OUTPUT_LIMIT`
+  optionally bounds output tokens (decimal digits, 1–32000). Omit either variable to retain the
+  corresponding runtime default; an explicitly empty or invalid value refuses the model capability.
+  When configured, the output ceiling uses the initial profile's conservative 200000-token client
+  context bound. Enable that profile only for a compatible authorized model/provider; the bound is
+  not the provider's maximum and does not constrain total run usage.
   `LORE_LIBRARY_API_URL` names this service for the model's loopback tools (default
   `http://127.0.0.1:8000`).
   The runtime's public model catalog cache (`<runtime>/opencode/cache/opencode/models.json`)
   must be preinstalled by the deployment: without it the runtime fetches a public catalog at
-  start, so a model run is refused while it is missing or while the runtime configuration
-  directory holds an unexpected entry.
+  start. Preinstall a valid catalog and the pinned runtime's plugin SDK (including its package
+  metadata, lockfile and installed dependencies) in the private runtime tree; do not rely on
+  runtime installation. Reject malformed or missing assets, unexpected configuration entries and
+  untrusted path escapes before credential acquisition and every model launch. Native disabling
+  flags are not network isolation. Verify effective scoped tools and no fallback with the actual
+  pinned binary in an approved isolated environment.
 
 Run `uv run python -m lore_library`. The service refuses startup when the required
 configuration, database or schema is unavailable or incompatible. Connection attempts
