@@ -334,9 +334,7 @@ def test_runtime_directory_symlink_escape_refused(settings, session, stage, rela
 
     def snapshot():
         return {
-            item.relative_to(external): item.read_bytes()
-            for item in external.rglob("*")
-            if item.is_file()
+            item.relative_to(external): item.read_bytes() for item in external.rglob("*") if item.is_file()
         }
 
     original = snapshot()
