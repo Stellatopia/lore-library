@@ -437,3 +437,76 @@ def test_timeout_does_not_leave_owned_wrapper_child_running(
                 unrelated.kill()
             unrelated.wait(timeout=3)
             signal.setitimer(signal.ITIMER_REAL, *previous_timer)
+
+
+# Regression examples for the already approved RUN-03 / RUN-04 requirements.
+# Keep the protected CP2 assertions above unchanged.
+@pytest.mark.parametrize("stage", ["prepare", "run"])
+@pytest.mark.parametrize("content", ['["synthetic"]', '"synthetic"', "1", "true"])
+def test_nonobject_catalog_refused(prepared_settings, session, stage, content, monkeypatch):
+    catalog_path(prepared_settings).write_text(content, encoding="utf-8")
+    forbid_model_start(monkeypatch)
+    assert_refused(prepared_settings, session, stage)
+
+
+@pytest.mark.parametrize("stage", ["prepare", "run"])
+@pytest.mark.parametrize("name", ["data", "state", "generate", "ask", "runs"])
+def test_private_runtime_directory_escape_refused(settings, session, stage, name, tmp_path, monkeypatch):
+    seed_scripted_runtime_assets(settings.runtime_dir)
+    monkeypatch.setattr(opencode.shutil, "which", lambda name: "/usr/bin/" + name)
+    path = settings.opencode_home / name
+    if stage == "run":
+        opencode.prepare(settings)
+        path.rmdir()
+    external = tmp_path.parent / (tmp_path.name + "-external-" + name)
+    external.mkdir()
+    sentinel = external / "sentinel.txt"
+    sentinel.write_bytes(b"external sentinel")
+    path.symlink_to(external, target_is_directory=True)
+    try:
+        forbid_model_start(monkeypatch)
+        assert_refused(settings, session, stage)
+        assert list(external.iterdir()) == [sentinel]
+        assert sentinel.read_bytes() == b"external sentinel"
+    finally:
+        path.unlink()
+        shutil.rmtree(external)
+
+
+@pytest.mark.parametrize("stage", ["prepare", "run"])
+@pytest.mark.parametrize("name", ["package.json", "package-lock.json"])
+def test_sdk_metadata_symlink_escape_refused(prepared_settings, session, stage, name, tmp_path, monkeypatch):
+    path = prepared_settings.opencode_home / "config" / "opencode" / name
+    original = path.read_bytes()
+    external = tmp_path.parent / (tmp_path.name + "-external-" + name)
+    external.write_bytes(original)
+    path.unlink()
+    path.symlink_to(external)
+    try:
+        forbid_model_start(monkeypatch)
+        assert_refused(prepared_settings, session, stage)
+        assert external.read_bytes() == original
+    finally:
+        path.unlink()
+        external.unlink()
+
+
+@pytest.mark.parametrize("stage", ["prepare", "run"])
+def test_oversized_decimal_refuses_model_only(prepared_settings, session, stage, monkeypatch):
+    configure_environment(prepared_settings, monkeypatch)
+    monkeypatch.setenv("LORE_LIBRARY_QMD_BIN", str(prepared_settings.opencode_bin))
+    monkeypatch.setenv("LORE_LIBRARY_MODEL_OUTPUT_LIMIT", "9" * 5000)
+    configured = RuntimeSettings.from_env()
+    assert configured.qmd_ready()
+    assert not configured.model_ready()
+    forbid_model_start(monkeypatch)
+    assert_refused(configured, session, stage)
+
+
+def test_decimal_limit_with_leading_zeros(settings, monkeypatch):
+    configure_environment(settings, monkeypatch)
+    monkeypatch.setenv("LORE_LIBRARY_MODEL_OUTPUT_LIMIT", "0" * 5000 + "32000")
+    configured = RuntimeSettings.from_env()
+    assert configured.model_ready()
+    model = configured.opencode_config()["provider"]["test-provider"]["models"]["test-model"]
+    assert model["limit"] == {"context": 200000, "output": 32000}
