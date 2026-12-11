@@ -87,6 +87,21 @@ Operation/run summaries (F47) are cross-cutting evidence referenced by observati
 
 Offline replay uses the recorded observation and declared assessment inputs to recompute deterministic metrics; preserve previous semantic judgments as attributed records. New adjudication or a changed profile creates new linked assessment results/report. A new execution creates a new observation. No model execution is implicit in loading, inspecting, comparing or replaying evaluation assets. Exact schemas and artifact layout remain detailed design, with no mandatory additional service or persistent registry.
 
+## Assessment granularity and coverage
+
+Assess explicitly identified units within a declared population and scope. R0 supports selecting the entire declared population (exhaustive assessment) or an explicitly selected subset (sampled assessment); sampling does not imply a statistically representative sample. Record the selection, subject revisions, applicable metric, assessed/unassessed units and known population size. If the full population is unknown, do not invent a coverage denominator. An exhaustive claim is relative to the declared population and metric, not to all possible knowledge in the world.
+
+| Object | Initial assessment units | Aggregate scopes |
+| --- | --- | --- |
+| Source | Document/version | Declared source collection or library input manifest |
+| Knowledge | Claim, required topic | Article, topic, Wiki snapshot/library |
+| Retrieval | Retrieved item, original-evidence unit | Query, query set |
+| Answer | Claim, expected answer outcome | Answer, question set |
+
+Claim units may be supplied by an independent oracle or selected and recorded by an evaluator with a locator in the observed subject. They do not require a persistent claim store or exhaustive automated extraction. Required topics and claims are separate from generated claims; retain distinct identities for both. Article/topic/library relationships need not form a strict tree; do not double-count overlapping units when reporting a union. Aggregate only compatible results with explicit units and denominators. A library-level coherence or organization judgment is not a simple average of individual claim judgments. Keep per-unit results and identify the aggregation scope and method. A result on 20 selected articles out of 1000 describes those articles, not the correctness of the entire library.
+
+Support a deliberately selected changed article, topic or business scope using existing revision-bound observations; do not require automatic change detection, incremental evaluation scheduling, statistical sampling algorithms or a complete automated claim extractor in R0. A subsequent assessment of different revisions or selected units has a distinct scope. Preserve failures, skipped and unassessed units in the declared population; distinguish unselected from selected-but-unassessed units. Exact metric formulas and schema remain detailed design.
+
 ## Local run evidence (LL-F47)
 
 | ID | Requirement |
