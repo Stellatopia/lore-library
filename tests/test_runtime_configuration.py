@@ -2,6 +2,8 @@
 
 import json
 import shutil
+import signal
+import subprocess
 import sys
 import time
 from dataclasses import replace
@@ -298,30 +300,138 @@ def test_runtime_asset_symlink_escape_refused(
         external.unlink()
 
 
+@pytest.mark.parametrize("asset", ["config", "plugin"])
+def test_generated_content_tamper_refused(prepared_settings, session, asset, monkeypatch):
+    """A regular, syntactically valid file changed after preparation is not trusted."""
+    home = prepared_settings.opencode_home
+    if asset == "config":
+        path = home / "config" / "opencode" / "opencode.json"
+        config = json.loads(path.read_text(encoding="utf-8"))
+        config["provider"]["test-provider"]["options"]["baseURL"] = "http://127.0.0.1:2/v1"
+        changed = json.dumps(config, indent=2).encode()
+    else:
+        path = home / "plugin" / "index.js"
+        changed = path.read_bytes() + b"\n// synthetic untrusted modification\n"
+    path.write_bytes(changed)
+    assert path.is_file() and not path.is_symlink()
+    forbid_model_start(monkeypatch)
+    assert_refused(prepared_settings, session, "run")
+    assert path.read_bytes() == changed
+
+
+@pytest.mark.parametrize("stage", ["prepare", "run"])
+@pytest.mark.parametrize("relative", ["config", "config/opencode/node_modules"])
+def test_runtime_directory_symlink_escape_refused(settings, session, stage, relative, tmp_path, monkeypatch):
+    """An otherwise valid preinstalled subtree outside the runtime root must never be used."""
+    seed_scripted_runtime_assets(settings.runtime_dir)
+    monkeypatch.setattr(opencode.shutil, "which", lambda name: "/usr/bin/" + name)
+    if stage == "run":
+        opencode.prepare(settings)
+    path = settings.opencode_home / relative
+    external = tmp_path.parent / (tmp_path.name + "-external-tree")
+    path.rename(external)
+    path.symlink_to(external, target_is_directory=True)
+
+    def snapshot():
+        return {item.relative_to(external): item.read_bytes() for item in external.rglob("*") if item.is_file()}
+
+    original = snapshot()
+    assert original  # valid provisioned assets, not an empty tree that fails another check
+    try:
+        forbid_model_start(monkeypatch)
+        assert_refused(settings, session, stage)
+        assert snapshot() == original, "external assets must not be modified or materialized"
+    finally:
+        if path.is_symlink():
+            path.unlink()
+        shutil.rmtree(external)
+
+
 def test_generated_configuration_and_scripted_assets_admitted(prepared_settings):
     # Only a synthetic structural fixture: actual SDK loading and wire tools are separate verification.
     opencode.prepare(prepared_settings)
 
 
-def test_timeout_does_not_leave_owned_wrapper_child_running(prepared_settings, session, monkeypatch):
-    """A synthetic wrapper spawns a child that would leave an observable late marker if leaked."""
+@pytest.mark.parametrize("inherit_stderr", [False, True], ids=["detached-pipe", "inherited-pipe"])
+def test_timeout_does_not_leave_owned_wrapper_child_running(
+    prepared_settings, session, monkeypatch, inherit_stderr
+):
+    """Exercise owned descendant cleanup, inherited stderr and an unrelated process."""
     marker = prepared_settings.runtime_dir / "late-child"
     started = prepared_settings.runtime_dir / "child-started"
-    child_code = f"import time; from pathlib import Path; time.sleep(3); Path({str(marker)!r}).touch()"
+    release = prepared_settings.runtime_dir / "release-child"
+    # The child writes the original late marker and holds its pipe open. Cooperative cleanup
+    # and a finite self-deadline protect the test environment even on old broken product code.
+    child_code = (
+        "import time\n"
+        "from pathlib import Path\n"
+        f"Path({str(started)!r}).touch()\n"
+        "start = time.monotonic()\n"
+        f"while not Path({str(release)!r}).exists() and time.monotonic() - start < 12:\n"
+        "    if time.monotonic() - start >= 3:\n"
+        f"        Path({str(marker)!r}).touch()\n"
+        "    time.sleep(0.05)\n"
+    )
     wrapper = prepared_settings.opencode_bin
+    stderr = "None" if inherit_stderr else "subprocess.DEVNULL"
     wrapper.write_text(
         f"#!{sys.executable}\n"
         "import subprocess, sys, time\n"
-        "from pathlib import Path\n"
         f"subprocess.Popen([sys.executable, '-c', {child_code!r}], "
-        "stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)\n"
-        f"Path({str(started)!r}).touch()\n"
-        "time.sleep(10)\n",
+        f"stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr={stderr})\n"
+        "time.sleep(15)\n",
         encoding="utf-8",
     )
-    monkeypatch.setattr(opencode, "_credential", lambda settings: "synthetic-key")
-    trace = opencode.run(replace(prepared_settings, run_timeout=1), session, "synthetic", "timeout")
-    assert started.exists(), "the wrapper must actually have spawned a child"
-    assert trace["timed_out"] is True and trace["ok"] is False
-    time.sleep(3.5)
-    assert not marker.exists(), "an owned model descendant continued running after timeout"
+    # Start a separate process before observing product-owned launches. The test never
+    # cleans up by process name or by signaling the test runner's process group.
+    unrelated = subprocess.Popen(
+        [sys.executable, "-c", "import time; time.sleep(30)"],
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        start_new_session=True,
+    )
+    owned = []
+    popen = subprocess.Popen
+
+    def observe_launch(*args, **kwargs):
+        proc = popen(*args, **kwargs)
+        owned.append(proc)
+        return proc
+
+    def deadline_expired(signum, frame):
+        pytest.fail("model timeout did not return within the bounded outer deadline")
+
+    previous_handler = signal.getsignal(signal.SIGALRM)
+    previous_timer = signal.getitimer(signal.ITIMER_REAL)
+    try:
+        monkeypatch.setattr(opencode, "_credential", lambda settings: "synthetic-key")
+        monkeypatch.setattr(opencode.subprocess, "Popen", observe_launch)
+        assert unrelated.poll() is None
+        signal.signal(signal.SIGALRM, deadline_expired)
+        signal.setitimer(signal.ITIMER_REAL, 5)
+        try:
+            trace = opencode.run(replace(prepared_settings, run_timeout=1), session, "synthetic", "timeout")
+        finally:
+            signal.setitimer(signal.ITIMER_REAL, 0)
+        assert started.exists(), "the wrapper must actually have spawned a child"
+        assert trace["timed_out"] is True and trace["ok"] is False
+        time.sleep(3.5)
+        assert not marker.exists(), "an owned model descendant continued running after timeout"
+        assert unrelated.poll() is None, "timeout cleanup terminated an unrelated process"
+    finally:
+        signal.setitimer(signal.ITIMER_REAL, 0)
+        signal.signal(signal.SIGALRM, previous_handler)
+        release.touch()  # only our synthetic child observes this file
+        try:
+            for proc in owned:
+                if proc.poll() is None:
+                    proc.kill()
+                proc.wait(timeout=3)
+                if proc.stderr is not None:
+                    proc.stderr.close()
+        finally:
+            if unrelated.poll() is None:
+                unrelated.kill()
+            unrelated.wait(timeout=3)
+            signal.setitimer(signal.ITIMER_REAL, *previous_timer)
