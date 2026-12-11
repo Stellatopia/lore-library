@@ -10,7 +10,6 @@ from types import SimpleNamespace
 import pytest
 
 from conftest import seed_scripted_runtime_assets
-
 from lore_library.knowledge import opencode
 from lore_library.knowledge.runtime import RuntimeSettings
 
@@ -308,7 +307,7 @@ def test_timeout_does_not_leave_owned_wrapper_child_running(prepared_settings, s
     """A synthetic wrapper spawns a child that would leave an observable late marker if leaked."""
     marker = prepared_settings.runtime_dir / "late-child"
     started = prepared_settings.runtime_dir / "child-started"
-    child_code = "import time; from pathlib import Path; time.sleep(3); Path(" + repr(str(marker)) + ").touch()"
+    child_code = f"import time; from pathlib import Path; time.sleep(3); Path({str(marker)!r}).touch()"
     wrapper = prepared_settings.opencode_bin
     wrapper.write_text(
         f"#!{sys.executable}\n"
