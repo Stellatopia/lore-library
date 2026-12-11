@@ -71,6 +71,22 @@ AIComposeKit owns general AI evaluation capabilities, including LLM generation q
 
 Integrate through versioned contracts and replaceable adapters when the required AIComposeKit capability exists and reuse is justified. Do not make AIComposeKit a prerequisite for LoreLibrary R0, transfer authoritative knowledge or domain judgment ownership to it, or duplicate a full generic evaluation engine. Exact shared contracts and adapter compatibility require coordination with the AIComposeKit product context; this specification does not unilaterally establish its architecture or acceptance criteria.
 
+## Evaluation data model
+
+Separate execution observations from subsequent assessments. The same observed source, Wiki snapshot, retrieval result or answer can be evaluated repeatedly without repeating the original knowledge operation. Changes to metrics, evaluator implementations or rubrics must not rewrite original observations. The five asset types below are logical responsibilities, not five databases, repositories or services. A versioned local JSON manifest/report may embed small assets or reference immutable artifacts by identity and digest. Reuse existing product representations and canonical SourceRefs; avoid duplicating the authoritative knowledge store.
+
+| Asset | Responsibility and minimum identity |
+| --- | --- |
+| Dataset | Versioned input document manifest, planned cases and evaluator-only oracle, with distinguishable corpus/case/oracle revisions and content digests. Keep inference inputs separate from expected outcomes, reference knowledge and rubrics. Not required for ad hoc inspection. |
+| Assessment Profile | Declared assessment objects, scope/as-of conditions, metric definitions/revisions, applicable evaluators and rubric revisions. May be embedded in a report for a one-off assessment; no mandatory profile registry. |
+| Observation | Recorded facts of actual execution or read-only inspection: subject identity and revision, corpus/source mapping, Wiki snapshot, ranked results, answer and evidence where applicable, operation/run references, execution disposition and missing observations. Retain immutable observations or sufficient version-bound evidence for replay; do not silently substitute a later mutable Wiki. |
+| Assessment Result | A judgment or measurement against a specific observation and profile, with metric/evaluator revisions, counts and units, judgment scope, evidence, provenance and limitations. Multiple methods can yield distinct results. Human or model adjudication is recorded evidence, not a deterministic calculation unless a deterministic oracle is used. |
+| Evaluation Report | A versioned selection and summary of results, planned populations and unexecuted/failed/unknown cases, referencing the originating observations and profile. Comparisons must identify comparable units, datasets, scopes and versions and disclose changed conditions. Do not overwrite earlier reports or combine incomparable scores. |
+
+Operation/run summaries (F47) are cross-cutting evidence referenced by observations; they are not a sixth quality object or a substitute for actual observed knowledge. Respect the private evidence boundary: captured content-bearing Wiki/answer/source artifacts and evaluator-only data are operator-controlled private inputs, not the allowlisted sanitized run/trace export. Reproducible assessment does not require retaining credentials, raw prompts or unrestricted traces. Record unavailable historical content as missing evidence rather than reconstructing it from current data.
+
+Offline replay uses the recorded observation and declared assessment inputs to recompute deterministic metrics; preserve previous semantic judgments as attributed records. New adjudication or a changed profile creates new linked assessment results/report. A new execution creates a new observation. No model execution is implicit in loading, inspecting, comparing or replaying evaluation assets. Exact schemas and artifact layout remain detailed design, with no mandatory additional service or persistent registry.
+
 ## Local run evidence (LL-F47)
 
 | ID | Requirement |
