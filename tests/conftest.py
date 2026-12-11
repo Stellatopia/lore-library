@@ -702,6 +702,54 @@ TEST_CREDENTIAL = "test-driver-key"
 UNRELATED_SECRET = "LL_TEST_UNRELATED_SECRET"
 
 
+def seed_scripted_runtime_assets(runtime_dir):
+    """Structural assets only for the scripted executable; not evidence of native SDK loading."""
+    home = runtime_dir / "opencode"
+    catalog = home / "cache" / "opencode" / "models.json"
+    catalog.parent.mkdir(parents=True, exist_ok=True)
+    catalog.write_text(
+        json.dumps(
+            {
+                "synthetic": {
+                    "id": "synthetic",
+                    "name": "Synthetic",
+                    "models": {
+                        "test-model": {
+                            "id": "test-model",
+                            "name": "Synthetic model",
+                            "limit": {"context": 200000, "output": 32000},
+                        }
+                    },
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+    config = home / "config" / "opencode"
+    plugin = config / "node_modules" / "@opencode-ai" / "plugin"
+    (plugin / "dist").mkdir(parents=True, exist_ok=True)
+    metadata = {
+        "name": "@opencode-ai/plugin",
+        "version": "1.19.6",
+        "type": "module",
+        "main": "./dist/index.js",
+        "exports": {".": "./dist/index.js"},
+    }
+    (plugin / "package.json").write_text(json.dumps(metadata), encoding="utf-8")
+    (plugin / "dist" / "index.js").write_text("export {};\n", encoding="utf-8")
+    package = {"name": "synthetic-runtime-fixture", "dependencies": {"@opencode-ai/plugin": "1.19.6"}}
+    (config / "package.json").write_text(json.dumps(package), encoding="utf-8")
+    lock = {
+        "name": package["name"],
+        "lockfileVersion": 3,
+        "packages": {
+            "": package,
+            "node_modules/@opencode-ai/plugin": {"version": "1.19.6"},
+        },
+    }
+    (config / "package-lock.json").write_text(json.dumps(lock), encoding="utf-8")
+
+
 class Rig:
     """One served instance with its own managed source root and private runtime directory.
 
@@ -834,6 +882,8 @@ def rigs(run_dsn, db, content_cleanup, fake, tmp_path_factory):
         made.append(rig)
         if real:
             rig.use_real_model(real, directory / "opencode")
+        elif model:
+            seed_scripted_runtime_assets(rig.runtime)
         return rig.start()
 
     yield make
@@ -856,6 +906,7 @@ REAL_SETTINGS = {
     "token_command": "LORE_LIBRARY_TEST_REAL_TOKEN_COMMAND",
     "opencode_bin": "LORE_LIBRARY_TEST_OPENCODE_BIN",
     "opencode_cache": "LORE_LIBRARY_TEST_OPENCODE_CACHE",
+    "opencode_sdk": "LORE_LIBRARY_TEST_OPENCODE_SDK",
 }
 REAL_WRAPPER = """#!{python}
 import os, sys
@@ -875,6 +926,7 @@ class RealModel:
     token_command: str
     opencode_bin: str
     opencode_cache: str
+    opencode_sdk: str
 
     @property
     def provider(self):
@@ -908,8 +960,13 @@ def real_model_runtime():
         "Real OpenCode run refused: the preinstalled OpenCode cache is missing; "
         "an offline run cannot fetch the plugin SDK"
     )
+    sdk = pathlib.Path(env(REAL_SETTINGS["opencode_sdk"]))
+    assert all((sdk / name).is_file() for name in ("package.json", "package-lock.json"))
+    assert (sdk / "node_modules" / "@opencode-ai" / "plugin" / "package.json").is_file(), (
+        "Real OpenCode run refused: the preinstalled plugin SDK is missing"
+    )
     return RealModel(
-        model, env(REAL_SETTINGS["base_url"]), env(REAL_SETTINGS["token_command"]), binary, cache
+        model, env(REAL_SETTINGS["base_url"]), env(REAL_SETTINGS["token_command"]), binary, cache, str(sdk)
     )
 
 
@@ -959,6 +1016,11 @@ def prepare_real_runtime(overrides, real, runtime_dir):
     refuse_unless_offline(runtime_dir)
     cache = runtime_dir / "opencode" / "cache"
     shutil.copytree(real.opencode_cache, cache)
+    config_dir = runtime_dir / "opencode" / "config" / "opencode"
+    config_dir.mkdir(parents=True)
+    for name in ("package.json", "package-lock.json"):
+        shutil.copyfile(pathlib.Path(real.opencode_sdk) / name, config_dir / name)
+    shutil.copytree(pathlib.Path(real.opencode_sdk) / "node_modules", config_dir / "node_modules")
     with mock.patch.dict(os.environ, overrides):
         opencode.prepare(RuntimeSettings.from_env())
     home = runtime_dir / "opencode"
