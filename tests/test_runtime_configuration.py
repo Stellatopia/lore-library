@@ -354,6 +354,36 @@ def test_generated_configuration_and_scripted_assets_admitted(prepared_settings)
     opencode.prepare(prepared_settings)
 
 
+@pytest.mark.parametrize("stage", ["prepare", "run"])
+def test_runtime_written_gitignore_is_admitted_between_turns(prepared_settings, session, stage, monkeypatch):
+    """The pinned runtime writes this file into its configuration directory when it starts."""
+    (prepared_settings.config_dir / ".gitignore").write_text(
+        "node_modules\npackage.json\npackage-lock.json\n", encoding="utf-8"
+    )
+    opencode.prepare(prepared_settings)
+    if stage == "run":
+        monkeypatch.setattr(opencode, "_credential", lambda settings: "synthetic-key")
+        launched = []
+        monkeypatch.setattr(
+            opencode.subprocess,
+            "Popen",
+            lambda *args, **kwargs: (
+                launched.append(args)
+                or SimpleNamespace(returncode=0, communicate=lambda **kw: (None, ""), stderr=None)
+            ),
+        )
+        opencode.run(prepared_settings, session, "synthetic", "admitted")
+        assert len(launched) == 1
+
+
+@pytest.mark.parametrize("stage", ["prepare", "run"])
+@pytest.mark.parametrize("content", ["*", "node_modules\nAGENTS.md\n", ""])
+def test_gitignore_with_other_content_refuses(prepared_settings, session, stage, content, monkeypatch):
+    (prepared_settings.config_dir / ".gitignore").write_text(content, encoding="utf-8")
+    forbid_model_start(monkeypatch)
+    assert_refused(prepared_settings, session, stage)
+
+
 @pytest.mark.parametrize("inherit_stderr", [False, True], ids=["detached-pipe", "inherited-pipe"])
 def test_timeout_does_not_leave_owned_wrapper_child_running(
     prepared_settings, session, monkeypatch, inherit_stderr

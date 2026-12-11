@@ -33,8 +33,10 @@ CREDENTIAL_ENV = (
 # (instruction files found from the working directory upward) and no public catalog fetch. They are
 # not a network boundary; a run is refused unless the catalog is already installed.
 NATIVE_FLAGS = {"OPENCODE_DISABLE_PROJECT_CONFIG": "1", "OPENCODE_DISABLE_MODELS_FETCH": "1"}
-# The configuration directory holds exactly the generated configuration and the provisioned SDK.
+# The configuration directory holds exactly the generated configuration, the provisioned SDK and
+# the one file the pinned runtime writes there itself when it starts.
 CONFIG_ENTRIES = frozenset({"opencode.json", "package.json", "package-lock.json", "node_modules"})
+RUNTIME_GITIGNORE = b"node_modules\npackage.json\npackage-lock.json\n"
 CLEANUP_WAIT = 10  # seconds given to an owned process group to disappear
 
 USAGE = ("input", "output", "reasoning")
@@ -227,9 +229,19 @@ def verify(settings, *, generating=False):
         _real_directory(directory, directory.name)
     config = settings.config_dir
     _real_directory(config, config)
-    unexpected = sorted(item.name for item in config.iterdir() if item.name not in CONFIG_ENTRIES)
+    # The runtime writes ``.gitignore`` there itself; its content is checked below.
+    unexpected = sorted(
+        item.name
+        for item in config.iterdir()
+        if item.name not in CONFIG_ENTRIES and item.name != ".gitignore"
+    )
     if unexpected:
         raise OpenCodeError(f"unexpected entry in the runtime configuration directory: {unexpected[0]}")
+    written = config / ".gitignore"
+    if written.is_symlink() or written.exists():
+        _regular_file(written, "the runtime-written .gitignore")
+        if written.read_bytes() != RUNTIME_GITIGNORE:
+            raise OpenCodeError("the runtime-written .gitignore holds unexpected content")
 
     plugin = home / "plugin" / "index.js"
     config_file = config / "opencode.json"

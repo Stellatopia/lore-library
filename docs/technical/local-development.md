@@ -69,8 +69,9 @@ Each capability checks only what it needs; a missing dependency answers `503`.
   metadata, lockfile and installed dependencies) in the private runtime tree; do not rely on
   runtime installation. Reject malformed or missing assets, unexpected configuration entries and
   untrusted path escapes before credential acquisition and every model launch. The configuration
-  directory may hold only `opencode.json`, `package.json`, `package-lock.json` and `node_modules`;
-  symbolic links are refused in the service-owned directories and files, and an SDK link must
+  directory may hold only `opencode.json`, `package.json`, `package-lock.json`, `node_modules` and
+  the `.gitignore` that the runtime itself writes on start (its content is checked); anything else
+  refuses the run. Symbolic links are refused in the service-owned directories and files, and an SDK link must
   resolve inside `node_modules`. A generated plugin or configuration file that no longer matches
   the product is refused and never repaired or deleted: remove it to let `prepare` write it again.
   On model timeout the service kills the model process group, descendants included. Native
