@@ -1,7 +1,8 @@
 """OpenCode driver: one non-interactive `opencode run` per call, with restricted configuration and traces.
 
 XDG directories point into the runtime directory. The configuration requests denial of built-in
-tools and a scoped loopback plugin; actual effective restrictions require separate verification. The provider key is injected through the child's
+tools and a scoped loopback plugin; actual effective restrictions require separate verification.
+The provider key is injected through the child's
 environment and never written to disk. The authorized provider serves one request at a time, so the
 caller serializes runs (KnowledgeService holds the lock).
 """
