@@ -216,9 +216,15 @@ def verify(settings, *, generating=False):
         home / "cache",
         home / "cache" / "opencode",
         home / "config",
+        home / "data",
+        home / "state",
+        home / "generate",
+        home / "ask",
+        home / "runs",
     ):
-        if directory.is_symlink():
-            raise OpenCodeError(f"runtime directory is a symbolic link, not trusted: {directory}")
+        if generating and not directory.exists() and not directory.is_symlink():
+            continue
+        _real_directory(directory, directory.name)
     config = settings.config_dir
     _real_directory(config, config)
     unexpected = sorted(item.name for item in config.iterdir() if item.name not in CONFIG_ENTRIES)
@@ -249,16 +255,20 @@ def verify(settings, *, generating=False):
         models = json.loads(catalog.read_text(encoding="utf-8"))
     except (OSError, ValueError):
         raise OpenCodeError("the preinstalled model catalog is not readable JSON") from None
-    providers = models.values() if isinstance(models, dict) else ()
-    if not models or not all(
-        isinstance(provider, dict) and isinstance(provider.get("models"), dict) and provider["models"]
-        for provider in providers
+    if (
+        not isinstance(models, dict)
+        or not models
+        or not all(
+            isinstance(provider, dict) and isinstance(provider.get("models"), dict) and provider["models"]
+            for provider in models.values()
+        )
     ):
         raise OpenCodeError("the preinstalled model catalog is empty or malformed")
 
     sdk = config / "node_modules"
     _real_directory(sdk, "the plugin SDK")
     for name in ("package.json", "package-lock.json"):
+        _regular_file(config / name, f"the plugin SDK {name}")
         _json_object(config / name, f"the plugin SDK {name}")
     # Installed packages may link to each other; a link that resolves outside the SDK escapes it.
     boundary = sdk.resolve()
