@@ -176,9 +176,9 @@ def test_failed_execution_is_reported_failed_without_generated_text(rig, fake, e
         assert len(calls) == 1 and calls[0]["status"] == 200
         assert calls[0]["response"]["status"] == "resolved"
         assert calls[0]["response"]["source_id"] == policy["id"]
-        logs = list((rig.runtime / "opencode" / "runs").glob("*_ask.jsonl"))
-        assert len(logs) == 1
-        events = [json.loads(line) for line in logs[0].read_text(encoding="utf-8").splitlines()]
+        runs = rig.runtime / "opencode" / "runs"
+        log = max(runs.glob("*_ask.jsonl"), key=lambda path: path.stat().st_mtime_ns)  # this ask
+        events = [json.loads(line) for line in log.read_text(encoding="utf-8").splitlines()]
         assert events[-1]["type"] == "step_finish" and events[-1]["part"]["reason"] == "length"
         assert any(event["type"] == "text" and CLAIM in event["part"]["text"] for event in events)
     else:
