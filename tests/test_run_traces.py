@@ -45,6 +45,8 @@ def test_run_traces_report_finish_reason_and_separate_usage(rig, fake):
     assert (article_runs[0]["input_tokens"], article_runs[0]["output_tokens"]) == (300, 40)
     assert article_runs[0]["reasoning_tokens"] == 10 and article_runs[0]["cache_write_tokens"] == 512
     assert article_runs[0]["finish_reason"] == "tool-calls"
+    assert report["published"] is True and report["status"] == "complete"
+    assert report["completed_count"] == report["planned_count"] == 1
 
 
 @pytest.mark.parametrize("first_attempt", ["length", "stop"])
@@ -88,5 +90,7 @@ def test_citation_repair_attempts_are_bounded(rig, fake):
     fake.script("wiki-01-rules", broken, broken, good)
     report = generate(rig, library["id"])
     assert report["status"] == "complete" and report["unverified_before_repair"] >= 1
-    assert len(fake.prompts("wiki-01-rules")) == report["articles"][0]["attempts"] == 3
+    prompts = fake.prompts("wiki-01-rules")
+    assert len(prompts) == report["articles"][0]["attempts"] == 3
+    assert all("Restate the explicit rules of these documents." in prompt for prompt in prompts)
     assert rig.c.get(rig.url(library["id"]) + "/wiki/01-rules.md").text.count("UNVERIFIED") == 0

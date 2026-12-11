@@ -64,10 +64,11 @@ def save():
     (obs / (record["started"] + ".json")).write_text(json.dumps(record), encoding="utf-8")
 
 
-def call(method, path, body=None, headers=None, raw=None):
+def call(method, path, body=None, headers=None, raw=None, public=False):
     data = raw if raw is not None else (json.dumps(body) if body is not None else None)
     request = urllib.request.Request(
-        api + path, data=data.encode() if data is not None else None, method=method,
+        (api.removesuffix("/runtime") if public else api) + path,
+        data=data.encode() if data is not None else None, method=method,
         headers={"content-type": "application/json", **(headers or {})},
     )
     entry = {"method": method, "path": path, "body": body if body is not None else raw,
@@ -144,7 +145,7 @@ for action in actions:
             headers["x-ll-test-probe"] = "1"
         entry = call(
             method, path, body=argument if kind in ("call", "probe", "http") else None,
-            headers=headers, raw=argument if kind == "raw" else None,
+            headers=headers, raw=argument if kind == "raw" else None, public=kind == "http",
         )
         if kind in ("call", "raw"):
             print(json.dumps({"type": "tool_use", "part": {"tool": path.rsplit("/", 1)[-1], "state": {

@@ -731,6 +731,8 @@ class Rig:
             "LORE_LIBRARY_API_URL": self.service.base_url,
             "LORE_LIBRARY_TOKEN_COMMAND": f"sh -c 'echo {TEST_CREDENTIAL}; touch {self.marker}'",
             "LORE_LIBRARY_MODEL": TEST_MODEL,
+            # Explicit synthetic endpoint; the scripted binary never contacts a provider.
+            "LORE_LIBRARY_LLM_BASE_URL": "http://127.0.0.1:1/v1",
             UNRELATED_SECRET: "not-for-the-model",
         }
         if model:

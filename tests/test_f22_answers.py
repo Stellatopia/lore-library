@@ -151,7 +151,7 @@ def test_claimed_ranges_must_be_wholly_covered_by_successful_reads(rig, fake, re
         assert result["references"] == [] and "ZZCLAIM" not in result["answer"]
 
 
-@pytest.mark.parametrize("ending", ["crash", "exit", "error_event"])
+@pytest.mark.parametrize("ending", ["crash", "exit", "error_event", "length"])
 def test_failed_execution_is_reported_failed_without_generated_text(rig, fake, ending):
     library, policy = indexed(rig, fake)
     read = read_step(ref(policy, 4))
@@ -163,7 +163,26 @@ def test_failed_execution_is_reported_failed_without_generated_text(rig, fake, e
             {"text": f"{CLAIM}\n\nREFS: {json.dumps([ref(policy, 4)])}"},
         ],
     }
-    result = ask_with(rig, fake, library, *search_step("limit"), *read, *endings[ending])
+    if ending == "length":
+        fake.script(
+            "ask",
+            {
+                "actions": [*search_step("limit"), *read, *answer_step(CLAIM, ref(policy, 4))],
+                "reason": "length",
+            },
+        )
+        result = ask(rig, library["id"], QUESTION)
+        calls = fake.calls("/resolve")
+        assert len(calls) == 1 and calls[0]["status"] == 200
+        assert calls[0]["response"]["status"] == "resolved"
+        assert calls[0]["response"]["source_id"] == policy["id"]
+        logs = list((rig.runtime / "opencode" / "runs").glob("*_ask.jsonl"))
+        assert len(logs) == 1
+        events = [json.loads(line) for line in logs[0].read_text(encoding="utf-8").splitlines()]
+        assert events[-1]["type"] == "step_finish" and events[-1]["part"]["reason"] == "length"
+        assert any(event["type"] == "text" and CLAIM in event["part"]["text"] for event in events)
+    else:
+        result = ask_with(rig, fake, library, *search_step("limit"), *read, *endings[ending])
     assert result["grounding_status"] == "failed" and result["run_ok"] is False
     assert result["references"] == [] and "ZZCLAIM" not in result["answer"]
     assert result["answer"].strip()  # an explicit failure statement

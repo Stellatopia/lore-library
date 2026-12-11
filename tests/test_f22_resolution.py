@@ -214,6 +214,7 @@ def test_schema_valid_but_invalid_evidence_fails_explicitly(libraries, owned_sou
         {"source_id": "%s", "start_line": 4.0, "end_line": 4},
         {"source_id": "%s", "start_line": True, "end_line": 4},
         {"source_id": "%s", "start_line": -1, "end_line": 4},
+        {"source_id": "%s", "start_line": 0, "end_line": 1},
         {"source_id": "%s", "start_line": 1, "end_line": 0},
         {"source_id": "%s", "start_line": 1, "end_line": 1, "version": 0},
         {"source_id": "%s", "start_line": 1, "end_line": 1, "version": "1"},

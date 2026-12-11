@@ -804,7 +804,7 @@
         },
         "responses": {
           "200": {
-            "description": "Answer with verified references",
+            "description": "Grounded answer with verified references, explicit insufficiency, or execution failure. A truncated answer is failed and contains no generated claims or references.",
             "content": {
               "application/json": {
                 "schema": {
@@ -1220,7 +1220,8 @@
                   "minimum": 0
                 },
                 "finish_reason": {
-                  "type": "string"
+                  "type": "string",
+                  "description": "Final reported step reason; tool-calls is a derived label for stop after tool use."
                 }
               }
             }
@@ -1234,7 +1235,7 @@
               "degraded",
               "incomplete"
             ],
-            "description": "Incomplete includes empty or invalid plan, missing article, or known required-scope omission. Degraded is limited to reduced optional detail with required scope delivered."
+            "description": "Incomplete includes empty or invalid plan, missing article, or known required-scope omission. Degraded is reserved for a future optional-detail fallback that delivers all required scope; not emitted by the initial R0 path."
           },
           "published": {
             "type": "boolean"

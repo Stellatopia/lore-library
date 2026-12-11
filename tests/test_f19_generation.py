@@ -186,24 +186,33 @@ def test_missing_or_unsourced_article_is_incomplete_and_keeps_the_previous_wiki(
     assert rig.c.get(rig.url(library["id"]) + "/index").json()["current"] is True
 
 
-@pytest.mark.parametrize(
-    "scope,expected",
-    [
-        ("Restate the explicit rules of these documents.", "degraded"),
-        ("Derive the spend total of every record and list each approval deviation.", "incomplete"),
-    ],
-)
-def test_short_fallback_is_degraded_only_when_required_scope_is_delivered(rig, fake, scope, expected):
+@pytest.mark.parametrize("saved", [True, False])
+def test_focused_retry_retains_required_scope_or_keeps_previous_wiki(rig, fake, saved):
+    scope = (
+        "Restate the explicit rules of these documents."
+        if saved
+        else "Derive the spend total of every record and list each approval deviation."
+    )
     library, (policy, _) = prepared(rig)
-    fake.script("wiki-plan", plan_step(topic("rules", [policy], scope)))
-    # Two attempts save nothing; the third saves a short article without computed findings.
-    fake.script("wiki-01-rules", [], [], article_step("01-rules.md", article("Rules", cite(policy, 4))))
+    before = complete_once(rig, fake, library, policy)
+    fake.clear()
+    fake.script("wiki-plan", plan_step(topic("limits", [policy], scope)))
+    draft = article("Limits", cite(policy, 4))
+    fake.script("wiki-01-limits", [], [], article_step("01-limits.md", draft) if saved else [])
     report = generate(rig, library["id"])
-    assert report["status"] == expected and report["published"] is (expected == "degraded")
-    assert report["articles"][0]["degraded"] is True
-    assert report["saved_count"] == 1
-    assert report["completed_count"] == (1 if expected == "degraded" else 0)
-    assert set(wiki(rig, library["id"])) == ({"01-rules.md"} if expected == "degraded" else set())
+    prompts = fake.prompts("wiki-01-limits")
+    assert len(prompts) == 3 and len(set(prompts)) == 3
+    assert all(scope in prompt for prompt in prompts)
+    assert report["planned_count"] == 1
+    assert report["saved_count"] == report["completed_count"] == int(saved)
+    assert report["status"] == ("complete" if saved else "incomplete")
+    assert report["published"] is saved
+    if saved:
+        assert report["articles"][0]["degraded"] is False
+        assert article_text(rig, library["id"], "01-limits.md") == draft
+    else:
+        assert wiki(rig, library["id"]) == before
+        assert rig.c.get(rig.url(library["id"]) + "/index").json()["current"] is True
 
 
 def test_planned_saved_and_completed_counts_are_reported_separately(rig, fake):

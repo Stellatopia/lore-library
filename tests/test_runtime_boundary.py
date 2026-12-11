@@ -108,6 +108,15 @@ def call(rig, name, token=None):
     return rig.c.request(method, path, json=body, headers=headers).status_code
 
 
+def test_runtime_prefix_does_not_expose_public_api(rig):
+    library, _ = prepared(rig)
+    path = rig.url(library["id"])
+    assert rig.c.get(path).status_code == 200
+    assert rig.c.get("/runtime" + path).status_code == 404
+    assert rig.c.post("/runtime" + path + "/archive", headers={"If-Match": '"1"'}).status_code == 404
+    assert rig.c.get(path).json()["status"] == "active"
+
+
 def test_runtime_api_admits_only_its_live_session_in_its_mode(rig, fake):
     library, (policy, _) = prepared(rig)
     for name in RUNTIME_ENDPOINTS:  # no active run: nothing is admitted
