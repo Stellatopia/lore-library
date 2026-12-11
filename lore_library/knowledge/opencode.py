@@ -10,6 +10,7 @@ caller serializes runs (KnowledgeService holds the lock).
 import json
 import os
 import shutil
+import signal
 import subprocess
 import time
 from pathlib import Path
@@ -28,6 +29,14 @@ CREDENTIAL_ENV = (
     "XDG_CACHE_HOME",
     "XDG_STATE_HOME",
 )
+# Fixed for the pinned runtime, independent of the service environment: no project configuration
+# (instruction files found from the working directory upward) and no public catalog fetch. They are
+# not a network boundary; a run is refused unless the catalog is already installed.
+NATIVE_FLAGS = {"OPENCODE_DISABLE_PROJECT_CONFIG": "1", "OPENCODE_DISABLE_MODELS_FETCH": "1"}
+# The configuration directory holds exactly the generated configuration and the provisioned SDK.
+CONFIG_ENTRIES = frozenset({"opencode.json", "package.json", "package-lock.json", "node_modules"})
+CLEANUP_WAIT = 10  # seconds given to an owned process group to disappear
+
 USAGE = ("input", "output", "reasoning")
 CACHE_USAGE = {"read": "cache_read", "write": "cache_write"}  # reported by the runtime apart from usage
 
@@ -68,6 +77,7 @@ def _environment(settings, session):
     home = settings.opencode_home
     env = {name: os.environ[name] for name in CHILD_ENV if name in os.environ}
     env.update(
+        **NATIVE_FLAGS,
         HOME=str(home),
         XDG_CONFIG_HOME=str(home / "config"),
         XDG_DATA_HOME=str(home / "data"),
@@ -97,23 +107,26 @@ def run(settings, session, prompt, name):
         "--title",
         name,
     ] + (["--variant", settings.variant] if settings.variant else [])
+    verify(settings)
+    env = _environment(settings, session)
+    verify(settings)  # the layout is checked again between the credential read and the launch
     started = time.time()
     timed_out = False
     with events_path.open("w", encoding="utf-8") as handle:
         proc = subprocess.Popen(
             cmd,
             cwd=str(workdir),
-            env=_environment(settings, session),
+            env=env,
             stdout=handle,
             stderr=subprocess.PIPE,
             text=True,
+            start_new_session=True,  # the model process and its descendants form one owned group
         )
         try:
             _, stderr = proc.communicate(timeout=settings.run_timeout)
         except subprocess.TimeoutExpired:
             timed_out = True
-            proc.kill()
-            _, stderr = proc.communicate()
+            _, stderr = _terminate_owned(proc)
     trace = parse_events(events_path)
     trace.update(
         name=name,
@@ -125,6 +138,142 @@ def run(settings, session, prompt, name):
         events=str(events_path),
     )
     return trace
+
+
+def _terminate_owned(proc):
+    """Kill and reap an owned model process group; return the output gathered so far.
+
+    Only the group created for this run is signaled. Descendants that outlive the direct child are
+    included, so a pipe they inherited closes and the read below cannot block on them.
+    """
+    try:
+        os.killpg(proc.pid, signal.SIGKILL)
+    except ProcessLookupError:
+        pass
+    group = str(proc.pid)
+    deadline = time.monotonic() + CLEANUP_WAIT
+    while time.monotonic() < deadline and _group_alive(group):
+        time.sleep(0.05)
+    try:
+        return proc.communicate(timeout=CLEANUP_WAIT)
+    except subprocess.TimeoutExpired:
+        proc.kill()
+        return proc.communicate(timeout=CLEANUP_WAIT)
+
+
+def _group_alive(group):
+    """Whether any member of the process group still runs (a reaped-pending zombie does not)."""
+    for entry in Path("/proc").iterdir():
+        if not entry.name.isdigit():
+            continue
+        try:
+            stat = (entry / "stat").read_text()
+        except OSError:
+            continue
+        fields = stat[stat.rfind(")") + 1 :].split()
+        if len(fields) > 3 and fields[2] == group and fields[0] != "Z":
+            return True
+    return False
+
+
+def _regular_file(path, what):
+    if path.is_symlink():
+        raise OpenCodeError(f"runtime asset is a symbolic link, not trusted: {what}")
+    if not path.is_file():
+        raise OpenCodeError(f"runtime asset is missing: {what}")
+
+
+def _real_directory(path, what):
+    if path.is_symlink():
+        raise OpenCodeError(f"runtime directory is a symbolic link, not trusted: {what}")
+    if not path.is_dir():
+        raise OpenCodeError(f"runtime directory is missing: {what}")
+
+
+def _json_object(path, what):
+    try:
+        value = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        raise OpenCodeError(f"runtime asset is not readable JSON: {what}") from None
+    if not isinstance(value, dict):
+        raise OpenCodeError(f"runtime asset is not a JSON object: {what}")
+    return value
+
+
+def verify(settings, *, generating=False):
+    """Refuse a model launch unless the service-owned runtime is exactly what it must be.
+
+    Runs before the credential read and before every launch. Nothing here is repaired or deleted:
+    an unexpected, changed or escaping asset is an operator problem, and the run is refused.
+    ``generating`` admits assets that ``prepare`` is about to write for the first time.
+    """
+    if not settings.model_ready():
+        raise OpenCodeError("OpenCode model configuration is incomplete or invalid")
+    home = settings.opencode_home
+    for directory in (
+        home,
+        home / "plugin",
+        home / "cache",
+        home / "cache" / "opencode",
+        home / "config",
+    ):
+        if directory.is_symlink():
+            raise OpenCodeError(f"runtime directory is a symbolic link, not trusted: {directory}")
+    config = settings.config_dir
+    _real_directory(config, config)
+    unexpected = sorted(item.name for item in config.iterdir() if item.name not in CONFIG_ENTRIES)
+    if unexpected:
+        raise OpenCodeError(f"unexpected entry in the runtime configuration directory: {unexpected[0]}")
+
+    plugin = home / "plugin" / "index.js"
+    config_file = config / "opencode.json"
+    generated = (
+        (plugin, (rt.PLUGIN_SOURCE / "index.js").read_bytes(), "the product plugin"),
+        (
+            config_file,
+            json.dumps(settings.opencode_config(), indent=2).encode(),
+            "the generated configuration",
+        ),
+    )
+    for path, content, what in generated:
+        if path.is_symlink() or path.exists():
+            _regular_file(path, what)
+            if path.read_bytes() != content:
+                raise OpenCodeError(f"{what} was changed after it was generated: {path.name}")
+        elif not generating:
+            raise OpenCodeError(f"runtime asset is missing: {what}")
+
+    catalog = settings.catalog_file
+    _regular_file(catalog, "the preinstalled model catalog")
+    try:
+        models = json.loads(catalog.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        raise OpenCodeError("the preinstalled model catalog is not readable JSON") from None
+    providers = models.values() if isinstance(models, dict) else ()
+    if not models or not all(
+        isinstance(provider, dict) and isinstance(provider.get("models"), dict) and provider["models"]
+        for provider in providers
+    ):
+        raise OpenCodeError("the preinstalled model catalog is empty or malformed")
+
+    sdk = config / "node_modules"
+    _real_directory(sdk, "the plugin SDK")
+    for name in ("package.json", "package-lock.json"):
+        _json_object(config / name, f"the plugin SDK {name}")
+    # Installed packages may link to each other; a link that resolves outside the SDK escapes it.
+    boundary = sdk.resolve()
+    for current, directories, files in os.walk(sdk, followlinks=False):
+        for name in directories + files:
+            item = Path(current) / name
+            if item.is_symlink() and not item.resolve().is_relative_to(boundary):
+                raise OpenCodeError(f"plugin SDK link escapes the SDK directory: {item.name}")
+    package = _json_object(sdk / "@opencode-ai" / "plugin" / "package.json", "the plugin SDK package")
+    if package.get("name") != "@opencode-ai/plugin" or package.get("version") != rt.RUNTIME_VERSION:
+        raise OpenCodeError(
+            f"the plugin SDK must be @opencode-ai/plugin {rt.RUNTIME_VERSION}: "
+            f"{package.get('name')} {package.get('version')}"
+        )
+    _regular_file(sdk / "@opencode-ai" / "plugin" / "dist" / "index.js", "the plugin SDK entrypoint")
 
 
 def parse_events(events_path):
@@ -200,9 +349,11 @@ def public(trace):
 def prepare(settings):
     if not settings.model_ready():
         raise OpenCodeError("OpenCode model configuration is incomplete or invalid")
+    verify(settings, generating=True)
     try:
         settings.prepare()
     except OSError as exc:
         raise OpenCodeError(f"runtime directory is not writable: {exc}") from None
+    verify(settings)
     if not shutil.which(settings.token_command[0]):
         raise OpenCodeError("credential command is not available")

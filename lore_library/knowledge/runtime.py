@@ -9,12 +9,18 @@ be verified before real execution; the configuration is not an OS sandbox.
 
 import json
 import os
+import re
 import shlex
 from dataclasses import dataclass
 from pathlib import Path
 from urllib.parse import urlsplit
 
 PLUGIN_SOURCE = Path(__file__).with_name("plugin")
+# The pinned runtime: its plugin SDK must be preinstalled at exactly this version.
+RUNTIME_VERSION = "1.19.6"
+# Initial-profile client context bound used with an output limit; not a provider maximum.
+MODEL_CONTEXT_LIMIT = 200_000
+MODEL_OUTPUT_CEILING = 32_000
 # The model, its provider endpoint and the credential command are configuration of the deployment;
 # the product ships no provider default, so no run can reach a provider nobody authorized.
 KEY_ENV = "LORE_LIBRARY_LLM_API_KEY"
@@ -49,7 +55,9 @@ class RuntimeSettings:
     base_url: str = ""  # explicit provider endpoint required for model execution
     api_url: str = "http://127.0.0.1:8000"
     run_timeout: int = 900
-    variant: str = ""  # provider-specific reasoning effort, e.g. "low"
+    variant: str = ""  # the exact supported reasoning variant, or undeclared
+    output_limit: int | str | None = None  # tokens; None leaves the runtime default, a str is invalid
+    variant_set: bool = False  # the variable was present: an empty variant is then invalid
 
     @classmethod
     def from_env(cls):
@@ -59,13 +67,23 @@ class RuntimeSettings:
         if not directory:
             return None
         model = os.environ.get("LORE_LIBRARY_MODEL", "").strip()
+        # An absent variable keeps the default; a present value is taken as written, never defaulted.
         variant = os.environ.get("LORE_LIBRARY_MODEL_VARIANT", "")
+        raw_limit = os.environ.get("LORE_LIBRARY_MODEL_OUTPUT_LIMIT")
+        if raw_limit is None or not re.fullmatch(r"[0-9]+", raw_limit):
+            output_limit = raw_limit  # absent, or present but not decimal digits
+        elif 1 <= int(raw_limit) <= MODEL_OUTPUT_CEILING:
+            output_limit = int(raw_limit)
+        else:
+            output_limit = raw_limit
         return cls(
             runtime_dir=Path(directory).resolve(),
             opencode_bin=Path(opencode).resolve() if opencode else None,
             qmd_bin=Path(qmd).resolve() if qmd else None,
             model=model,
             variant=variant,
+            variant_set="LORE_LIBRARY_MODEL_VARIANT" in os.environ,
+            output_limit=output_limit,
             token_command=tuple(shlex.split(os.environ.get("LORE_LIBRARY_TOKEN_COMMAND", ""))),
             base_url=os.environ.get("LORE_LIBRARY_LLM_BASE_URL", "").strip(),
             api_url=os.environ.get("LORE_LIBRARY_API_URL", "http://127.0.0.1:8000"),
@@ -100,6 +118,11 @@ class RuntimeSettings:
             and not endpoint.query
             and not endpoint.fragment
             and (port is None or port > 0)
+            and self.variant in (("low",) if self.variant_set else ("", "low"))
+            and (
+                self.output_limit is None
+                or (type(self.output_limit) is int and 1 <= self.output_limit <= MODEL_OUTPUT_CEILING)
+            )
         )
 
     def qmd_ready(self):
@@ -138,11 +161,28 @@ class RuntimeSettings:
                         "apiKey": "{env:" + KEY_ENV + "}",
                         "timeout": 600000,
                     },
-                    "models": {self.model_id: {"name": self.model_id}},
+                    "models": {self.model_id: self.model_declaration()},
                 },
             },
             "permission": dict(PERMISSIONS),
         }
+
+    def model_declaration(self):
+        """The selected model as declared to the runtime; undeclared settings stay undeclared."""
+        declaration = {"name": self.model_id}
+        if self.variant:
+            declaration["variants"] = {"low": {"reasoningEffort": "low"}}
+        if self.output_limit is not None:
+            declaration["limit"] = {"context": MODEL_CONTEXT_LIMIT, "output": self.output_limit}
+        return declaration
+
+    @property
+    def config_dir(self):
+        return self.opencode_home / "config" / "opencode"
+
+    @property
+    def catalog_file(self):
+        return self.opencode_home / "cache" / "opencode" / "models.json"
 
     def prepare(self):
         """Materialize the plugin and config into the runtime directory (idempotent)."""
@@ -153,7 +193,7 @@ class RuntimeSettings:
         source = (PLUGIN_SOURCE / "index.js").read_text(encoding="utf-8")
         if not target.exists() or target.read_text(encoding="utf-8") != source:
             target.write_text(source, encoding="utf-8")
-        config_dir = home / "config" / "opencode"
+        config_dir = self.config_dir
         config_dir.mkdir(parents=True, exist_ok=True)
         config_file = config_dir / "opencode.json"
         config = json.dumps(self.opencode_config(), indent=2)

@@ -68,9 +68,14 @@ Each capability checks only what it needs; a missing dependency answers `503`.
   start. Preinstall a valid catalog and the pinned runtime's plugin SDK (including its package
   metadata, lockfile and installed dependencies) in the private runtime tree; do not rely on
   runtime installation. Reject malformed or missing assets, unexpected configuration entries and
-  untrusted path escapes before credential acquisition and every model launch. Native disabling
-  flags are not network isolation. Verify effective scoped tools and no fallback with the actual
-  pinned binary in an approved isolated environment.
+  untrusted path escapes before credential acquisition and every model launch. The configuration
+  directory may hold only `opencode.json`, `package.json`, `package-lock.json` and `node_modules`;
+  symbolic links are refused in the service-owned directories and files, and an SDK link must
+  resolve inside `node_modules`. A generated plugin or configuration file that no longer matches
+  the product is refused and never repaired or deleted: remove it to let `prepare` write it again.
+  On model timeout the service kills the model process group, descendants included. Native
+  disabling flags are not network isolation. Verify effective scoped tools and no fallback with the
+  actual pinned binary in an approved isolated environment.
 
 Run `uv run python -m lore_library`. The service refuses startup when the required
 configuration, database or schema is unavailable or incompatible. Connection attempts
