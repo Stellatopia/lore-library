@@ -50,8 +50,9 @@ Write the article with `write_wiki`, following exactly these rules:
    relevant lines again before citing if unsure.
 5. Do not invent facts. If the sources do not state something, do not write it.
 6. Keep citation ranges tight (1-6 lines) and specific to the statement.
-7. Keep the article compact: at most about 150 lines. Use tables for enumerated facts and do not
-   restate a clause word by word.
+7. Aim for about 150 lines where practical; keep every required finding even if more space is needed.
+   Use tables for enumerated facts and avoid repeating clauses. Do not save an article if you know
+   that any mandatory scope remains unmet.
 8. End with a `## Sources` section listing each cited source once:
    `- SOURCE_UUID — <what this article took from it>`."""
 
@@ -71,24 +72,29 @@ little as possible before it:
 
 - file name: {filename}
 - title: {title}
-- at most 60 lines
 - scope, delivered in full but compact: {scope}
+- keep all required analysis; omit only optional repetition
 - sources (source UUIDs): {sources}
 
 Rules: `# <title>`, a two-sentence overview, `##` sections, then a `## Sources` list. Every factual
 statement ends with `[[src:SOURCE_UUID#L14]]` or `[[src:SOURCE_UUID#L14-L15]]`, citing only line
-numbers that `read_input` returned. Read at most six ranges first."""
+numbers that `read_input` returned. Read every range necessary to fulfill the required scope.
+Do not save an article if you know that any mandatory scope remains unmet."""
 
 REPAIR_PROMPT = """An article of the wiki failed an automatic citation check. Read the article with
 `read_wiki` (file `{filename}`), find the correct lines with `read_input`, then overwrite the article
 with `write_wiki`.
 
+Required scope (must be retained in full): {scope}
+
 Invalid citations (wiki line, citation, problem):
 {problems}
 
 Rules: a citation is `[[src:SOURCE_UUID#L14]]` or `[[src:SOURCE_UUID#L14-L15]]` with real 1-based
-inclusive line numbers from `read_input`. Correct each listed citation. If a statement cannot be
-supported by the documents, delete that statement. Keep everything else unchanged."""
+inclusive line numbers from `read_input`. Correct each listed citation. If an optional statement cannot be
+supported by the documents, delete it. For required analysis, find the supporting evidence and correct
+it. If any mandatory scope cannot be delivered, do not save a replacement; report what remains unmet.
+Keep the required scope and all other verified content."""
 
 ASK_PROMPT = """Answer the user's question using ONLY the knowledge tools.
 

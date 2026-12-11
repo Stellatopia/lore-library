@@ -217,7 +217,7 @@ def create_app(*, connect=None, knowledge=None):
         knowledge=lambda: app.state.knowledge,
         store=lambda: app.state.store,
     )
-    app.mount("/runtime", build_runtime_app(lambda: app.state.knowledge, app))
+    app.mount("/runtime", build_runtime_app(lambda: app.state.knowledge))
     declared = {
         (method.upper(), path, operation["operationId"])
         for path, item in contract["paths"].items()

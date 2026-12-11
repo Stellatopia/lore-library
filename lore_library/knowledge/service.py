@@ -616,7 +616,9 @@ class KnowledgeService:
                 break
             problems = "\n".join(f"- line {c['wiki_line']}: {c['citation']} -> {c['error']}" for c in bad)
             prompt = wiki.REPAIR_PROMPT.format(
-                filename=filename, problems=problems or "- no citation found in the article"
+                filename=filename,
+                scope=topic["scope"],
+                problems=problems or "- no citation found in the article",
             )
         return record
 
@@ -640,7 +642,8 @@ class KnowledgeService:
             self._release(session)
         answer, references = self._split_refs(trace["text"])
         status, grounded = "failed", []
-        if trace["ok"]:
+        run_ok = trace["ok"] and trace["finish_reason"] != "length"
+        if run_ok:
             # Each reported reference is verified again, independently of the model text, and must be
             # wholly covered by original ranges this session actually read.
             status = "grounded"
@@ -668,7 +671,7 @@ class KnowledgeService:
             "question": question,
             "answer": answer,
             "references": grounded,
-            "run_ok": trace["ok"],
+            "run_ok": run_ok,
             "grounding_status": status,
             "model_calls": trace["steps"],
             "usage": trace["usage"],

@@ -1,9 +1,7 @@
-"""OpenCode driver: one non-interactive `opencode run` per call, sandboxed and traced.
+"""OpenCode driver: one non-interactive `opencode run` per call, with restricted configuration and traces.
 
-
-Isolation: XDG directories point into the runtime directory; the config denies every built-in tool,
-so the model cannot read files, run commands or leave the working directory. Its only tools are the
-loopback runtime API exposed by the plugin. The provider key is injected through the child's
+XDG directories point into the runtime directory. The configuration requests denial of built-in
+tools and a scoped loopback plugin; actual effective restrictions require separate verification. The provider key is injected through the child's
 environment and never written to disk. The authorized provider serves one request at a time, so the
 caller serializes runs (KnowledgeService holds the lock).
 """
@@ -50,19 +48,21 @@ def _short(value, limit=400):
 def _credential(settings):
     """The provider key from the authorized command, run with an explicit environment of its own."""
     env = {name: os.environ[name] for name in CREDENTIAL_ENV if name in os.environ}
-    env.update({k: v for k, v in os.environ.items() if k.startswith("OMP_")})
     try:
-        return subprocess.run(
+        key = subprocess.run(
             list(settings.token_command), env=env, capture_output=True, text=True, timeout=60, check=True
         ).stdout.strip()
     except (subprocess.SubprocessError, OSError):
         raise OpenCodeError("credential command failed") from None
+    if not key:
+        raise OpenCodeError("credential command returned an empty key")
+    return key
 
 
 def _environment(settings, session):
     """Exactly what one model run needs: no other value of the service environment reaches the child."""
     if not settings.model_ready():
-        raise OpenCodeError("OpenCode binary or credential command is missing")
+        raise OpenCodeError("OpenCode model configuration is incomplete or invalid")
     key = _credential(settings)
     home = settings.opencode_home
     env = {name: os.environ[name] for name in CHILD_ENV if name in os.environ}
@@ -81,7 +81,7 @@ def _environment(settings, session):
 
 
 def run(settings, session, prompt, name):
-    """Run one turn in the session's sandbox directory and return a trace of what happened."""
+    """Run one turn in the private runtime directory and return a trace of what happened."""
     workdir = settings.opencode_home / session.mode
     runs = settings.opencode_home / "runs"
     events_path = runs / f"{time.strftime('%Y%m%dT%H%M%S')}_{session.library_id}_{name}.jsonl"
@@ -130,7 +130,7 @@ def parse_events(events_path):
     """One OpenCode JSON event log -> trace: text, tool calls, model steps, usage, finish, error.
 
     Usage keeps ordinary output apart from reasoning and cache traffic. The finish reason is the
-    runtime's own reason of the last step; a step that ends normally after tool calls is ``tool-calls``.
+    runtime's last reported step reason, except ``tool-calls`` is a derived label for stop after tool use.
     """
     usage = {name: 0 for name in USAGE}
     cache = {"read": 0, "write": 0}
@@ -197,6 +197,8 @@ def public(trace):
 
 
 def prepare(settings):
+    if not settings.model_ready():
+        raise OpenCodeError("OpenCode model configuration is incomplete or invalid")
     try:
         settings.prepare()
     except OSError as exc:

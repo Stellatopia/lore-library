@@ -26,7 +26,7 @@ def refuse(status):
     return JSONResponse({"detail": f"runtime request refused ({status})"}, status_code=status)
 
 
-def build_runtime_app(get_service, public=None):
+def build_runtime_app(get_service):
     app = FastAPI(docs_url=None, redoc_url=None, openapi_url=None)
 
     def register(method, path, mode, handler, *, body=True):
@@ -94,11 +94,6 @@ def build_runtime_app(get_service, public=None):
     register("GET", "/wiki/{filename}", GENERATE, read_wiki, body=False)
     register("POST", "/search", ASK, search)
     register("POST", "/resolve", ASK, resolve)
-
-    if public is not None:
-        # The service's public API is reachable below the same loopback prefix the model is told; it
-        # takes no run token and keeps its own contract and checks.
-        app.mount("/", public)
 
     @app.exception_handler(Exception)
     async def internal(request, exc):

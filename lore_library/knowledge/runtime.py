@@ -3,7 +3,8 @@
 Everything mutable lives under LORE_LIBRARY_RUNTIME_DIR: OpenCode config/sessions/logs and the QMD
 index. Credentials never touch the disk: the API key is read from the authorized credential command
 when a run starts and passed to the child process through its environment only.
-The model has no shell and no file access; its only tools are the loopback runtime API.
+The configuration requests restricted tools. Effective isolation and provider/plugin behavior must
+be verified before real execution; the configuration is not an OS sandbox.
 """
 
 import json
@@ -11,6 +12,7 @@ import os
 import shlex
 from dataclasses import dataclass
 from pathlib import Path
+from urllib.parse import urlsplit
 
 PLUGIN_SOURCE = Path(__file__).with_name("plugin")
 # The model, its provider endpoint and the credential command are configuration of the deployment;
@@ -44,7 +46,7 @@ class RuntimeSettings:
     qmd_bin: Path | None
     model: str = ""
     token_command: tuple[str, ...] = ()
-    base_url: str = ""  # empty: the model's provider serves its own standard endpoint
+    base_url: str = ""  # explicit provider endpoint required for model execution
     api_url: str = "http://127.0.0.1:8000"
     run_timeout: int = 900
     variant: str = ""  # provider-specific reasoning effort, e.g. "low"
@@ -78,11 +80,26 @@ class RuntimeSettings:
         return self.model.split("/", 1)[1]
 
     def model_ready(self):
-        """Model execution needs its binary, an explicitly configured model and credential command."""
+        """Reject incomplete model configuration; lexical-only use remains independent."""
+        provider, separator, model = self.model.partition("/")
+        try:
+            endpoint = urlsplit(self.base_url)
+            port = endpoint.port
+        except ValueError:
+            return False
         return (
             self.opencode_bin is not None
             and self.opencode_bin.is_file()
-            and bool(self.model and self.token_command)
+            and os.access(self.opencode_bin, os.X_OK)
+            and bool(separator and provider and model and self.token_command and self.token_command[0])
+            and not any(char.isspace() for char in self.model + self.base_url)
+            and endpoint.scheme in {"http", "https"}
+            and bool(endpoint.hostname)
+            and endpoint.username is None
+            and endpoint.password is None
+            and not endpoint.query
+            and not endpoint.fragment
+            and (port is None or port > 0)
         )
 
     def qmd_ready(self):
@@ -117,7 +134,7 @@ class RuntimeSettings:
                     "npm": "@ai-sdk/openai-compatible",
                     "name": "LoreLibrary authorized provider",
                     "options": {
-                        **({"baseURL": self.base_url} if self.base_url else {}),
+                        "baseURL": self.base_url,
                         "apiKey": "{env:" + KEY_ENV + "}",
                         "timeout": 600000,
                     },
