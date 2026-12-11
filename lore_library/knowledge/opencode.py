@@ -36,7 +36,7 @@ NATIVE_FLAGS = {"OPENCODE_DISABLE_PROJECT_CONFIG": "1", "OPENCODE_DISABLE_MODELS
 # The configuration directory holds exactly the generated configuration, the provisioned SDK and
 # the one file the pinned runtime writes there itself when it starts.
 CONFIG_ENTRIES = frozenset({"opencode.json", "package.json", "package-lock.json", "node_modules"})
-RUNTIME_GITIGNORE = b"node_modules\npackage.json\npackage-lock.json\n"
+RUNTIME_GITIGNORE = b"node_modules\npackage.json\npackage-lock.json\nbun.lock\n.gitignore"
 CLEANUP_WAIT = 10  # seconds given to an owned process group to disappear
 
 USAGE = ("input", "output", "reasoning")

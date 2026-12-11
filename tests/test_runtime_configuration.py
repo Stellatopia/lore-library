@@ -358,7 +358,7 @@ def test_generated_configuration_and_scripted_assets_admitted(prepared_settings)
 def test_runtime_written_gitignore_is_admitted_between_turns(prepared_settings, session, stage, monkeypatch):
     """The pinned runtime writes this file into its configuration directory when it starts."""
     (prepared_settings.config_dir / ".gitignore").write_text(
-        "node_modules\npackage.json\npackage-lock.json\n", encoding="utf-8"
+        "node_modules\npackage.json\npackage-lock.json\nbun.lock\n.gitignore", encoding="utf-8"
     )
     opencode.prepare(prepared_settings)
     if stage == "run":
