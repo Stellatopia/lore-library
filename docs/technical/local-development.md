@@ -70,9 +70,12 @@ Each capability checks only what it needs; a missing dependency answers `503`.
   runtime installation. Reject malformed or missing assets, unexpected configuration entries and
   untrusted path escapes before credential acquisition and every model launch. The configuration
   directory may hold only `opencode.json`, `package.json`, `package-lock.json`, `node_modules` and
-  the `.gitignore` that the runtime itself writes on start (its content is checked); anything else
-  refuses the run. Symbolic links are refused in the service-owned directories and files, and an SDK link must
-  resolve inside `node_modules`. A generated plugin or configuration file that no longer matches
+  the optional `.gitignore` that pinned OpenCode 1.19.6 writes on startup. Its exact bytes are
+  `node_modules\npackage.json\npackage-lock.json\nbun.lock\n.gitignore` (LF separators,
+  no final newline). Only that content in a regular non-symlink file is admitted; any other
+  content, link, file type or unexpected entry refuses the run before credential acquisition
+  and launch. Symbolic links are refused in the service-owned directories and files, and an
+  SDK link must resolve inside `node_modules`. A generated plugin or configuration file that no longer matches
   the product is refused and never repaired or deleted: remove it to let `prepare` write it again.
   On model timeout the service kills the model process group, descendants included. Native
   disabling flags are not network isolation. Verify effective scoped tools and no fallback with the

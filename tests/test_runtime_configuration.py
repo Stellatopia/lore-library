@@ -384,6 +384,26 @@ def test_gitignore_with_other_content_refuses(prepared_settings, session, stage,
     assert_refused(prepared_settings, session, stage)
 
 
+@pytest.mark.parametrize("stage", ["prepare", "run"])
+def test_runtime_written_gitignore_symlink_refused(
+    prepared_settings, session, stage, tmp_path, monkeypatch
+):
+    """Correct bytes do not make an external symbolic link a trusted runtime file."""
+    original = b"node_modules\npackage.json\npackage-lock.json\nbun.lock\n.gitignore"
+    external = tmp_path.parent / (tmp_path.name + "-external-gitignore")
+    external.write_bytes(original)
+    path = prepared_settings.config_dir / ".gitignore"
+    path.symlink_to(external)
+    try:
+        forbid_model_start(monkeypatch)
+        assert_refused(prepared_settings, session, stage, match="symbolic link")
+        assert path.is_symlink()
+        assert external.read_bytes() == original
+    finally:
+        path.unlink()
+        external.unlink()
+
+
 @pytest.mark.parametrize("inherit_stderr", [False, True], ids=["detached-pipe", "inherited-pipe"])
 def test_timeout_does_not_leave_owned_wrapper_child_running(
     prepared_settings, session, monkeypatch, inherit_stderr
