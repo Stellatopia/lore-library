@@ -1,0 +1,1495 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://stellatopia.org/lore-library/contracts/knowledge-evaluation-integration.schema.json",
+  "title": "LoreLibrary local evaluation integration v1",
+  "description": "Private local artifacts; semantic validation additionally requires exact retained bytes, scope, reference, identity and cross-field checks.",
+  "oneOf": [
+    {
+      "$ref": "#/$defs/Observation"
+    },
+    {
+      "$ref": "#/$defs/RunStart"
+    },
+    {
+      "$ref": "#/$defs/RunManifest"
+    },
+    {
+      "$ref": "#/$defs/AssessmentProfile"
+    },
+    {
+      "$ref": "#/$defs/JudgmentSet"
+    },
+    {
+      "$ref": "#/$defs/EvaluationReport"
+    }
+  ],
+  "$defs": {
+    "SourceRef": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "library_id": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
+        },
+        "source_id": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
+        },
+        "version": {
+          "type": "integer",
+          "const": 1
+        },
+        "filename": {
+          "type": "string",
+          "minLength": 1
+        },
+        "content_sha256": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{64}$"
+        },
+        "start_line": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "end_line": {
+          "type": "integer",
+          "minimum": 1
+        }
+      },
+      "required": [
+        "library_id",
+        "source_id",
+        "version",
+        "filename",
+        "content_sha256",
+        "start_line",
+        "end_line"
+      ]
+    },
+    "Binding": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "library_id": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
+        },
+        "source_id": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
+        },
+        "version": {
+          "type": "integer",
+          "const": 1
+        },
+        "content_sha256": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{64}$"
+        },
+        "document_key": {
+          "anyOf": [
+            {
+              "type": "string",
+              "minLength": 1
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "line_count": {
+          "anyOf": [
+            {
+              "type": "integer",
+              "minimum": 1
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "verification": {
+          "enum": [
+            "verified",
+            "invalid",
+            "unavailable"
+          ]
+        }
+      },
+      "required": [
+        "library_id",
+        "source_id",
+        "version",
+        "content_sha256",
+        "document_key",
+        "line_count",
+        "verification"
+      ]
+    },
+    "Snapshot": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "snapshot_sha256": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{64}$"
+        },
+        "articles": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {
+              "filename": {
+                "type": "string",
+                "pattern": "^[0-9]{2}-[a-z0-9]+(?:-[a-z0-9]+)*\\.md$"
+              },
+              "content_sha256": {
+                "type": "string",
+                "pattern": "^[0-9a-f]{64}$"
+              },
+              "content": {
+                "type": "string"
+              }
+            },
+            "required": [
+              "filename",
+              "content_sha256",
+              "content"
+            ]
+          }
+        }
+      },
+      "required": [
+        "snapshot_sha256",
+        "articles"
+      ]
+    },
+    "Hit": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "unit_id": {
+          "anyOf": [
+            {
+              "type": "string",
+              "minLength": 1
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "original_rank": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "score": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "value": {
+              "type": "number"
+            },
+            "semantics": {
+              "const": "bm25"
+            }
+          },
+          "required": [
+            "value",
+            "semantics"
+          ]
+        },
+        "filename": {
+          "type": "string",
+          "minLength": 1
+        },
+        "start_line": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "end_line": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "mapping_status": {
+          "enum": [
+            "mapped",
+            "partial",
+            "missing"
+          ]
+        },
+        "source_refs": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/SourceRef"
+          }
+        }
+      },
+      "required": [
+        "unit_id",
+        "original_rank",
+        "score",
+        "filename",
+        "start_line",
+        "end_line",
+        "mapping_status",
+        "source_refs"
+      ]
+    },
+    "Retrieval": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "run_id": {
+          "anyOf": [
+            {
+              "type": "string",
+              "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "query": {
+          "type": "string",
+          "minLength": 1
+        },
+        "top_k": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 20
+        },
+        "snapshot_sha256": {
+          "anyOf": [
+            {
+              "type": "string",
+              "pattern": "^[0-9a-f]{64}$"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "hits": {
+          "oneOf": [
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "state": {
+                  "enum": [
+                    "complete",
+                    "partial"
+                  ]
+                },
+                "items": {
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/$defs/Hit"
+                  }
+                }
+              },
+              "required": [
+                "state",
+                "items"
+              ]
+            },
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "state": {
+                  "const": "unavailable"
+                },
+                "items": {
+                  "type": "null"
+                }
+              },
+              "required": [
+                "state",
+                "items"
+              ]
+            }
+          ]
+        }
+      },
+      "required": [
+        "run_id",
+        "query",
+        "top_k",
+        "snapshot_sha256",
+        "hits"
+      ]
+    },
+    "Read": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "run_id": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
+        },
+        "source_ref": {
+          "$ref": "#/$defs/SourceRef"
+        }
+      },
+      "required": [
+        "run_id",
+        "source_ref"
+      ]
+    },
+    "AttemptedReference": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "reference": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/SourceRef"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "verification": {
+          "enum": [
+            "verified",
+            "invalid",
+            "unavailable"
+          ]
+        }
+      },
+      "required": [
+        "reference",
+        "verification"
+      ]
+    },
+    "Answer": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "question": {
+          "type": "string",
+          "minLength": 1
+        },
+        "text": {
+          "type": "string"
+        },
+        "grounding_status": {
+          "enum": [
+            "grounded",
+            "insufficient_evidence",
+            "failed"
+          ]
+        },
+        "final_references": {
+          "oneOf": [
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "state": {
+                  "enum": [
+                    "complete",
+                    "partial"
+                  ]
+                },
+                "items": {
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/$defs/SourceRef"
+                  }
+                }
+              },
+              "required": [
+                "state",
+                "items"
+              ]
+            },
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "state": {
+                  "const": "unavailable"
+                },
+                "items": {
+                  "type": "null"
+                }
+              },
+              "required": [
+                "state",
+                "items"
+              ]
+            }
+          ]
+        }
+      },
+      "required": [
+        "question",
+        "text",
+        "grounding_status",
+        "final_references"
+      ]
+    },
+    "Observation": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "schema_version": {
+          "type": "integer",
+          "const": 1
+        },
+        "artifact_type": {
+          "const": "observation"
+        },
+        "artifact_id": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
+        },
+        "library_id": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
+        },
+        "product_revision": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{40}$"
+        },
+        "revision_provenance": {
+          "enum": [
+            "declared",
+            "verified"
+          ]
+        },
+        "observed_at": {
+          "type": "string",
+          "format": "date-time",
+          "pattern": "Z$"
+        },
+        "subject_kind": {
+          "enum": [
+            "source",
+            "wiki",
+            "search",
+            "ask"
+          ]
+        },
+        "subject_id": {
+          "type": "string",
+          "minLength": 1
+        },
+        "dataset": {
+          "anyOf": [
+            {
+              "$ref": "knowledge-evaluation.schema.json#/$defs/ArtifactRef"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "case_id": {
+          "anyOf": [
+            {
+              "type": "string",
+              "minLength": 1
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "operation_id": {
+          "anyOf": [
+            {
+              "type": "string",
+              "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "operation_record": {
+          "anyOf": [
+            {
+              "$ref": "knowledge-evaluation.schema.json#/$defs/ArtifactRef"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "disposition": {
+          "enum": [
+            "completed",
+            "failed",
+            "incomplete",
+            "unknown"
+          ]
+        },
+        "source_bindings": {
+          "oneOf": [
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "state": {
+                  "enum": [
+                    "complete",
+                    "partial"
+                  ]
+                },
+                "items": {
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/$defs/Binding"
+                  }
+                }
+              },
+              "required": [
+                "state",
+                "items"
+              ]
+            },
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "state": {
+                  "const": "unavailable"
+                },
+                "items": {
+                  "type": "null"
+                }
+              },
+              "required": [
+                "state",
+                "items"
+              ]
+            }
+          ]
+        },
+        "snapshots": {
+          "oneOf": [
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "state": {
+                  "enum": [
+                    "complete",
+                    "partial"
+                  ]
+                },
+                "items": {
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/$defs/Snapshot"
+                  }
+                }
+              },
+              "required": [
+                "state",
+                "items"
+              ]
+            },
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "state": {
+                  "const": "unavailable"
+                },
+                "items": {
+                  "type": "null"
+                }
+              },
+              "required": [
+                "state",
+                "items"
+              ]
+            }
+          ]
+        },
+        "published_snapshot_sha256": {
+          "anyOf": [
+            {
+              "type": "string",
+              "pattern": "^[0-9a-f]{64}$"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "retrievals": {
+          "oneOf": [
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "state": {
+                  "enum": [
+                    "complete",
+                    "partial"
+                  ]
+                },
+                "items": {
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/$defs/Retrieval"
+                  }
+                }
+              },
+              "required": [
+                "state",
+                "items"
+              ]
+            },
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "state": {
+                  "const": "unavailable"
+                },
+                "items": {
+                  "type": "null"
+                }
+              },
+              "required": [
+                "state",
+                "items"
+              ]
+            }
+          ]
+        },
+        "reads": {
+          "oneOf": [
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "state": {
+                  "enum": [
+                    "complete",
+                    "partial"
+                  ]
+                },
+                "items": {
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/$defs/Read"
+                  }
+                }
+              },
+              "required": [
+                "state",
+                "items"
+              ]
+            },
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "state": {
+                  "const": "unavailable"
+                },
+                "items": {
+                  "type": "null"
+                }
+              },
+              "required": [
+                "state",
+                "items"
+              ]
+            }
+          ]
+        },
+        "attempted_references": {
+          "oneOf": [
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "state": {
+                  "enum": [
+                    "complete",
+                    "partial"
+                  ]
+                },
+                "items": {
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/$defs/AttemptedReference"
+                  }
+                }
+              },
+              "required": [
+                "state",
+                "items"
+              ]
+            },
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "state": {
+                  "const": "unavailable"
+                },
+                "items": {
+                  "type": "null"
+                }
+              },
+              "required": [
+                "state",
+                "items"
+              ]
+            }
+          ]
+        },
+        "answer": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Answer"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "limitations": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "minLength": 1
+          }
+        }
+      },
+      "required": [
+        "schema_version",
+        "artifact_type",
+        "artifact_id",
+        "library_id",
+        "product_revision",
+        "revision_provenance",
+        "observed_at",
+        "subject_kind",
+        "subject_id",
+        "dataset",
+        "case_id",
+        "operation_id",
+        "operation_record",
+        "disposition",
+        "source_bindings",
+        "snapshots",
+        "published_snapshot_sha256",
+        "retrievals",
+        "reads",
+        "attempted_references",
+        "answer",
+        "limitations"
+      ]
+    },
+    "Step": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "disposition": {
+          "enum": [
+            "completed",
+            "failed",
+            "incomplete",
+            "unknown",
+            "not_run"
+          ]
+        },
+        "domain_outcome": {
+          "anyOf": [
+            {
+              "type": "string",
+              "minLength": 1
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "problem_type": {
+          "anyOf": [
+            {
+              "type": "string",
+              "pattern": "^urn:lorelibrary:problem:[a-z0-9-]+$"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "operation_id": {
+          "anyOf": [
+            {
+              "type": "string",
+              "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "operation_record": {
+          "anyOf": [
+            {
+              "$ref": "knowledge-evaluation.schema.json#/$defs/ArtifactRef"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "observation": {
+          "anyOf": [
+            {
+              "$ref": "knowledge-evaluation.schema.json#/$defs/ArtifactRef"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "reason": {
+          "anyOf": [
+            {
+              "type": "string",
+              "minLength": 1
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "required": [
+        "disposition",
+        "domain_outcome",
+        "problem_type",
+        "operation_id",
+        "operation_record",
+        "observation",
+        "reason"
+      ]
+    },
+    "RunStart": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "schema_version": {
+          "type": "integer",
+          "const": 1
+        },
+        "artifact_type": {
+          "const": "run_start"
+        },
+        "artifact_id": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
+        },
+        "dataset": {
+          "$ref": "knowledge-evaluation.schema.json#/$defs/ArtifactRef"
+        },
+        "library_id": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
+        },
+        "product_revision": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{40}$"
+        },
+        "revision_provenance": {
+          "enum": [
+            "declared",
+            "verified"
+          ]
+        },
+        "started_at": {
+          "type": "string",
+          "format": "date-time",
+          "pattern": "Z$"
+        },
+        "planned_cases": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "minLength": 1
+          }
+        }
+      },
+      "required": [
+        "schema_version",
+        "artifact_type",
+        "artifact_id",
+        "dataset",
+        "library_id",
+        "product_revision",
+        "revision_provenance",
+        "started_at",
+        "planned_cases"
+      ]
+    },
+    "RunManifest": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "schema_version": {
+          "type": "integer",
+          "const": 1
+        },
+        "artifact_type": {
+          "const": "run_manifest"
+        },
+        "artifact_id": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
+        },
+        "run_start": {
+          "$ref": "knowledge-evaluation.schema.json#/$defs/ArtifactRef"
+        },
+        "dataset": {
+          "$ref": "knowledge-evaluation.schema.json#/$defs/ArtifactRef"
+        },
+        "library_id": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
+        },
+        "product_revision": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{40}$"
+        },
+        "revision_provenance": {
+          "enum": [
+            "declared",
+            "verified"
+          ]
+        },
+        "started_at": {
+          "type": "string",
+          "format": "date-time",
+          "pattern": "Z$"
+        },
+        "ended_at": {
+          "type": "string",
+          "format": "date-time",
+          "pattern": "Z$"
+        },
+        "source_bindings": {
+          "oneOf": [
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "state": {
+                  "enum": [
+                    "complete",
+                    "partial"
+                  ]
+                },
+                "items": {
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/$defs/Binding"
+                  }
+                }
+              },
+              "required": [
+                "state",
+                "items"
+              ]
+            },
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "state": {
+                  "const": "unavailable"
+                },
+                "items": {
+                  "type": "null"
+                }
+              },
+              "required": [
+                "state",
+                "items"
+              ]
+            }
+          ]
+        },
+        "generation": {
+          "$ref": "#/$defs/Step"
+        },
+        "index": {
+          "$ref": "#/$defs/Step"
+        },
+        "cases": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {
+              "case_id": {
+                "type": "string",
+                "minLength": 1
+              },
+              "search": {
+                "$ref": "#/$defs/Step"
+              },
+              "ask": {
+                "$ref": "#/$defs/Step"
+              }
+            },
+            "required": [
+              "case_id",
+              "search",
+              "ask"
+            ]
+          }
+        },
+        "limitations": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "minLength": 1
+          }
+        }
+      },
+      "required": [
+        "schema_version",
+        "artifact_type",
+        "artifact_id",
+        "run_start",
+        "dataset",
+        "library_id",
+        "product_revision",
+        "revision_provenance",
+        "started_at",
+        "ended_at",
+        "source_bindings",
+        "generation",
+        "index",
+        "cases",
+        "limitations"
+      ]
+    },
+    "MetricProfile": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "metric_id": {
+          "type": "string",
+          "minLength": 1
+        },
+        "metric_revision": {
+          "type": "string",
+          "minLength": 1
+        },
+        "evaluator_id": {
+          "type": "string",
+          "minLength": 1
+        },
+        "evaluator_revision": {
+          "type": "string",
+          "minLength": 1
+        },
+        "basis": {
+          "enum": [
+            "intrinsic",
+            "source",
+            "reference"
+          ]
+        },
+        "object": {
+          "enum": [
+            "source",
+            "knowledge",
+            "retrieval",
+            "answer"
+          ]
+        },
+        "scope": {
+          "type": "string",
+          "minLength": 1
+        },
+        "as_of": {
+          "anyOf": [
+            {
+              "type": "string",
+              "minLength": 1
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "required": [
+        "metric_id",
+        "metric_revision",
+        "evaluator_id",
+        "evaluator_revision",
+        "basis",
+        "object",
+        "scope",
+        "as_of"
+      ]
+    },
+    "AssessmentProfile": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "schema_version": {
+          "type": "integer",
+          "const": 1
+        },
+        "artifact_type": {
+          "const": "assessment_profile"
+        },
+        "artifact_id": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
+        },
+        "metrics": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/MetricProfile"
+          }
+        }
+      },
+      "required": [
+        "schema_version",
+        "artifact_type",
+        "artifact_id",
+        "metrics"
+      ]
+    },
+    "JudgmentSet": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "schema_version": {
+          "type": "integer",
+          "const": 1
+        },
+        "artifact_type": {
+          "const": "judgment_set"
+        },
+        "artifact_id": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
+        },
+        "observation": {
+          "$ref": "knowledge-evaluation.schema.json#/$defs/ArtifactRef"
+        },
+        "reviewer": {
+          "type": "string",
+          "minLength": 1
+        },
+        "rubric_revision": {
+          "type": "string",
+          "minLength": 1
+        },
+        "scope": {
+          "type": "string",
+          "minLength": 1
+        },
+        "as_of": {
+          "anyOf": [
+            {
+              "type": "string",
+              "minLength": 1
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "basis": {
+          "enum": [
+            "intrinsic",
+            "source",
+            "reference"
+          ]
+        },
+        "recorded_at": {
+          "type": "string",
+          "format": "date-time",
+          "pattern": "Z$"
+        },
+        "judgments": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {
+              "unit_kind": {
+                "enum": [
+                  "required_claim",
+                  "required_topic",
+                  "generated_claim",
+                  "outcome",
+                  "relevance",
+                  "organization",
+                  "reliability"
+                ]
+              },
+              "unit_id": {
+                "type": "string",
+                "minLength": 1
+              },
+              "locator": {
+                "type": "string",
+                "minLength": 1
+              },
+              "disposition": {
+                "enum": [
+                  "supported",
+                  "contradicted",
+                  "insufficient",
+                  "not_assessed",
+                  "correct_grounded",
+                  "partial",
+                  "incorrect",
+                  "correct_abstention",
+                  "unsupported_confident",
+                  "relevant",
+                  "irrelevant"
+                ]
+              },
+              "evidence": {
+                "type": "array",
+                "items": {
+                  "$ref": "#/$defs/SourceRef"
+                }
+              },
+              "rationale": {
+                "type": "string",
+                "minLength": 1
+              }
+            },
+            "required": [
+              "unit_kind",
+              "unit_id",
+              "locator",
+              "disposition",
+              "evidence",
+              "rationale"
+            ]
+          }
+        }
+      },
+      "required": [
+        "schema_version",
+        "artifact_type",
+        "artifact_id",
+        "observation",
+        "reviewer",
+        "rubric_revision",
+        "scope",
+        "as_of",
+        "basis",
+        "recorded_at",
+        "judgments"
+      ]
+    },
+    "MetricResult": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "observation": {
+          "$ref": "knowledge-evaluation.schema.json#/$defs/ArtifactRef"
+        },
+        "profile_metric": {
+          "$ref": "#/$defs/MetricProfile"
+        },
+        "population": {
+          "type": "string",
+          "minLength": 1
+        },
+        "unit": {
+          "type": "string",
+          "minLength": 1
+        },
+        "ratio": {
+          "anyOf": [
+            {
+              "$ref": "knowledge-evaluation.schema.json#/$defs/Ratio"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "judgment": {
+          "anyOf": [
+            {
+              "type": "string",
+              "minLength": 1
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "limitations": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "minLength": 1
+          }
+        }
+      },
+      "required": [
+        "observation",
+        "profile_metric",
+        "population",
+        "unit",
+        "ratio",
+        "judgment",
+        "limitations"
+      ]
+    },
+    "EvaluationReport": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "schema_version": {
+          "type": "integer",
+          "const": 1
+        },
+        "artifact_type": {
+          "const": "evaluation_report"
+        },
+        "artifact_id": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
+        },
+        "created_at": {
+          "type": "string",
+          "format": "date-time",
+          "pattern": "Z$"
+        },
+        "manifest": {
+          "anyOf": [
+            {
+              "$ref": "knowledge-evaluation.schema.json#/$defs/ArtifactRef"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "dataset": {
+          "anyOf": [
+            {
+              "$ref": "knowledge-evaluation.schema.json#/$defs/ArtifactRef"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "oracle": {
+          "anyOf": [
+            {
+              "$ref": "knowledge-evaluation.schema.json#/$defs/ArtifactRef"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "observations": {
+          "type": "array",
+          "items": {
+            "$ref": "knowledge-evaluation.schema.json#/$defs/ArtifactRef"
+          }
+        },
+        "profile": {
+          "$ref": "knowledge-evaluation.schema.json#/$defs/ArtifactRef"
+        },
+        "judgments": {
+          "type": "array",
+          "items": {
+            "$ref": "knowledge-evaluation.schema.json#/$defs/ArtifactRef"
+          }
+        },
+        "replay_of": {
+          "anyOf": [
+            {
+              "$ref": "knowledge-evaluation.schema.json#/$defs/ArtifactRef"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "cases": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {
+              "case_id": {
+                "type": "string",
+                "minLength": 1
+              },
+              "search": {
+                "$ref": "#/$defs/Step"
+              },
+              "ask": {
+                "$ref": "#/$defs/Step"
+              }
+            },
+            "required": [
+              "case_id",
+              "search",
+              "ask"
+            ]
+          }
+        },
+        "results": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/MetricResult"
+          }
+        },
+        "limitations": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "minLength": 1
+          }
+        }
+      },
+      "required": [
+        "schema_version",
+        "artifact_type",
+        "artifact_id",
+        "created_at",
+        "manifest",
+        "dataset",
+        "oracle",
+        "observations",
+        "profile",
+        "judgments",
+        "replay_of",
+        "cases",
+        "results",
+        "limitations"
+      ]
+    }
+  }
+}
