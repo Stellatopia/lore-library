@@ -385,9 +385,7 @@ def test_gitignore_with_other_content_refuses(prepared_settings, session, stage,
 
 
 @pytest.mark.parametrize("stage", ["prepare", "run"])
-def test_runtime_written_gitignore_symlink_refused(
-    prepared_settings, session, stage, tmp_path, monkeypatch
-):
+def test_runtime_written_gitignore_symlink_refused(prepared_settings, session, stage, tmp_path, monkeypatch):
     """Correct bytes do not make an external symbolic link a trusted runtime file."""
     original = b"node_modules\npackage.json\npackage-lock.json\nbun.lock\n.gitignore"
     external = tmp_path.parent / (tmp_path.name + "-external-gitignore")
