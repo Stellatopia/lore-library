@@ -2123,6 +2123,37 @@
           "created_at": {
             "type": "string",
             "format": "date-time"
+          },
+          "revised_from_snapshot_id": {
+            "anyOf": [
+              {
+                "type": "string",
+                "format": "uuid"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "articles": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "filename": {
+                  "type": "string"
+                },
+                "sha256": {
+                  "type": "string",
+                  "pattern": "^[0-9a-f]{64}$"
+                }
+              },
+              "required": [
+                "filename",
+                "sha256"
+              ]
+            }
           }
         },
         "required": [
@@ -2142,7 +2173,9 @@
           "publication_mode",
           "revoked_at",
           "content_available",
-          "created_at"
+          "created_at",
+          "revised_from_snapshot_id",
+          "articles"
         ]
       },
       "CandidatePage": {
