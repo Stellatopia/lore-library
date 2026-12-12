@@ -643,6 +643,16 @@
                   ]
                 }
               }
+            },
+            "headers": {
+              "X-LoreLibrary-Observation-Id": {
+                "description": "Present only when an explicitly configured private evaluation capture for this library is published successfully. Opaque observation UUID; no authorization meaning. Absent for ordinary search or capture failure.",
+                "required": false,
+                "schema": {
+                  "type": "string",
+                  "format": "uuid"
+                }
+              }
             }
           },
           "404": {
