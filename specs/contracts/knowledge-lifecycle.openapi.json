@@ -1,9 +1,9 @@
 {
   "openapi": "3.1.0",
   "info": {
-    "title": "LoreLibrary knowledge lifecycle API delta",
+    "title": "LoreLibrary personal knowledge lifecycle candidate delta",
     "version": "1.0.0",
-    "description": "Candidate extension to existing raw-source and knowledge-pipeline contracts. Only new operations here; existing operation deltas are defined in knowledge-lifecycle.md and x-existing-operation-deltas."
+    "description": "Minimal candidate only. No mandatory review, publication, full history or network governance. Retention and manual note behavior require further decisions."
   },
   "paths": {
     "/v1/libraries/{library_id}/sources/{source_id}/lifecycle": {
@@ -113,85 +113,6 @@
           }
         }
       ],
-      "get": {
-        "operationId": "listSourceVersions",
-        "parameters": [
-          {
-            "name": "limit",
-            "in": "query",
-            "required": false,
-            "schema": {
-              "type": "integer",
-              "minimum": 1,
-              "maximum": 100,
-              "default": 50
-            }
-          },
-          {
-            "name": "offset",
-            "in": "query",
-            "required": false,
-            "schema": {
-              "type": "integer",
-              "minimum": 0,
-              "maximum": 2147483647,
-              "default": 0
-            }
-          }
-        ],
-        "responses": {
-          "200": {
-            "description": "Immutable edition metadata ordered by version",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/SourcePage"
-                }
-              }
-            }
-          },
-          "404": {
-            "description": "Unknown scoped resource",
-            "content": {
-              "application/problem+json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Problem"
-                }
-              }
-            }
-          },
-          "422": {
-            "description": "Invalid input",
-            "content": {
-              "application/problem+json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Problem"
-                }
-              }
-            }
-          },
-          "500": {
-            "description": "Sanitized integrity/internal failure",
-            "content": {
-              "application/problem+json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Problem"
-                }
-              }
-            }
-          },
-          "503": {
-            "description": "Persistence/runtime unavailable or uncertain commit",
-            "content": {
-              "application/problem+json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Problem"
-                }
-              }
-            }
-          }
-        }
-      },
       "post": {
         "operationId": "replaceSource",
         "parameters": [
@@ -228,7 +149,7 @@
         },
         "responses": {
           "201": {
-            "description": "New immutable source edition",
+            "description": "New immutable edition, no approval",
             "headers": {
               "ETag": {
                 "required": true,
@@ -355,280 +276,6 @@
         }
       }
     },
-    "/v1/libraries/{library_id}/sources/{source_id}/withdraw": {
-      "parameters": [
-        {
-          "name": "library_id",
-          "in": "path",
-          "required": true,
-          "schema": {
-            "type": "string",
-            "format": "uuid"
-          }
-        },
-        {
-          "name": "source_id",
-          "in": "path",
-          "required": true,
-          "schema": {
-            "type": "string",
-            "format": "uuid"
-          }
-        }
-      ],
-      "post": {
-        "operationId": "withdrawSourceSeries",
-        "parameters": [
-          {
-            "name": "If-Match",
-            "in": "header",
-            "required": true,
-            "schema": {
-              "type": "string",
-              "pattern": "^\"[1-9][0-9]*\"$"
-            }
-          }
-        ],
-        "responses": {
-          "200": {
-            "description": "Withdrawn series (including idempotent repeat)",
-            "headers": {
-              "ETag": {
-                "required": true,
-                "schema": {
-                  "type": "string",
-                  "pattern": "^\"[0-9]+\"$"
-                }
-              }
-            },
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/SourceLifecycle"
-                }
-              }
-            }
-          },
-          "404": {
-            "description": "Unknown scoped resource",
-            "content": {
-              "application/problem+json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Problem"
-                }
-              }
-            }
-          },
-          "409": {
-            "description": "Lifecycle conflict",
-            "content": {
-              "application/problem+json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Problem"
-                }
-              }
-            }
-          },
-          "412": {
-            "description": "Stale precondition",
-            "content": {
-              "application/problem+json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Problem"
-                }
-              }
-            }
-          },
-          "422": {
-            "description": "Invalid input",
-            "content": {
-              "application/problem+json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Problem"
-                }
-              }
-            }
-          },
-          "428": {
-            "description": "Missing precondition",
-            "content": {
-              "application/problem+json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Problem"
-                }
-              }
-            }
-          },
-          "500": {
-            "description": "Sanitized integrity/internal failure",
-            "content": {
-              "application/problem+json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Problem"
-                }
-              }
-            }
-          },
-          "503": {
-            "description": "Persistence/runtime unavailable or uncertain commit",
-            "content": {
-              "application/problem+json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Problem"
-                }
-              }
-            }
-          }
-        }
-      }
-    },
-    "/v1/libraries/{library_id}/sources/{source_id}/context": {
-      "parameters": [
-        {
-          "name": "library_id",
-          "in": "path",
-          "required": true,
-          "schema": {
-            "type": "string",
-            "format": "uuid"
-          }
-        },
-        {
-          "name": "source_id",
-          "in": "path",
-          "required": true,
-          "schema": {
-            "type": "string",
-            "format": "uuid"
-          }
-        }
-      ],
-      "patch": {
-        "operationId": "changeSourceContext",
-        "parameters": [
-          {
-            "name": "If-Match",
-            "in": "header",
-            "required": true,
-            "schema": {
-              "type": "string",
-              "pattern": "^\"[1-9][0-9]*\"$"
-            }
-          }
-        ],
-        "requestBody": {
-          "required": true,
-          "content": {
-            "application/json": {
-              "schema": {
-                "$ref": "#/components/schemas/ContextPatch"
-              }
-            }
-          }
-        },
-        "responses": {
-          "200": {
-            "description": "Current edition context declaration",
-            "headers": {
-              "ETag": {
-                "required": true,
-                "schema": {
-                  "type": "string",
-                  "pattern": "^\"[0-9]+\"$"
-                }
-              }
-            },
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/SourceLifecycle"
-                }
-              }
-            }
-          },
-          "400": {
-            "description": "Malformed JSON",
-            "content": {
-              "application/problem+json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Problem"
-                }
-              }
-            }
-          },
-          "404": {
-            "description": "Unknown scoped resource",
-            "content": {
-              "application/problem+json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Problem"
-                }
-              }
-            }
-          },
-          "409": {
-            "description": "Lifecycle conflict",
-            "content": {
-              "application/problem+json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Problem"
-                }
-              }
-            }
-          },
-          "412": {
-            "description": "Stale precondition",
-            "content": {
-              "application/problem+json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Problem"
-                }
-              }
-            }
-          },
-          "422": {
-            "description": "Invalid input",
-            "content": {
-              "application/problem+json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Problem"
-                }
-              }
-            }
-          },
-          "428": {
-            "description": "Missing precondition",
-            "content": {
-              "application/problem+json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Problem"
-                }
-              }
-            }
-          },
-          "500": {
-            "description": "Sanitized integrity/internal failure",
-            "content": {
-              "application/problem+json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Problem"
-                }
-              }
-            }
-          },
-          "503": {
-            "description": "Persistence/runtime unavailable or uncertain commit",
-            "content": {
-              "application/problem+json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Problem"
-                }
-              }
-            }
-          }
-        }
-      }
-    },
     "/v1/libraries/{library_id}/wiki/lifecycle": {
       "parameters": [
         {
@@ -645,7 +292,7 @@
         "operationId": "getKnowledgeLifecycle",
         "responses": {
           "200": {
-            "description": "Current knowledge identity and freshness",
+            "description": "Current revision and freshness",
             "headers": {
               "ETag": {
                 "required": true,
@@ -665,271 +312,6 @@
           },
           "404": {
             "description": "Unknown scoped resource",
-            "content": {
-              "application/problem+json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Problem"
-                }
-              }
-            }
-          },
-          "422": {
-            "description": "Invalid input",
-            "content": {
-              "application/problem+json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Problem"
-                }
-              }
-            }
-          },
-          "500": {
-            "description": "Sanitized integrity/internal failure",
-            "content": {
-              "application/problem+json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Problem"
-                }
-              }
-            }
-          },
-          "503": {
-            "description": "Persistence/runtime unavailable or uncertain commit",
-            "content": {
-              "application/problem+json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Problem"
-                }
-              }
-            }
-          }
-        }
-      }
-    },
-    "/v1/libraries/{library_id}/wiki/snapshots": {
-      "parameters": [
-        {
-          "name": "library_id",
-          "in": "path",
-          "required": true,
-          "schema": {
-            "type": "string",
-            "format": "uuid"
-          }
-        }
-      ],
-      "get": {
-        "operationId": "listWikiSnapshots",
-        "parameters": [
-          {
-            "name": "limit",
-            "in": "query",
-            "required": false,
-            "schema": {
-              "type": "integer",
-              "minimum": 1,
-              "maximum": 100,
-              "default": 50
-            }
-          },
-          {
-            "name": "offset",
-            "in": "query",
-            "required": false,
-            "schema": {
-              "type": "integer",
-              "minimum": 0,
-              "maximum": 2147483647,
-              "default": 0
-            }
-          }
-        ],
-        "responses": {
-          "200": {
-            "description": "Immutable snapshot metadata in revision order",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/SnapshotPage"
-                }
-              }
-            }
-          },
-          "404": {
-            "description": "Unknown scoped resource",
-            "content": {
-              "application/problem+json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Problem"
-                }
-              }
-            }
-          },
-          "422": {
-            "description": "Invalid input",
-            "content": {
-              "application/problem+json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Problem"
-                }
-              }
-            }
-          },
-          "500": {
-            "description": "Sanitized integrity/internal failure",
-            "content": {
-              "application/problem+json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Problem"
-                }
-              }
-            }
-          },
-          "503": {
-            "description": "Persistence/runtime unavailable or uncertain commit",
-            "content": {
-              "application/problem+json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Problem"
-                }
-              }
-            }
-          }
-        }
-      }
-    },
-    "/v1/libraries/{library_id}/wiki/snapshots/{snapshot_id}": {
-      "parameters": [
-        {
-          "name": "library_id",
-          "in": "path",
-          "required": true,
-          "schema": {
-            "type": "string",
-            "format": "uuid"
-          }
-        },
-        {
-          "name": "snapshot_id",
-          "in": "path",
-          "required": true,
-          "schema": {
-            "type": "string",
-            "format": "uuid"
-          }
-        }
-      ],
-      "get": {
-        "operationId": "getWikiSnapshot",
-        "responses": {
-          "200": {
-            "description": "Immutable snapshot identity and manifest",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Snapshot"
-                }
-              }
-            }
-          },
-          "404": {
-            "description": "Unknown scoped resource",
-            "content": {
-              "application/problem+json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Problem"
-                }
-              }
-            }
-          },
-          "422": {
-            "description": "Invalid input",
-            "content": {
-              "application/problem+json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Problem"
-                }
-              }
-            }
-          },
-          "500": {
-            "description": "Sanitized integrity/internal failure",
-            "content": {
-              "application/problem+json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Problem"
-                }
-              }
-            }
-          },
-          "503": {
-            "description": "Persistence/runtime unavailable or uncertain commit",
-            "content": {
-              "application/problem+json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Problem"
-                }
-              }
-            }
-          }
-        }
-      }
-    },
-    "/v1/libraries/{library_id}/wiki/snapshots/{snapshot_id}/articles/{filename}": {
-      "parameters": [
-        {
-          "name": "library_id",
-          "in": "path",
-          "required": true,
-          "schema": {
-            "type": "string",
-            "format": "uuid"
-          }
-        },
-        {
-          "name": "snapshot_id",
-          "in": "path",
-          "required": true,
-          "schema": {
-            "type": "string",
-            "format": "uuid"
-          }
-        },
-        {
-          "name": "filename",
-          "in": "path",
-          "required": true,
-          "schema": {
-            "type": "string",
-            "pattern": "^[0-9]{2}-[a-z0-9]+(?:-[a-z0-9]+)*\\.md$"
-          }
-        }
-      ],
-      "get": {
-        "operationId": "readHistoricalWikiArticle",
-        "responses": {
-          "200": {
-            "description": "Exact retained Markdown bytes if permitted by lifecycle",
-            "content": {
-              "text/markdown": {
-                "schema": {
-                  "type": "string"
-                }
-              }
-            }
-          },
-          "404": {
-            "description": "Unknown scoped resource",
-            "content": {
-              "application/problem+json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Problem"
-                }
-              }
-            }
-          },
-          "409": {
-            "description": "Lifecycle conflict",
             "content": {
               "application/problem+json": {
                 "schema": {
@@ -1018,7 +400,7 @@
         },
         "responses": {
           "200": {
-            "description": "Published manual snapshot or unchanged state",
+            "description": "Direct current Wiki edit or unchanged state",
             "headers": {
               "ETag": {
                 "required": true,
@@ -1153,7 +535,7 @@
         ],
         "responses": {
           "200": {
-            "description": "Published manual snapshot without selected article",
+            "description": "Direct removal of current article",
             "headers": {
               "ETag": {
                 "required": true,
@@ -1244,7 +626,7 @@
         }
       }
     },
-    "/v1/libraries/{library_id}/wiki/clear": {
+    "/v1/libraries/{library_id}/sources/{source_id}": {
       "parameters": [
         {
           "name": "library_id",
@@ -1254,10 +636,19 @@
             "type": "string",
             "format": "uuid"
           }
+        },
+        {
+          "name": "source_id",
+          "in": "path",
+          "required": true,
+          "schema": {
+            "type": "string",
+            "format": "uuid"
+          }
         }
       ],
-      "post": {
-        "operationId": "clearWikiWithoutActiveSources",
+      "delete": {
+        "operationId": "removeLocalSource",
         "parameters": [
           {
             "name": "If-Match",
@@ -1271,7 +662,7 @@
         ],
         "responses": {
           "200": {
-            "description": "Published explicit empty snapshot when no active originals remain",
+            "description": "Local logical removal (physical purge not specified)",
             "headers": {
               "ETag": {
                 "required": true,
@@ -1284,7 +675,7 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/WikiMutation"
+                  "$ref": "#/components/schemas/SourceLifecycle"
                 }
               }
             }
@@ -1421,118 +812,6 @@
           "created_at"
         ]
       },
-      "Context": {
-        "type": "object",
-        "additionalProperties": false,
-        "properties": {
-          "effective_from": {
-            "anyOf": [
-              {
-                "type": "string",
-                "format": "date"
-              },
-              {
-                "type": "null"
-              }
-            ]
-          },
-          "effective_until": {
-            "anyOf": [
-              {
-                "type": "string",
-                "format": "date"
-              },
-              {
-                "type": "null"
-              }
-            ]
-          },
-          "applicability": {
-            "anyOf": [
-              {
-                "type": "string",
-                "minLength": 1,
-                "maxLength": 2000
-              },
-              {
-                "type": "null"
-              }
-            ]
-          },
-          "provenance": {
-            "anyOf": [
-              {
-                "type": "string",
-                "minLength": 1,
-                "maxLength": 2000
-              },
-              {
-                "type": "null"
-              }
-            ]
-          }
-        },
-        "required": [
-          "effective_from",
-          "effective_until",
-          "applicability",
-          "provenance"
-        ]
-      },
-      "ContextPatch": {
-        "type": "object",
-        "additionalProperties": false,
-        "properties": {
-          "effective_from": {
-            "anyOf": [
-              {
-                "type": "string",
-                "format": "date"
-              },
-              {
-                "type": "null"
-              }
-            ]
-          },
-          "effective_until": {
-            "anyOf": [
-              {
-                "type": "string",
-                "format": "date"
-              },
-              {
-                "type": "null"
-              }
-            ]
-          },
-          "applicability": {
-            "anyOf": [
-              {
-                "type": "string",
-                "minLength": 1,
-                "maxLength": 2000
-              },
-              {
-                "type": "null"
-              }
-            ]
-          },
-          "provenance": {
-            "anyOf": [
-              {
-                "type": "string",
-                "minLength": 1,
-                "maxLength": 2000
-              },
-              {
-                "type": "null"
-              }
-            ]
-          }
-        },
-        "required": [],
-        "minProperties": 1
-      },
       "SourceLifecycle": {
         "type": "object",
         "additionalProperties": false,
@@ -1540,58 +819,22 @@
           "source": {
             "$ref": "#/components/schemas/Source"
           },
-          "series_id": {
-            "type": "string",
-            "format": "uuid"
+          "status": {
+            "enum": [
+              "current",
+              "superseded",
+              "removed"
+            ]
           },
-          "series_revision": {
+          "revision": {
             "type": "integer",
             "minimum": 1
           },
-          "current_source_id": {
-            "type": "string",
-            "format": "uuid"
-          },
-          "edition_status": {
-            "enum": [
-              "active",
-              "superseded",
-              "withdrawn"
-            ]
-          },
-          "context_revision": {
-            "type": "integer",
-            "minimum": 0
-          },
-          "context": {
-            "$ref": "#/components/schemas/Context"
-          }
-        },
-        "required": [
-          "source",
-          "series_id",
-          "series_revision",
-          "current_source_id",
-          "edition_status",
-          "context_revision",
-          "context"
-        ]
-      },
-      "SourcePage": {
-        "type": "object",
-        "additionalProperties": false,
-        "properties": {
-          "items": {
-            "type": "array",
-            "items": {
-              "$ref": "#/components/schemas/Source"
-            }
-          },
-          "next_offset": {
+          "predecessor_source_id": {
             "anyOf": [
               {
-                "type": "integer",
-                "minimum": 0
+                "type": "string",
+                "format": "uuid"
               },
               {
                 "type": "null"
@@ -1600,8 +843,10 @@
           }
         },
         "required": [
-          "items",
-          "next_offset"
+          "source",
+          "status",
+          "revision",
+          "predecessor_source_id"
         ]
       },
       "SourceRef": {
@@ -1646,54 +891,6 @@
           "content_sha256"
         ]
       },
-      "ResolutionLifecycle": {
-        "type": "object",
-        "additionalProperties": false,
-        "properties": {
-          "series_id": {
-            "type": "string",
-            "format": "uuid"
-          },
-          "edition_status": {
-            "enum": [
-              "active",
-              "superseded"
-            ]
-          },
-          "current_source_id": {
-            "type": "string",
-            "format": "uuid"
-          },
-          "context_revision": {
-            "type": "integer",
-            "minimum": 0
-          },
-          "context": {
-            "$ref": "#/components/schemas/Context"
-          },
-          "as_of": {
-            "type": "string",
-            "format": "date"
-          },
-          "temporal_status": {
-            "enum": [
-              "in_effect",
-              "not_yet_effective",
-              "expired",
-              "unknown"
-            ]
-          }
-        },
-        "required": [
-          "series_id",
-          "edition_status",
-          "current_source_id",
-          "context_revision",
-          "context",
-          "as_of",
-          "temporal_status"
-        ]
-      },
       "KnowledgeState": {
         "type": "object",
         "additionalProperties": false,
@@ -1706,11 +903,18 @@
             "type": "integer",
             "minimum": 0
           },
-          "current_snapshot_id": {
+          "generation_corpus_revision": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "minimum": 0
+          },
+          "manifest_sha256": {
             "anyOf": [
               {
                 "type": "string",
-                "format": "uuid"
+                "pattern": "^[0-9a-f]{64}$"
               },
               {
                 "type": "null"
@@ -1719,18 +923,18 @@
           },
           "freshness": {
             "enum": [
-              "no_snapshot",
+              "no_wiki",
               "current",
-              "stale_additions",
-              "legacy_unknown",
-              "blocked"
+              "possibly_stale",
+              "unknown"
             ]
           }
         },
         "required": [
           "knowledge_revision",
           "corpus_revision",
-          "current_snapshot_id",
+          "generation_corpus_revision",
+          "manifest_sha256",
           "freshness"
         ]
       },
@@ -1763,239 +967,56 @@
           "index_current",
           "index_error"
         ]
-      },
-      "Snapshot": {
-        "type": "object",
-        "additionalProperties": false,
-        "properties": {
-          "snapshot_id": {
-            "type": "string",
-            "format": "uuid"
-          },
-          "knowledge_revision": {
-            "type": "integer",
-            "minimum": 1
-          },
-          "parent_snapshot_id": {
-            "anyOf": [
-              {
-                "type": "string",
-                "format": "uuid"
-              },
-              {
-                "type": "null"
-              }
-            ]
-          },
-          "kind": {
-            "enum": [
-              "legacy",
-              "generated",
-              "manual"
-            ]
-          },
-          "created_at": {
-            "type": "string",
-            "format": "date-time"
-          },
-          "corpus_revision_at_capture": {
-            "type": "integer",
-            "minimum": 0
-          },
-          "input_scope": {
-            "enum": [
-              "known",
-              "legacy_unknown"
-            ]
-          },
-          "snapshot_sha256": {
-            "type": "string",
-            "pattern": "^[0-9a-f]{64}$"
-          },
-          "articles": {
-            "type": "array",
-            "items": {
-              "type": "object",
-              "additionalProperties": false,
-              "properties": {
-                "filename": {
-                  "type": "string"
-                },
-                "sha256": {
-                  "type": "string",
-                  "pattern": "^[0-9a-f]{64}$"
-                }
-              },
-              "required": [
-                "filename",
-                "sha256"
-              ]
-            }
-          },
-          "content_available": {
-            "type": "boolean"
-          }
-        },
-        "required": [
-          "snapshot_id",
-          "knowledge_revision",
-          "parent_snapshot_id",
-          "kind",
-          "created_at",
-          "corpus_revision_at_capture",
-          "input_scope",
-          "snapshot_sha256",
-          "articles",
-          "content_available"
-        ]
-      },
-      "SnapshotPage": {
-        "type": "object",
-        "additionalProperties": false,
-        "properties": {
-          "items": {
-            "type": "array",
-            "items": {
-              "$ref": "#/components/schemas/Snapshot"
-            }
-          },
-          "next_offset": {
-            "anyOf": [
-              {
-                "type": "integer",
-                "minimum": 0
-              },
-              {
-                "type": "null"
-              }
-            ]
-          }
-        },
-        "required": [
-          "items",
-          "next_offset"
-        ]
       }
     }
   },
   "x-existing-operation-deltas": {
-    "sourceListing": {
-      "path": "/v1/libraries/{library_id}/sources",
-      "method": "get",
-      "parameter": {
-        "name": "state",
-        "in": "query",
-        "required": false,
-        "schema": {
-          "enum": [
-            "active",
-            "all",
-            "superseded",
-            "withdrawn"
-          ],
-          "default": "active"
-        }
-      },
-      "responseSchema": {
-        "$ref": "#/components/schemas/SourcePage"
-      }
-    },
-    "sourceGet": {
-      "path": "/v1/libraries/{library_id}/sources/{source_id}",
-      "method": "get",
-      "responseSchema": {
-        "$ref": "#/components/schemas/Source"
-      }
-    },
-    "sourceContent": {
-      "path": "/v1/libraries/{library_id}/sources/{source_id}/content",
-      "method": "get",
-      "withdrawnResponse": {
-        "description": "source-withdrawn",
-        "content": {
-          "application/problem+json": {
-            "schema": {
-              "$ref": "#/components/schemas/Problem"
-            }
-          }
-        }
-      }
-    },
-    "resolve": {
-      "path": "/v1/libraries/{library_id}/sources/resolve",
-      "method": "post",
-      "additionalOptionalBodyProperties": {
-        "as_of": {
-          "type": "string",
-          "format": "date"
-        }
-      },
-      "successAdditionalProperty": {
-        "lifecycle": {
-          "$ref": "#/components/schemas/ResolutionLifecycle"
-        }
-      },
-      "withdrawnFailure": "source_withdrawn",
-      "sourceRef": {
-        "$ref": "#/components/schemas/SourceRef"
-      }
-    },
-    "currentWikiAndIndex": {
-      "paths": [
-        "/v1/libraries/{library_id}/wiki",
-        "/v1/libraries/{library_id}/wiki/{filename}",
-        "/v1/libraries/{library_id}/index",
-        "/v1/libraries/{library_id}/search",
-        "/v1/libraries/{library_id}/ask",
-        "/v1/libraries/{library_id}/wiki/generate"
-      ],
-      "snapshotMetadata": {
-        "snapshot_id": {
-          "anyOf": [
-            {
-              "type": "string",
-              "format": "uuid"
-            },
-            {
-              "type": "null"
-            }
-          ]
-        },
-        "knowledge_revision": {
-          "type": "integer",
-          "minimum": 0
-        },
-        "freshness": {
-          "enum": [
-            "no_snapshot",
-            "current",
-            "stale_additions",
-            "legacy_unknown",
-            "blocked"
-          ]
-        }
-      },
-      "articleHeaders": {
-        "X-LoreLibrary-Snapshot-Id": {
+    "sourceVersion": "Actual positive edition version; first upload remains version 1.",
+    "sourceRef": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "library_id": {
           "type": "string",
           "format": "uuid"
         },
-        "X-LoreLibrary-Knowledge-Revision": {
+        "source_id": {
+          "type": "string",
+          "format": "uuid"
+        },
+        "version": {
           "type": "integer",
           "minimum": 1
         },
-        "X-LoreLibrary-Freshness": {
-          "enum": [
-            "no_snapshot",
-            "current",
-            "stale_additions",
-            "legacy_unknown",
-            "blocked"
-          ]
+        "filename": {
+          "type": "string"
+        },
+        "start_line": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "end_line": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "content_sha256": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{64}$"
         }
       },
-      "blockedWikiProblem": "knowledge-stale",
-      "blockedIndexSearchAskProblem": "index-missing"
-    }
+      "required": [
+        "library_id",
+        "source_id",
+        "version",
+        "filename",
+        "start_line",
+        "end_line",
+        "content_sha256"
+      ]
+    },
+    "sourceListing": "Current by default; retained historical access to be finalized.",
+    "sourceResolution": "Exact retained edition only; removed original returns no text; never silently redirect.",
+    "wiki": "Direct owner edit/delete. No candidate or approval. Current revision and actual manifest digest; optional history not specified.",
+    "index": "Rebuild actual current Wiki. Staleness from source updates is advisory locally; never award removed source grounding."
   }
 }
