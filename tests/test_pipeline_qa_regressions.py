@@ -79,8 +79,7 @@ def test_real_qmd_query_text_preserves_collection_and_native_results(rig, fake, 
         assert response.status_code == 200, response.text
         hits = response.json()["hits"]
         assert [(h["original_rank"], h["score"]["value"], h["document"]["filename"]) for h in hits] == [
-            (rank, row["score"], row["file"].rsplit("/", 1)[-1])
-            for rank, row in enumerate(expected, 1)
+            (rank, row["score"], row["file"].rsplit("/", 1)[-1]) for rank, row in enumerate(expected, 1)
         ]
         assert all("foreignonly" not in h["snippet"] for h in hits)
         assert all(ref["library_id"] == library_id for h in hits for ref in h["source_refs"])
