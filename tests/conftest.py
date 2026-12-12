@@ -5,7 +5,10 @@ Environment:
   LORELIBRARY_TEST_DATABASE_NAME       expected current_database() (default lore_library_test)
   LORELIBRARY_TEST_ADMIN_URL           migration authority as a libpq conninfo over the local Unix
                                        socket, e.g. ``host=/path/to/run port=5432 user=postgres``;
-                                       enables ``admin`` tests
+                                       enables ``admin`` tests and, with the next variable, the
+                                       cleanup of run-owned content rows
+  LORELIBRARY_TEST_CLUSTER_ID          pg_control_system().system_identifier of the private lab
+                                       cluster; proven equal for both logins before content cleanup
 
 Tests use synthetic records only and never reset the shared database. Known run-owned IDs
 are removed at session teardown. Unattributed new rows are reported, never deleted.
@@ -13,14 +16,18 @@ are removed at session teardown. Unattributed new rows are reported, never delet
 
 import json
 import os
+import pathlib
 import secrets
+import shutil
 import socket
 import subprocess
 import sys
 import time
 import urllib.parse
 import uuid
+from contextlib import contextmanager
 from dataclasses import dataclass
+from unittest import mock
 
 import httpx
 import psycopg
@@ -64,7 +71,10 @@ def dsn(database, user, password, host="127.0.0.1", port=5432):
 class Service:
     """One ``python -m lore_library`` process bound to loopback."""
 
-    def __init__(self, database_url, env_overrides=None, drop_config=False):
+    def __init__(self, database_url, env_overrides=None, drop_config=False, env_allowlist=None):
+        """``env_allowlist`` starts the service with only those ambient variables (real model runs)."""
+
+        self.env_allowlist = env_allowlist
         self.database_url = database_url
         self.port = free_port()
         self.env_overrides = env_overrides or {}
@@ -77,7 +87,12 @@ class Service:
         return f"http://127.0.0.1:{self.port}"
 
     def _spawn(self):
-        env_ = {k: v for k, v in os.environ.items() if not k.startswith("LORE_LIBRARY_")}
+        ambient = os.environ.items()
+        env_ = (
+            {k: v for k, v in ambient if k in self.env_allowlist}
+            if self.env_allowlist is not None
+            else {k: v for k, v in ambient if not k.startswith("LORE_LIBRARY_")}
+        )
         env_.update(
             {
                 "LORE_LIBRARY_DATABASE_URL": self.database_url,
@@ -290,8 +305,14 @@ def db(run_dsn):
 
 
 @pytest.fixture(scope="session")
-def server(run_dsn, db):
-    service = Service(run_dsn)
+def source_root(tmp_path_factory):
+    """The managed local root for original source bytes of the shared test service."""
+    return tmp_path_factory.mktemp("source-root")
+
+
+@pytest.fixture(scope="session")
+def server(run_dsn, db, source_root):
+    service = Service(run_dsn, env_overrides={"LORE_LIBRARY_SOURCE_ROOT": str(source_root)})
     service.start()
     yield service
     service.stop()
@@ -545,3 +566,472 @@ def assert_matches_row(body, row):
         "updated_at": body["updated_at"],
     }, (body, row)
     assert _instant(body["created_at"]) == row[5] and _instant(body["updated_at"]) == row[6], (body, row)
+
+
+# ---- knowledge pipeline (LL-F18-F22) shared harness ---------------------------
+
+CONTENT_TABLES = ("wiki_article", "raw_source")
+
+
+def purge_content(conn, library_ids):
+    """Remove run-owned source and Wiki rows before their libraries are deleted."""
+    if library_ids:
+        for table in CONTENT_TABLES:
+            conn.execute(
+                sql.SQL("DELETE FROM {} WHERE library_id = ANY(%s)").format(sql.Identifier(table)),
+                (list(library_ids),),
+            )
+
+
+def cluster_identity(conn):
+    """(database, login, cluster system identifier, local socket, superuser) of one connection."""
+    return conn.execute(
+        "SELECT current_database(), current_user, "
+        "(SELECT system_identifier FROM pg_control_system()), "
+        "inet_server_addr() IS NULL, rolsuper FROM pg_roles WHERE rolname = current_user"
+    ).fetchone()
+
+
+def verified_cleanup_connection(run_dsn, db):
+    """The migration authority on the runtime login's own database, proven before any write.
+
+    Both logins must name the same database of the explicitly identified cluster: the authority is
+    a Unix-socket superuser (``admin_url``), the runtime login is the unprivileged test role, and
+    the test DSN must not be the ambient shell default. The runtime login's own DELETE is not a
+    fallback; the authority must not be the runtime login itself.
+    """
+    value = env("LORELIBRARY_TEST_ADMIN_URL")
+    assert value, (
+        "Run-owned content cleanup needs LORELIBRARY_TEST_ADMIN_URL: "
+        "the runtime login's own DELETE is not a fallback"
+    )
+    expected_cluster = env("LORELIBRARY_TEST_CLUSTER_ID")
+    assert expected_cluster, (
+        "Run-owned content cleanup needs LORELIBRARY_TEST_CLUSTER_ID "
+        "(pg_control_system().system_identifier of the private lab cluster)"
+    )
+    runtime = cluster_identity(db)
+    parameters = conninfo_to_dict(value)
+    host = parameters.get("host", "")
+    assert parameters.get("user") == "postgres", "migration authority must be the postgres login"
+    assert host.startswith("/") and "," not in host and not parameters.get("hostaddr"), (
+        "migration authority must use the local Unix socket directory"
+    )
+    assert not parameters.get("password"), "socket authority must not carry a password"
+    ambient = env("LORE_LIBRARY_DATABASE_URL")
+    assert not ambient or make_conninfo(ambient) != make_conninfo(run_dsn), (
+        "LORELIBRARY_TEST_DATABASE_URL is the ambient shell default, not an isolated test database"
+    )
+    parameters["dbname"] = runtime[0]
+    conn = psycopg.connect(make_conninfo(**parameters), autocommit=True)
+    try:
+        authority = cluster_identity(conn)
+        assert authority[0] == runtime[0], "Cleanup authority is not on the runtime login's database"
+        assert authority[1] == "postgres" and authority[3] is True and authority[4] is True, (
+            "Unexpected cleanup authority"
+        )
+        assert authority[2] == runtime[2] == int(expected_cluster), (
+            "Admin and runtime logins are not both on the identified private cluster"
+        )
+        assert runtime[1] != authority[1], "Cleanup authority must not be the runtime login"
+    except BaseException:
+        conn.close()
+        raise
+    return conn
+
+
+@pytest.fixture(scope="session")
+def content_cleanup(db, run_dsn):
+    """Return ``purge(library_ids)`` with the verified migration authority on this test database."""
+    with verified_cleanup_connection(run_dsn, db) as conn:
+        yield lambda ids: purge_content(conn, ids)
+
+
+class Owned:
+    """Libraries created through one served instance, removed by their run-owned ids."""
+
+    def __init__(self, client, conn, purge):
+        self.c = client
+        self.conn = conn
+        self.purge = purge
+        self.ids = set()
+
+    def create(self, name=None):
+        response = self.c.post("/v1/libraries", json={"name": name or PREFIX + "owned"})
+        assert response.status_code == 201, response.text
+        self.ids.add(uuid.UUID(response.json()["id"]))
+        return response.json()
+
+    def cleanup(self):
+        self.purge(self.ids)
+        if self.ids:
+            self.conn.execute("DELETE FROM library WHERE id = ANY(%s)", (list(self.ids),))
+
+
+@contextmanager
+def owned_libraries(client, db, content_cleanup):
+    """Libraries created through a test's own served instance, removed by their run-owned ids."""
+    owned = Owned(client, db, content_cleanup)
+    try:
+        yield owned
+    finally:
+        owned.cleanup()
+
+
+def assert_refuses_startup(service):
+    status, output = service.start_expecting_failure()
+    assert status > 0, output
+    assert "startup refused" in output.lower(), output
+    assert "traceback" not in output.lower(), output
+
+
+ROOT = pathlib.Path(__file__).resolve().parents[1]
+
+
+def files_under(root):
+    """Relative paths of every non-directory entry below ``root``; symlinks are listed, not followed."""
+    root = pathlib.Path(root)
+    return sorted(
+        str(path.relative_to(root)) for path in root.glob("**/*") if not path.is_dir() or path.is_symlink()
+    )
+
+
+UPLOAD_MEDIA = {"Content-Type": "application/octet-stream"}
+TEST_MODEL = "test-provider/test-model"
+TEST_CREDENTIAL = "test-driver-key"
+UNRELATED_SECRET = "LL_TEST_UNRELATED_SECRET"
+
+
+def seed_scripted_runtime_assets(runtime_dir):
+    """Structural assets only for the scripted executable; not evidence of native SDK loading."""
+    home = runtime_dir / "opencode"
+    catalog = home / "cache" / "opencode" / "models.json"
+    catalog.parent.mkdir(parents=True, exist_ok=True)
+    catalog.write_text(
+        json.dumps(
+            {
+                "synthetic": {
+                    "id": "synthetic",
+                    "name": "Synthetic",
+                    "models": {
+                        "test-model": {
+                            "id": "test-model",
+                            "name": "Synthetic model",
+                            "limit": {"context": 200000, "output": 32000},
+                        }
+                    },
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+    config = home / "config" / "opencode"
+    plugin = config / "node_modules" / "@opencode-ai" / "plugin"
+    (plugin / "dist").mkdir(parents=True, exist_ok=True)
+    metadata = {
+        "name": "@opencode-ai/plugin",
+        "version": "1.19.6",
+        "type": "module",
+        "main": "./dist/index.js",
+        "exports": {".": "./dist/index.js"},
+    }
+    (plugin / "package.json").write_text(json.dumps(metadata), encoding="utf-8")
+    (plugin / "dist" / "index.js").write_text("export {};\n", encoding="utf-8")
+    package = {"name": "synthetic-runtime-fixture", "dependencies": {"@opencode-ai/plugin": "1.19.6"}}
+    (config / "package.json").write_text(json.dumps(package), encoding="utf-8")
+    lock = {
+        "name": package["name"],
+        "lockfileVersion": 3,
+        "packages": {
+            "": package,
+            "node_modules/@opencode-ai/plugin": {"version": "1.19.6"},
+        },
+    }
+    (config / "package-lock.json").write_text(json.dumps(lock), encoding="utf-8")
+
+
+class Rig:
+    """One served instance with its own managed source root and private runtime directory.
+
+    The model is the scripted driver (``fake``); QMD is the real binary when ``qmd`` is given.
+    The credential command prints a test key and touches ``marker`` when it runs.
+    """
+
+    def __init__(self, run_dsn, db, content_cleanup, fake, directory, *, model=True, qmd=""):
+        self.fake = fake
+        self.qmd = qmd
+        self.db = db
+        self.purge = content_cleanup
+        self.directory = directory
+        self.root = directory / "source-root"
+        self.runtime = directory / "runtime"
+        self.marker = directory / "credential-command-ran"
+        self.root.mkdir(parents=True)
+        self.service = Service(run_dsn)
+        self.service.env_overrides = self._environment(model, qmd)
+        self.c = None
+        self.owned = None
+
+    def _environment(self, model, qmd):
+        values = {
+            "LORE_LIBRARY_SOURCE_ROOT": str(self.root),
+            "LORE_LIBRARY_RUNTIME_DIR": str(self.runtime),
+            "LORE_LIBRARY_API_URL": self.service.base_url,
+            "LORE_LIBRARY_TOKEN_COMMAND": f"sh -c 'echo {TEST_CREDENTIAL}; touch {self.marker}'",
+            "LORE_LIBRARY_MODEL": TEST_MODEL,
+            # Explicit synthetic endpoint; the scripted binary never contacts a provider.
+            "LORE_LIBRARY_LLM_BASE_URL": "http://127.0.0.1:1/v1",
+            UNRELATED_SECRET: "not-for-the-model",
+        }
+        if model:
+            values["LORE_LIBRARY_OPENCODE_BIN"] = str(self.fake.bin)
+        if qmd:
+            values["LORE_LIBRARY_QMD_BIN"] = qmd
+        return values
+
+    def use_real_model(self, real, opencode_bin):
+        """Replace the scripted model and its fake credential by the explicitly authorized real ones."""
+        self.service.env_allowlist = REAL_SERVICE_ENV
+        self.service.env_overrides = real_model_environment(
+            real,
+            runtime=self.runtime,
+            source_root=self.root,
+            qmd=self.qmd,
+            api_url=self.base_url,
+            opencode_bin=opencode_bin,
+        )
+        prepare_real_runtime(self.service.env_overrides, real, self.runtime)
+
+    @property
+    def base_url(self):
+        return self.service.base_url
+
+    def start(self):
+        self.service.start()
+        self.c = httpx.Client(base_url=self.base_url, timeout=60.0)
+        self.owned = Owned(self.c, self.db, self.purge)
+        return self
+
+    def stop(self):
+        if self.c is not None:
+            self.c.close()
+            self.c = None
+            self.owned.cleanup()
+            self.owned = None
+        self.service.stop()
+
+    def restart(self, drop=()):
+        """A new process on the same database, runtime directory and source root, without ``drop``."""
+        for name in drop:
+            self.service.env_overrides.pop(name, None)
+        self.service.restart()
+
+    @staticmethod
+    def url(library_id):
+        return f"/v1/libraries/{library_id}"
+
+    def library(self, name=None):
+        return self.owned.create(name)
+
+    def upload(self, library_id, filename, content):
+        response = self.c.post(
+            self.url(library_id) + "/sources",
+            params={"filename": filename},
+            content=content,
+            headers=UPLOAD_MEDIA,
+        )
+        assert response.status_code == 201, response.text
+        return response.json()
+
+    def resolve(self, library_id, **ref):
+        return self.c.post(self.url(library_id) + "/sources/resolve", json={"source_ref": ref})
+
+
+@pytest.fixture(scope="session")
+def qmd_bin():
+    value = env("LORE_LIBRARY_TEST_QMD_BIN")
+    if not value:
+        pytest.skip("LORE_LIBRARY_TEST_QMD_BIN is not set")
+    return value
+
+
+@pytest.fixture(scope="module")
+def fake(tmp_path_factory):
+    from fake_opencode import Fake
+
+    driver = Fake(tmp_path_factory.mktemp("fake-opencode"), model_key=TEST_CREDENTIAL)
+    yield driver
+    driver.close()
+
+
+@pytest.fixture
+def fresh(fake):
+    """Each test starts with no queued model steps and no earlier observations."""
+    fake.clear()
+    yield
+
+
+@pytest.fixture(scope="module")
+def rigs(run_dsn, db, content_cleanup, fake, tmp_path_factory):
+    """Factory for served instances with the scripted model; everything made is stopped at the end."""
+    made = []
+
+    def make(name, *, model=True, qmd="", real=None):
+        directory = tmp_path_factory.mktemp("rig-" + name)
+        rig = Rig(run_dsn, db, content_cleanup, fake, directory, model=model, qmd=qmd)
+        made.append(rig)
+        if real:
+            rig.use_real_model(real, directory / "opencode")
+        elif model:
+            seed_scripted_runtime_assets(rig.runtime)
+        return rig.start()
+
+    yield make
+    for rig in reversed(made):
+        rig.stop()
+
+
+@pytest.fixture(scope="module")
+def rig(rigs, qmd_bin):
+    """The scripted model, the real QMD and managed source storage on one loopback instance."""
+    return rigs("pipeline", qmd=qmd_bin)
+
+
+# ---- real OpenCode (opt-in; runtime safety of a real launch) --------------------
+
+REAL_SERVICE_ENV = ("PATH", "LANG", "LC_ALL", "LC_CTYPE", "TZ")
+REAL_SETTINGS = {
+    "model": "LORE_LIBRARY_TEST_REAL_MODEL",
+    "base_url": "LORE_LIBRARY_TEST_REAL_BASE_URL",
+    "token_command": "LORE_LIBRARY_TEST_REAL_TOKEN_COMMAND",
+    "opencode_bin": "LORE_LIBRARY_TEST_OPENCODE_BIN",
+    "opencode_cache": "LORE_LIBRARY_TEST_OPENCODE_CACHE",
+    "opencode_sdk": "LORE_LIBRARY_TEST_OPENCODE_SDK",
+}
+REAL_WRAPPER = """#!{python}
+import os, sys
+sys.path.insert(0, {tests_dir!r})
+import child_env
+child_env.record_file({record!r})
+os.execv({real!r}, [{real!r}, *sys.argv[1:]])
+"""
+
+
+@dataclass(frozen=True)
+class RealModel:
+    """The explicitly authorized provider, model, credential source and preinstalled cache."""
+
+    model: str
+    base_url: str
+    token_command: str
+    opencode_bin: str
+    opencode_cache: str
+    opencode_sdk: str
+
+    @property
+    def provider(self):
+        return self.model.split("/", 1)[0]
+
+    @property
+    def model_id(self):
+        return self.model.split("/", 1)[1]
+
+
+def real_model_runtime():
+    """The real OpenCode settings, or no real launch at all.
+
+    Without LORE_LIBRARY_TEST_LLM=1 nothing is launched. With it every setting must be explicit:
+    an incomplete configuration is an error, never a skip and never a fallback to another provider.
+    """
+    if env("LORE_LIBRARY_TEST_LLM") != "1":
+        pytest.skip("LORE_LIBRARY_TEST_LLM is not 1: no real OpenCode is launched")
+    missing = [name for name in REAL_SETTINGS.values() if not env(name)]
+    assert not missing, f"Real OpenCode run refused; explicit settings missing: {missing}"
+    model = env(REAL_SETTINGS["model"])
+    assert model.count("/") == 1 and all(model.split("/")), (
+        "Real OpenCode run refused: the model must be provider/model"
+    )
+    binary = env(REAL_SETTINGS["opencode_bin"])
+    assert os.path.isfile(binary) and os.access(binary, os.X_OK), (
+        "Real OpenCode run refused: the pinned binary is missing or not executable"
+    )
+    cache = env(REAL_SETTINGS["opencode_cache"])
+    assert os.path.isdir(cache) and os.listdir(cache), (
+        "Real OpenCode run refused: the preinstalled OpenCode cache is missing; "
+        "an offline run cannot fetch the plugin SDK"
+    )
+    sdk = pathlib.Path(env(REAL_SETTINGS["opencode_sdk"]))
+    assert all((sdk / name).is_file() for name in ("package.json", "package-lock.json"))
+    assert (sdk / "node_modules" / "@opencode-ai" / "plugin" / "package.json").is_file(), (
+        "Real OpenCode run refused: the preinstalled plugin SDK is missing"
+    )
+    return RealModel(
+        model, env(REAL_SETTINGS["base_url"]), env(REAL_SETTINGS["token_command"]), binary, cache, str(sdk)
+    )
+
+
+def refuse_unless_offline(runtime_dir):
+    """A real launch needs an enforced loopback-only boundary and no injected project instructions."""
+    interfaces = sorted(os.listdir("/sys/class/net"))
+    assert interfaces == ["lo"], (
+        f"Real OpenCode run refused: this process is not confined to a loopback-only network "
+        f"namespace (interfaces: {interfaces}); an unconfigured OpenCode would reach its own provider"
+    )
+    for directory in (runtime_dir, *runtime_dir.parents):
+        assert not (directory / "AGENTS.md").exists(), (
+            f"Real OpenCode run refused: {directory / 'AGENTS.md'} would be injected into the model context"
+        )
+
+
+def real_model_environment(real, *, runtime, source_root, qmd, api_url, opencode_bin):
+    """The service configuration of a real run; ``opencode_bin`` is written as the observing wrapper."""
+    opencode_bin.write_text(
+        REAL_WRAPPER.format(
+            python=sys.executable,
+            tests_dir=str(ROOT / "tests"),
+            record=str(opencode_bin.with_name("child")),
+            real=real.opencode_bin,
+        ),
+        encoding="utf-8",
+    )
+    opencode_bin.chmod(0o700)
+    return {
+        "LORE_LIBRARY_SOURCE_ROOT": str(source_root),
+        "LORE_LIBRARY_RUNTIME_DIR": str(runtime),
+        "LORE_LIBRARY_API_URL": api_url,
+        "LORE_LIBRARY_QMD_BIN": qmd,
+        "LORE_LIBRARY_OPENCODE_BIN": str(opencode_bin),
+        "LORE_LIBRARY_MODEL": real.model,
+        "LORE_LIBRARY_LLM_BASE_URL": real.base_url,
+        "LORE_LIBRARY_TOKEN_COMMAND": real.token_command,
+    }
+
+
+def prepare_real_runtime(overrides, real, runtime_dir):
+    """Refuse an unsafe launch, preinstall the cache, then prove the isolated runtime before the
+    service (and any OpenCode process) starts, using the product's own ``prepare``."""
+    from lore_library.knowledge import opencode
+    from lore_library.knowledge.runtime import PLUGIN_SOURCE, RuntimeSettings
+
+    refuse_unless_offline(runtime_dir)
+    cache = runtime_dir / "opencode" / "cache"
+    shutil.copytree(real.opencode_cache, cache)
+    config_dir = runtime_dir / "opencode" / "config" / "opencode"
+    config_dir.mkdir(parents=True)
+    for name in ("package.json", "package-lock.json"):
+        shutil.copyfile(pathlib.Path(real.opencode_sdk) / name, config_dir / name)
+    shutil.copytree(pathlib.Path(real.opencode_sdk) / "node_modules", config_dir / "node_modules")
+    with mock.patch.dict(os.environ, overrides):
+        opencode.prepare(RuntimeSettings.from_env())
+    home = runtime_dir / "opencode"
+    plugin = home / "plugin" / "index.js"
+    assert plugin.read_bytes() == (PLUGIN_SOURCE / "index.js").read_bytes(), (
+        "Real OpenCode run refused: the materialized plugin is not the product plugin"
+    )
+    config = json.loads((home / "config" / "opencode" / "opencode.json").read_text(encoding="utf-8"))
+    assert config["model"] == real.model and config["plugin"] == [str(home / "plugin")]
+    assert set(config["provider"]) == {real.provider}, "another provider must be configurable"
+    assert set(config["provider"][real.provider]["models"]) == {real.model_id}
+    assert config["provider"][real.provider]["options"]["baseURL"] == real.base_url
+    assert config["permission"] and set(config["permission"].values()) == {"deny"}
+    assert any(cache.iterdir()), "Real OpenCode run refused: the OpenCode cache was not preinstalled"

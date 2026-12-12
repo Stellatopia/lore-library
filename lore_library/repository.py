@@ -22,6 +22,27 @@ EXPECTED_COLUMNS = {
     "created_at": ("timestamp with time zone", "NO"),
     "updated_at": ("timestamp with time zone", "NO"),
 }
+SOURCE_COLUMNS = {
+    "id": ("uuid", "NO"),
+    "library_id": ("uuid", "NO"),
+    "filename": ("text", "NO"),
+    "format": ("text", "NO"),
+    "version": ("integer", "NO"),
+    "byte_size": ("integer", "NO"),
+    "line_count": ("integer", "NO"),
+    "sha256": ("text", "NO"),
+    "created_at": ("timestamp with time zone", "NO"),
+}
+WIKI_COLUMNS = {
+    "library_id": ("uuid", "NO"),
+    "filename": ("text", "NO"),
+    "title": ("text", "NO"),
+    "content": ("text", "NO"),
+    "sha256": ("text", "NO"),
+    "citations": ("integer", "NO"),
+    "unverified": ("integer", "NO"),
+    "created_at": ("timestamp with time zone", "NO"),
+}
 UNAVAILABLE = (
     psycopg.OperationalError,
     psycopg.InterfaceError,
@@ -99,15 +120,28 @@ class Repository:
             if ddl != (False, False):
                 raise ValueError("Runtime login has DDL authority")
             validate_history(conn, expected_history(), complete=True)
-            columns = {
-                name: (data_type, nullable)
-                for name, data_type, nullable in conn.execute(
-                    "SELECT column_name, data_type, is_nullable FROM information_schema.columns "
-                    "WHERE table_schema = 'public' AND table_name = 'library'"
+            for table, expected in (
+                ("library", EXPECTED_COLUMNS),
+                ("raw_source", SOURCE_COLUMNS),
+                ("wiki_article", WIKI_COLUMNS),
+            ):
+                columns = dict(
+                    conn.execute(
+                        "SELECT column_name, data_type || '/' || is_nullable FROM information_schema.columns "
+                        "WHERE table_schema = 'public' AND table_name = %s",
+                        (table,),
+                    ).fetchall()
                 )
-            }
-            if columns != EXPECTED_COLUMNS:
-                raise ValueError("Incompatible library schema")
+                if columns != {
+                    name: f"{data_type}/{nullable}" for name, (data_type, nullable) in expected.items()
+                }:
+                    raise ValueError(f"Incompatible {table} schema")
+                if not conn.execute(
+                    "SELECT EXISTS (SELECT 1 FROM pg_constraint "
+                    "WHERE conrelid = %s::regclass AND contype = 'p')",
+                    (f"public.{table}",),
+                ).fetchone()[0]:
+                    raise ValueError(f"Incompatible {table} identity constraint")
             if not conn.execute(
                 "SELECT EXISTS (SELECT 1 FROM pg_constraint "
                 "WHERE conrelid = 'public.library'::regclass AND contype = 'p' "
@@ -118,12 +152,22 @@ class Repository:
                 "SELECT has_table_privilege('public.schema_migration', 'INSERT, UPDATE, DELETE, TRUNCATE')"
             ).fetchone()[0]:
                 raise ValueError("Runtime login may modify migration history")
-            # Verify that the expected runtime privileges are actually available.
-            for privilege in ("SELECT", "INSERT", "UPDATE", "DELETE"):
-                if not conn.execute(
-                    "SELECT has_table_privilege('public.library', %s)", (privilege,)
-                ).fetchone()[0]:
-                    raise ValueError("Missing runtime table privilege")
+            # Verify that the available privileges are exactly the expected ones: originals cannot be
+            # mutated, the other tables keep their accepted row privileges.
+            for table, required in (
+                ("library", {"SELECT", "INSERT", "UPDATE", "DELETE"}),
+                ("raw_source", {"SELECT", "INSERT"}),
+                ("wiki_article", {"SELECT", "INSERT", "UPDATE", "DELETE"}),
+            ):
+                held = {
+                    privilege
+                    for privilege in ("SELECT", "INSERT", "UPDATE", "DELETE", "TRUNCATE")
+                    if conn.execute(
+                        "SELECT has_table_privilege(%s, %s)", (f"public.{table}", privilege)
+                    ).fetchone()[0]
+                }
+                if not required <= held or (table == "raw_source" and held - required):
+                    raise ValueError("Unexpected runtime table privilege")
 
     def create(self, values):
         with self.transaction(mutation=True) as conn:

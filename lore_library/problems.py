@@ -12,16 +12,28 @@ PROBLEMS = {
     "internal-error": (500, "Unexpected internal failure"),
     "persistence-unavailable": (503, "Persistence unavailable"),
     "commit-outcome-unknown": (503, "Commit outcome unknown"),
+    "source-not-found": (404, "Source not found"),
+    "source-too-large": (413, "Source too large"),
+    "unsupported-media-type": (415, "Unsupported media type"),
+    "upload-timeout": (408, "Upload timeout"),
+    "source-integrity-failure": (500, "Source integrity failure"),
+    "wiki-not-found": (404, "Wiki article not found"),
+    "index-missing": (409, "Index missing"),
+    "runtime-unavailable": (503, "Runtime unavailable"),
+    "runtime-busy": (503, "Runtime busy"),
 }
 
 
 class Problem(Exception):
-    def __init__(self, kind):
+    def __init__(self, kind, *, close=False):
+        """``close``: the connection ends with this response, so an unread request body is not drained."""
         self.kind = kind
+        self.close = close
         self.status, self.title = PROBLEMS[kind]
         super().__init__(self.title)
 
     def response(self):
+        headers = {"Connection": "close"} if self.close else None
         return JSONResponse(
             {
                 "type": f"urn:lorelibrary:problem:{self.kind}",
@@ -30,4 +42,5 @@ class Problem(Exception):
             },
             status_code=self.status,
             media_type="application/problem+json",
+            headers=headers,
         )

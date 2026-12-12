@@ -1,4 +1,4 @@
-"""Loopback HTTP interface for independent library management."""
+"""Loopback HTTP interface for library management and the knowledge pipeline."""
 
 import json
 import logging
@@ -13,11 +13,19 @@ from fastapi import Depends, FastAPI, Request
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 
+from lore_library import knowledge_api
 from lore_library.config import Settings, connect_database
+from lore_library.knowledge import runtime as knowledge_runtime
+from lore_library.knowledge.service import KnowledgeService
+from lore_library.knowledge.toolapi import build_runtime_app
 from lore_library.problems import Problem
 from lore_library.repository import Repository
 
-CONTRACT = Path(__file__).resolve().parents[1] / "specs/contracts/library-management.openapi.json"
+CONTRACTS = sorted(
+    (Path(__file__).resolve().parents[1] / "specs/contracts").glob("*.openapi.json"),
+    key=lambda path: path.name != "library-management.openapi.json",
+)
+
 COLLECTION = "/v1/libraries"
 ITEM = COLLECTION + "/{library_id}"
 LOGGER = logging.getLogger(__name__)
@@ -107,16 +115,39 @@ def library_response(body, *, created=False):
     return JSONResponse(body, status_code=201 if created else 200, headers=headers)
 
 
-def create_app(*, connect=None):
+def served_contract():
+    """The served OpenAPI document: the library contract plus each additive capability contract."""
+    primary = json.loads(CONTRACTS[0].read_text(encoding="utf-8"))  # the accepted F17 contract
+    for path in CONTRACTS[1:]:
+        document = json.loads(path.read_text(encoding="utf-8"))
+        assert not set(document["paths"]) & set(primary["paths"]), path  # capabilities never overlap
+        primary["paths"].update(document["paths"])
+        for kind, items in document.get("components", {}).items():
+            for name, schema in items.items():
+                current = primary["components"].setdefault(kind, {}).setdefault(name, schema)
+                assert current == schema, f"component {kind}/{name} differs in {path.name}"
+    return primary
+
+
+def create_app(*, connect=None, knowledge=None):
+    """`knowledge`: None reads the runtime settings from the environment, False disables them."""
+
     @asynccontextmanager
     async def lifespan(app):
         settings = Settings.from_env()
         repo = Repository(connect if connect is not None else lambda: connect_database(settings.database_url))
         repo.check_ready()
         app.state.repository = repo
+        app.state.store = settings.source_root
+        app.state.knowledge = KnowledgeService(
+            repo,
+            None if knowledge is False else knowledge or knowledge_runtime.RuntimeSettings.from_env(),
+            settings.source_root,
+        )
         yield
 
-    contract = json.loads(CONTRACT.read_text(encoding="utf-8"))
+    contract = served_contract()
+
     app = FastAPI(
         title=contract["info"]["title"],
         version=contract["info"]["version"],
@@ -138,7 +169,7 @@ def create_app(*, connect=None):
         try:
             return await call_next(request)
         except Exception:
-            LOGGER.error("Unexpected internal failure")
+            LOGGER.error("Unexpected internal failure", exc_info=True)
             return Problem("internal-error").response()
 
     @app.post(COLLECTION, status_code=201, operation_id="createLibrary")
@@ -179,6 +210,14 @@ def create_app(*, connect=None):
 
     # This is a contract-first API. Check the actual registered operations before
     # publishing the approved contract, including their method, path and operation ID.
+    # Sources, wiki, index, search, resolution and answers are additive capability contracts.
+    knowledge_api.register(
+        app,
+        repository=lambda: app.state.repository,
+        knowledge=lambda: app.state.knowledge,
+        store=lambda: app.state.store,
+    )
+    app.mount("/runtime", build_runtime_app(lambda: app.state.knowledge))
     declared = {
         (method.upper(), path, operation["operationId"])
         for path, item in contract["paths"].items()

@@ -56,22 +56,27 @@ def applied(conninfo, migrations_dir=None):
         return [version for version, _ in validate_history(conn, expected_history(migrations_dir))]
 
 
-def protect_history(conn):
-    """Keep migration history read-only for runtime roles receiving F51 default grants."""
-    conn.execute("REVOKE INSERT, UPDATE, DELETE, TRUNCATE ON public.schema_migration FROM PUBLIC")
+def protect(conn, table, immutable):
+    """Withdraw the privileges ``immutable`` on ``table`` from PUBLIC and from every non-owner grantee.
+
+    Runtime roles receive default row grants; migration history and originals must stay read-only
+    (history) or append-only (originals) for them.
+    """
+    if conn.execute("SELECT to_regclass(%s)", (f"public.{table}",)).fetchone()[0] is None:
+        return
+    withdrawn = sql.SQL(", ").join(sql.SQL(part) for part in immutable)
+    revoke = sql.SQL("REVOKE {} ON public.{} FROM {}")
+    conn.execute(revoke.format(withdrawn, sql.Identifier(table), sql.SQL("PUBLIC")))
     roles = conn.execute(
         "SELECT DISTINCT r.rolname FROM pg_class c "
         "CROSS JOIN LATERAL aclexplode(c.relacl) a "
         "JOIN pg_roles r ON r.oid = a.grantee "
-        "WHERE c.oid = 'public.schema_migration'::regclass AND a.grantee <> c.relowner "
-        "AND a.privilege_type IN ('INSERT', 'UPDATE', 'DELETE', 'TRUNCATE')"
+        "WHERE c.oid = to_regclass(%s) AND a.grantee <> c.relowner "
+        "AND a.privilege_type = ANY(%s)",
+        (f"public.{table}", list(immutable)),
     ).fetchall()
     for (role,) in roles:
-        conn.execute(
-            sql.SQL("REVOKE INSERT, UPDATE, DELETE, TRUNCATE ON public.schema_migration FROM {}").format(
-                sql.Identifier(role)
-            )
-        )
+        conn.execute(revoke.format(withdrawn, sql.Identifier(table), sql.Identifier(role)))
 
 
 def apply(conninfo, migrations_dir=None):
@@ -88,7 +93,7 @@ def apply(conninfo, migrations_dir=None):
             )
             conn.execute("LOCK TABLE public.schema_migration IN EXCLUSIVE MODE")
             validate_history(conn, expected)
-            protect_history(conn)
+            protect(conn, "schema_migration", ("INSERT", "UPDATE", "DELETE", "TRUNCATE"))
         for version, checksum, content in plan:
             with conn.transaction():
                 conn.execute("LOCK TABLE public.schema_migration IN EXCLUSIVE MODE")
@@ -100,6 +105,8 @@ def apply(conninfo, migrations_dir=None):
                     "INSERT INTO public.schema_migration (version, checksum) VALUES (%s, %s)",
                     (version, checksum),
                 )
+                # Originals are immutable: the runtime role keeps SELECT/INSERT only on raw_source.
+                protect(conn, "raw_source", ("UPDATE", "DELETE", "TRUNCATE"))
             completed.append(version)
     return completed
 
