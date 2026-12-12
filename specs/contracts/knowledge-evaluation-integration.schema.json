@@ -1,6 +1,5 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "$id": "https://stellatopia.org/lore-library/contracts/knowledge-evaluation-integration.schema.json",
   "title": "LoreLibrary local evaluation integration v1",
   "description": "Private local artifacts; semantic validation additionally requires exact retained bytes, scope, reference, identity and cross-field checks.",
   "oneOf": [
@@ -777,6 +776,48 @@
             "type": "string",
             "minLength": 1
           }
+        },
+        "source_inspections": {
+          "oneOf": [
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "state": {
+                  "enum": [
+                    "complete",
+                    "partial"
+                  ]
+                },
+                "items": {
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/$defs/SourceInspection"
+                  }
+                }
+              },
+              "required": [
+                "state",
+                "items"
+              ]
+            },
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "state": {
+                  "const": "unavailable"
+                },
+                "items": {
+                  "type": "null"
+                }
+              },
+              "required": [
+                "state",
+                "items"
+              ]
+            }
+          ]
         }
       },
       "required": [
@@ -801,7 +842,8 @@
         "reads",
         "attempted_references",
         "answer",
-        "limitations"
+        "limitations",
+        "source_inspections"
       ]
     },
     "Step": {
@@ -1360,9 +1402,6 @@
       "type": "object",
       "additionalProperties": false,
       "properties": {
-        "observation": {
-          "$ref": "knowledge-evaluation.schema.json#/$defs/ArtifactRef"
-        },
         "profile_metric": {
           "$ref": "#/$defs/MetricProfile"
         },
@@ -1401,16 +1440,69 @@
             "type": "string",
             "minLength": 1
           }
+        },
+        "observations": {
+          "type": "array",
+          "items": {
+            "$ref": "knowledge-evaluation.schema.json#/$defs/ArtifactRef"
+          }
+        },
+        "measurement": {
+          "anyOf": [
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "status": {
+                  "enum": [
+                    "measured",
+                    "lower_bound",
+                    "unknown",
+                    "not_applicable",
+                    "not_assessed"
+                  ]
+                },
+                "value": {
+                  "anyOf": [
+                    {
+                      "type": "number"
+                    },
+                    {
+                      "type": "null"
+                    }
+                  ]
+                },
+                "sample_count": {
+                  "type": "integer",
+                  "minimum": 0
+                },
+                "missing_count": {
+                  "type": "integer",
+                  "minimum": 0
+                }
+              },
+              "required": [
+                "status",
+                "value",
+                "sample_count",
+                "missing_count"
+              ]
+            },
+            {
+              "type": "null"
+            }
+          ]
         }
       },
       "required": [
-        "observation",
         "profile_metric",
         "population",
         "unit",
         "ratio",
         "judgment",
-        "limitations"
+        "limitations",
+        "observations",
+        "measurement"
       ]
     },
     "EvaluationReport": {
@@ -1541,6 +1633,103 @@
         "cases",
         "results",
         "limitations"
+      ]
+    },
+    "SourceInspection": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "binding": {
+          "$ref": "#/$defs/Binding"
+        },
+        "filename": {
+          "type": "string",
+          "minLength": 1
+        },
+        "content": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "readback_sha256": {
+          "anyOf": [
+            {
+              "type": "string",
+              "pattern": "^[0-9a-f]{64}$"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "metadata": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "created_at": {
+              "anyOf": [
+                {
+                  "type": "string",
+                  "format": "date-time"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "effective_date": {
+              "anyOf": [
+                {
+                  "type": "string",
+                  "minLength": 1
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "applicability": {
+              "anyOf": [
+                {
+                  "type": "string",
+                  "minLength": 1
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "provenance": {
+              "anyOf": [
+                {
+                  "type": "string",
+                  "minLength": 1
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            }
+          },
+          "required": [
+            "created_at",
+            "effective_date",
+            "applicability",
+            "provenance"
+          ]
+        }
+      },
+      "required": [
+        "binding",
+        "filename",
+        "content",
+        "readback_sha256",
+        "metadata"
       ]
     }
   }
