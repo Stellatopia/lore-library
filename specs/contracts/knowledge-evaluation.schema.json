@@ -1,0 +1,374 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "LoreLibrary local evaluation v1 initial structural contracts",
+  "description": "Structural candidate. Semantic validation includes identity, counts, timing, artifact confinement and cross-field invariants.",
+  "oneOf": [
+    {
+      "$ref": "#/$defs/Operation"
+    },
+    {
+      "$ref": "#/$defs/Ratio"
+    }
+  ],
+  "$defs": {
+    "Counter": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "observed_sum": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "minimum": 0
+        },
+        "reported_steps": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "observed_steps": {
+          "type": "integer",
+          "minimum": 0
+        }
+      },
+      "required": [
+        "observed_sum",
+        "reported_steps",
+        "observed_steps"
+      ]
+    },
+    "Turn": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "run_id": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
+        },
+        "purpose": {
+          "enum": [
+            "plan",
+            "article",
+            "answer"
+          ]
+        },
+        "attempt": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "previous_run_id": {
+          "anyOf": [
+            {
+              "type": "string",
+              "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "started_at": {
+          "type": "string",
+          "format": "date-time",
+          "pattern": "Z$"
+        },
+        "ended_at": {
+          "type": "string",
+          "format": "date-time",
+          "pattern": "Z$"
+        },
+        "duration_ms": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "launched": {
+          "type": "boolean"
+        },
+        "outcome": {
+          "enum": [
+            "completed",
+            "failed",
+            "refused",
+            "unknown"
+          ]
+        },
+        "steps": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "minimum": 0
+        },
+        "tool_calls": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "minimum": 0
+        },
+        "finish_reason": {
+          "enum": [
+            "stop",
+            "tool-calls",
+            "length",
+            "error",
+            "other",
+            null
+          ]
+        },
+        "usage": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "input": {
+              "$ref": "#/$defs/Counter"
+            },
+            "output": {
+              "$ref": "#/$defs/Counter"
+            },
+            "reasoning": {
+              "$ref": "#/$defs/Counter"
+            },
+            "cache_read": {
+              "$ref": "#/$defs/Counter"
+            },
+            "cache_write": {
+              "$ref": "#/$defs/Counter"
+            }
+          },
+          "required": [
+            "input",
+            "output",
+            "reasoning",
+            "cache_read",
+            "cache_write"
+          ]
+        }
+      },
+      "required": [
+        "run_id",
+        "purpose",
+        "attempt",
+        "previous_run_id",
+        "started_at",
+        "ended_at",
+        "duration_ms",
+        "launched",
+        "outcome",
+        "steps",
+        "tool_calls",
+        "finish_reason",
+        "usage"
+      ]
+    },
+    "Operation": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "schema_version": {
+          "const": 1
+        },
+        "artifact_type": {
+          "const": "operation"
+        },
+        "operation_id": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
+        },
+        "library_id": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
+        },
+        "kind": {
+          "enum": [
+            "generate",
+            "ask"
+          ]
+        },
+        "started_at": {
+          "type": "string",
+          "format": "date-time",
+          "pattern": "Z$"
+        },
+        "ended_at": {
+          "type": "string",
+          "format": "date-time",
+          "pattern": "Z$"
+        },
+        "duration_ms": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "outcome": {
+          "enum": [
+            "complete",
+            "incomplete",
+            "grounded",
+            "insufficient_evidence",
+            "failed",
+            "unknown"
+          ]
+        },
+        "problem_type": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "pattern": "^urn:lorelibrary:problem:[a-z0-9-]+$"
+        },
+        "adapter": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "name": {
+              "type": "string",
+              "minLength": 1
+            },
+            "version": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "model": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "variant": {
+              "enum": [
+                "low",
+                null
+              ]
+            },
+            "output_limit": {
+              "type": [
+                "integer",
+                "null"
+              ],
+              "minimum": 1,
+              "maximum": 32000
+            }
+          },
+          "required": [
+            "name",
+            "version",
+            "model",
+            "variant",
+            "output_limit"
+          ]
+        },
+        "turns": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/Turn"
+          }
+        }
+      },
+      "required": [
+        "schema_version",
+        "artifact_type",
+        "operation_id",
+        "library_id",
+        "kind",
+        "started_at",
+        "ended_at",
+        "duration_ms",
+        "outcome",
+        "problem_type",
+        "adapter",
+        "turns"
+      ]
+    },
+    "Ratio": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "status": {
+          "enum": [
+            "measured",
+            "lower_bound",
+            "unknown",
+            "not_applicable",
+            "not_assessed"
+          ]
+        },
+        "numerator": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "minimum": 0
+        },
+        "denominator": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "minimum": 0
+        },
+        "value": {
+          "type": [
+            "number",
+            "null"
+          ],
+          "minimum": 0,
+          "maximum": 1
+        },
+        "counts": {
+          "type": "object",
+          "additionalProperties": {
+            "type": "integer",
+            "minimum": 0
+          }
+        }
+      },
+      "required": [
+        "status",
+        "numerator",
+        "denominator",
+        "value",
+        "counts"
+      ],
+      "allOf": [
+        {
+          "if": {
+            "properties": {
+              "status": {
+                "enum": [
+                  "measured",
+                  "lower_bound"
+                ]
+              }
+            }
+          },
+          "then": {
+            "properties": {
+              "numerator": {
+                "type": "integer",
+                "minimum": 0
+              },
+              "denominator": {
+                "type": "integer",
+                "minimum": 1
+              },
+              "value": {
+                "type": "number",
+                "minimum": 0,
+                "maximum": 1
+              }
+            }
+          },
+          "else": {
+            "properties": {
+              "value": {
+                "type": "null"
+              }
+            }
+          }
+        }
+      ]
+    }
+  }
+}
