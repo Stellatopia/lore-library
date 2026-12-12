@@ -207,20 +207,56 @@
             }
           },
           "404": {
-            "$ref": "#/components/responses/LibraryNotFound"
+            "description": "Library not found",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/KnowledgeOperationProblem"
+                },
+                "example": {
+                  "type": "urn:lorelibrary:problem:library-not-found",
+                  "title": "Library not found",
+                  "status": 404
+                }
+              }
+            }
           },
           "409": {
-            "$ref": "#/components/responses/LibraryArchived"
+            "description": "Archived library metadata conflict",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/KnowledgeOperationProblem"
+                },
+                "example": {
+                  "type": "urn:lorelibrary:problem:library-archived",
+                  "title": "Archived library metadata conflict",
+                  "status": 409
+                }
+              }
+            }
           },
           "422": {
-            "$ref": "#/components/responses/InvalidInput"
+            "description": "Invalid input",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/KnowledgeOperationProblem"
+                },
+                "example": {
+                  "type": "urn:lorelibrary:problem:invalid-input",
+                  "title": "Invalid input",
+                  "status": 422
+                }
+              }
+            }
           },
           "500": {
             "description": "Unexpected internal failure",
             "content": {
               "application/problem+json": {
                 "schema": {
-                  "$ref": "#/components/schemas/Problem"
+                  "$ref": "#/components/schemas/KnowledgeOperationProblem"
                 },
                 "examples": {
                   "internal-error": {
@@ -239,7 +275,7 @@
             "content": {
               "application/problem+json": {
                 "schema": {
-                  "$ref": "#/components/schemas/Problem"
+                  "$ref": "#/components/schemas/KnowledgeOperationProblem"
                 },
                 "examples": {
                   "runtime": {
@@ -838,14 +874,26 @@
             }
           },
           "404": {
-            "$ref": "#/components/responses/LibraryNotFound"
+            "description": "Library not found",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/KnowledgeOperationProblem"
+                },
+                "example": {
+                  "type": "urn:lorelibrary:problem:library-not-found",
+                  "title": "Library not found",
+                  "status": 404
+                }
+              }
+            }
           },
           "409": {
             "description": "Archived library or missing/stale index",
             "content": {
               "application/problem+json": {
                 "schema": {
-                  "$ref": "#/components/schemas/Problem"
+                  "$ref": "#/components/schemas/KnowledgeOperationProblem"
                 },
                 "examples": {
                   "archived": {
@@ -867,14 +915,26 @@
             }
           },
           "422": {
-            "$ref": "#/components/responses/InvalidInput"
+            "description": "Invalid input",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/KnowledgeOperationProblem"
+                },
+                "example": {
+                  "type": "urn:lorelibrary:problem:invalid-input",
+                  "title": "Invalid input",
+                  "status": 422
+                }
+              }
+            }
           },
           "500": {
             "description": "Unexpected internal failure",
             "content": {
               "application/problem+json": {
                 "schema": {
-                  "$ref": "#/components/schemas/Problem"
+                  "$ref": "#/components/schemas/KnowledgeOperationProblem"
                 },
                 "examples": {
                   "internal-error": {
@@ -893,7 +953,7 @@
             "content": {
               "application/problem+json": {
                 "schema": {
-                  "$ref": "#/components/schemas/Problem"
+                  "$ref": "#/components/schemas/KnowledgeOperationProblem"
                 },
                 "examples": {
                   "runtime": {
@@ -1060,27 +1120,7 @@
           "instance": {
             "type": "string",
             "format": "uri-reference"
-          },
-          "operation_id": {
-            "type": "string",
-            "format": "uuid",
-            "description": "Opaque correlation identity for an admitted knowledge operation."
-          },
-          "evidence_status": {
-            "enum": [
-              "available",
-              "unavailable"
-            ],
-            "description": "Availability of the finalized private run evidence record, independent of the operation outcome."
           }
-        },
-        "dependentRequired": {
-          "operation_id": [
-            "evidence_status"
-          ],
-          "evidence_status": [
-            "operation_id"
-          ]
         }
       },
       "WikiPage": {
@@ -1822,6 +1862,38 @@
             "operation_id"
           ]
         }
+      },
+      "KnowledgeOperationProblem": {
+        "allOf": [
+          {
+            "$ref": "#/components/schemas/Problem"
+          },
+          {
+            "type": "object",
+            "properties": {
+              "operation_id": {
+                "type": "string",
+                "format": "uuid",
+                "description": "Opaque correlation identity for an admitted knowledge operation."
+              },
+              "evidence_status": {
+                "enum": [
+                  "available",
+                  "unavailable"
+                ],
+                "description": "Availability of the finalized private run evidence record, independent of the operation outcome."
+              }
+            },
+            "dependentRequired": {
+              "operation_id": [
+                "evidence_status"
+              ],
+              "evidence_status": [
+                "operation_id"
+              ]
+            }
+          }
+        ]
       }
     }
   }
