@@ -102,6 +102,12 @@ Claim units may be supplied by an independent oracle or selected and recorded by
 
 Support a deliberately selected changed article, topic or business scope using existing revision-bound observations; do not require automatic change detection, incremental evaluation scheduling, statistical sampling algorithms or a complete automated claim extractor in R0. A subsequent assessment of different revisions or selected units has a distinct scope. Preserve failures, skipped and unassessed units in the declared population; distinguish unselected from selected-but-unassessed units. Exact metric formulas and schema remain detailed design.
 
+## Assessment basis
+
+Support three distinguishable assessment bases in R0. Intrinsic assessment uses the subject itself and declared structural or internal consistency constraints. Source-based assessment uses original source evidence and its applicable version, time and scope. Reference-based assessment uses independently established expected facts, answers, rules, relevance judgments or rubrics. Each result identifies its actual basis and evidence; multiple bases may be applied to the same observation without conflating their conclusions.
+
+A claim can accurately represent the available sources while contradicting an independently established fact. Record source fidelity separately from reference-based factual correctness. A reference oracle is not mandatory for ad hoc inspection, and internal consistency or a mechanically valid citation does not establish external truth. Human reviewers may supply independent reference facts and rules with provenance and revision. If an applicable basis or sufficient evidence is unavailable, report unknown or insufficient evidence rather than a pass or invented score. Automatic external fact verification is outside the R0 minimum. Preserve oracle isolation and existing subject/scope/version requirements.
+
 ## Local run evidence (LL-F47)
 
 | ID | Requirement |
