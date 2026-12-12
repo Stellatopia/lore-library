@@ -161,7 +161,9 @@ def test_direct_knowledge_dataset_need_not_have_questions(tmp_path):
     manifest, oracle = write_bundle(tmp_path)
     manifest["cases"] = []
     oracle["cases"] = []
-    oracle["required_topics"] = [{"unit_id": "instrument", "description": "Instrument limits", "evidence": []}]
+    oracle["required_topics"] = [
+        {"unit_id": "instrument", "description": "Instrument limits", "evidence": []}
+    ]
     manifest["oracle"]["sha256"] = save(tmp_path / "oracle.json", oracle)
     save(tmp_path / "dataset.json", manifest)
     assert load(tmp_path) == (manifest, oracle)
