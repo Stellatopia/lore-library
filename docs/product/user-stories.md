@@ -12,6 +12,6 @@ A team manages its own library and connects other authorized libraries for a res
 
 ## Maintain reliable knowledge
 
-A curator finds conflicting or outdated evidence while reviewing an AI-assisted answer. The curator checks the sources, records the uncertainty and reviews an update to the relevant knowledge. Subsequent retrieval can use the reviewed knowledge and its provenance.
+A curator finds conflicting or outdated evidence while reviewing an AI-assisted answer. In a personal library, the owner may inspect sources and update or remove knowledge directly, without mandatory review. When sharing that knowledge through a network, the network checks the actual authorized revision and applicable provenance, evidence and governance policy before shared retrieval can use it; unresolved conflicts remain visible.
 
 [Product overview](overview.md)
