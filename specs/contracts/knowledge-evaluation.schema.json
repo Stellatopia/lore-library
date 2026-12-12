@@ -1,13 +1,19 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "title": "LoreLibrary local evaluation v1 initial structural contracts",
-  "description": "Structural candidate. Semantic validation includes identity, counts, timing, artifact confinement and cross-field invariants.",
+  "title": "LoreLibrary local evaluation v1 structural contracts",
+  "description": "Candidate structural schemas for operation records, scalar ratios, dataset manifests and evaluator-only oracles. Semantic validation includes identity, joins, counts, timing, digests and artifact confinement.",
   "oneOf": [
     {
       "$ref": "#/$defs/Operation"
     },
     {
       "$ref": "#/$defs/Ratio"
+    },
+    {
+      "$ref": "#/$defs/Dataset"
+    },
+    {
+      "$ref": "#/$defs/Oracle"
     }
   ],
   "$defs": {
@@ -368,6 +374,325 @@
             }
           }
         }
+      ]
+    },
+    "ArtifactRef": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "artifact_id": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
+        },
+        "path": {
+          "type": "string",
+          "minLength": 1
+        },
+        "sha256": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{64}$"
+        }
+      },
+      "required": [
+        "artifact_id",
+        "path",
+        "sha256"
+      ]
+    },
+    "Document": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "key": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$"
+        },
+        "filename": {
+          "type": "string",
+          "minLength": 1
+        },
+        "path": {
+          "type": "string",
+          "minLength": 1
+        },
+        "sha256": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{64}$"
+        }
+      },
+      "required": [
+        "key",
+        "filename",
+        "path",
+        "sha256"
+      ]
+    },
+    "PlannedCase": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "case_id": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$"
+        },
+        "question": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 2000
+        },
+        "top_k": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 20
+        }
+      },
+      "required": [
+        "case_id",
+        "question"
+      ]
+    },
+    "ExpectedRange": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "document_key": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$"
+        },
+        "start_line": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "end_line": {
+          "type": "integer",
+          "minimum": 1
+        }
+      },
+      "required": [
+        "document_key",
+        "start_line",
+        "end_line"
+      ]
+    },
+    "ExpectedUnit": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "unit_id": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$"
+        },
+        "description": {
+          "type": "string",
+          "minLength": 1
+        },
+        "evidence": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/ExpectedRange"
+          }
+        }
+      },
+      "required": [
+        "unit_id",
+        "description",
+        "evidence"
+      ]
+    },
+    "Relevance": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "snapshot_sha256": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{64}$"
+        },
+        "complete_relevant_population": {
+          "type": "boolean"
+        },
+        "judgments": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {
+              "unit_id": {
+                "type": "string",
+                "minLength": 1
+              },
+              "relevant": {
+                "type": "boolean"
+              }
+            },
+            "required": [
+              "unit_id",
+              "relevant"
+            ]
+          }
+        }
+      },
+      "required": [
+        "snapshot_sha256",
+        "complete_relevant_population",
+        "judgments"
+      ]
+    },
+    "CaseOracle": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "case_id": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$"
+        },
+        "expected_outcome": {
+          "enum": [
+            "answer",
+            "abstain",
+            "unspecified"
+          ]
+        },
+        "required_claims": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/ExpectedUnit"
+          }
+        },
+        "expected_lines": {
+          "anyOf": [
+            {
+              "type": "array",
+              "items": {
+                "$ref": "#/$defs/ExpectedRange"
+              }
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "relevance": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Relevance"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "required": [
+        "case_id",
+        "expected_outcome",
+        "required_claims",
+        "expected_lines",
+        "relevance"
+      ]
+    },
+    "Dataset": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "schema_version": {
+          "type": "integer",
+          "const": 1
+        },
+        "artifact_type": {
+          "const": "dataset"
+        },
+        "artifact_id": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
+        },
+        "dataset_id": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
+        },
+        "documents": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/Document"
+          }
+        },
+        "cases": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/PlannedCase"
+          }
+        },
+        "oracle": {
+          "$ref": "#/$defs/ArtifactRef"
+        }
+      },
+      "required": [
+        "schema_version",
+        "artifact_type",
+        "artifact_id",
+        "dataset_id",
+        "documents",
+        "cases",
+        "oracle"
+      ]
+    },
+    "Oracle": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "schema_version": {
+          "type": "integer",
+          "const": 1
+        },
+        "artifact_type": {
+          "const": "oracle"
+        },
+        "artifact_id": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
+        },
+        "dataset_id": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
+        },
+        "as_of": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "rubric": {
+          "type": "string",
+          "minLength": 1
+        },
+        "required_topics": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/ExpectedUnit"
+          }
+        },
+        "required_claims": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/ExpectedUnit"
+          }
+        },
+        "cases": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/CaseOracle"
+          }
+        }
+      },
+      "required": [
+        "schema_version",
+        "artifact_type",
+        "artifact_id",
+        "dataset_id",
+        "as_of",
+        "rubric",
+        "required_topics",
+        "required_claims",
+        "cases"
       ]
     }
   }
