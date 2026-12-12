@@ -27,6 +27,7 @@ addopts = "-ra --strict-markers"
 pythonpath = ["."]
 markers = [
   "admin: needs LORELIBRARY_TEST_ADMIN_URL (migration authority on the local socket)",
+  "llm: needs LORE_LIBRARY_TEST_LLM=1 and the OpenCode/QMD runtime (authorized model calls)",
 ]
 
 [tool.ruff]
