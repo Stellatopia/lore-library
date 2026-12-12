@@ -16,6 +16,10 @@ import time
 HUNK = re.compile(r"@@ -(\d+)(?:,(\d+))? @@")
 
 
+class QmdError(RuntimeError):
+    """Sanitized QMD adapter failure (missing/failing process, timeout, or malformed output)."""
+
+
 def collection(library_id):
     return f"lib-{library_id}"
 
@@ -35,15 +39,18 @@ def _environment(settings):
 
 
 def _qmd(settings, *args):
-    proc = subprocess.run(
-        [str(settings.qmd_bin), *args],
-        env=_environment(settings),
-        capture_output=True,
-        text=True,
-        timeout=300,
-    )
+    try:
+        proc = subprocess.run(
+            [str(settings.qmd_bin), *args],
+            env=_environment(settings),
+            capture_output=True,
+            text=True,
+            timeout=300,
+        )
+    except (subprocess.TimeoutExpired, OSError) as exc:
+        raise QmdError(f"qmd {args[0]} unavailable") from exc
     if proc.returncode != 0:
-        raise RuntimeError(f"qmd {args[0]} failed: {proc.stderr.strip()[-400:]}")
+        raise QmdError(f"qmd {args[0]} failed")
     return proc.stdout
 
 
@@ -94,14 +101,18 @@ def status(settings, library_id, articles):
     if not exists:
         return {**base, "files_indexed": 0, "current": False}
     listing = _qmd(settings, "ls", name)
-    files = [line.split()[-1] for line in listing.splitlines() if line.strip()]
+    prefix = f"qmd://{name}/"
+    files = [
+        parts[-1] for line in listing.splitlines() if (parts := line.split()) and parts[-1].startswith(prefix)
+    ]
     manifest_path = _manifest_path(settings, library_id)
     try:
         manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
     except (OSError, ValueError):
         manifest = None  # absent, or withdrawn and half-replaced by a crash: not current
     now = {a["filename"]: hashlib.sha256(a["content"].encode("utf-8")).hexdigest() for a in articles}
-    return {**base, "files_indexed": len(files), "current": manifest == now and len(files) == len(articles)}
+    current = bool(articles) and manifest == now and len(files) == len(articles)
+    return {**base, "files_indexed": len(files), "current": current}
 
 
 def build(settings, library_id, articles):
@@ -114,29 +125,56 @@ def build(settings, library_id, articles):
         _qmd(settings, "collection", "add", str(settings.library_wiki_dir(library_id)), "--name", name)
     _qmd(settings, "update")
     # The withdrawn marker makes `status` not current; compare the indexed files with the snapshot.
-    if status(settings, library_id, articles)["files_indexed"] == len(articles):
+    if articles and status(settings, library_id, articles)["files_indexed"] == len(articles):
         _publish_manifest(settings, library_id, manifest)
     return {**status(settings, library_id, articles), "duration_s": round(time.time() - started, 2)}
 
 
 def search(settings, library_id, query, top_k):
     """Raw QMD BM25 results: rank order and scores are QMD's, unchanged."""
-    raw = _qmd(settings, "search", query, "-c", collection(library_id), "-n", str(top_k), "--format", "json")
-    results = json.loads(raw) if raw.strip() else []
+    name = collection(library_id)
+    raw = _qmd(settings, "search", "-c", name, "-n", str(top_k), "--format", "json", "--", query)
+    try:
+        results = json.loads(raw) if raw.strip() else []
+    except ValueError as exc:
+        raise QmdError("qmd search returned malformed JSON") from exc
+    if not isinstance(results, list):
+        raise QmdError("qmd search returned unexpected output")
     hits = []
     for rank, result in enumerate(results, start=1):
-        hunk = HUNK.search(result.get("snippet") or "")
-        start = int(hunk.group(1)) if hunk else int(result["line"])
-        count = int(hunk.group(2)) if hunk and hunk.group(2) is not None else 1
-        filename = result["file"].split(f"//{collection(library_id)}/", 1)[-1]
+        if not isinstance(result, dict):
+            raise QmdError("qmd search returned malformed hit")
+        file_uri = result.get("file")
+        score = result.get("score")
+        snippet = result.get("snippet")
+        if snippet is None:
+            snippet = ""
+        if (
+            not isinstance(file_uri, str)
+            or not isinstance(score, (int, float))
+            or isinstance(score, bool)
+            or not isinstance(snippet, str)
+        ):
+            raise QmdError("qmd search returned malformed hit")
+        hunk = HUNK.search(snippet)
+        if hunk:
+            start = int(hunk.group(1))
+            count = int(hunk.group(2)) if hunk.group(2) is not None else 1
+        else:
+            line = result.get("line")
+            if not isinstance(line, int) or isinstance(line, bool):
+                raise QmdError("qmd search returned malformed hit")
+            start = line
+            count = 1
+        filename = file_uri.split(f"//{name}/", 1)[-1]
         hits.append(
             {
                 "rank": rank,
-                "score": result["score"],
+                "score": score,
                 "filename": filename,
                 "start_line": start,
                 "end_line": start + max(count, 1) - 1,
-                "snippet": result.get("snippet") or "",
+                "snippet": snippet,
             }
         )
     return hits

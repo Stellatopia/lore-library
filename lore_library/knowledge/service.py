@@ -143,6 +143,14 @@ class KnowledgeService:
         self.require_model()
         if not self._run_lock.acquire(blocking=False):
             raise Problem("runtime-busy")
+        try:
+            opencode.prepare(self.settings)
+        except opencode.OpenCodeError as exc:
+            self._run_lock.release()
+            raise Problem("runtime-unavailable") from exc
+        except BaseException:
+            self._run_lock.release()
+            raise
         token = secrets.token_urlsafe(32)
         session = Session(token, str(library_id), mode)
         self.sessions[token] = session
@@ -375,9 +383,13 @@ class KnowledgeService:
         return result
 
     def tool_search(self, session, body):
-        if not isinstance(body, dict) or not nonempty_text(body.get("query")):
+        if not isinstance(body, dict) or "query" not in body or set(body) - {"query", "top_k"}:
             raise Problem("invalid-input")
-        return self.search(session.library_id, body["query"].strip(), body.get("top_k", 5))
+        query = body["query"]
+        top_k = body.get("top_k", 5)
+        if not nonempty_text(query) or len(query) > 500 or not is_int(top_k) or not 1 <= top_k <= 20:
+            raise Problem("invalid-input")
+        return self.search(session.library_id, query.strip(), top_k)
 
     def tool_write_wiki(self, session, filename, content):
         if not isinstance(filename, str) or not wiki.FILENAME.match(filename):
@@ -405,13 +417,21 @@ class KnowledgeService:
     def index_status(self, library_id):
         self.require_qmd()
         with self._index_lock:
-            return self._index_status(library_id, self.articles(library_id))
+            articles = self.articles(library_id)
+            try:
+                return self._index_status(library_id, articles)
+            except qmd_adapter.QmdError as exc:
+                raise Problem("runtime-unavailable") from exc
 
     def build_index(self, library_id):
         self.require_library(library_id, active=True)
         self.require_qmd()
         with self._index_lock:
-            return qmd_adapter.build(self.settings, library_id, self.articles(library_id))
+            articles = self.articles(library_id)
+            try:
+                return qmd_adapter.build(self.settings, library_id, articles)
+            except qmd_adapter.QmdError as exc:
+                raise Problem("runtime-unavailable") from exc
 
     def _rebuild_index(self, library_id):
         """Index the just-published Wiki; failures leave it not current and are reported, never raised."""
@@ -419,7 +439,7 @@ class KnowledgeService:
             return None, "runtime-unavailable"
         try:
             return qmd_adapter.build(self.settings, library_id, self.articles(library_id)), None
-        except RUN_FAILURES:
+        except (qmd_adapter.QmdError, OSError):
             return None, "index build failed; the Wiki is committed and the index is not current"
 
     def search(self, library_id, query, top_k):
@@ -427,10 +447,18 @@ class KnowledgeService:
             articles = {a["filename"]: a for a in self.articles(library_id)}  # unknown library: 404
             sources.require_store(self.store)  # verified references need the originals
             self.require_qmd()
-            if not self._index_status(library_id, list(articles.values()))["current"]:
+            try:
+                current = self._index_status(library_id, list(articles.values()))["current"]
+            except qmd_adapter.QmdError as exc:
+                raise Problem("runtime-unavailable") from exc
+            if not current:
                 raise Problem("index-missing")
+            try:
+                raw_hits = qmd_adapter.search(self.settings, library_id, query, top_k)
+            except qmd_adapter.QmdError as exc:
+                raise Problem("runtime-unavailable") from exc
             hits = []
-            for raw in qmd_adapter.search(self.settings, library_id, query, top_k):
+            for raw in raw_hits:
                 article = articles.get(raw["filename"])
                 if article is None:
                     continue
@@ -472,10 +500,6 @@ class KnowledgeService:
         self.require_model()
         if not sources.library_sources(self.repo, library_id):
             raise Problem("invalid-input")  # nothing to generate from
-        try:
-            opencode.prepare(self.settings)
-        except opencode.OpenCodeError as exc:
-            raise Problem("runtime-unavailable") from exc
         session = self._admit(library_id, "generate")
         started = time.time()
         report = {
@@ -630,7 +654,10 @@ class KnowledgeService:
         self.require_qmd()
         with self._index_lock:
             articles = self.articles(library_id)  # unknown library: library-not-found
-            current = bool(articles) and self._index_status(library_id, articles)["current"]
+            try:
+                current = bool(articles) and self._index_status(library_id, articles)["current"]
+            except qmd_adapter.QmdError as exc:
+                raise Problem("runtime-unavailable") from exc
         if not current:
             raise Problem("index-missing")
         session = self._admit(library_id, "ask")
@@ -662,7 +689,7 @@ class KnowledgeService:
                     status = "insufficient_evidence"
                     break
                 grounded.append(canonical(result))
-            if not grounded:
+            if not answer or not grounded:
                 status = "insufficient_evidence"
         if status != "grounded":  # no unverified model claim or reference leaves the service
             answer = FAILED_ANSWER if status == "failed" else INSUFFICIENT_ANSWER
