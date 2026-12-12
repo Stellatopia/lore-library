@@ -1060,7 +1060,27 @@
           "instance": {
             "type": "string",
             "format": "uri-reference"
+          },
+          "operation_id": {
+            "type": "string",
+            "format": "uuid",
+            "description": "Opaque correlation identity for an admitted knowledge operation."
+          },
+          "evidence_status": {
+            "enum": [
+              "available",
+              "unavailable"
+            ],
+            "description": "Availability of the finalized private run evidence record, independent of the operation outcome."
           }
+        },
+        "dependentRequired": {
+          "operation_id": [
+            "evidence_status"
+          ],
+          "evidence_status": [
+            "operation_id"
+          ]
         }
       },
       "WikiPage": {
@@ -1264,6 +1284,18 @@
             "type": "integer",
             "minimum": 0,
             "description": "Number of distinct planned article drafts saved; a draft with missing mandatory scope counts here but not in completed_count."
+          },
+          "operation_id": {
+            "type": "string",
+            "format": "uuid",
+            "description": "Opaque correlation identity for an admitted knowledge operation."
+          },
+          "evidence_status": {
+            "enum": [
+              "available",
+              "unavailable"
+            ],
+            "description": "Availability of the finalized private run evidence record, independent of the operation outcome."
           }
         },
         "allOf": [
@@ -1290,7 +1322,15 @@
               }
             }
           }
-        ]
+        ],
+        "dependentRequired": {
+          "operation_id": [
+            "evidence_status"
+          ],
+          "evidence_status": [
+            "operation_id"
+          ]
+        }
       },
       "IndexStatus": {
         "type": "object",
@@ -1709,6 +1749,18 @@
               "insufficient_evidence",
               "failed"
             ]
+          },
+          "operation_id": {
+            "type": "string",
+            "format": "uuid",
+            "description": "Opaque correlation identity for an admitted knowledge operation."
+          },
+          "evidence_status": {
+            "enum": [
+              "available",
+              "unavailable"
+            ],
+            "description": "Availability of the finalized private run evidence record, independent of the operation outcome."
           }
         },
         "allOf": [
@@ -1761,7 +1813,15 @@
               }
             }
           }
-        ]
+        ],
+        "dependentRequired": {
+          "operation_id": [
+            "evidence_status"
+          ],
+          "evidence_status": [
+            "operation_id"
+          ]
+        }
       }
     }
   }
