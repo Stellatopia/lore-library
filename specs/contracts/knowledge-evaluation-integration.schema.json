@@ -456,13 +456,21 @@
           "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
         },
         "product_revision": {
-          "type": "string",
-          "pattern": "^[0-9a-f]{40}$"
+          "anyOf": [
+            {
+              "type": "string",
+              "pattern": "^[0-9a-f]{40}$"
+            },
+            {
+              "type": "null"
+            }
+          ]
         },
         "revision_provenance": {
           "enum": [
             "declared",
-            "verified"
+            "verified",
+            "unknown"
           ]
         },
         "observed_at": {
@@ -1064,6 +1072,49 @@
             "type": "string",
             "minLength": 1
           }
+        },
+        "imports": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {
+              "document_key": {
+                "type": "string",
+                "minLength": 1
+              },
+              "disposition": {
+                "enum": [
+                  "completed",
+                  "failed",
+                  "unknown",
+                  "not_run"
+                ]
+              },
+              "binding": {
+                "anyOf": [
+                  {
+                    "$ref": "#/$defs/Binding"
+                  },
+                  {
+                    "type": "null"
+                  }
+                ]
+              },
+              "reason": {
+                "type": [
+                  "string",
+                  "null"
+                ]
+              }
+            },
+            "required": [
+              "document_key",
+              "disposition",
+              "binding",
+              "reason"
+            ]
+          }
         }
       },
       "required": [
@@ -1081,7 +1132,8 @@
         "generation",
         "index",
         "cases",
-        "limitations"
+        "limitations",
+        "imports"
       ]
     },
     "MetricProfile": {
