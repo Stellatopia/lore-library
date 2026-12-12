@@ -4,6 +4,8 @@ Requirements: LL-F43 (#33), LL-F44 (#34), LL-F47 (#37). Companion to [knowledge 
 
 ## Scope and dependencies
 
+Evaluation is an independent, explicitly invoked personal-library assessment capability, not a required review or publication gate. Captured Wiki snapshots are private observation artifacts of actual content and do not require product-wide immutable history storage or a governance workflow. Network admission and subsequent network operations have distinct applicable trust and governance requirements; evaluation evidence alone grants no network authorization. Later source editions must use actual positive versions; reconcile the version-1-only evaluation schema with F21/F22 before assessing newer editions, without altering approved primitive baselines in this branch.
+
 The product continues to work with capture disabled. Reuse the existing Python/FastAPI/PostgreSQL service, QMD and OpenCode adapters and local evidence primitives. No database migration, new service, network capture endpoint, generalized harness, external judge, automatic repair or AIComposeKit dependency. Local trusted operator only. External authorization and source lifecycle remain F36/F21/F22. The actual served admission/preparation behavior must incorporate the approved QA-LL-01–06 remediation (#47); do not revert it. Integrated acceptance needs the implemented primitive and QA behavior, not completion of unrelated Features.
 
 ## 1. Served operation correlation (TR-01–06)
