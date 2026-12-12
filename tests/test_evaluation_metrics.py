@@ -144,10 +144,54 @@ def test_partial_judgments_do_not_disappear():
 
 def test_ranking_does_not_repeat_credit_or_assume_unjudged_irrelevant():
     judgments = {"a": True, "b": False, "c": True}
-    result = metric("ranked_retrieval", ["a", "a", "b"], judgments, 3, True)
+    result = metric("ranked_retrieval", ["a", "a", "b"], judgments, 3, True, "complete")
     check_ratio(result["precision"], "measured", 1, 3, 1 / 3)
     check_ratio(result["recall"], "measured", 1, 2, 0.5)
-    result = metric("ranked_retrieval", ["a", "unknown"], judgments, 3, False)
+    result = metric("ranked_retrieval", ["a", "unknown"], judgments, 3, False, "complete")
     assert result["precision"]["status"] == "unknown"
     assert result["recall"]["status"] == "unknown"
     assert result["precision"]["counts"]["unjudged"] == 1
+
+
+def test_known_short_ranking_is_distinct_from_partial_or_unavailable():
+    judgments = {"a": True, "b": False, "c": True}
+    complete = metric("ranked_retrieval", ["a", "b"], judgments, 3, True, "complete")
+    check_ratio(complete["precision"], "measured", 1, 3, 1 / 3)
+    check_ratio(complete["recall"], "measured", 1, 2, 0.5)
+    empty = metric("ranked_retrieval", [], judgments, 3, True, "complete")
+    check_ratio(empty["precision"], "measured", 0, 3, 0)
+    check_ratio(empty["recall"], "measured", 0, 2, 0)
+    for ranked, state in ((["a", "b"], "partial"), (None, "unavailable")):
+        result = metric("ranked_retrieval", ranked, judgments, 3, True, state)
+        assert result["precision"]["status"] == "unknown"
+        assert result["precision"]["denominator"] == 3
+        assert result["precision"]["value"] is None
+        assert result["recall"]["status"] == "unknown"
+        assert result["recall"]["denominator"] == 2
+        assert result["recall"]["value"] is None
+
+
+@pytest.mark.parametrize(("ranked", "state"), [(None, "complete"), ([], "unavailable"), ([], "invalid")])
+def test_inconsistent_ranked_observation_rejected(ranked, state):
+    with pytest.raises(ValueError):
+        metric("ranked_retrieval", ranked, {"a": True}, 3, True, state)
+
+
+def test_unverified_expected_binding_cannot_earn_exact_coverage():
+    result = metric(
+        "evidence_coverage",
+        [reference(2, 5)],
+        [reference(2, 5)],
+        [binding(SOURCE, verification="unavailable")],
+    )
+    assert result["status"] == "unknown"
+    assert result["denominator"] == 4
+    assert result["value"] is None
+
+
+def test_conflicting_binding_identity_rejected():
+    bindings = [binding(SOURCE), binding(SOURCE) | {"content_sha256": "b" * 64}]
+    with pytest.raises(ValueError):
+        metric("evidence_coverage", [reference(2, 5)], [reference(2, 3)], bindings)
+    with pytest.raises(ValueError):
+        metric("reference_validity", [reference(2, 3)], bindings)

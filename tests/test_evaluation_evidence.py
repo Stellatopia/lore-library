@@ -181,3 +181,23 @@ def test_native_usage_preserves_zero_partial_and_missing(tmp_path):
     assert usage["reasoning"] == counter(None, 0, 2)
     assert usage["cache_read"] == counter(0, 1, 2)
     assert usage["cache_write"] == counter(None, 0, 2)
+
+
+@pytest.mark.parametrize("bad", [True, -1, "0", 1.5, None])
+def test_malformed_native_usage_is_not_observed_zero(tmp_path, bad):
+    path = tmp_path / "events.jsonl"
+    event = {"type": "step_finish", "part": {"reason": "stop", "tokens": {"input": bad, "output": 0}}}
+    path.write_text(json.dumps(event), encoding="utf-8")
+    trace = import_module("lore_library.knowledge.opencode").parse_events(path)
+    assert trace["steps"] == 1
+    assert trace["usage_evidence"]["input"] == counter(None, 0, 1)
+    assert trace["usage_evidence"]["output"] == counter(0, 1, 1)
+
+
+def test_retry_must_reference_prior_attempt_in_same_operation(tmp_path):
+    invalid = record()
+    invalid["turns"][0]["attempt"] = 2
+    invalid["turns"][0]["previous_run_id"] = "30000000-0000-4000-8000-000000000099"
+    with pytest.raises((ValueError, OSError)):
+        evidence("write_operation", tmp_path, invalid)
+    assert not list(tmp_path.rglob("*.json"))

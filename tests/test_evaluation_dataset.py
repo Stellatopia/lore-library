@@ -167,3 +167,68 @@ def test_direct_knowledge_dataset_need_not_have_questions(tmp_path):
     manifest["oracle"]["sha256"] = save(tmp_path / "oracle.json", oracle)
     save(tmp_path / "dataset.json", manifest)
     assert load(tmp_path) == (manifest, oracle)
+
+
+@pytest.mark.parametrize("artifact", ["dataset", "oracle"])
+@pytest.mark.parametrize("invalid", ["duplicate-key", "nonfinite", "unsupported-version"])
+def test_strict_artifact_json_decoding(tmp_path, artifact, invalid):
+    manifest, oracle = write_bundle(tmp_path)
+    value = manifest if artifact == "dataset" else oracle
+    if invalid == "duplicate-key":
+        raw = json.dumps(value).replace('"schema_version": 1', '"schema_version": 1, "schema_version": 1', 1)
+    elif invalid == "nonfinite":
+        raw = json.dumps(value).replace('"schema_version": 1', '"schema_version": NaN', 1)
+    else:
+        value["schema_version"] = 2
+        raw = json.dumps(value)
+    data = raw.encode("utf-8")
+    (tmp_path / f"{artifact}.json").write_bytes(data)
+    if artifact == "oracle":
+        manifest["oracle"]["sha256"] = digest(data)
+        save(tmp_path / "dataset.json", manifest)
+    with pytest.raises((ValueError, OSError)):
+        load(tmp_path)
+
+
+def test_oracle_artifact_identity_must_match_even_with_valid_digest(tmp_path):
+    manifest, oracle = write_bundle(tmp_path)
+    oracle["artifact_id"] = "40000000-0000-4000-8000-000000000099"
+    manifest["oracle"]["sha256"] = save(tmp_path / "oracle.json", oracle)
+    save(tmp_path / "dataset.json", manifest)
+    with pytest.raises((ValueError, OSError)):
+        load(tmp_path)
+
+
+@pytest.mark.parametrize("top_k", [True, 0, 21, "3", 2.5])
+def test_invalid_typed_query_limit_rejected(tmp_path, top_k):
+    manifest, _ = write_bundle(tmp_path)
+    manifest["cases"][0]["top_k"] = top_k
+    save(tmp_path / "dataset.json", manifest)
+    with pytest.raises((ValueError, OSError)):
+        load(tmp_path)
+
+
+@pytest.mark.parametrize("kind", ["external-symlink", "parent", "absolute", "duplicate-path"])
+def test_actual_bundle_root_confinement_and_aliases(tmp_path, kind):
+    root = tmp_path / "bundle"
+    root.mkdir()
+    manifest, _ = write_bundle(root)
+    external = tmp_path / "outside.md"
+    external.write_bytes(b"PRIVATE-OUTSIDE\n")
+    if kind == "external-symlink":
+        (root / "input" / "link.md").symlink_to(external)
+        path = "input/link.md"
+    elif kind == "parent":
+        path = "../outside.md"
+    elif kind == "absolute":
+        path = str(external)
+    else:
+        path = manifest["documents"][1]["path"]
+    manifest["documents"][0].update(
+        path=path,
+        sha256=manifest["documents"][1]["sha256"] if kind == "duplicate-path" else digest(external.read_bytes()),
+    )
+    save(root / "dataset.json", manifest)
+    with pytest.raises((ValueError, OSError)):
+        load(root)
+    assert external.read_bytes() == b"PRIVATE-OUTSIDE\n"
