@@ -88,6 +88,7 @@ def load(root):
 
 
 def test_independent_dataset_and_oracle_conform_to_schema(tmp_path):
+    """Static manifest/oracle separation only; execution-time oracle isolation is a separate baseline."""
     manifest, oracle = write_bundle(tmp_path)
     schema = json.loads(SCHEMA.read_text(encoding="utf-8"))
     jsonschema.Draft202012Validator.check_schema(schema)
@@ -224,11 +225,55 @@ def test_actual_bundle_root_confinement_and_aliases(tmp_path, kind):
         path = str(external)
     else:
         path = manifest["documents"][1]["path"]
-    manifest["documents"][0].update(
-        path=path,
-        sha256=manifest["documents"][1]["sha256"] if kind == "duplicate-path" else digest(external.read_bytes()),
+    expected_sha = (
+        manifest["documents"][1]["sha256"] if kind == "duplicate-path" else digest(external.read_bytes())
     )
+    manifest["documents"][0].update(path=path, sha256=expected_sha)
     save(root / "dataset.json", manifest)
     with pytest.raises((ValueError, OSError)):
         load(root)
     assert external.read_bytes() == b"PRIVATE-OUTSIDE\n"
+
+
+@pytest.mark.parametrize("kind", ["external-symlink", "parent", "absolute"])
+def test_oracle_locator_must_remain_confined_to_bundle_root(tmp_path, kind):
+    root = tmp_path / "bundle"
+    root.mkdir()
+    manifest, oracle = write_bundle(root)
+    external = tmp_path / "outside-oracle.json"
+    external_sha = save(external, oracle)
+    if kind == "external-symlink":
+        (root / "oracle-link.json").symlink_to(external)
+        oracle_path = "oracle-link.json"
+    elif kind == "parent":
+        oracle_path = "../outside-oracle.json"
+    else:
+        oracle_path = str(external)
+    manifest["oracle"].update(path=oracle_path, sha256=external_sha)
+    save(root / "dataset.json", manifest)
+    with pytest.raises((ValueError, OSError)):
+        load(root)
+    assert external.read_bytes()
+
+
+@pytest.mark.parametrize("kind", ["inverted-range", "duplicate-claim-unit", "duplicate-relevance-unit"])
+def test_reject_duplicate_oracle_units_and_inverted_range(tmp_path, kind):
+    manifest, oracle = write_bundle(tmp_path)
+    if kind == "inverted-range":
+        oracle["cases"][0]["expected_lines"] = [{"document_key": "a", "start_line": 3, "end_line": 2}]
+    elif kind == "duplicate-claim-unit":
+        claim = oracle["cases"][0]["required_claims"][0]
+        oracle["cases"][0]["required_claims"].append(dict(claim))
+    else:
+        oracle["cases"][0]["relevance"] = {
+            "snapshot_sha256": "b" * 64,
+            "complete_relevant_population": True,
+            "judgments": [
+                {"unit_id": "01-rules.md#L1-L2", "relevant": True},
+                {"unit_id": "01-rules.md#L1-L2", "relevant": False},
+            ],
+        }
+    manifest["oracle"]["sha256"] = save(tmp_path / "oracle.json", oracle)
+    save(tmp_path / "dataset.json", manifest)
+    with pytest.raises((ValueError, OSError)):
+        load(tmp_path)

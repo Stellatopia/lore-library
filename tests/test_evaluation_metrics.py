@@ -164,9 +164,11 @@ def test_known_short_ranking_is_distinct_from_partial_or_unavailable():
     for ranked, state in ((["a", "b"], "partial"), (None, "unavailable")):
         result = metric("ranked_retrieval", ranked, judgments, 3, True, state)
         assert result["precision"]["status"] == "unknown"
+        assert result["precision"]["numerator"] is None
         assert result["precision"]["denominator"] == 3
         assert result["precision"]["value"] is None
         assert result["recall"]["status"] == "unknown"
+        assert result["recall"]["numerator"] is None
         assert result["recall"]["denominator"] == 2
         assert result["recall"]["value"] is None
 
@@ -185,13 +187,28 @@ def test_unverified_expected_binding_cannot_earn_exact_coverage():
         [binding(SOURCE, verification="unavailable")],
     )
     assert result["status"] == "unknown"
+    assert result["numerator"] is None
     assert result["denominator"] == 4
     assert result["value"] is None
 
 
-def test_conflicting_binding_identity_rejected():
-    bindings = [binding(SOURCE), binding(SOURCE) | {"content_sha256": "b" * 64}]
+@pytest.mark.parametrize(
+    "conflict",
+    [
+        {"content_sha256": "b" * 64},
+        {"verification": "unavailable"},
+        {"line_count": 9},
+    ],
+)
+def test_conflicting_binding_identity_rejected(conflict):
+    bindings = [binding(SOURCE), binding(SOURCE) | conflict]
     with pytest.raises(ValueError):
         metric("evidence_coverage", [reference(2, 5)], [reference(2, 3)], bindings)
     with pytest.raises(ValueError):
         metric("reference_validity", [reference(2, 3)], bindings)
+
+
+@pytest.mark.parametrize("bad_expected", [reference(5, 2), reference(2, 9), reference(2, 3, source_id=OTHER)])
+def test_invalid_expected_ranges_raise_value_error(bad_expected):
+    with pytest.raises(ValueError):
+        metric("evidence_coverage", [bad_expected], [reference(2, 3)], [binding(SOURCE)])
