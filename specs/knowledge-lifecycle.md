@@ -1,6 +1,6 @@
 # Personal knowledge lifecycle and provenance
 
-Requirements: [LL-F21](https://github.com/Stellatopia/lore-library/issues/11) and remaining local [LL-F22](https://github.com/Stellatopia/lore-library/issues/12). Candidate for a maintained independent personal library, extending [raw source ingestion](raw-source-ingestion.md) and [knowledge pipeline](knowledge-pipeline.md). This supersedes the earlier full-snapshot and conservative whole-library blocking proposal in this PR's history. [HTTP candidate delta](contracts/knowledge-lifecycle.openapi.json).
+Requirements: [LL-F21](https://github.com/Stellatopia/lore-library/issues/11) and remaining local [LL-F22](https://github.com/Stellatopia/lore-library/issues/12). Candidate for a maintained independent personal library, extending [raw source ingestion](raw-source-ingestion.md) and [knowledge pipeline](knowledge-pipeline.md). This supersedes the earlier full-snapshot and conservative whole-library blocking proposal in this PR's history. [HTTP candidate delta](contracts/knowledge-lifecycle.openapi.candidate.json).
 
 ## Boundary
 
@@ -33,7 +33,7 @@ Reuse current PostgreSQL metadata, immutable raw_source rows and managed origina
 
 ## Proposed API surface
 
-Keep existing GET/POST /sources, GET /sources/{source_id}, /content, /resolve, /wiki, /wiki/generate, /index, /search, /ask contracts. New candidate operations are explicit replacement, display rename, local removal including explicit physical deletion, current source lifecycle metadata, direct article create/edit/delete and current knowledge state. They require existing strong If-Match on the addressed source or knowledge revision for mutation; no network approval. The functional direction above is confirmed; exact physical delete failure/recovery, metadata update shape, article naming, and note authoring contract still require detailed design and review before implementation. The companion OpenAPI describes only this minimal proposed surface; reconcile existing response extensions before CP1/CP2.
+Keep existing GET/POST /sources, GET /sources/{source_id}, /content, /resolve, /wiki, /wiki/generate, /index, /search, /ask contracts. New candidate operations are explicit replacement, display rename, local removal including explicit physical deletion, current source lifecycle metadata, direct article create/edit/delete and current knowledge state. They require existing strong If-Match on the addressed source or knowledge revision for mutation; no network approval. The functional direction above is confirmed; exact physical delete failure/recovery, metadata update shape, article naming, and note authoring contract still require detailed design and review before implementation. The companion OpenAPI candidate describes only this proposed surface and is intentionally outside the served *.openapi.json glob. Reconcile existing response extensions and integrate actual routes with the served contracts at implementation readiness; preserve existing contract-first conformance tests.
 
 ## Test design
 
