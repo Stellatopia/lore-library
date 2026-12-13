@@ -298,6 +298,10 @@ def verify(settings, *, generating=False):
     _regular_file(sdk / "@opencode-ai" / "plugin" / "dist" / "index.js", "the plugin SDK entrypoint")
 
 
+def _valid_token_count(value):
+    return type(value) is int and value >= 0
+
+
 def parse_events(events_path):
     """One OpenCode JSON event log -> trace: text, tool calls, model steps, usage, finish, error.
 
@@ -306,20 +310,29 @@ def parse_events(events_path):
     """
     usage = {name: 0 for name in USAGE}
     cache = {"read": 0, "write": 0}
+    evidence_sums = {k: 0 for k in ("input", "output", "reasoning", "cache_read", "cache_write")}
+    evidence_reported = {k: 0 for k in evidence_sums}
     texts, tools, reasons = [], [], []
     tools_in_step = 0
     error = None
-    for line in Path(events_path).read_text(encoding="utf-8").splitlines():
+    for line in Path(events_path).read_text(encoding="utf-8", errors="replace").splitlines():
         try:
             event = json.loads(line)
         except ValueError:
             continue
-        part = event.get("part") or {}
-        if event.get("type") == "text" and part.get("text"):
-            texts.append(part["text"])
-        elif event.get("type") == "tool_use":
+        if not isinstance(event, dict):
+            continue
+        raw_part = event.get("part")
+        part = raw_part if isinstance(raw_part, dict) else {}
+        event_type = event.get("type")
+        if event_type == "text":
+            text = part.get("text")
+            if isinstance(text, str) and text:
+                texts.append(text)
+        elif event_type == "tool_use":
             tools_in_step += 1
-            state = part.get("state") or {}
+            raw_state = part.get("state")
+            state = raw_state if isinstance(raw_state, dict) else {}
             tools.append(
                 {
                     "tool": part.get("tool"),
@@ -327,25 +340,48 @@ def parse_events(events_path):
                     "input": _short(state.get("input"), 300),
                 }
             )
-        elif event.get("type") == "step_finish":
-            reason = part.get("reason") or "unknown"
+        elif event_type == "step_finish":
+            raw_reason = part.get("reason")
+            reason = raw_reason if isinstance(raw_reason, str) and raw_reason else "unknown"
             reasons.append("tool-calls" if reason == "stop" and tools_in_step else reason)
             tools_in_step = 0
-            tokens = part.get("tokens") or {}
+            raw_tokens = part.get("tokens")
+            tokens = raw_tokens if isinstance(raw_tokens, dict) else {}
             for name in USAGE:
-                usage[name] += int(tokens.get(name) or 0)
+                val = tokens.get(name)
+                if _valid_token_count(val):
+                    usage[name] += val
+                    evidence_sums[name] += val
+                    evidence_reported[name] += 1
+            raw_cache = tokens.get("cache")
+            cache_tokens = raw_cache if isinstance(raw_cache, dict) else {}
             for name in cache:
-                cache[name] += int((tokens.get("cache") or {}).get(name) or 0)
-        elif event.get("type") == "error":
+                val = cache_tokens.get(name)
+                if _valid_token_count(val):
+                    cache[name] += val
+                    key = f"cache_{name}"
+                    evidence_sums[key] += val
+                    evidence_reported[key] += 1
+        elif event_type == "error":
             error = event.get("error")
+    steps = len(reasons)
+    usage_evidence = {
+        key: {
+            "observed_sum": evidence_sums[key] if evidence_reported[key] > 0 else None,
+            "reported_steps": evidence_reported[key],
+            "observed_steps": steps,
+        }
+        for key in evidence_sums
+    }
     return {
         "name": None,
         "ok": None,
         "text": "\n".join(text for text in texts if text.strip()),
-        "steps": len(reasons),
+        "steps": steps,
         "tool_calls": len(tools),
         "usage": usage,
         "cache": cache,
+        "usage_evidence": usage_evidence,
         "tools": tools,
         "finish_reason": reasons[-1] if reasons else None,
         "error": _short(error) if error else None,
