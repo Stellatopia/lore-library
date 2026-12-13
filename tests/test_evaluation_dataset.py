@@ -318,8 +318,15 @@ def test_reject_duplicate_oracle_units_and_inverted_range(tmp_path, kind):
 def test_closed_schema_and_required_fields_are_enforced_locally(tmp_path, target, mutate):
     """EVAL-R02: the local validator enforces the approved closed schema, required fields and limits."""
     manifest, oracle = write_bundle(tmp_path)
+    assert load(tmp_path) == (manifest, oracle)
     mutate(manifest if target == "manifest" else oracle)
-    save(tmp_path / "oracle.json", oracle)
+    oracle_sha = save(tmp_path / "oracle.json", oracle)
+    if target == "oracle":
+        # A valid digest must not mask structural/semantic oracle rejection.
+        manifest["oracle"]["sha256"] = oracle_sha
+        assert digest((tmp_path / "oracle.json").read_bytes()) == manifest["oracle"]["sha256"]
+        validator = jsonschema.Draft202012Validator(json.loads(SCHEMA.read_text(encoding="utf-8")))
+        validator.validate(manifest)
     save(tmp_path / "dataset.json", manifest)
     with pytest.raises((ValueError, OSError)):
         load(tmp_path)

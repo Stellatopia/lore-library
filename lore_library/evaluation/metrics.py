@@ -196,10 +196,10 @@ def ranked_retrieval(ranked, judgments, k, complete_population, observation_stat
 
     if not complete_population:
         recall = _ratio("unknown", None, None, None, counts)
-    elif unjudged > 0:
-        recall = _ratio("lower_bound", relevant_hits, total_relevant, relevant_hits / total_relevant, counts)
     elif total_relevant == 0:
         recall = _ratio("not_applicable", 0, 0, None, counts)
+    elif unjudged > 0:
+        recall = _ratio("lower_bound", relevant_hits, total_relevant, relevant_hits / total_relevant, counts)
     else:
         recall = _ratio("measured", relevant_hits, total_relevant, relevant_hits / total_relevant, counts)
     return {"precision": precision, "recall": recall}

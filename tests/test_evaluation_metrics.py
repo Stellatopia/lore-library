@@ -268,3 +268,11 @@ def test_contradictory_ranked_inputs_are_rejected(changes):
             options["complete_population"],
             "complete",
         )
+
+
+def test_zero_relevant_population_with_unjudged_hit_does_not_divide_by_zero():
+    """EVAL-R01a: a zero recall denominator remains inapplicable even with unjudged hits."""
+    result = metric("ranked_retrieval", ["x"], {"a": False}, 1, True, "complete")
+    check_ratio(result["precision"], "unknown", None, 1, None)
+    check_ratio(result["recall"], "not_applicable", 0, 0, None)
+    assert result["recall"]["counts"] == {"relevant": 0, "irrelevant": 0, "unjudged": 1, "duplicates": 0}
