@@ -1,0 +1,271 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://stellatopia.local/schemas/personal-knowledge-agent.schema.json",
+  "title": "LoreLibrary Personal Knowledge Agent Contracts (LL-F38 / LL-F39 / LL-F40 Candidate)",
+  "type": "object",
+  "oneOf": [
+    { "$ref": "#/$defs/WikiRef" },
+    { "$ref": "#/$defs/PersonalQueryResult" },
+    { "$ref": "#/$defs/MaintenanceChangeSet" },
+    { "$ref": "#/$defs/OperationContext" },
+    { "$ref": "#/$defs/NormalizedTurnOutcome" }
+  ],
+  "$defs": {
+    "Uuid": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
+    },
+    "Sha256": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{64}$"
+    },
+    "WikiFilename": {
+      "type": "string",
+      "minLength": 4,
+      "maxLength": 120,
+      "pattern": "^[0-9]{2}-[a-z0-9]+(?:-[a-z0-9]+)*\\.md$"
+    },
+    "SourceRef": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "library_id": { "$ref": "#/$defs/Uuid" },
+        "source_id": { "$ref": "#/$defs/Uuid" },
+        "version": { "type": "integer", "minimum": 1 },
+        "filename": { "type": "string", "minLength": 1, "maxLength": 255 },
+        "start_line": { "type": "integer", "minimum": 1 },
+        "end_line": { "type": "integer", "minimum": 1 },
+        "content_sha256": { "$ref": "#/$defs/Sha256" }
+      },
+      "required": [
+        "library_id",
+        "source_id",
+        "version",
+        "filename",
+        "start_line",
+        "end_line",
+        "content_sha256"
+      ]
+    },
+    "WikiRef": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "ref_kind": { "const": "wiki_passage" },
+        "library_id": { "$ref": "#/$defs/Uuid" },
+        "filename": { "$ref": "#/$defs/WikiFilename" },
+        "content_sha256": { "$ref": "#/$defs/Sha256" },
+        "knowledge_revision": { "type": "integer", "minimum": 1 },
+        "start_line": { "type": "integer", "minimum": 1 },
+        "end_line": { "type": "integer", "minimum": 1 }
+      },
+      "required": [
+        "ref_kind",
+        "library_id",
+        "filename",
+        "content_sha256",
+        "knowledge_revision",
+        "start_line",
+        "end_line"
+      ]
+    },
+    "PersonalQueryResult": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "schema_version": { "const": 1 },
+        "contract_type": { "const": "personal_query_result" },
+        "mode": { "enum": ["ask", "personal_query"] },
+        "question": { "type": "string", "minLength": 1, "maxLength": 2000 },
+        "answer": { "type": "string", "minLength": 1 },
+        "evidence_status": {
+          "enum": [
+            "source_grounded",
+            "mixed_source_and_personal",
+            "personal_wiki_only",
+            "insufficient_evidence",
+            "failed"
+          ]
+        },
+        "source_references": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/SourceRef" }
+        },
+        "wiki_references": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/WikiRef" }
+        },
+        "run_ok": { "type": "boolean" }
+      },
+      "required": [
+        "schema_version",
+        "contract_type",
+        "mode",
+        "question",
+        "answer",
+        "evidence_status",
+        "source_references",
+        "wiki_references",
+        "run_ok"
+      ]
+    },
+    "MaintenanceChangeSet": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "schema_version": { "const": 1 },
+        "contract_type": { "const": "maintenance_change_set" },
+        "library_id": { "$ref": "#/$defs/Uuid" },
+        "expected_knowledge_revision": { "type": "integer", "minimum": 0 },
+        "allowed_scope": {
+          "oneOf": [
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": { "kind": { "const": "all_articles" } },
+              "required": ["kind"]
+            },
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "properties": {
+                "kind": { "const": "selected_articles" },
+                "filenames": {
+                  "type": "array",
+                  "minItems": 1,
+                  "uniqueItems": true,
+                  "items": { "$ref": "#/$defs/WikiFilename" }
+                }
+              },
+              "required": ["kind", "filenames"]
+            }
+          ]
+        },
+        "upserts": {
+          "type": "object",
+          "additionalProperties": { "type": "string", "minLength": 1 }
+        },
+        "deletes": {
+          "type": "array",
+          "uniqueItems": true,
+          "items": { "$ref": "#/$defs/WikiFilename" }
+        }
+      },
+      "required": [
+        "schema_version",
+        "contract_type",
+        "library_id",
+        "expected_knowledge_revision",
+        "allowed_scope",
+        "upserts",
+        "deletes"
+      ]
+    },
+    "OperationContext": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "schema_version": { "const": 1 },
+        "contract_type": { "const": "operation_context" },
+        "operation_kind": {
+          "enum": ["generate", "ask", "personal_query", "maintain"]
+        },
+        "library_id": { "$ref": "#/$defs/Uuid" },
+        "run_id": { "$ref": "#/$defs/Uuid" },
+        "instruction": { "type": "string", "minLength": 1, "maxLength": 4000 },
+        "wiki_revision": { "type": "integer", "minimum": 0 },
+        "allowed_tools": {
+          "type": "array",
+          "minItems": 1,
+          "uniqueItems": true,
+          "items": {
+            "enum": [
+              "list_inputs",
+              "read_input",
+              "write_plan",
+              "write_wiki",
+              "list_wiki",
+              "read_wiki",
+              "search",
+              "read_source",
+              "stage_wiki_upsert",
+              "stage_wiki_delete"
+            ]
+          }
+        },
+        "mutation_scope": {
+          "enum": ["read_only", "full_plan", "selected_articles", "all_articles"]
+        },
+        "active_sources": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {
+              "source_id": { "$ref": "#/$defs/Uuid" },
+              "filename": { "type": "string", "minLength": 1, "maxLength": 255 },
+              "version": { "type": "integer", "minimum": 1 },
+              "line_count": { "type": "integer", "minimum": 1 }
+            },
+            "required": ["source_id", "filename", "version", "line_count"]
+          }
+        },
+        "untrusted_data_framed": { "const": true }
+      },
+      "required": [
+        "schema_version",
+        "contract_type",
+        "operation_kind",
+        "library_id",
+        "run_id",
+        "instruction",
+        "wiki_revision",
+        "allowed_tools",
+        "mutation_scope",
+        "active_sources",
+        "untrusted_data_framed"
+      ]
+    },
+    "NormalizedTurnOutcome": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "schema_version": { "const": 1 },
+        "contract_type": { "const": "normalized_turn_outcome" },
+        "run_id": { "$ref": "#/$defs/Uuid" },
+        "purpose": {
+          "enum": ["plan", "article", "answer", "personal_query", "maintain"]
+        },
+        "ok": { "type": "boolean" },
+        "text": { "type": "string" },
+        "finish_reason": {
+          "enum": ["stop", "length", "tool_calls", "error", "timeout", "unknown"]
+        },
+        "tool_calls": { "type": "integer", "minimum": 0 },
+        "usage_observed": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "input": { "type": ["integer", "null"], "minimum": 0 },
+            "output": { "type": ["integer", "null"], "minimum": 0 },
+            "reasoning": { "type": ["integer", "null"], "minimum": 0 },
+            "cache_read": { "type": ["integer", "null"], "minimum": 0 },
+            "cache_write": { "type": ["integer", "null"], "minimum": 0 }
+          },
+          "required": ["input", "output", "reasoning", "cache_read", "cache_write"]
+        }
+      },
+      "required": [
+        "schema_version",
+        "contract_type",
+        "run_id",
+        "purpose",
+        "ok",
+        "text",
+        "finish_reason",
+        "tool_calls",
+        "usage_observed"
+      ]
+    }
+  }
+}
