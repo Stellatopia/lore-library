@@ -13,8 +13,6 @@ from test_evaluation_dataset import write_bundle
 from test_evaluation_evidence import record as operation_record
 from test_evaluation_evidence import validator as primitive_validator
 from test_evaluation_integration_schema import (
-    ARTIFACT_A,
-    ARTIFACT_B,
     ARTIFACT_C,
     LIBRARY,
     OPERATION,
@@ -24,8 +22,7 @@ from test_evaluation_integration_schema import (
     sample_profile,
 )
 
-OBS_A = ARTIFACT_A
-OBS_B = ARTIFACT_B
+OBS_A = OPERATION
 SOURCE = "20000000-0000-4000-8000-000000000011"
 RUN_ID = "30000000-0000-4000-8000-000000000011"
 REPORT_ID = "50000000-0000-4000-8000-000000000014"
@@ -186,6 +183,7 @@ def write_replay_bundle(root):
     observation["artifact_id"] = OBS_A
     observation["dataset"] = dataset_ref
     observation["case_id"] = "limit"
+    observation["answer"]["question"] = manifest["cases"][0]["question"]
     observation["operation_record"] = op_ref
     observation["source_bindings"] = {"state": "complete", "items": [binding_a]}
     observation["retrievals"] = {"state": "unavailable", "items": None}
@@ -300,6 +298,8 @@ def write_replay_bundle(root):
     primitive_validator().validate(stored_operation)
     assert stored_operation == operation
     assert stored_operation["operation_id"] == op_ref["artifact_id"] == observation["operation_id"]
+    assert observation["artifact_id"] == observation["subject_id"] == stored_operation["operation_id"]
+    assert observation["answer"]["question"] == manifest["cases"][0]["question"]
     assert stored_operation["library_id"] == observation["library_id"] == run_manifest["library_id"]
     assert stored_operation["outcome"] == observation["answer"]["grounding_status"]
     assert _digest(op_path.read_bytes()) == op_ref["sha256"]
@@ -392,14 +392,13 @@ def test_capture_write_publishes_valid_record_then_refuses_symlink_escape(tmp_pa
     external.mkdir()
     sentinel = external / "unrelated-sentinel.json"
     sentinel.write_text('{"sentinel": true}', encoding="utf-8")
-    escaped_artifact = external / f"{OBS_B}.json"
+    escaped_artifact = external / f"{OBS_A}.json"
     assert not escaped_artifact.exists()
     escaping = tmp_path / "escape"
     (escaping / "v1").mkdir(parents=True)
     (escaping / "v1" / LIBRARY).symlink_to(external, target_is_directory=True)
 
-    same_record = sample_observation()
-    same_record["artifact_id"] = OBS_B
+    same_record = observation
     validator.validate(same_record)
     with pytest.raises((ValueError, OSError)):
         _capture("write_observation", escaping, same_record)
