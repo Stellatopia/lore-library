@@ -8,6 +8,7 @@ config and index live under the runtime directory (XDG overrides) and nowhere el
 
 import hashlib
 import json
+import math
 import os
 import re
 import subprocess
@@ -38,6 +39,26 @@ def _environment(settings):
     return env
 
 
+def _reject_json_constant(token):
+    raise ValueError(f"non-standard JSON constant: {token}")
+
+
+def _parse_finite_float(token):
+    value = float(token)
+    if not math.isfinite(value):
+        raise ValueError(f"non-finite float: {token}")
+    return value
+
+
+def _is_finite_number(value):
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return False
+    try:
+        return math.isfinite(value)
+    except OverflowError:
+        return False
+
+
 def _qmd(settings, *args):
     try:
         proc = subprocess.run(
@@ -45,10 +66,13 @@ def _qmd(settings, *args):
             env=_environment(settings),
             capture_output=True,
             text=True,
+            encoding="utf-8",
             timeout=300,
         )
     except (subprocess.TimeoutExpired, OSError) as exc:
         raise QmdError(f"qmd {args[0]} unavailable") from exc
+    except UnicodeDecodeError as exc:
+        raise QmdError(f"qmd {args[0]} returned malformed output") from exc
     if proc.returncode != 0:
         raise QmdError(f"qmd {args[0]} failed")
     return proc.stdout
@@ -135,7 +159,11 @@ def search(settings, library_id, query, top_k):
     name = collection(library_id)
     raw = _qmd(settings, "search", "-c", name, "-n", str(top_k), "--format", "json", "--", query)
     try:
-        results = json.loads(raw) if raw.strip() else []
+        results = (
+            json.loads(raw, parse_constant=_reject_json_constant, parse_float=_parse_finite_float)
+            if raw.strip()
+            else []
+        )
     except ValueError as exc:
         raise QmdError("qmd search returned malformed JSON") from exc
     if not isinstance(results, list):
@@ -149,12 +177,7 @@ def search(settings, library_id, query, top_k):
         snippet = result.get("snippet")
         if snippet is None:
             snippet = ""
-        if (
-            not isinstance(file_uri, str)
-            or not isinstance(score, (int, float))
-            or isinstance(score, bool)
-            or not isinstance(snippet, str)
-        ):
+        if not isinstance(file_uri, str) or not _is_finite_number(score) or not isinstance(snippet, str):
             raise QmdError("qmd search returned malformed hit")
         hunk = HUNK.search(snippet)
         if hunk:

@@ -6,9 +6,11 @@ real QMD is required for CLI behavior and retrieval/recovery journeys.
 
 import json
 import os
+import shlex
 import subprocess
 import threading
 from contextlib import nullcontext
+from dataclasses import replace
 from types import SimpleNamespace
 
 import pytest
@@ -710,3 +712,115 @@ def test_tool_search_accepts_valid_and_default_inputs(
     response = service.tool_search(session, body)
     assert response["query"] == expected_query
     assert invoked == [(session.library_id, expected_query, expected_top_k)]
+
+
+def _hit_with_score(score_token, sentinel):
+    return (
+        '[{"file": "qmd://lib-x/01-rules.md", "score": '
+        + score_token
+        + ', "line": 1, "snippet": "'
+        + sentinel
+        + '"}]'
+    )
+
+
+@pytest.mark.parametrize(
+    ("label", "score_token", "sentinel"),
+    [
+        ("nan", "NaN", "PRIVATE-NAN"),
+        ("infinity", "Infinity", "PRIVATE-INF"),
+        ("neg-infinity", "-Infinity", "PRIVATE-NEGINF"),
+        ("overflow-exp", "1e309", "PRIVATE-EXP"),
+        ("overflow-int", "9" * 400, "PRIVATE-BIGINT"),
+    ],
+)
+def test_qmd_adapter_rejects_nonfinite_numeric_scores(tmp_path, monkeypatch, label, score_token, sentinel):
+    """QA-LL04-R01: nonfinite JSON constants and overflowing scores map to sanitized runtime-unavailable."""
+    payload = _hit_with_score(score_token, sentinel)
+    service, _ = _unit_service(tmp_path, monkeypatch)
+    library_id = "10000000-0000-4000-8000-000000000001"
+    monkeypatch.setattr(service, "_index_status", lambda _lib, _arts: {"current": True})
+    monkeypatch.setattr(
+        qmd.subprocess,
+        "run",
+        lambda *_a, **_k: SimpleNamespace(returncode=0, stdout=payload, stderr=""),
+    )
+    with pytest.raises(Problem) as exc:
+        service.search(library_id, "limit", 5)
+    assert exc.value.kind == "runtime-unavailable", label
+    assert sentinel not in str(exc.value), label
+
+
+@pytest.mark.parametrize("endpoint", ["index_status", "search"])
+def test_qmd_adapter_translates_invalid_utf8_stdout(tmp_path, monkeypatch, endpoint):
+    """QA-LL04-R01: malformed subprocess UTF-8 stdout becomes sanitized runtime-unavailable."""
+    service, _ = _unit_service(tmp_path, monkeypatch)
+    library_id = "10000000-0000-4000-8000-000000000001"
+    bad_qmd = tmp_path / "bad-utf8-qmd"
+    bad_qmd.write_text("#!/bin/sh\nprintf '\\377\\376PRIVATE-BAD-UTF8\\n'\nexit 0\n", encoding="utf-8")
+    bad_qmd.chmod(0o755)
+    monkeypatch.setattr(service, "settings", replace(service.settings, qmd_bin=bad_qmd))
+    if endpoint == "index_status":
+        monkeypatch.setattr(
+            service, "_index_status", lambda lib, arts: qmd.status(service.settings, lib, arts)
+        )
+        with pytest.raises(Problem) as exc:
+            service.index_status(library_id)
+    else:
+        monkeypatch.setattr(service, "_index_status", lambda _lib, _arts: {"current": True})
+        with pytest.raises(Problem) as exc:
+            service.search(library_id, "limit", 5)
+    assert exc.value.kind == "runtime-unavailable", endpoint
+    assert "PRIVATE-BAD-UTF8" not in str(exc.value), endpoint
+
+
+def test_real_qmd_nonfinite_and_invalid_utf8_search_failure_and_recovery(rigs, fake, qmd_bin, tmp_path):
+    """QA-LL04-R01: served real-QMD search sanitizes nonfinite scores and invalid UTF-8, then recovers."""
+    mode_file = tmp_path / "qmd-r01-mode"
+    wrapper = tmp_path / "qmd-r01-wrapper"
+    wrapper.write_text(
+        "#!/bin/sh\n"
+        f'MODE_FILE="{mode_file}"\n'
+        'if [ "$1" = "search" ] && [ -f "$MODE_FILE" ]; then\n'
+        '  mode=$(cat "$MODE_FILE")\n'
+        '  if [ "$mode" = "nan-score" ]; then\n'
+        "    echo " + shlex.quote(_hit_with_score("NaN", "PRIVATE-NAN-SCORE")) + "\n"
+        "    exit 0\n"
+        "  fi\n"
+        '  if [ "$mode" = "overflow-score" ]; then\n'
+        "    echo " + shlex.quote(_hit_with_score("1e309", "PRIVATE-OVERFLOW-SCORE")) + "\n"
+        "    exit 0\n"
+        "  fi\n"
+        '  if [ "$mode" = "bad-utf8" ]; then\n'
+        "    printf '\\377\\376PRIVATE-RAW-UTF8\\n'\n"
+        "    exit 0\n"
+        "  fi\n"
+        "fi\n"
+        f'exec "{qmd_bin}" "$@"\n',
+        encoding="utf-8",
+    )
+    wrapper.chmod(0o755)
+    rig = rigs("qa-qmd-r01-recovery", qmd=str(wrapper))
+    library, _ = indexed(rig, fake)
+    library_id = library["id"]
+    url = rig.url(library_id)
+
+    assert rig.c.get(url + "/index").json()["current"] is True
+    baseline = search(rig, library_id, "limit")
+    assert baseline.status_code == 200 and baseline.json()["hits"]
+
+    for mode, sentinel in (
+        ("nan-score", "PRIVATE-NAN-SCORE"),
+        ("overflow-score", "PRIVATE-OVERFLOW-SCORE"),
+        ("bad-utf8", "PRIVATE-RAW-UTF8"),
+    ):
+        mode_file.write_text(mode, encoding="utf-8")
+        assert rig.c.get(url + "/index").json()["current"] is True, mode
+        failed = search(rig, library_id, "limit")
+        assert failed.status_code == 503, f"{mode}: {failed.text}"
+        assert_problem(failed, 503, KIND + "runtime-unavailable")
+        assert sentinel not in failed.text, mode
+
+    mode_file.unlink()
+    recovered = search(rig, library_id, "limit")
+    assert recovered.status_code == 200 and recovered.json()["hits"]
