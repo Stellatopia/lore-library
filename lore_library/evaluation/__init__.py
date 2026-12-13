@@ -1,1 +1,0 @@
-"""Local knowledge evaluation primitives."""
