@@ -112,7 +112,8 @@ def test_served_benchmark_journey_isolates_oracle_and_captures_observations(rigs
     validator.validate(result)
     assert result["artifact_type"] == "run_manifest" and result["library_id"] == eval_lib
     assert [(item["document_key"], item["disposition"]) for item in result["imports"]] == [
-        ("a", "completed"), ("b", "completed")
+        ("a", "completed"),
+        ("b", "completed"),
     ]
     bindings = {item["document_key"]: item["binding"] for item in result["imports"]}
     assert {key: value["content_sha256"] for key, value in bindings.items()} == expected
