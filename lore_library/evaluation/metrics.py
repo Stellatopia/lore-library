@@ -8,6 +8,7 @@ observations are never coerced to zero.
 from collections import Counter
 
 VALID_OBSERVATION_STATES = {"complete", "partial", "unavailable"}
+VALID_VERIFICATIONS = {"verified", "invalid", "unavailable"}
 
 
 def _is_pos_int(value):
@@ -32,6 +33,8 @@ def _index_bindings(bindings):
         source_id = binding.get("source_id")
         if not isinstance(source_id, str) or not source_id:
             raise ValueError("binding missing source_id")
+        if binding.get("verification") not in VALID_VERIFICATIONS:
+            raise ValueError(f"invalid binding verification disposition: {binding.get('verification')!r}")
         existing = indexed.get(source_id)
         if existing is not None and existing != binding:
             raise ValueError(f"conflicting binding identity for source_id {source_id}")
@@ -57,7 +60,10 @@ def _classify_reference(ref, binding_map):
         or end > binding["line_count"]
     ):
         return "invalid"
-    if binding.get("verification") != "verified":
+    verification = binding["verification"]
+    if verification == "invalid":
+        return "invalid"
+    if verification == "unavailable":
         return "unverified"
     return "valid"
 
@@ -136,39 +142,64 @@ def ranked_retrieval(ranked, judgments, k, complete_population, observation_stat
     """Precision@k and Recall@k without duplicate credit or assuming unjudged items irrelevant."""
     if not _is_pos_int(k):
         raise ValueError("k must be a positive integer")
+    if type(complete_population) is not bool:
+        raise ValueError("complete_population must be a boolean")
+    if not isinstance(judgments, dict) or not all(type(v) is bool for v in judgments.values()):
+        raise ValueError("judgments must map unit identifiers to booleans")
     if observation_state not in VALID_OBSERVATION_STATES:
         raise ValueError(f"invalid observation_state: {observation_state}")
-    if observation_state == "unavailable" and ranked is not None:
-        raise ValueError("unavailable observation_state requires ranked=None")
-    if observation_state != "unavailable" and ranked is None:
+    if observation_state == "unavailable":
+        if ranked is not None:
+            raise ValueError("unavailable observation_state requires ranked=None")
+    elif not isinstance(ranked, (list, tuple)):
         raise ValueError(f"observation_state {observation_state} requires a ranked sequence")
 
     total_relevant = sum(1 for relevant in judgments.values() if relevant is True)
-    if observation_state != "complete":
+    recall_denominator = total_relevant if complete_population else None
+
+    if observation_state == "unavailable":
         return {
             "precision": _ratio("unknown", None, k, None),
-            "recall": _ratio("unknown", None, total_relevant, None),
+            "recall": _ratio("unknown", None, recall_denominator, None),
         }
 
     top = []
     seen = set()
+    duplicates = 0
     for item in ranked[:k]:
-        if item not in seen:
+        if item in seen:
+            duplicates += 1
+        else:
             seen.add(item)
             top.append(item)
 
+    relevant_hits = sum(1 for item in top if judgments.get(item) is True)
+    irrelevant_hits = sum(1 for item in top if judgments.get(item) is False)
     unjudged = sum(1 for item in top if item not in judgments)
-    if unjudged > 0 or not complete_population:
-        counts = {"unjudged": unjudged}
+    counts = {
+        "relevant": relevant_hits,
+        "irrelevant": irrelevant_hits,
+        "unjudged": unjudged,
+        "duplicates": duplicates,
+    }
+
+    if observation_state == "partial":
         return {
             "precision": _ratio("unknown", None, k, None, counts),
-            "recall": _ratio("unknown", None, total_relevant, None, counts),
+            "recall": _ratio("unknown", None, recall_denominator, None, counts),
         }
 
-    relevant_hits = sum(1 for item in top if judgments.get(item) is True)
-    precision = _ratio("measured", relevant_hits, k, relevant_hits / k)
-    if total_relevant == 0:
-        recall = _ratio("not_applicable", 0, 0, None)
+    if unjudged > 0:
+        precision = _ratio("unknown", None, k, None, counts)
     else:
-        recall = _ratio("measured", relevant_hits, total_relevant, relevant_hits / total_relevant)
+        precision = _ratio("measured", relevant_hits, k, relevant_hits / k, counts)
+
+    if not complete_population:
+        recall = _ratio("unknown", None, None, None, counts)
+    elif unjudged > 0:
+        recall = _ratio("lower_bound", relevant_hits, total_relevant, relevant_hits / total_relevant, counts)
+    elif total_relevant == 0:
+        recall = _ratio("not_applicable", 0, 0, None, counts)
+    else:
+        recall = _ratio("measured", relevant_hits, total_relevant, relevant_hits / total_relevant, counts)
     return {"precision": precision, "recall": recall}

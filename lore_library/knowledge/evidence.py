@@ -8,56 +8,22 @@ an existing record is never overwritten and a failed write never exposes a parti
 import json
 import os
 import re
+import secrets
 from pathlib import Path
 
-UUID_RE = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$")
+from lore_library.evaluation._schema import parse_utc_timestamp, strict_loads, validate_definition
 
-TOP_KEYS = {
-    "schema_version",
-    "artifact_type",
-    "operation_id",
-    "library_id",
-    "kind",
-    "started_at",
-    "ended_at",
-    "duration_ms",
-    "outcome",
-    "problem_type",
-    "adapter",
-    "turns",
-}
-ADAPTER_KEYS = {"name", "version", "model", "variant", "output_limit"}
-TURN_KEYS = {
-    "run_id",
-    "purpose",
-    "attempt",
-    "previous_run_id",
-    "started_at",
-    "ended_at",
-    "duration_ms",
-    "launched",
-    "outcome",
-    "steps",
-    "tool_calls",
-    "finish_reason",
-    "usage",
-}
-USAGE_KEYS = {"input", "output", "reasoning", "cache_read", "cache_write"}
-COUNTER_KEYS = {"observed_sum", "reported_steps", "observed_steps"}
+UUID_RE = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\Z")
 
 OUTCOMES_BY_KIND = {
-    "ask": {"grounded", "insufficient_evidence", "failed"},
-    "generate": {"complete", "incomplete", "failed"},
+    "ask": {"grounded", "insufficient_evidence", "failed", "unknown"},
+    "generate": {"complete", "incomplete", "failed", "unknown"},
 }
 PURPOSES_BY_KIND = {
     "ask": {"answer"},
     "generate": {"plan", "article"},
 }
-LAUNCHED_OUTCOMES = {"completed", "failed"}
-
-
-def _is_int(value):
-    return type(value) is int
+LAUNCHED_OUTCOMES = {"completed", "failed", "unknown"}
 
 
 def _is_nonneg_int(value):
@@ -70,29 +36,12 @@ def _require_uuid(value, label):
     return value
 
 
-def _strict_loads(text):
-    def reject_constant(token):
-        raise ValueError(f"non-finite JSON constant: {token}")
-
-    def reject_duplicates(pairs):
-        obj = {}
-        for key, val in pairs:
-            if key in obj:
-                raise ValueError(f"duplicate JSON key: {key}")
-            obj[key] = val
-        return obj
-
-    return json.loads(text, parse_constant=reject_constant, object_pairs_hook=reject_duplicates)
-
-
 def _validate_counter(counter, *, require_zero=False):
-    if not isinstance(counter, dict) or set(counter) != COUNTER_KEYS:
-        raise ValueError("invalid usage counter keys")
     observed_sum = counter["observed_sum"]
     reported = counter["reported_steps"]
     observed = counter["observed_steps"]
-    if not _is_nonneg_int(reported) or not _is_nonneg_int(observed) or reported > observed:
-        raise ValueError("invalid usage step counts")
+    if reported > observed:
+        raise ValueError("reported_steps cannot exceed observed_steps")
     if reported == 0:
         if observed_sum is not None:
             raise ValueError("observed_sum must be null when reported_steps is 0")
@@ -104,49 +53,23 @@ def _validate_counter(counter, *, require_zero=False):
 
 
 def _validate_record(record):
-    if not isinstance(record, dict) or set(record) != TOP_KEYS:
-        raise ValueError("operation record keys do not match allowlist")
-    if record["schema_version"] != 1 or not _is_int(record["schema_version"]):
-        raise ValueError("unsupported operation schema_version")
-    if record["artifact_type"] != "operation":
-        raise ValueError("invalid artifact_type")
-    _require_uuid(record["operation_id"], "operation_id")
-    _require_uuid(record["library_id"], "library_id")
+    validate_definition("Operation", record)
 
     kind = record["kind"]
-    if kind not in OUTCOMES_BY_KIND:
-        raise ValueError(f"invalid operation kind: {kind!r}")
     if record["outcome"] not in OUTCOMES_BY_KIND[kind]:
         raise ValueError(f"invalid outcome {record['outcome']!r} for kind {kind!r}")
-    if not _is_nonneg_int(record["duration_ms"]):
-        raise ValueError("duration_ms must be a non-negative integer")
-    for ts in ("started_at", "ended_at"):
-        if not isinstance(record[ts], str) or not record[ts]:
-            raise ValueError(f"invalid {ts}")
-    if record["problem_type"] is not None and not isinstance(record["problem_type"], str):
-        raise ValueError("problem_type must be string or null")
-
-    adapter = record["adapter"]
-    if not isinstance(adapter, dict) or set(adapter) != ADAPTER_KEYS:
-        raise ValueError("adapter keys do not match allowlist")
-
-    turns = record["turns"]
-    if not isinstance(turns, list) or not turns:
-        raise ValueError("operation must have at least one turn")
+    if not record["adapter"]["name"].strip():
+        raise ValueError("adapter.name must not be blank")
 
     seen_runs = {}
-    for turn in turns:
-        if not isinstance(turn, dict) or set(turn) != TURN_KEYS:
-            raise ValueError("turn keys do not match allowlist")
-        run_id = _require_uuid(turn["run_id"], "run_id")
+    for turn in record["turns"]:
+        run_id = turn["run_id"]
         if run_id in seen_runs:
             raise ValueError(f"duplicate run_id: {run_id}")
         purpose = turn["purpose"]
         if purpose not in PURPOSES_BY_KIND[kind]:
             raise ValueError(f"invalid turn purpose {purpose!r} for kind {kind!r}")
         attempt = turn["attempt"]
-        if not _is_int(attempt) or attempt < 1:
-            raise ValueError("attempt must be an integer >= 1")
         prev_id = turn["previous_run_id"]
         if attempt == 1:
             if prev_id is not None:
@@ -157,15 +80,9 @@ def _validate_record(record):
             prev = seen_runs[prev_id]
             if prev["purpose"] != purpose or prev["attempt"] != attempt - 1:
                 raise ValueError("retry parent purpose or attempt mismatch")
-        if not _is_nonneg_int(turn["duration_ms"]):
-            raise ValueError("turn duration_ms must be a non-negative integer")
 
         launched = turn["launched"]
-        if type(launched) is not bool:
-            raise ValueError("launched must be a boolean")
         usage = turn["usage"]
-        if not isinstance(usage, dict) or set(usage) != USAGE_KEYS:
-            raise ValueError("usage keys do not match allowlist")
         if not launched:
             if (
                 turn["outcome"] != "refused"
@@ -179,14 +96,18 @@ def _validate_record(record):
         else:
             if turn["outcome"] not in LAUNCHED_OUTCOMES:
                 raise ValueError(f"invalid launched turn outcome: {turn['outcome']!r}")
-            if not _is_nonneg_int(turn["steps"]) or not _is_nonneg_int(turn["tool_calls"]):
+            if turn["outcome"] != "unknown" and (
+                not _is_nonneg_int(turn["steps"]) or not _is_nonneg_int(turn["tool_calls"])
+            ):
                 raise ValueError("launched turn requires non-negative integer steps and tool_calls")
-            if turn["finish_reason"] is not None and not isinstance(turn["finish_reason"], str):
-                raise ValueError("finish_reason must be string or null")
             for counter in usage.values():
                 _validate_counter(counter, require_zero=False)
 
         seen_runs[run_id] = turn
+
+
+def _temp_path(lib_dir, operation_id):
+    return lib_dir / f".{operation_id}.{os.getpid()}.{secrets.token_hex(8)}.part"
 
 
 def _check_root(root):
@@ -217,15 +138,18 @@ def write_operation(root, record):
         raise FileExistsError(f"operation record already exists: {operation_id}")
 
     payload = json.dumps(record, indent=2, ensure_ascii=False).encode("utf-8")
-    tmp = lib_dir / f".{operation_id}.{os.getpid()}.part"
+    tmp = _temp_path(lib_dir, operation_id)
+    owned = False
     try:
         with open(tmp, "xb") as handle:
+            owned = True
             handle.write(payload)
             handle.flush()
             os.fsync(handle.fileno())
         os.link(tmp, target)
     finally:
-        tmp.unlink(missing_ok=True)
+        if owned:
+            tmp.unlink(missing_ok=True)
     return target
 
 
@@ -240,7 +164,7 @@ def read_operation(root, library_id, operation_id):
     target = lib_dir / f"{operation_id}.json"
     if target.is_symlink() or not target.is_file():
         raise ValueError("operation record is missing or invalid")
-    record = _strict_loads(target.read_text(encoding="utf-8"))
+    record = strict_loads(target.read_bytes())
     _validate_record(record)
     if record["library_id"] != library_id or record["operation_id"] != operation_id:
         raise ValueError("operation record identity does not match requested path")
@@ -263,4 +187,5 @@ def list_operations(root, library_id):
         if path.is_symlink():
             raise ValueError("symlink not allowed in evidence directory")
         records.append(read_operation(root_path, library_id, path.stem))
+    records.sort(key=lambda rec: (parse_utc_timestamp(rec["started_at"]), rec["operation_id"]))
     return records

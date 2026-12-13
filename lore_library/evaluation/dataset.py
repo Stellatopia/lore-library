@@ -5,35 +5,11 @@ content digests, and semantic cross-references without mutating the bundle.
 """
 
 import hashlib
-import json
-import re
 from pathlib import Path
 
-UUID_RE = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$")
-SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
-
-
-def _is_int(value):
-    return type(value) is int
-
-
-def _strict_loads(data):
-    def reject_constant(token):
-        raise ValueError(f"non-finite JSON constant: {token}")
-
-    def reject_duplicates(pairs):
-        obj = {}
-        for key, val in pairs:
-            if key in obj:
-                raise ValueError(f"duplicate JSON key: {key}")
-            obj[key] = val
-        return obj
-
-    return json.loads(
-        data.decode("utf-8"),
-        parse_constant=reject_constant,
-        object_pairs_hook=reject_duplicates,
-    )
+from lore_library import sources
+from lore_library.evaluation._schema import strict_loads, validate_definition
+from lore_library.problems import Problem
 
 
 def _confined_file(root, rel_path):
@@ -54,14 +30,12 @@ def _confined_file(root, rel_path):
 
 
 def _validate_span(span, doc_lines):
-    if not isinstance(span, dict):
-        raise ValueError("evidence span must be an object")
-    key = span.get("document_key")
-    start = span.get("start_line")
-    end = span.get("end_line")
+    key = span["document_key"]
+    start = span["start_line"]
+    end = span["end_line"]
     if key not in doc_lines:
         raise ValueError(f"unknown document_key: {key}")
-    if not _is_int(start) or not _is_int(end) or start < 1 or end < start or end > doc_lines[key]:
+    if end < start or end > doc_lines[key]:
         raise ValueError(f"invalid line range {start}-{end} for document {key}")
 
 
@@ -73,131 +47,91 @@ def load_dataset(root):
     resolved_root = root_path.resolve()
 
     manifest_path = _confined_file(resolved_root, "dataset.json")
-    manifest = _strict_loads(manifest_path.read_bytes())
-    if not isinstance(manifest, dict):
-        raise ValueError("dataset manifest must be an object")
-    if manifest.get("schema_version") != 1 or not _is_int(manifest.get("schema_version")):
-        raise ValueError("unsupported dataset schema_version")
-    if manifest.get("artifact_type") != "dataset":
-        raise ValueError("invalid dataset artifact_type")
-    for field in ("artifact_id", "dataset_id"):
-        if not isinstance(manifest.get(field), str) or not UUID_RE.match(manifest[field]):
-            raise ValueError(f"invalid dataset {field}")
+    manifest = strict_loads(manifest_path.read_bytes())
+    validate_definition("Dataset", manifest)
 
-    documents = manifest.get("documents")
-    if not isinstance(documents, list) or not documents:
+    documents = manifest["documents"]
+    if not documents:
         raise ValueError("dataset must declare at least one document")
     doc_lines = {}
-    seen_paths = set()
+    seen_paths = {manifest_path}
     for doc in documents:
-        if not isinstance(doc, dict):
-            raise ValueError("document entry must be an object")
-        key = doc.get("key")
-        if not isinstance(key, str) or not key.strip() or key in doc_lines:
-            raise ValueError(f"invalid or duplicate document key: {key}")
-        expected_sha = doc.get("sha256")
-        if not isinstance(expected_sha, str) or not SHA256_RE.match(expected_sha):
-            raise ValueError(f"invalid document sha256 for {key}")
-        file_path = _confined_file(resolved_root, doc.get("path"))
+        key = doc["key"]
+        if key in doc_lines:
+            raise ValueError(f"duplicate document key: {key}")
+        file_path = _confined_file(resolved_root, doc["path"])
         if file_path in seen_paths:
-            raise ValueError(f"duplicate document path: {doc.get('path')}")
+            raise ValueError(f"duplicate or aliased document path: {doc['path']}")
         seen_paths.add(file_path)
         raw = file_path.read_bytes()
-        if hashlib.sha256(raw).hexdigest() != expected_sha:
+        if hashlib.sha256(raw).hexdigest() != doc["sha256"]:
             raise ValueError(f"document digest mismatch for {key}")
-        doc_lines[key] = len(raw.splitlines())
+        try:
+            sources.validate_upload(doc["filename"], raw)
+        except Problem as exc:
+            raise ValueError(f"invalid upload document {key}: {exc.kind}") from exc
+        doc_lines[key] = sources.count_lines(raw)
 
-    cases = manifest.get("cases")
-    if not isinstance(cases, list):
-        raise ValueError("dataset cases must be a list")
-    case_ids = []
     seen_cases = set()
-    for case in cases:
-        if not isinstance(case, dict):
-            raise ValueError("case entry must be an object")
-        cid = case.get("case_id")
-        question = case.get("question")
-        if not isinstance(cid, str) or not cid.strip() or cid in seen_cases:
-            raise ValueError(f"invalid or duplicate case_id: {cid}")
-        if not isinstance(question, str) or not question.strip():
+    for case in manifest["cases"]:
+        cid = case["case_id"]
+        if cid in seen_cases:
+            raise ValueError(f"duplicate case_id: {cid}")
+        if not case["question"].strip():
             raise ValueError(f"blank question for case {cid}")
-        if "top_k" in case:
-            top_k = case["top_k"]
-            if not _is_int(top_k) or not 1 <= top_k <= 20:
-                raise ValueError(f"invalid top_k for case {cid}: {top_k}")
         seen_cases.add(cid)
-        case_ids.append(cid)
 
-    oracle_ref = manifest.get("oracle")
-    if not isinstance(oracle_ref, dict):
-        raise ValueError("dataset missing oracle reference")
-    oracle_id = oracle_ref.get("artifact_id")
-    oracle_sha = oracle_ref.get("sha256")
-    if not isinstance(oracle_id, str) or not UUID_RE.match(oracle_id):
-        raise ValueError("invalid oracle artifact_id")
-    if not isinstance(oracle_sha, str) or not SHA256_RE.match(oracle_sha):
-        raise ValueError("invalid oracle sha256")
-    oracle_path = _confined_file(resolved_root, oracle_ref.get("path"))
+    oracle_ref = manifest["oracle"]
+    oracle_path = _confined_file(resolved_root, oracle_ref["path"])
+    if oracle_path in seen_paths:
+        raise ValueError(f"oracle path aliases another bundle artifact: {oracle_ref['path']}")
     oracle_bytes = oracle_path.read_bytes()
-    if hashlib.sha256(oracle_bytes).hexdigest() != oracle_sha:
+    if hashlib.sha256(oracle_bytes).hexdigest() != oracle_ref["sha256"]:
         raise ValueError("oracle digest mismatch")
 
-    oracle = _strict_loads(oracle_bytes)
-    if not isinstance(oracle, dict):
-        raise ValueError("oracle must be an object")
-    if oracle.get("schema_version") != 1 or not _is_int(oracle.get("schema_version")):
-        raise ValueError("unsupported oracle schema_version")
-    if oracle.get("artifact_type") != "oracle":
-        raise ValueError("invalid oracle artifact_type")
-    if oracle.get("artifact_id") != oracle_id:
+    oracle = strict_loads(oracle_bytes)
+    validate_definition("Oracle", oracle)
+    if oracle["artifact_id"] != oracle_ref["artifact_id"]:
         raise ValueError("oracle artifact_id mismatch")
-    if oracle.get("dataset_id") != manifest["dataset_id"]:
+    if oracle["dataset_id"] != manifest["dataset_id"]:
         raise ValueError("oracle dataset_id mismatch")
+    if not oracle["rubric"].strip():
+        raise ValueError("oracle rubric must not be blank")
 
     for unit_list_key in ("required_topics", "required_claims"):
-        units = oracle.get(unit_list_key, [])
-        if not isinstance(units, list):
-            raise ValueError(f"oracle {unit_list_key} must be a list")
         seen_units = set()
-        for unit in units:
-            if not isinstance(unit, dict):
-                raise ValueError(f"oracle {unit_list_key} entry must be an object")
-            uid = unit.get("unit_id")
-            if not isinstance(uid, str) or not uid.strip() or uid in seen_units:
-                raise ValueError(f"invalid or duplicate unit_id: {uid}")
+        for unit in oracle[unit_list_key]:
+            uid = unit["unit_id"]
+            if uid in seen_units:
+                raise ValueError(f"duplicate {unit_list_key} unit_id: {uid}")
             seen_units.add(uid)
-            for span in unit.get("evidence", []):
+            for span in unit["evidence"]:
                 _validate_span(span, doc_lines)
 
-    oracle_cases = oracle.get("cases")
-    if not isinstance(oracle_cases, list):
-        raise ValueError("oracle cases must be a list")
     oracle_case_ids = set()
-    for ocase in oracle_cases:
-        if not isinstance(ocase, dict):
-            raise ValueError("oracle case must be an object")
-        cid = ocase.get("case_id")
-        if not isinstance(cid, str) or cid in oracle_case_ids:
-            raise ValueError(f"invalid or duplicate oracle case_id: {cid}")
+    for ocase in oracle["cases"]:
+        cid = ocase["case_id"]
+        if cid in oracle_case_ids:
+            raise ValueError(f"duplicate oracle case_id: {cid}")
         oracle_case_ids.add(cid)
         seen_claims = set()
-        for claim in ocase.get("required_claims", []):
-            uid = claim.get("unit_id")
-            if not isinstance(uid, str) or not uid.strip() or uid in seen_claims:
-                raise ValueError(f"invalid or duplicate claim unit_id: {uid}")
+        for claim in ocase["required_claims"]:
+            uid = claim["unit_id"]
+            if uid in seen_claims:
+                raise ValueError(f"duplicate claim unit_id: {uid}")
             seen_claims.add(uid)
-            for span in claim.get("evidence", []):
+            for span in claim["evidence"]:
                 _validate_span(span, doc_lines)
-        for span in ocase.get("expected_lines", []):
-            _validate_span(span, doc_lines)
-        relevance = ocase.get("relevance")
+        expected_lines = ocase["expected_lines"]
+        if expected_lines is not None:
+            for span in expected_lines:
+                _validate_span(span, doc_lines)
+        relevance = ocase["relevance"]
         if relevance is not None:
-            if not isinstance(relevance, dict):
-                raise ValueError("oracle relevance must be an object or null")
             seen_rel = set()
-            for judgment in relevance.get("judgments", []):
-                uid = judgment.get("unit_id")
-                if not isinstance(uid, str) or not uid.strip() or uid in seen_rel:
+            for judgment in relevance["judgments"]:
+                uid = judgment["unit_id"]
+                if not uid.strip() or uid in seen_rel:
                     raise ValueError(f"invalid or duplicate relevance unit_id: {uid}")
                 seen_rel.add(uid)
 

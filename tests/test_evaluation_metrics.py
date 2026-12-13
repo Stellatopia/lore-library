@@ -212,3 +212,59 @@ def test_conflicting_binding_identity_rejected(conflict):
 def test_invalid_expected_ranges_raise_value_error(bad_expected):
     with pytest.raises(ValueError):
         metric("evidence_coverage", [bad_expected], [reference(2, 3)], [binding(SOURCE)])
+
+
+def test_precision_is_known_when_occupied_slots_are_judged_without_full_recall():
+    """EVAL-R01: precision and recall are independent under an incomplete relevant population."""
+    result = metric("ranked_retrieval", ["a"], {"a": True}, 1, False, "complete")
+    check_ratio(result["precision"], "measured", 1, 1, 1)
+    check_ratio(result["recall"], "unknown", None, None, None)
+    result = metric("ranked_retrieval", ["b", "c"], {"b": False, "c": True}, 3, False, "complete")
+    check_ratio(result["precision"], "measured", 1, 3, 1 / 3)
+    assert result["recall"]["status"] == "unknown" and result["recall"]["value"] is None
+
+
+def test_unjudged_slot_withholds_exact_precision_and_bounds_recall():
+    """EVAL-R01: an unjudged occupied slot never earns exact precision or assumes irrelevance."""
+    result = metric("ranked_retrieval", ["a", "zzz"], {"a": True, "b": True}, 2, True, "complete")
+    check_ratio(result["precision"], "unknown", None, 2, None)
+    check_ratio(result["recall"], "lower_bound", 1, 2, 0.5)
+    assert result["precision"]["counts"] == {"relevant": 1, "irrelevant": 0, "unjudged": 1, "duplicates": 0}
+    assert result["recall"]["counts"] == result["precision"]["counts"]
+
+
+def test_known_invalid_verification_is_invalid_not_unverified():
+    """EVAL-R01: a binding whose original was checked and found invalid makes references invalid."""
+    result = metric("reference_validity", [reference(2, 3)], [binding(SOURCE, verification="invalid")])
+    check_ratio(result, "measured", 0, 1, 0)
+    assert result["counts"] == {"valid": 0, "invalid": 1, "unverified": 0}
+
+
+@pytest.mark.parametrize("verification", ["Verified", "pending", None, True])
+def test_unknown_verification_disposition_is_an_input_error(verification):
+    with pytest.raises(ValueError):
+        metric("reference_validity", [reference(2, 3)], [binding(SOURCE, verification=verification)])
+
+
+@pytest.mark.parametrize(
+    "changes",
+    [
+        {"judgments": {"a": "yes"}},
+        {"judgments": None},
+        {"complete_population": "yes"},
+        {"ranked": "abc"},
+        {"ranked": None},
+    ],
+)
+def test_contradictory_ranked_inputs_are_rejected(changes):
+    """EVAL-R01: reject contradictory state/shape instead of producing a ratio."""
+    options = {"judgments": {"a": True}, "complete_population": True, "ranked": ["a"]} | changes
+    with pytest.raises(ValueError):
+        metric(
+            "ranked_retrieval",
+            options["ranked"],
+            options["judgments"],
+            1,
+            options["complete_population"],
+            "complete",
+        )

@@ -277,3 +277,99 @@ def test_reject_duplicate_oracle_units_and_inverted_range(tmp_path, kind):
     save(tmp_path / "dataset.json", manifest)
     with pytest.raises((ValueError, OSError)):
         load(tmp_path)
+
+
+@pytest.mark.parametrize(
+    ("target", "mutate"),
+    [
+        ("manifest", lambda m: m["documents"][0].pop("filename")),
+        ("manifest", lambda m: m["documents"][0].update(extra="PRIVATE-EXTRA")),
+        ("manifest", lambda m: m["documents"][0].update(filename="no-extension")),
+        ("manifest", lambda m: m["documents"][0].update(filename="x" * 256)),
+        ("manifest", lambda m: m["cases"][0].update(question="q" * 2001)),
+        ("manifest", lambda m: m["cases"][0].update(question="   ")),
+        ("manifest", lambda m: m["documents"][0].update(key="../escape")),
+        ("manifest", lambda m: m.update(expected_outcome="answer")),
+        ("oracle", lambda o: o.pop("rubric")),
+        ("oracle", lambda o: o.update(rubric="   ")),
+        ("oracle", lambda o: o.update(as_of={"private": "nested"})),
+        ("oracle", lambda o: o["cases"][0].update(expected_outcome="maybe")),
+        ("oracle", lambda o: o["cases"][0].pop("expected_outcome")),
+        ("oracle", lambda o: o["cases"][0].update(extra_claim="PRIVATE-EXTRA")),
+        ("oracle", lambda o: o["cases"][0]["required_claims"][0].pop("description")),
+        ("oracle", lambda o: o["cases"][0].update(expected_lines="all")),
+        ("oracle", lambda o: o.update(required_topics=None)),
+        ("oracle", lambda o: o.pop("required_topics")),
+        ("oracle", lambda o: o.update(extra_rubric="PRIVATE-EXTRA")),
+        (
+            "oracle",
+            lambda o: o["cases"][0].update(
+                relevance={
+                    "snapshot_sha256": "b" * 64,
+                    "complete_relevant_population": False,
+                    "judgments": [{"unit_id": "01-rules.md#L1-L2", "relevant": "yes"}],
+                }
+            ),
+        ),
+        ("oracle", lambda o: o["cases"].append(dict(o["cases"][0]))),
+        ("manifest", lambda m: m["cases"].append({"case_id": "extra", "question": "?"})),
+    ],
+)
+def test_closed_schema_and_required_fields_are_enforced_locally(tmp_path, target, mutate):
+    """EVAL-R02: the local validator enforces the approved closed schema, required fields and limits."""
+    manifest, oracle = write_bundle(tmp_path)
+    mutate(manifest if target == "manifest" else oracle)
+    save(tmp_path / "oracle.json", oracle)
+    save(tmp_path / "dataset.json", manifest)
+    with pytest.raises((ValueError, OSError)):
+        load(tmp_path)
+
+
+def test_null_expected_lines_and_optional_fields_remain_valid(tmp_path):
+    """EVAL-R02: legitimate nulls are preserved, not iterated or rejected."""
+    manifest, oracle = write_bundle(tmp_path)
+    oracle["cases"][0]["expected_lines"] = None
+    oracle["cases"][0]["relevance"] = {
+        "snapshot_sha256": "b" * 64,
+        "complete_relevant_population": False,
+        "judgments": [{"unit_id": "01-rules.md#L1-L2", "relevant": True}],
+    }
+    manifest["cases"][1].pop("top_k")
+    manifest["oracle"]["sha256"] = save(tmp_path / "oracle.json", oracle)
+    save(tmp_path / "dataset.json", manifest)
+    loaded_manifest, loaded_oracle = load(tmp_path)
+    assert loaded_manifest == manifest and loaded_oracle == oracle
+    assert loaded_oracle["cases"][0]["expected_lines"] is None
+
+
+def test_crlf_and_bare_lf_documents_count_lines_like_the_product(tmp_path):
+    """EVAL-R02: evidence ranges are validated against the product's LF-delimited line count."""
+    manifest, oracle = write_bundle(tmp_path)
+    # Document "a" has three CRLF-terminated lines: a range on line 3 is valid, line 4 is not.
+    oracle["cases"][0]["expected_lines"] = [{"document_key": "a", "start_line": 3, "end_line": 3}]
+    manifest["oracle"]["sha256"] = save(tmp_path / "oracle.json", oracle)
+    save(tmp_path / "dataset.json", manifest)
+    assert load(tmp_path)[1]["cases"][0]["expected_lines"][0]["end_line"] == 3
+
+    oracle["cases"][0]["expected_lines"] = [{"document_key": "a", "start_line": 4, "end_line": 4}]
+    manifest["oracle"]["sha256"] = save(tmp_path / "oracle.json", oracle)
+    save(tmp_path / "dataset.json", manifest)
+    with pytest.raises((ValueError, OSError)):
+        load(tmp_path)
+
+
+def test_bundle_artifacts_may_not_alias_each_other(tmp_path):
+    """EVAL-R02: an oracle, document or manifest locator may not resolve to the same file."""
+    manifest, _ = write_bundle(tmp_path)
+    manifest["oracle"].update(path="input/a.md", sha256=manifest["documents"][0]["sha256"])
+    save(tmp_path / "dataset.json", manifest)
+    with pytest.raises(ValueError, match="alias"):
+        load(tmp_path)
+
+    second = tmp_path / "second"
+    second.mkdir()
+    manifest, _ = write_bundle(second)
+    manifest["documents"][0].update(path="dataset.json")
+    save(second / "dataset.json", manifest)
+    with pytest.raises(ValueError, match="alias"):
+        load(second)
