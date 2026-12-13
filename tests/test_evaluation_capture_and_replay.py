@@ -10,6 +10,8 @@ from importlib import import_module
 
 import pytest
 from test_evaluation_dataset import write_bundle
+from test_evaluation_evidence import record as operation_record
+from test_evaluation_evidence import validator as primitive_validator
 from test_evaluation_integration_schema import (
     ARTIFACT_A,
     ARTIFACT_B,
@@ -151,9 +153,10 @@ def write_replay_bundle(root):
         "sha256": _digest(oracle_bytes),
     }
 
-    op_bytes = json.dumps(
-        {"schema_version": 1, "artifact_type": "operation", "operation_id": OPERATION}
-    ).encode()
+    operation = operation_record(OPERATION)
+    operation["turns"][0]["run_id"] = RUN_ID
+    primitive_validator().validate(operation)
+    op_bytes = json.dumps(operation).encode("utf-8")
     op_path = root / "ops" / f"{OPERATION}.json"
     op_path.parent.mkdir(parents=True, exist_ok=True)
     op_path.write_bytes(op_bytes)
@@ -292,6 +295,16 @@ def write_replay_bundle(root):
     }
     report_ref = _save(root, "report-a.json", report)
 
+    # Validate the referenced primitive itself, not only the surrounding ArtifactRef.
+    stored_operation = json.loads(op_path.read_bytes())
+    primitive_validator().validate(stored_operation)
+    assert stored_operation == operation
+    assert stored_operation["operation_id"] == op_ref["artifact_id"] == observation["operation_id"]
+    assert stored_operation["library_id"] == observation["library_id"] == run_manifest["library_id"]
+    assert stored_operation["outcome"] == observation["answer"]["grounding_status"]
+    assert _digest(op_path.read_bytes()) == op_ref["sha256"]
+    assert observation["operation_record"] == run_manifest["cases"][0]["ask"]["operation_record"] == op_ref
+
     # Prove every generated input artifact conforms to the integration schema before replay runs.
     validator = _validator()
     for artifact in (observation, run_start, run_manifest, profile, judgment_set, report):
@@ -377,8 +390,10 @@ def test_capture_write_publishes_valid_record_then_refuses_symlink_escape(tmp_pa
     # Escaping target with an otherwise identical schema-valid observation.
     external = tmp_path / "external"
     external.mkdir()
-    sentinel = external / f"{OBS_B}.json"
+    sentinel = external / "unrelated-sentinel.json"
     sentinel.write_text('{"sentinel": true}', encoding="utf-8")
+    escaped_artifact = external / f"{OBS_B}.json"
+    assert not escaped_artifact.exists()
     escaping = tmp_path / "escape"
     (escaping / "v1").mkdir(parents=True)
     (escaping / "v1" / LIBRARY).symlink_to(external, target_is_directory=True)
@@ -388,6 +403,7 @@ def test_capture_write_publishes_valid_record_then_refuses_symlink_escape(tmp_pa
     validator.validate(same_record)
     with pytest.raises((ValueError, OSError)):
         _capture("write_observation", escaping, same_record)
+    assert not escaped_artifact.exists()
     assert sentinel.read_text(encoding="utf-8") == '{"sentinel": true}'
     assert sorted(external.iterdir()) == [sentinel]
 
