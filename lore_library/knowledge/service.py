@@ -17,12 +17,12 @@ import secrets
 import threading
 import time
 from dataclasses import dataclass
-from uuid import UUID
+from uuid import UUID, uuid4
 
 from psycopg import sql
 
 from lore_library import sources
-from lore_library.knowledge import opencode, wiki
+from lore_library.knowledge import evidence, opencode, wiki
 from lore_library.knowledge import qmd as qmd_adapter
 from lore_library.problems import Problem
 
@@ -50,6 +50,95 @@ class Session:
     token: str
     library_id: str
     mode: str
+    operation: "_Operation | None" = None
+
+
+class _Operation:
+    """Per-admitted-session collector of normalized turn summaries (TR-01..06).
+
+    Bound to one admitted Session, never shared across libraries. Each attempted adapter invocation
+    gets a distinct ``run_id``; retries of one logical turn reference the immediately preceding
+    attempt. The immutable record is finalized once on the admitted terminal path.
+    """
+
+    FINISH = frozenset({"stop", "tool-calls", "length", "error"})
+
+    def __init__(self, library_id, kind, started_mono, adapter):
+        self.library_id = library_id
+        self.kind = kind
+        self.operation_id = str(uuid4())
+        self.started_at = _utc_now()
+        self.started_mono = started_mono
+        self.adapter = adapter
+        self.turns: list[dict] = []
+        self._last_attempt: dict[str, dict] = {}  # purpose -> previous turn
+
+    def record(self, purpose, started_mono, started_at, trace):
+        """Append one launched turn from an actual trace."""
+        previous = self._last_attempt.get(purpose)
+        finish = trace["finish_reason"]
+        turn = {
+            "run_id": str(uuid4()),
+            "purpose": purpose,
+            "attempt": (previous["attempt"] + 1) if previous else 1,
+            "previous_run_id": previous["run_id"] if previous else None,
+            "started_at": started_at,
+            "ended_at": _utc_now(),
+            "duration_ms": max(0, int((time.monotonic() - started_mono) * 1000)),
+            "launched": True,
+            "outcome": "completed" if trace["ok"] else "failed",
+            "steps": trace["steps"],
+            "tool_calls": trace["tool_calls"],
+            "finish_reason": finish if finish in self.FINISH else ("other" if finish else None),
+            "usage": _usage_evidence(trace),
+        }
+        self.turns.append(turn)
+        self._last_attempt[purpose] = turn
+        return turn
+
+    def finalize(self, outcome, problem_type=None):
+        """Return the immutable record for this operation."""
+        return {
+            "schema_version": 1,
+            "artifact_type": "operation",
+            "operation_id": self.operation_id,
+            "library_id": self.library_id,
+            "kind": self.kind,
+            "started_at": self.started_at,
+            "ended_at": _utc_now(),
+            "duration_ms": max(0, int((time.monotonic() - self.started_mono) * 1000)),
+            "outcome": outcome,
+            "problem_type": problem_type,
+            "adapter": self.adapter,
+            "turns": self.turns,
+        }
+
+
+def _utc_now():
+    return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+
+
+USAGE_KEYS = ("input", "output", "reasoning", "cache_read", "cache_write")
+
+
+def _usage_evidence(trace):
+    """The measured usage counters of a trace; zero counters when the adapter reported none.
+
+    A trace without usage evidence (an adapter that never reported usage, or a test double) is
+    recorded as five zero counters so record-keeping can never fail the model run itself.
+    """
+    zero = {"observed_sum": None, "reported_steps": 0, "observed_steps": 0}
+    counters = trace.get("usage_evidence")
+    if not isinstance(counters, dict):
+        counters = {}
+    return {key: dict(counters.get(key, zero)) for key in USAGE_KEYS}
+
+
+def _turn_purpose(name, mode):
+    """The closed turn purpose for one adapter invocation."""
+    if mode == "ask":
+        return "answer"
+    return "plan" if name == "wiki-plan" else "article"
 
 
 class PlanInvalid(ValueError):
@@ -152,7 +241,12 @@ class KnowledgeService:
             self._run_lock.release()
             raise
         token = secrets.token_urlsafe(32)
-        session = Session(token, str(library_id), mode)
+        session = Session(
+            token,
+            str(library_id),
+            mode,
+            _Operation(str(library_id), mode, time.monotonic(), self._adapter_identity()),
+        )
         self.sessions[token] = session
         self._drafts[session.library_id] = {"plan": None, "articles": {}}
         return session
@@ -165,10 +259,24 @@ class KnowledgeService:
 
     def _run(self, session, prompt, name):
         """One OpenCode turn; a runtime that cannot run is reported, never faked."""
+        started_mono, started_at = time.monotonic(), _utc_now()
         try:
-            return opencode.run(self.settings, session, prompt, name)
+            trace = opencode.run(self.settings, session, prompt, name)
         except RUN_FAILURES as exc:
             raise Problem("runtime-unavailable") from exc
+        session.operation.record(_turn_purpose(name, session.mode), started_mono, started_at, trace)
+        return trace
+
+    def _adapter_identity(self):
+        """Nonsecret model adapter identity for the operation record."""
+        limit = self.settings.output_limit
+        return {
+            "name": "opencode",
+            "version": None,
+            "model": self.settings.model,
+            "variant": self.settings.variant if self.settings.variant in ("low",) else None,
+            "output_limit": limit if isinstance(limit, int) and not isinstance(limit, bool) else None,
+        }
 
     # -- stored wiki --------------------------------------------------------
     def articles(self, library_id):
@@ -513,11 +621,13 @@ class KnowledgeService:
             "saved_count": 0,
             "completed_count": 0,
         }
+        operation = session.operation
         try:
             self._generate(session, report)
         finally:
             self._release(session)
         report["duration_s"] = round(time.time() - started, 2)
+        self._publish_operation(operation, "complete" if report["published"] else "incomplete", report)
         self._keep(library_id, "generate", report)
         return report
 
@@ -704,8 +814,29 @@ class KnowledgeService:
             "usage": trace["usage"],
             "duration_s": round(time.time() - started, 2),
         }
+        self._publish_operation(session.operation, status, result)
         self._keep(library_id, "ask", result)
         return result
+
+    def _publish_operation(self, operation, outcome, payload):
+        """Finalize the immutable operation record and correlate it in the public response.
+
+        An evidence write failure changes only ``evidence_status``; it never changes the original
+        result and never masks the original exception.
+        """
+        try:
+            # The evidence root is service-owned. Creating it is best-effort: an operator-owned
+            # obstruction (a file where the root belongs) must never fail or undo the public result.
+            base = self.settings.runtime_dir / "evidence"
+            base.mkdir(exist_ok=True)
+            root = base / "v1"  # the operation writer publishes under <root>/<library>/<operation>
+            root.mkdir(exist_ok=True)
+            evidence.write_operation(root, operation.finalize(outcome))
+            status = "available"
+        except (ValueError, OSError):
+            status = "unavailable"
+        payload["operation_id"] = operation.operation_id
+        payload["evidence_status"] = status
 
     def _keep(self, library_id, kind, payload):
         """Keep a copy of a model run's result in the runtime directory: a run outlives its client."""
