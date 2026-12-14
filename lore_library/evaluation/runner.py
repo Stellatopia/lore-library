@@ -141,14 +141,21 @@ def plan_case_search(question, top_k):
 
 
 def _step(
-    disposition, *, domain_outcome=None, problem_type=None, operation_id=None, observation=None, reason=None
+    disposition,
+    *,
+    domain_outcome=None,
+    problem_type=None,
+    operation_id=None,
+    operation_record=None,
+    observation=None,
+    reason=None,
 ):
     return {
         "disposition": disposition,
         "domain_outcome": domain_outcome,
         "problem_type": problem_type,
         "operation_id": operation_id,
-        "operation_record": None,  # the evidence root is service-owned; the runner is not given it
+        "operation_record": operation_record,
         "observation": observation,
         "reason": reason,
     }

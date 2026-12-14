@@ -818,10 +818,11 @@ class KnowledgeService:
 
     def _publish_observation(self, observation):
         """Publish one operation-bound observation (id = operation id); never raises."""
-        if observation is None:
-            return None
+        capture = self._capture_for(observation["library_id"]) if observation is not None else None
+        if capture is None:
+            return None  # nothing to publish, or capture does not cover this library
         try:
-            capture_adapter.write_observation(self.settings.capture["capture_root"], observation)
+            capture_adapter.write_observation(capture["capture_root"], observation)
         except (ValueError, OSError):
             return None  # a capture failure is distinct from the public result
         return observation["artifact_id"]
@@ -862,18 +863,19 @@ class KnowledgeService:
             self._fail_operation(operation, None)
             raise
         self._keep(library_id, "generate", report)
-        # The Wiki as committed at the publication boundary; its operation record now exists.
-        self._publish_observation(
-            self._operation_observation(
-                operation,
-                "wiki",
-                "completed",
-                record=operation.record_ref,
-                snapshots=[snapshot["snapshot"]] if snapshot else [],
-                published=snapshot["snapshot"]["snapshot_sha256"] if snapshot else None,
-                bindings=snapshot["bindings"] if snapshot else None,
+        if snapshot is not None:
+            # The Wiki as committed at the publication boundary; its operation record now exists.
+            self._publish_observation(
+                self._operation_observation(
+                    operation,
+                    "wiki",
+                    "completed",
+                    record=operation.record_ref,
+                    snapshots=[snapshot["snapshot"]],
+                    published=snapshot["snapshot"]["snapshot_sha256"],
+                    bindings=snapshot["bindings"],
+                )
             )
-        )
         return report
 
     def _plan(self, session, report):
