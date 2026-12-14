@@ -79,6 +79,35 @@ def _publish_exclusive(target, payload):
             tmp.unlink(missing_ok=True)
 
 
+def operation_path(library_id, operation_id):
+    """Capture-root-relative locator of an operation record copy: ``v1/<library>/operations/<id>.json``."""
+    return f"{LAYOUT}/{library_id}/operations/{operation_id}.json"
+
+
+def write_operation_copy(root, library_id, operation_id, raw):
+    """Publish the exact bytes of an operation record under the private capture root, immutably.
+
+    A run verifies and imports the record an observation cites from here. The same exclusive
+    publication and symlink rejection as for observations apply.
+    """
+    _require_uuid(library_id, "library_id")
+    _require_uuid(operation_id, "operation_id")
+    root_path = Path(root)
+    if root_path.is_symlink():
+        raise ValueError("capture root cannot be a symlink")
+    if not root_path.exists() or not root_path.is_dir():
+        raise OSError("capture root must be an existing directory")
+    directory = _reject_symlink_segments(root_path, (LAYOUT, library_id, "operations"))
+    if directory.exists() and not directory.is_dir():
+        raise OSError("capture operations path is obstructed by a non-directory")
+    (root_path / LAYOUT).mkdir(exist_ok=True)
+    (root_path / LAYOUT / library_id).mkdir(exist_ok=True)
+    directory.mkdir(exist_ok=True)
+    _reject_symlink_segments(root_path, (LAYOUT, library_id, "operations"))
+    _publish_exclusive(directory / f"{operation_id}.json", raw)
+    return operation_path(library_id, operation_id)
+
+
 def write_observation(root, observation):
     """Publish one observation record immutably and return its path.
 

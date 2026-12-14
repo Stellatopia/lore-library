@@ -15,6 +15,7 @@ from pipeline import (
     read_step,
     ref,
     topic,
+    wiki,
 )
 
 pytestmark = pytest.mark.usefixtures("fresh")
@@ -68,3 +69,77 @@ def test_unavailable_evidence_does_not_undo_publication(rigs, fake):
     assert generated["operation_id"]
     assert rig.c.get(rig.url(library_id) + "/wiki").json()["items"]
     assert evidence_root.read_text(encoding="utf-8") == "operator-owned obstruction"
+
+
+def test_turn_identity_is_allocated_per_logical_turn_with_retry_parents():
+    """COR-01: a retry references its own preceding attempt; another article starts at attempt 1."""
+    from lore_library.knowledge import service as service_module
+
+    operation = service_module._Operation(
+        "10000000-0000-4000-8000-000000000001", "generate", 0.0, {"name": "opencode"}
+    )
+    names = ("wiki-01-rules-a1", "wiki-01-rules-a2", "wiki-02-owner-a1")
+    turns = []
+    for name in names:
+        purpose = service_module._turn_purpose(name, "generate")
+        turn = operation.begin(purpose, service_module._turn_key(name), 0.0, "2026-01-01T00:00:00Z")
+        operation.complete(turn, 0.0, {"finish_reason": "stop", "ok": True, "steps": 1, "tool_calls": 0})
+        turns.append(turn)
+    assert [turn["attempt"] for turn in turns] == [1, 2, 1]
+    assert turns[1]["previous_run_id"] == turns[0]["run_id"] != turns[2]["run_id"]
+    assert turns[0]["previous_run_id"] is None and turns[2]["previous_run_id"] is None
+    assert len({turn["run_id"] for turn in turns}) == 3
+
+
+def test_ranked_unit_identity_changes_with_the_article_bytes():
+    """CAP-02: the same filename and range over changed bytes is a different ranked unit."""
+    from lore_library.evaluation import capture as capture_adapter
+    from lore_library.knowledge.service import KnowledgeService
+
+    hit = {
+        "document": {"filename": "01-rules.md", "start_line": 2, "end_line": 3},
+        "original_rank": 1,
+        "score": {"value": 1.0, "semantics": "bm25"},
+        "mapping_status": "mapped",
+        "source_refs": [],
+    }
+    first = capture_adapter.build_snapshot([{"filename": "01-rules.md", "content": "Limit: 12\n"}])
+    second = capture_adapter.build_snapshot([{"filename": "01-rules.md", "content": "Limit: 25\n"}])
+
+    def unit(snapshot):
+        return KnowledgeService._retrieval(None, "limit", 5, snapshot, [hit])["hits"]["items"][0]["unit_id"]
+
+    assert unit(first) != unit(second)
+    digest = next(a["content_sha256"] for a in first["articles"])
+    assert unit(first) == f"{first['snapshot_sha256']}:01-rules.md:{digest}:2:3"
+
+
+def test_admitted_adapter_failure_is_finalized_and_correlated(rigs, fake, monkeypatch):
+    """COR-02: an admitted run whose adapter raises ends in a failed record and a correlated Problem."""
+    from lore_library.knowledge import service as service_module
+
+    rig = rigs("admitted-adapter-failure")
+    library, (policy, _) = prepared(rig)
+    library_id = library["id"]
+
+    def refused(*_args, **_kwargs):
+        raise OSError("adapter refused before any trace")
+
+    monkeypatch.setattr(service_module.opencode, "run", refused)
+    response = rig.c.post(rig.url(library_id) + "/wiki/generate")
+    assert response.status_code == 503, response.text
+    problem = response.json()
+    assert problem["type"] == "urn:lorelibrary:problem:runtime-unavailable"
+    assert problem["evidence_status"] == "available" and problem["operation_id"]
+    assert (
+        {"type", "title", "status"}
+        <= set(problem)
+        <= {"type", "title", "status", "operation_id", "evidence_status"}
+    )
+    record = read_record(rig, library_id, problem)
+    assert record["kind"] == "generate" and record["outcome"] == "failed"
+    assert record["problem_type"] == "urn:lorelibrary:problem:runtime-unavailable"
+    assert [(turn["launched"], turn["outcome"], turn["purpose"]) for turn in record["turns"]] == [
+        (True, "unknown", "plan")
+    ]
+    assert wiki(rig, library_id) == {}  # nothing was published by a run that never returned

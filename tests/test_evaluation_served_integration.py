@@ -152,6 +152,52 @@ def test_served_benchmark_journey_isolates_oracle_and_captures_observations(rigs
         assert observation["dataset"] is None and observation["case_id"] is None
     assert len(observation_ids) == 5
 
+    # The captured evidence is the actual one, bound to the operation and its run (CAP-01/02, COR-01).
+    def captured(step):
+        return json.loads(
+            (cap_root / "v1" / eval_lib / f"{step['observation']['artifact_id']}.json").read_bytes()
+        )
+
+    publication = captured(result["generation"])
+    assert publication["subject_kind"] == "wiki"
+    assert publication["published_snapshot_sha256"] == publication["snapshots"]["items"][0]["snapshot_sha256"]
+    cited = {binding["source_id"] for binding in publication["source_bindings"]["items"]}
+    assert cited == {bindings["a"]["source_id"], bindings["b"]["source_id"]}
+    assert all(
+        b["document_key"] is None and b["line_count"] >= 1 for b in publication["source_bindings"]["items"]
+    )
+    for step in (cases[0]["ask"], cases[1]["ask"]):
+        ask_observation = captured(step)
+        assert (
+            ask_observation["subject_kind"] == "ask"
+            and ask_observation["operation_id"] == step["operation_id"]
+        )
+        # The record the observation cites is digest-bound to the one resolvable inside the bundle.
+        assert ask_observation["operation_record"]["sha256"] == step["operation_record"]["sha256"]
+        record = json.loads((bundle / step["operation_record"]["path"]).read_bytes())
+        assert record["operation_id"] == step["operation_id"] and record["kind"] == "ask"
+        assert all(
+            read["run_id"] == record["turns"][-1]["run_id"] for read in ask_observation["reads"]["items"]
+        )
+        assert all(
+            r["run_id"] == record["turns"][-1]["run_id"] for r in ask_observation["retrievals"]["items"]
+        )
+    grounded = captured(cases[0]["ask"])
+    assert [read["source_ref"]["start_line"] for read in grounded["reads"]["items"]] == [2]
+    assert (
+        grounded["answer"]["grounding_status"] == "grounded"
+        and grounded["answer"]["final_references"]["items"]
+    )
+    assert [item["verification"] for item in grounded["attempted_references"]["items"]] == ["verified"]
+    retrieval = grounded["retrievals"]["items"][0]
+    assert retrieval["query"] == "limit"
+    for hit in retrieval["hits"]["items"]:
+        assert hit["unit_id"].startswith(f"{retrieval['snapshot_sha256']}:01-rules.md:")
+    abstained = captured(cases[1]["ask"])
+    assert abstained["answer"]["grounding_status"] == "insufficient_evidence"
+    assert abstained["reads"]["items"] == [] and abstained["answer"]["final_references"]["items"] == []
+    assert result["generation"]["operation_record"] and all(case["ask"]["operation_record"] for case in cases)
+
     assert fake.titles().count("ask") == 2
     assert fake.titles().count("wiki-plan") == 1
     assert len([title for title in fake.titles() if title.startswith("wiki-01-rules")]) == 1

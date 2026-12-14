@@ -20,12 +20,41 @@ from pathlib import Path
 from urllib.parse import urlsplit
 from uuid import uuid4
 
+from lore_library.evaluation import capture as capture_adapter
 from lore_library.evaluation import replay
 from lore_library.evaluation.dataset import load_dataset
 
 DEFAULT_TOP_K = 5
 MAX_QUERY_CHARS = 500
-UUID_RE = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")
+UUID_RE = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\Z")
+# The fields every captured observation carries; full schema validation stays with the evaluator.
+OBSERVATION_FIELDS = frozenset(
+    {
+        "schema_version",
+        "artifact_type",
+        "artifact_id",
+        "library_id",
+        "product_revision",
+        "revision_provenance",
+        "observed_at",
+        "subject_kind",
+        "subject_id",
+        "dataset",
+        "case_id",
+        "operation_id",
+        "operation_record",
+        "disposition",
+        "source_bindings",
+        "snapshots",
+        "published_snapshot_sha256",
+        "retrievals",
+        "reads",
+        "attempted_references",
+        "answer",
+        "limitations",
+        "source_inspections",
+    }
+)
 PROBLEM_RE = re.compile(r"urn:lorelibrary:problem:([a-z0-9-]+)\Z")
 OBSERVATION_HEADER = "x-lorelibrary-observation-id"
 
@@ -215,18 +244,33 @@ def _import_document(document, prefix, library_id, request_fn):
         f"{prefix}/sources/resolve",
         json={"source_ref": {"source_id": source_id, "start_line": 1, "end_line": 1}},
     )
-    line_count = None
-    if failure is None and response.get("status") == 200 and _body(response).get("status") == "resolved":
-        resolved = _body(response)
-        if resolved.get("content_sha256") == document["sha256"]:
-            line_count = resolved.get("line_count")
+    if failure:
+        return refused("unknown", f"canonical resolve: {failure}")
+    resolved = _body(response)
+    line_count = resolved.get("line_count")
+    if (
+        response.get("status") != 200
+        or resolved.get("status") != "resolved"
+        or resolved.get("content_hash_verified") is not True
+        or resolved.get("source_id") != source_id
+        or resolved.get("library_id") != library_id
+        or resolved.get("version") != 1
+        or resolved.get("filename") != record.get("filename")
+        or resolved.get("content_sha256") != document["sha256"]
+        or not isinstance(line_count, int)
+        or isinstance(line_count, bool)
+        or line_count < 1
+    ):
+        return refused(
+            "unknown", "canonical resolve does not confirm the uploaded identity, digest and line count"
+        )
     binding = {
         "library_id": library_id,
         "source_id": source_id,
         "version": 1,
         "content_sha256": document["sha256"],
         "document_key": document["key"],
-        "line_count": line_count if isinstance(line_count, int) and line_count >= 1 else None,
+        "line_count": line_count,
         "verification": "verified",
     }
     entry.update(disposition="completed", binding=binding)
@@ -239,9 +283,9 @@ def _generate(prefix, request_fn, import_observation):
     if failure:
         return _step("unknown", reason=f"generation: {failure}")
     report = _body(response)
-    operation_id = report.get("operation_id")
-    operation_id = operation_id if isinstance(operation_id, str) and UUID_RE.match(operation_id) else None
-    common = {"operation_id": operation_id, "observation": _observed(import_observation, operation_id)}
+    operation_id = _uuid(report.get("operation_id"))
+    common = _operation_evidence(import_observation, operation_id, "wiki")
+    common["operation_id"] = operation_id
     if _outcome(response) != "completed":
         return {**_refused(_outcome(response), response, "generation"), **common}
     if report.get("published") is not True:
@@ -277,10 +321,23 @@ def _verify_index(prefix, request_fn):
     return _step("failed", reason="the index is not current after one explicit build")
 
 
-def _observed(import_observation, artifact_id):
-    if import_observation is None or not (isinstance(artifact_id, str) and UUID_RE.match(artifact_id)):
+def _uuid(value):
+    return value if isinstance(value, str) and UUID_RE.match(value) else None
+
+
+def _observed(import_observation, artifact_id, subject_kind):
+    """The reference of one credited captured observation, else ``None``."""
+    if import_observation is None or not _uuid(artifact_id):
         return None
-    return import_observation(artifact_id)
+    return import_observation(artifact_id, subject_kind)[0]
+
+
+def _operation_evidence(import_observation, operation_id, subject_kind):
+    """Observation and operation-record references of one captured operation; null when uncredited."""
+    observation, record = None, None
+    if import_observation is not None and operation_id is not None:
+        observation, record = import_observation(operation_id, subject_kind)
+    return {"observation": observation, "operation_record": record}
 
 
 def _search(prefix, case, request_fn, import_observation):
@@ -292,7 +349,8 @@ def _search(prefix, case, request_fn, import_observation):
     if _outcome(response) != "completed":
         return _refused(_outcome(response), response, "search")
     return _step(
-        "completed", observation=_observed(import_observation, _header(response, OBSERVATION_HEADER))
+        "completed",
+        observation=_observed(import_observation, _header(response, OBSERVATION_HEADER), "search"),
     )
 
 
@@ -301,9 +359,9 @@ def _ask(prefix, case, request_fn, import_observation):
     if failure:
         return _step("unknown", reason=f"ask: {failure}")
     report = _body(response)
-    operation_id = report.get("operation_id")
-    operation_id = operation_id if isinstance(operation_id, str) and UUID_RE.match(operation_id) else None
-    common = {"operation_id": operation_id, "observation": _observed(import_observation, operation_id)}
+    operation_id = _uuid(report.get("operation_id"))
+    common = _operation_evidence(import_observation, operation_id, "ask")
+    common["operation_id"] = operation_id
     if _outcome(response) != "completed":
         return {**_refused(_outcome(response), response, "ask"), **common}
     status = report.get("grounding_status")
@@ -324,11 +382,14 @@ def execute_input_plan(plan, endpoint, library_id, request_fn, import_observatio
     """
     prefix = f"{endpoint.rstrip('/')}/v1/libraries/{library_id}"
     # The designated library must be empty: observed before any mutation, refused otherwise.
-    listing, failure = _call(request_fn, "GET", f"{prefix}/sources", params={"limit": 1})
-    if failure or listing.get("status") != 200 or not isinstance(_body(listing).get("items"), list):
-        raise ValueError("the designated library could not be observed before execution")
-    if _body(listing)["items"]:
-        raise ValueError("the designated library is not empty")
+    for what, path in (("sources", "sources"), ("wiki", "wiki")):
+        listing, failure = _call(
+            request_fn, "GET", f"{prefix}/{path}", **({"params": {"limit": 1}} if what == "sources" else {})
+        )
+        if failure or listing.get("status") != 200 or not isinstance(_body(listing).get("items"), list):
+            raise ValueError(f"the designated library's {what} could not be observed before execution")
+        if _body(listing)["items"]:
+            raise ValueError(f"the designated library is not empty: it already has {what}")
 
     imports, bindings, identities = [], [], set()
     for document in plan["documents"]:
@@ -428,22 +489,19 @@ def _publish(output, base_rel, name, document):
 
 
 def _importer(capture_root, library_id, output, base_rel):
-    """Import the exact captured bytes of one observation into the run's output directory."""
+    """Import one captured observation by exact bytes; credit it only when its identity holds.
+
+    An observation is credited when it is the captured artifact it claims to be: same id, this
+    library, the subject kind the step expects, and an operation whose id equals the artifact id
+    (a direct search has no operation). An operation observation must cite an operation record that
+    exists under the capture root at its stated path with its stated digest; that record is imported
+    beside the observations and becomes the step's resolvable ``operation_record``. Anything else is
+    not credited: the step keeps null references.
+    """
     root = Path(capture_root)
 
-    def import_observation(artifact_id):
-        source = root / "v1" / library_id / f"{artifact_id}.json"
-        try:
-            raw = source.read_bytes()
-        except OSError:
-            return None  # not captured: cannot be credited
-        try:
-            published = json.loads(raw)
-        except ValueError:
-            return None
-        if not isinstance(published, dict) or published.get("artifact_id") != artifact_id:
-            return None
-        target = output / "observations" / f"{artifact_id}.json"
+    def copy(raw, directory, artifact_id):
+        target = output / directory / f"{artifact_id}.json"
         try:
             replay._publish_exclusive(target, raw)
         except FileExistsError:
@@ -453,9 +511,55 @@ def _importer(capture_root, library_id, output, base_rel):
             return None
         return {
             "artifact_id": artifact_id,
-            "path": f"{base_rel}/observations/{artifact_id}.json",
+            "path": f"{base_rel}/{directory}/{artifact_id}.json",
             "sha256": _sha256(raw),
         }
+
+    def read(path):
+        try:
+            return (root / path).read_bytes()
+        except OSError:
+            return None
+
+    def import_observation(artifact_id, subject_kind):
+        if not _uuid(artifact_id):
+            return None, None
+        raw = read(f"v1/{library_id}/{artifact_id}.json")
+        if raw is None:
+            return None, None  # not captured: cannot be credited
+        try:
+            published = json.loads(raw)
+        except ValueError:
+            return None, None
+        if (
+            not isinstance(published, dict)
+            or not OBSERVATION_FIELDS <= set(published)
+            or published.get("artifact_type") != "observation"
+            or published.get("schema_version") != 1
+            or published.get("artifact_id") != artifact_id
+            or published.get("library_id") != library_id
+            or published.get("subject_kind") != subject_kind
+        ):
+            return None, None
+        operation = published.get("operation_id")
+        cited = published.get("operation_record")
+        if subject_kind == "search":
+            if operation is not None or cited is not None:
+                return None, None
+            return copy(raw, "observations", artifact_id), None
+        if operation != artifact_id or not isinstance(cited, dict):
+            return None, None
+        expected = capture_adapter.operation_path(library_id, artifact_id)
+        if cited.get("artifact_id") != artifact_id or cited.get("path") != expected:
+            return None, None
+        record_raw = read(expected)
+        if record_raw is None or _sha256(record_raw) != cited.get("sha256"):
+            return None, None
+        observation, record = (
+            copy(raw, "observations", artifact_id),
+            copy(record_raw, "operations", artifact_id),
+        )
+        return (observation, record) if observation and record else (None, None)
 
     return import_observation
 

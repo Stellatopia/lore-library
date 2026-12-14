@@ -11,6 +11,7 @@ from uuid import uuid4
 
 import pytest
 from test_evaluation_dataset import write_bundle
+from test_evaluation_integration_schema import sample_observation
 
 LIBRARY = "10000000-0000-4000-8000-000000000001"
 ENDPOINT = "http://127.0.0.1:8000"
@@ -53,6 +54,8 @@ def _spy(tamper=None):
             stored[f"{path}/{identity}"] = {
                 "content": kwargs["content"],
                 "sha256": hashlib.sha256(kwargs["content"]).hexdigest(),
+                "filename": kwargs["params"]["filename"],
+                "library_id": path.split("/libraries/", 1)[1].split("/", 1)[0],
             }
             response.update(
                 status=201,
@@ -61,10 +64,20 @@ def _spy(tamper=None):
         elif path.endswith("/content"):
             response.update(content=stored[path[: -len("/content")]]["content"])
         elif path.endswith("/sources/resolve"):
-            prefix = path[: -len("/sources/resolve")]  # every stored source sits below this prefix
+            # Every stored source sits below the prefix; the resolve answer names it canonically.
+            prefix = path[: -len("/sources/resolve")]
             source = stored[f"{prefix}/sources/{kwargs['json']['source_ref']['source_id']}"]
-            response["json"] = {"status": "resolved", "content_sha256": source["sha256"], "line_count": 3}
-        elif path.endswith("/sources"):
+            response["json"] = {
+                "status": "resolved",
+                "content_hash_verified": True,
+                "source_id": kwargs["json"]["source_ref"]["source_id"],
+                "library_id": source["library_id"],
+                "version": 1,
+                "filename": source["filename"],
+                "content_sha256": source["sha256"],
+                "line_count": 3,
+            }
+        elif path.endswith("/sources") or path.endswith("/wiki"):
             response["json"] = {"items": []}
         elif path.endswith("/wiki/generate"):
             response["json"] = {"published": True, "status": "complete", "operation_id": str(uuid4())}
@@ -138,11 +151,18 @@ def _rejected(method, path, response):
         response.update(status=415, json={"type": "urn:lorelibrary:problem:unsupported-media-type"})
 
 
+def _unconfirmed_resolve(method, path, response):
+    """The canonical resolve answers, but without a line count: the import cannot be credited."""
+    if path.endswith("/sources/resolve"):
+        response["json"].pop("line_count")
+
+
 @pytest.mark.parametrize(
     ("tamper", "first", "reason"),
     [
         (_tampered, "unknown", "content readback differs from the uploaded bytes"),
         (_rejected, "failed", "HTTP 415"),
+        (_unconfirmed_resolve, "unknown", "canonical resolve does not confirm"),
     ],
 )
 def test_import_verification_stops_mutation_without_retry(tmp_path, tamper, first, reason):
@@ -166,6 +186,97 @@ def test_import_verification_stops_mutation_without_retry(tmp_path, tamper, firs
     assert (
         len([call for call in calls if call[0] == "POST" and call[1].endswith("/sources")]) == 1
     )  # no retry
+
+
+def _capture_fixture(tmp_path, *, library_id=LIBRARY, subject_kind="ask", operation=True, record=True):
+    """A capture root holding one observation of ``subject_kind`` and, optionally, its record."""
+    root = tmp_path / "capture"
+    operation_id = "20000000-0000-4000-8000-000000000001"
+    cited = {
+        "artifact_id": operation_id,
+        "path": f"v1/{library_id}/operations/{operation_id}.json",
+        "sha256": "0" * 64,
+    }
+    if record:
+        raw = json.dumps({"artifact_type": "operation"}).encode()
+        (root / "v1" / library_id / "operations").mkdir(parents=True)
+        (root / "v1" / library_id / "operations" / f"{operation_id}.json").write_bytes(raw)
+        cited["sha256"] = hashlib.sha256(raw).hexdigest()
+    observation = sample_observation()
+    observation.update(
+        library_id=library_id, artifact_id=operation_id, subject_kind=subject_kind, subject_id=operation_id
+    )
+    observation["operation_id"] = operation_id if operation else None
+    observation["operation_record"] = cited if operation else None
+    (root / "v1" / library_id).mkdir(parents=True, exist_ok=True)
+    (root / "v1" / library_id / f"{operation_id}.json").write_text(json.dumps(observation))
+    return root, operation_id
+
+
+def _importer(tmp_path, root):
+    output = tmp_path / "bundle" / "run"
+    output.mkdir(parents=True)
+    return _runner("_importer", root, LIBRARY, output, "run"), output
+
+
+def test_importer_credits_only_the_captured_identity_it_claims(tmp_path):
+    """RUN-01: an operation observation is credited with its digest-bound, resolvable record."""
+    root, operation_id = _capture_fixture(tmp_path)
+    import_observation, output = _importer(tmp_path, root)
+    observation, record = import_observation(operation_id, "ask")
+    assert (output.parent / record["path"]).is_file()
+    assert (output.parent / observation["path"]).is_file()
+    assert record["artifact_id"] == observation["artifact_id"] == operation_id
+
+
+@pytest.mark.parametrize(
+    ("variant", "subject_kind"),
+    [
+        ("library", "ask"),  # another library's observation
+        ("subject", "ask"),  # a Wiki publication offered as an Ask
+        ("record", "ask"),  # cites a record that is not there to verify
+        ("operation", "search"),  # a direct search that claims an operation
+    ],
+)
+def test_importer_never_credits_a_mismatched_observation(tmp_path, variant, subject_kind):
+    """RUN-01: wrong library, subject, operation or unverifiable record is not credited."""
+    kwargs = {"record": variant != "record", "operation": variant != "operation"}
+    root, operation_id = _capture_fixture(tmp_path, **kwargs)
+    if variant == "library":
+        (root / "v1" / "10000000-0000-4000-8000-000000000009").rename(root / "v1" / LIBRARY)
+    if variant == "subject":
+        path = root / "v1" / LIBRARY / f"{operation_id}.json"
+        path.write_text(json.dumps({**json.loads(path.read_text()), "subject_kind": "wiki"}))
+    if variant == "operation":
+        path = root / "v1" / LIBRARY / f"{operation_id}.json"
+        path.write_text(json.dumps({**json.loads(path.read_text()), "operation_id": operation_id}))
+    import_observation, output = _importer(tmp_path, root)
+    assert import_observation(operation_id, subject_kind) == (None, None)
+    assert not (output / "observations").exists() and not (output / "operations").exists()
+
+
+def test_importer_credits_a_direct_search_without_any_operation(tmp_path):
+    """RUN-01: a direct search observation has no operation and no record to verify."""
+    root, observation_id = _capture_fixture(tmp_path, subject_kind="search", operation=False, record=False)
+    import_observation, output = _importer(tmp_path, root)
+    observation, record = import_observation(observation_id, "search")
+    assert record is None and (output.parent / observation["path"]).is_file()
+    assert import_observation(observation_id, "ask") == (None, None)
+
+
+def test_empty_wiki_is_verified_before_the_first_mutation(tmp_path):
+    """RUN-01: a library holding any Wiki article is refused like one holding sources."""
+    write_bundle(tmp_path)
+    plan = _runner("build_input_plan", tmp_path)
+
+    def occupied(method, path, response):
+        if method == "GET" and path.endswith("/wiki"):
+            response.update(json={"items": [{"filename": "01-rules.md"}]})
+
+    calls, request = _spy(occupied)
+    with pytest.raises(ValueError, match="already has wiki"):
+        _runner("execute_input_plan", plan, ENDPOINT, LIBRARY, request)
+    assert [call[1].rsplit("/", 1)[1] for call in calls] == ["sources", "wiki"]
 
 
 def test_nonempty_library_is_refused_before_any_mutation(tmp_path):
