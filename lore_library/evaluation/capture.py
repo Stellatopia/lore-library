@@ -1,22 +1,133 @@
-"""Explicit non-behavior seams for the PR #49 private capture scope.
+"""Private observation capture (PR #49 scope, approved by review 6334759625).
 
-Every seam rejects: capture is an unapproved increment. They exist so the executable baseline
-fails on the named behavior instead of on a missing module.
+Capture is configured only by the dedicated evaluation service instance's environment, never by a
+request, header or model tool. Observations are published exclusively and immutably under
+``<root>/v1/<library_uuid>/<observation_uuid>.json`` using the same principles as the operation
+writer: an exclusive temporary file, ``os.link`` publication that never overwrites, and symlink
+rejection on every path segment so a record cannot be redirected outside the private root.
 """
 
+import hashlib
+import json
+import os
+import secrets
+from pathlib import Path
+
+from lore_library.knowledge.evidence import UUID_RE
+
+CAPTURE_ROOT_KEY = "LORE_LIBRARY_EVALUATION_CAPTURE_ROOT"
+CAPTURE_LIBRARY_KEY = "LORE_LIBRARY_EVALUATION_LIBRARY_ID"
+
 SCORER_REVISION = "capture/0"
+LAYOUT = "v1"
 
 
 def capture_config_from_env(env):
-    """CAP-03: not implemented; partial or invalid capture configuration is refused here."""
-    raise NotImplementedError("private observation capture is not implemented")
+    """Return ``{"capture_root", "library_id"}`` for a complete valid pair, ``None`` when disabled.
+
+    Both keys absent disables capture. A partial pair, a relative or non-absolute root, or a
+    non-canonical library UUID refuses startup with ``ValueError``.
+    """
+    root_raw = env.get(CAPTURE_ROOT_KEY)
+    library_raw = env.get(CAPTURE_LIBRARY_KEY)
+    if root_raw is None and library_raw is None:
+        return None
+    if root_raw is None or library_raw is None:
+        raise ValueError("capture configuration is partial: both root and library are required")
+    root = Path(root_raw)
+    if not root.is_absolute():
+        raise ValueError("capture root must be an absolute path")
+    library_id = library_raw.strip() if isinstance(library_raw, str) else ""
+    if not library_id or not UUID_RE.match(library_id):
+        raise ValueError("capture library must be a canonical UUID")
+    return {"capture_root": root, "library_id": library_id}
 
 
 def build_snapshot(articles):
-    """CAP-02: not implemented."""
-    raise NotImplementedError("private observation capture is not implemented")
+    """Build a Wiki snapshot manifest from the exact article content used by one retrieval.
+
+    ``articles`` is an iterable of ``{"filename", "content"}`` mappings. The manifest is sorted by
+    filename; each entry carries the SHA-256 of the exact UTF-8 bytes. The snapshot digest is the
+    SHA-256 of the compact ASCII JSON of that list (sorted keys, no trailing newline), so two
+    snapshots with the same filename but different bytes never collide.
+    """
+    manifest = []
+    snapshot_articles = []
+    for article in articles:
+        content = article["content"]
+        digest = hashlib.sha256(content.encode("utf-8")).hexdigest()
+        manifest.append({"filename": article["filename"], "sha256": digest})
+        snapshot_articles.append(
+            {"filename": article["filename"], "content": content, "content_sha256": digest}
+        )
+    manifest.sort(key=lambda row: row["filename"])
+    encoded = json.dumps(manifest, ensure_ascii=True, sort_keys=True, separators=(",", ":")).encode()
+    snapshot_articles.sort(key=lambda row: row["filename"])
+    return {"snapshot_sha256": hashlib.sha256(encoded).hexdigest(), "articles": snapshot_articles}
+
+
+def _require_uuid(value, label):
+    if not isinstance(value, str) or not UUID_RE.match(value):
+        raise ValueError(f"observation {label} must be a canonical UUID")
+    return value
+
+
+def _reject_symlink_segments(root_path, segments):
+    """Refuse when the root or any segment below it is a symlink; return the resolved directory."""
+    current = root_path
+    for segment in segments:
+        if current.is_symlink():
+            raise ValueError("capture path segment cannot be a symlink")
+        current = current / segment
+    if current.is_symlink():
+        raise ValueError("capture path segment cannot be a symlink")
+    return current
+
+
+def _publish_exclusive(target, payload):
+    """Publish ``payload`` to ``target`` without ever overwriting an existing path."""
+    if target.is_symlink() or target.exists():
+        raise FileExistsError(f"observation record already exists: {target.name}")
+    tmp = target.parent / f".{target.stem}.{os.getpid()}.{secrets.token_hex(8)}.part"
+    owned = False
+    try:
+        with open(tmp, "xb") as handle:
+            owned = True
+            handle.write(payload)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.link(tmp, target)
+    finally:
+        if owned:
+            tmp.unlink(missing_ok=True)
 
 
 def write_observation(root, observation):
-    """CAP-03: not implemented."""
-    raise NotImplementedError("private observation capture is not implemented")
+    """Publish one observation record immutably and return its path.
+
+    The record's ``artifact_id`` names the file and its ``library_id`` names the directory; both
+    must be canonical UUIDs. The caller is responsible for schema validity of the record body.
+    """
+    root_path = Path(root)
+    if root_path.is_symlink():
+        raise ValueError("capture root cannot be a symlink")
+    if not root_path.exists() or not root_path.is_dir():
+        raise OSError("capture root must be an existing directory")
+
+    artifact_id = _require_uuid(observation.get("artifact_id"), "artifact_id")
+    library_id = _require_uuid(observation.get("library_id"), "library_id")
+
+    # v1 and v1/<library> are created by the writer; refuse if any existing segment is a symlink.
+    library_dir = _reject_symlink_segments(root_path, (LAYOUT, library_id))
+    if library_dir.exists() and not library_dir.is_dir():
+        raise OSError("capture library path is obstructed by a non-directory")
+
+    (root_path / LAYOUT).mkdir(exist_ok=True)
+    library_dir.mkdir(exist_ok=True)
+    # Re-check after creation: a concurrent or pre-existing symlink must not redirect the write.
+    _reject_symlink_segments(root_path, (LAYOUT, library_id))
+
+    target = library_dir / f"{artifact_id}.json"
+    payload = json.dumps(observation, indent=2, ensure_ascii=False).encode("utf-8")
+    _publish_exclusive(target, payload)
+    return target
