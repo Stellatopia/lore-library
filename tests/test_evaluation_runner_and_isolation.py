@@ -128,13 +128,6 @@ def test_execution_requests_carry_inputs_but_never_oracle_material(tmp_path):
         assert set(kwargs["json"]) == {"question"}  # top_k never appears in an Ask body
 
 
-@pytest.mark.parametrize(
-    ("refusal", "dispositions"),
-    [
-        ("tampered-readback", "unknown"),
-        ("rejected-upload", "failed"),
-    ],
-)
 def _tampered(method, path, response):
     if path.endswith("/content"):
         response.update(content=b"other bytes than were uploaded")
