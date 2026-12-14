@@ -58,12 +58,15 @@ Kept in documentation until CP1/CP2 approval so existing `repository.check_ready
 -- 1. Allow positive replacement versions while preserving existing rows and SELECT/INSERT-only runtime grants.
 ALTER TABLE public.raw_source DROP CONSTRAINT raw_source_version_check;
 ALTER TABLE public.raw_source ADD CONSTRAINT raw_source_version_check CHECK (version >= 1);
+ALTER TABLE public.raw_source ADD CONSTRAINT raw_source_library_id_id_key UNIQUE (library_id, id);
 
 -- 2. Scoped mutable lifecycle relation (runtime: SELECT, INSERT, UPDATE only — never DELETE).
 CREATE TABLE public.raw_source_lifecycle (
-    source_id uuid PRIMARY KEY REFERENCES public.raw_source (id) ON DELETE RESTRICT,
+    source_id uuid PRIMARY KEY,
     library_id uuid NOT NULL REFERENCES public.library (id) ON DELETE RESTRICT,
-    predecessor_source_id uuid REFERENCES public.raw_source (id) ON DELETE RESTRICT,
+    predecessor_source_id uuid,
+    FOREIGN KEY (library_id, source_id) REFERENCES public.raw_source (library_id, id) ON DELETE RESTRICT,
+    FOREIGN KEY (library_id, predecessor_source_id) REFERENCES public.raw_source (library_id, id) ON DELETE RESTRICT,
     status text NOT NULL DEFAULT 'current' CHECK (status IN ('current', 'superseded', 'removed')),
     revision bigint NOT NULL DEFAULT 1 CHECK (revision >= 1),
     updated_at timestamptz NOT NULL DEFAULT statement_timestamp(),
@@ -111,3 +114,7 @@ ON CONFLICT (library_id) DO NOTHING;
 - **Locking order (preserving QA #48)**: `_index_lock` -> DB transaction (`library FOR UPDATE` -> `library_knowledge_state FOR UPDATE` / `raw_source_lifecycle FOR UPDATE`). Never hold a DB lock across model execution.
 - **Replacement durability**: `SourceStore.publish(library_id, new_source_id, data)` runs before DB commit; known pre-commit error discards the newly published file; `commit-outcome-unknown` retains the published file without retrying.
 - **Direct Wiki edit/delete + QMD rebuild**: Inside `_index_lock`, verify `If-Match` under DB `library FOR UPDATE`, apply atomic `wiki_article` upsert/delete + `library_knowledge_state` update (skipping bump and rebuild on byte-identical no-op), commit, then invoke synchronous QMD rebuild. Failed rebuild leaves committed Wiki intact and returns `index_current: false, index_error: "index-build-failed"`.
+
+## 5. Product Lead: non-destructive B1 scope (supersedes conflicting pending entries)
+
+Keep migration 0001–0003 checksums, raw_source SELECT/INSERT only. New lifecycle/state tables SELECT/INSERT/UPDATE only; protect() revokes DELETE/TRUNCATE in the migration transaction, startup verifies constraints and grants. Source replacement under library row lock checks actual version + 1 and current status, stale ETag 412, matching noncurrent predecessor 409. Source-only change increments corpus once, no Wiki revision or rebuild. Historical retained original only through explicit owner read; noncurrent sources excluded from active grounding. Wiki PUT/DELETE and POST /wiki/changes share atomic revision-bound transaction. Batch body {upserts: {filename: Markdown}, deletes: [filename]}, strong If-Match, same WikiMutation response; reject overlap, unsafe names, missing delete target (404); per-article UTF-8 byte limit 262144. No-op skips revision/rebuild; commit before rebuild, failure leaves committed Wiki and noncurrent index. Legacy nonempty manifest derives exact digest from committed articles on read, first actual mutation persists it; empty manifest null. Physical purge, metadata/history extension, knowledge network out of scope. Full details: issue #2 comment 7706054503.
