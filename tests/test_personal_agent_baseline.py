@@ -360,6 +360,7 @@ def test_scoped_maintenance_change_set_edits_targets_and_preserves_peer_bytes():
         library_id=LIBRARY_A,
         current_articles=existing,
         current_revision=3,
+        authorized_scope={"kind": "selected_articles", "filenames": ["01-rules.md", "02-obsolete.md"]},
     )
     assert resulting["01-rules.md"] == "# Rules\nUpdated text.\n"
     assert "02-obsolete.md" not in resulting
@@ -371,6 +372,20 @@ def test_scoped_maintenance_change_set_edits_targets_and_preserves_peer_bytes():
     [
         ("foreign-library", {"library_id": LIBRARY_B}),
         ("stale-revision", {"expected_knowledge_revision": 2}),
+        (
+            "forged-all-articles",
+            {
+                "allowed_scope": {"kind": "all_articles"},
+                "upserts": {"03-peer.md": "# Unauthorized edit\n"},
+            },
+        ),
+        (
+            "forged-expanded-selection",
+            {
+                "allowed_scope": {"kind": "selected_articles", "filenames": ["01-rules.md", "03-peer.md"]},
+                "upserts": {"03-peer.md": "# Unauthorized edit\n"},
+            },
+        ),
         ("out-of-scope-file", {"upserts": {"03-peer.md": "# Unauthorized edit\n"}}),
         ("traversal-path", {"upserts": {"../outside.md": "# Escape\n"}}),
         ("colon-filename", {"upserts": {"01-bad:name.md": "# Colon breaks unit_id\n"}}),
@@ -398,6 +413,7 @@ def test_unauthorized_or_stale_change_set_cannot_commit(mutation_kind, override)
             library_id=LIBRARY_A,
             current_articles=existing,
             current_revision=3,
+            authorized_scope={"kind": "selected_articles", "filenames": ["01-rules.md"]},
         )
 
 
@@ -498,3 +514,51 @@ def test_replaceable_scripted_adapter_executes_and_always_closes_session():
             run_id=RUN_1,
         )
     assert "close_session" in events
+
+
+@pytest.mark.parametrize(
+    ("status", "source_count", "wiki_count", "ok"),
+    [
+        ("source_grounded", 1, 0, True),
+        ("mixed_source_and_personal", 1, 1, True),
+        ("personal_wiki_only", 0, 1, True),
+        ("insufficient_evidence", 0, 0, True),
+        ("failed", 0, 0, False),
+    ],
+)
+def test_query_schema_enforces_basis_and_ref_counts(status, source_count, wiki_count, ok):
+    source = {
+        "library_id": LIBRARY_A,
+        "source_id": SOURCE_1,
+        "version": 1,
+        "filename": "policy.md",
+        "start_line": 1,
+        "end_line": 2,
+        "content_sha256": DIGEST_A,
+    }
+    wiki_ref = {
+        "ref_kind": "wiki_passage",
+        "library_id": LIBRARY_A,
+        "filename": "01-notes.md",
+        "content_sha256": DIGEST_B,
+        "knowledge_revision": 1,
+        "start_line": 1,
+        "end_line": 2,
+    }
+    result = {
+        "schema_version": 1,
+        "contract_type": "personal_query_result",
+        "mode": "personal_query",
+        "question": "Q",
+        "answer": "A",
+        "grounding_status": status,
+        "source_references": [source] * source_count,
+        "wiki_references": [wiki_ref] * wiki_count,
+        "run_ok": ok,
+    }
+    validator = _schema_validator()
+    validator.validate(result)
+    assert not validator.is_valid({**result, "mode": "ask"})
+    assert not validator.is_valid({**result, "run_ok": not ok})
+    assert not validator.is_valid({**result, "source_references": [source] * (1 - source_count)})
+    assert not validator.is_valid({**result, "wiki_references": [wiki_ref] * (1 - wiki_count)})

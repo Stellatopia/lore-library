@@ -75,7 +75,7 @@
       "properties": {
         "schema_version": { "const": 1 },
         "contract_type": { "const": "personal_query_result" },
-        "mode": { "enum": ["ask", "personal_query"] },
+        "mode": { "const": "personal_query" },
         "question": { "type": "string", "minLength": 1, "maxLength": 2000 },
         "answer": { "type": "string", "minLength": 1 },
         "grounding_status": {
@@ -97,6 +97,13 @@
         },
         "run_ok": { "type": "boolean" }
       },
+      "allOf": [
+        {"if":{"properties":{"grounding_status":{"const":"source_grounded"}},"required":["grounding_status"]},"then":{"properties":{"source_references":{"minItems":1},"wiki_references":{"maxItems":0},"run_ok":{"const":true}}}},
+        {"if":{"properties":{"grounding_status":{"const":"mixed_source_and_personal"}},"required":["grounding_status"]},"then":{"properties":{"source_references":{"minItems":1},"wiki_references":{"minItems":1},"run_ok":{"const":true}}}},
+        {"if":{"properties":{"grounding_status":{"const":"personal_wiki_only"}},"required":["grounding_status"]},"then":{"properties":{"source_references":{"maxItems":0},"wiki_references":{"minItems":1},"run_ok":{"const":true}}}},
+        {"if":{"properties":{"grounding_status":{"const":"insufficient_evidence"}},"required":["grounding_status"]},"then":{"properties":{"source_references":{"maxItems":0},"wiki_references":{"maxItems":0},"run_ok":{"const":true}}}},
+        {"if":{"properties":{"grounding_status":{"const":"failed"}},"required":["grounding_status"]},"then":{"properties":{"source_references":{"maxItems":0},"wiki_references":{"maxItems":0},"run_ok":{"const":false}}}}
+      ],
       "required": [
         "schema_version",
         "contract_type",
@@ -143,6 +150,7 @@
         },
         "upserts": {
           "type": "object",
+          "propertyNames": { "$ref": "#/$defs/WikiFilename" },
           "additionalProperties": { "type": "string", "minLength": 1 }
         },
         "deletes": {

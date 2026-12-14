@@ -34,6 +34,7 @@ def plan_maintenance_apply(
     expected_knowledge_revision: int,
     current_articles: dict[str, str],
     current_revision: int,
+    authorized_scope: dict[str, Any] | None,
     change_set: dict[str, Any] | None,
 ) -> dict[str, Any]:
     """F25: evaluate inspect_only vs owner-authorized scoped apply with no-op idempotence."""

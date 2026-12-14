@@ -49,8 +49,9 @@ def validate_change_set(
     library_id: str,
     current_articles: dict[str, str],
     current_revision: int,
+    authorized_scope: dict[str, Any],
 ) -> dict[str, str]:
-    """F38: validate bounded change set and return resulting article map without touching peers."""
+    """Validate against server-held scope, never proposal authority; return unchanged peer bytes."""
     raise NotImplementedError("personal knowledge agent is not implemented")
 
 
