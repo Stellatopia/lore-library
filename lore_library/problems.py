@@ -29,6 +29,8 @@ class Problem(Exception):
         """``close``: the connection ends with this response, so an unread request body is not drained."""
         self.kind = kind
         self.close = close
+        self.operation_id = None
+        self.evidence_status = None
         self.status, self.title = PROBLEMS[kind]
         super().__init__(self.title)
 
@@ -39,7 +41,12 @@ class Problem(Exception):
                 "type": f"urn:lorelibrary:problem:{self.kind}",
                 "title": self.title,
                 "status": self.status,
-            },
+            }
+            | (
+                {"operation_id": self.operation_id, "evidence_status": self.evidence_status}
+                if self.operation_id is not None
+                else {}
+            ),
             status_code=self.status,
             media_type="application/problem+json",
             headers=headers,

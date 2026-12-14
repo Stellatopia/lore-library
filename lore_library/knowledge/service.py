@@ -1160,7 +1160,7 @@ class KnowledgeService:
         """Finalize an admitted operation that ended in an exception.
 
         A known Problem is ``failed``, except commit-outcome-unknown and anything unexpected, which
-        are ``unknown``. The public Problem response itself is unchanged (protected baseline).
+        are ``unknown``. An admitted Problem carries the operation correlation pair.
         """
         unknown = problem is None or problem.kind == "commit-outcome-unknown"
         outcome, kind = ("unknown", None) if unknown else ("failed", problem.kind)
@@ -1271,6 +1271,9 @@ class KnowledgeService:
         if isinstance(payload, dict):  # a public result
             payload["operation_id"] = operation.operation_id
             payload["evidence_status"] = status
+        elif isinstance(payload, Problem):
+            payload.operation_id = operation.operation_id
+            payload.evidence_status = status
         operation.record_ref = record
 
     def _keep(self, library_id, kind, payload):

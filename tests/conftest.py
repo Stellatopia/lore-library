@@ -542,7 +542,18 @@ def assert_problem(response, status, problem_type=None):
     assert response.status_code == status, response.text
     assert response.headers["content-type"].startswith("application/problem+json"), response.headers
     problem = response.json()
-    assert set(problem) <= {"type", "title", "status", "detail", "instance"}, problem
+    assert set(problem) <= {
+        "type",
+        "title",
+        "status",
+        "detail",
+        "instance",
+        "operation_id",
+        "evidence_status",
+    }, problem
+    if "operation_id" in problem or "evidence_status" in problem:
+        assert str(uuid.UUID(problem["operation_id"])) == problem["operation_id"]
+        assert problem["evidence_status"] in {"available", "unavailable"}
     assert {"type", "title", "status"} <= set(problem), problem
     assert problem["status"] == status, problem
     assert isinstance(problem["type"], str) and isinstance(problem["title"], str)

@@ -157,10 +157,13 @@ def test_admitted_adapter_failure_is_finalized(tmp_path):
         assert not service._run_lock.locked()  # the session was released
     problem = raised.value
     assert problem.kind == "runtime-unavailable"  # the original exception, not masked
-    assert set(json.loads(problem.response().body)) == {"type", "title", "status"}  # unchanged
+    body = json.loads(problem.response().body)
+    assert body["status"] == 503 and body["evidence_status"] == "available"
+    assert set(body) == {"type", "title", "status", "operation_id", "evidence_status"}
     records = sorted((tmp_path / "evidence" / "v1").glob("*/*.json"))
     assert len(records) == 1
     record = json.loads(records[0].read_text(encoding="utf-8"))
+    assert record["operation_id"] == body["operation_id"]
     assert record["kind"] == "generate" and record["outcome"] == "failed"
     assert record["problem_type"] == "urn:lorelibrary:problem:runtime-unavailable"
     assert [(t["launched"], t["outcome"], t["purpose"]) for t in record["turns"]] == [

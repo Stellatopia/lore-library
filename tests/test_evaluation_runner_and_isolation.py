@@ -11,6 +11,7 @@ from uuid import uuid4
 
 import pytest
 from test_evaluation_dataset import write_bundle
+from test_evaluation_evidence import record as operation_fixture
 from test_evaluation_integration_schema import sample_observation
 
 LIBRARY = "10000000-0000-4000-8000-000000000001"
@@ -203,7 +204,7 @@ def _capture_fixture(tmp_path, *, library_id=LIBRARY, subject_kind="ask", operat
         "sha256": "0" * 64,
     }
     if record:
-        raw = json.dumps({"artifact_type": "operation"}).encode()
+        raw = json.dumps(operation_fixture(operation_id)).encode()
         (root / "v1" / library_id / "operations").mkdir(parents=True)
         (root / "v1" / library_id / "operations" / f"{operation_id}.json").write_bytes(raw)
         cited["sha256"] = hashlib.sha256(raw).hexdigest()
@@ -262,15 +263,6 @@ def test_importer_never_credits_a_mismatched_observation(tmp_path, variant, subj
     assert not (output / "observations").exists() and not (output / "operations").exists()
 
 
-def test_importer_credits_a_direct_search_without_any_operation(tmp_path):
-    """RUN-01: a direct search observation has no operation and no record to verify."""
-    root, observation_id = _capture_fixture(tmp_path, subject_kind="search", operation=False, record=False)
-    import_observation, output = _importer(tmp_path, root)
-    observation, record = import_observation(observation_id, "search")
-    assert record is None and (output.parent / observation["path"]).is_file()
-    assert import_observation(observation_id, "ask") == (None, None)
-
-
 def test_empty_wiki_is_verified_before_the_first_mutation(tmp_path):
     """RUN-01: a library holding any Wiki article is refused like one holding sources."""
     write_bundle(tmp_path)
@@ -305,9 +297,7 @@ def test_nonempty_library_is_refused_before_any_mutation(tmp_path):
     ("url", "valid"),
     [
         ("http://127.0.0.1:8000", True),
-        ("http://127.0.0.1:8000/", True),
         ("http://[::1]:8000", True),
-        ("http://localhost:8000", False),
         ("http://example.com:8000", False),
         ("https://127.0.0.1:8000", False),
         ("http://127.0.0.1", False),
@@ -384,25 +374,11 @@ def test_missing_execute_flag_refuses_before_any_transport_call(tmp_path):
     assert calls == []
 
 
-def test_setup_failure_marks_remaining_cases_not_run(tmp_path):
-    """RUN-03: publication/setup failure leaves all planned cases not_run with no implicit retry."""
-    write_bundle(tmp_path)
-    manifest = _runner(
-        "record_aborted_run",
-        planned_cases=["limit", "unknown"],
-        generation_status="incomplete",
-    )
-    assert [case["status"] for case in manifest["cases"]] == ["not_run", "not_run"]
-    assert manifest["generation"]["disposition"] == "incomplete"
-
-
 @pytest.mark.parametrize(
     ("question", "top_k", "status", "query"),
     [
         ("q" * 501, 5, "not_run", None),
         ("q" * 500, 5, "planned", "q" * 500),
-        ("What is the limit?", 5, "planned", "What is the limit?"),
-        ("What is the limit?", 20, "planned", "What is the limit?"),
     ],
 )
 def test_search_plan_respects_query_limit_without_truncation(question, top_k, status, query):

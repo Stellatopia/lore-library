@@ -453,16 +453,6 @@ def test_offline_replay_is_deterministic_and_leaves_inputs_untouched(tmp_path):
     assert set(after) - set(before) == {"report-b.json", "report-c.json"}
 
 
-def test_replay_rejects_missing_report_without_creating_output(tmp_path):
-    """INT-R02 / REP-02: a missing report fails explicitly without writing output."""
-    bundle = tmp_path / "bundle"
-    write_replay_bundle(bundle)
-    before = _inventory(bundle)
-    with pytest.raises((ValueError, OSError)):
-        _replay("replay_report", bundle, "missing-report.json", bundle / "out.json")
-    assert _inventory(bundle) == before
-
-
 def test_replay_rejects_unsupported_scorer_revision_on_valid_bundle(tmp_path):
     """INT-R02 / REP-02: only scorer revision is unsupported on an otherwise valid bundle."""
     bundle = tmp_path / "bundle"

@@ -22,7 +22,9 @@ from uuid import uuid4
 
 from lore_library.evaluation import capture as capture_adapter
 from lore_library.evaluation import replay
+from lore_library.evaluation._schema import strict_loads
 from lore_library.evaluation.dataset import load_dataset
+from lore_library.knowledge.evidence import _validate_record
 
 DEFAULT_TOP_K = 5
 MAX_QUERY_CHARS = 500
@@ -538,12 +540,12 @@ def _importer(capture_root, library_id, output, base_rel):
         if raw is None:
             return None, None  # not captured: cannot be credited
         try:
-            published = json.loads(raw)
+            published = strict_loads(raw)
         except ValueError:
             return None, None
         if (
             not isinstance(published, dict)
-            or not OBSERVATION_FIELDS <= set(published)
+            or set(published) != OBSERVATION_FIELDS
             or published.get("artifact_type") != "observation"
             or published.get("schema_version") != 1
             or published.get("artifact_id") != artifact_id
@@ -557,13 +559,28 @@ def _importer(capture_root, library_id, output, base_rel):
             if operation is not None or cited is not None:
                 return None, None
             return copy(raw, "observations", artifact_id), None
-        if operation != artifact_id or not isinstance(cited, dict):
+        if (
+            operation != artifact_id
+            or published.get("subject_id") != artifact_id
+            or not isinstance(cited, dict)
+        ):
             return None, None
         expected = capture_adapter.operation_path(library_id, artifact_id)
         if cited.get("artifact_id") != artifact_id or cited.get("path") != expected:
             return None, None
         record_raw = read(expected)
         if record_raw is None or _sha256(record_raw) != cited.get("sha256"):
+            return None, None
+        try:
+            operation_record = strict_loads(record_raw)
+            _validate_record(operation_record)
+        except (ValueError, TypeError, KeyError):
+            return None, None
+        if (
+            operation_record["operation_id"] != artifact_id
+            or operation_record["library_id"] != library_id
+            or operation_record["kind"] != {"wiki": "generate", "ask": "ask"}.get(subject_kind)
+        ):
             return None, None
         observation, record = (
             copy(raw, "observations", artifact_id),

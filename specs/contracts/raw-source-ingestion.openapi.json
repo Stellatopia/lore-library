@@ -659,6 +659,14 @@
           "instance": {
             "type": "string",
             "format": "uri-reference"
+          },
+          "operation_id": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "evidence_status": {
+            "type": "string",
+            "enum": ["available", "unavailable"]
           }
         }
       },
