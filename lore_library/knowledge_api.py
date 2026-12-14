@@ -183,7 +183,11 @@ def register(app, *, repository, knowledge, store):
             or not 1 <= top_k <= 20
         ):
             invalid()
-        return await run_in_threadpool(knowledge.search, library_id, query.strip(), top_k)
+        result = await run_in_threadpool(knowledge.search, library_id, query.strip(), top_k)
+        observation_id = result.pop("observation_id", None)  # correlation only; never a body field
+        if observation_id is None:
+            return result
+        return JSONResponse(result, headers={"X-LoreLibrary-Observation-Id": observation_id})
 
     @app.post(LIBRARIES + "/ask", operation_id="ask")
     async def ask(library_id: UUID, request: Request, knowledge: Service):

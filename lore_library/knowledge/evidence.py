@@ -106,6 +106,32 @@ def _validate_record(record):
         seen_runs[run_id] = turn
 
 
+CAPTURE_ROOT_KEY = "LORE_LIBRARY_EVALUATION_CAPTURE_ROOT"
+CAPTURE_LIBRARY_KEY = "LORE_LIBRARY_EVALUATION_LIBRARY_ID"
+
+
+def capture_config_from_env(env):
+    """Return ``{"capture_root", "library_id"}`` for a complete valid pair, ``None`` when disabled.
+
+    Both keys absent disables private observation capture. A partial pair, a relative root, or a
+    non-canonical library UUID refuses startup with ``ValueError``. Capture can only be enabled
+    through the dedicated evaluation instance's environment, never by a request, header or tool.
+    """
+    root_raw = env.get(CAPTURE_ROOT_KEY)
+    library_raw = env.get(CAPTURE_LIBRARY_KEY)
+    if root_raw is None and library_raw is None:
+        return None
+    if root_raw is None or library_raw is None:
+        raise ValueError("capture configuration is partial: both root and library are required")
+    root = Path(root_raw)
+    if not root.is_absolute():
+        raise ValueError("capture root must be an absolute path")
+    library_id = library_raw.strip() if isinstance(library_raw, str) else ""
+    if not library_id or not UUID_RE.match(library_id):
+        raise ValueError("capture library must be a canonical UUID")
+    return {"capture_root": root, "library_id": library_id}
+
+
 def _temp_path(lib_dir, operation_id):
     return lib_dir / f".{operation_id}.{os.getpid()}.{secrets.token_hex(8)}.part"
 

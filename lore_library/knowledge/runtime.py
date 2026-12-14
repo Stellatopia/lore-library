@@ -15,6 +15,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from urllib.parse import urlsplit
 
+from lore_library.knowledge.evidence import capture_config_from_env
+
 PLUGIN_SOURCE = Path(__file__).with_name("plugin")
 # The pinned runtime: its plugin SDK must be preinstalled at exactly this version.
 RUNTIME_VERSION = "1.19.6"
@@ -58,9 +60,13 @@ class RuntimeSettings:
     variant: str = ""  # the exact supported reasoning variant, or undeclared
     output_limit: int | str | None = None  # tokens; None leaves the runtime default, a str is invalid
     variant_set: bool = False  # the variable was present: an empty variant is then invalid
+    capture: dict | None = None  # private observation capture: None when disabled (PR #49)
 
     @classmethod
     def from_env(cls):
+        # Capture configuration is validated first: a partial or invalid pair refuses startup even
+        # when no runtime directory is configured (it can never be enabled by a request or tool).
+        capture = capture_config_from_env(os.environ)
         directory = os.environ.get("LORE_LIBRARY_RUNTIME_DIR", "")
         opencode = os.environ.get("LORE_LIBRARY_OPENCODE_BIN", "")
         qmd = os.environ.get("LORE_LIBRARY_QMD_BIN", "")
@@ -89,6 +95,7 @@ class RuntimeSettings:
             token_command=tuple(shlex.split(os.environ.get("LORE_LIBRARY_TOKEN_COMMAND", ""))),
             base_url=os.environ.get("LORE_LIBRARY_LLM_BASE_URL", "").strip(),
             api_url=os.environ.get("LORE_LIBRARY_API_URL", "http://127.0.0.1:8000"),
+            capture=capture,
         )
 
     @property

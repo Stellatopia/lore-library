@@ -14,33 +14,10 @@ import secrets
 from pathlib import Path
 
 from lore_library.knowledge.evidence import UUID_RE
-
-CAPTURE_ROOT_KEY = "LORE_LIBRARY_EVALUATION_CAPTURE_ROOT"
-CAPTURE_LIBRARY_KEY = "LORE_LIBRARY_EVALUATION_LIBRARY_ID"
+from lore_library.knowledge.evidence import capture_config_from_env as capture_config_from_env
 
 SCORER_REVISION = "capture/0"
 LAYOUT = "v1"
-
-
-def capture_config_from_env(env):
-    """Return ``{"capture_root", "library_id"}`` for a complete valid pair, ``None`` when disabled.
-
-    Both keys absent disables capture. A partial pair, a relative or non-absolute root, or a
-    non-canonical library UUID refuses startup with ``ValueError``.
-    """
-    root_raw = env.get(CAPTURE_ROOT_KEY)
-    library_raw = env.get(CAPTURE_LIBRARY_KEY)
-    if root_raw is None and library_raw is None:
-        return None
-    if root_raw is None or library_raw is None:
-        raise ValueError("capture configuration is partial: both root and library are required")
-    root = Path(root_raw)
-    if not root.is_absolute():
-        raise ValueError("capture root must be an absolute path")
-    library_id = library_raw.strip() if isinstance(library_raw, str) else ""
-    if not library_id or not UUID_RE.match(library_id):
-        raise ValueError("capture library must be a canonical UUID")
-    return {"capture_root": root, "library_id": library_id}
 
 
 def build_snapshot(articles):

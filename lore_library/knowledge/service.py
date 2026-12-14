@@ -22,6 +22,7 @@ from uuid import UUID, uuid4
 from psycopg import sql
 
 from lore_library import sources
+from lore_library.evaluation import capture as capture_adapter
 from lore_library.knowledge import evidence, opencode, wiki
 from lore_library.knowledge import qmd as qmd_adapter
 from lore_library.problems import Problem
@@ -599,7 +600,84 @@ class KnowledgeService:
                         "source_refs": [canonical(c) for c in refs.values()],
                     }
                 )
-        return {"query": query, "engine": "qmd", "mode": "bm25", "hits": hits}
+        result = {"query": query, "engine": "qmd", "mode": "bm25", "hits": hits}
+        observation_id = self._capture_search(library_id, query, top_k, articles, hits)
+        if observation_id is not None:
+            result["observation_id"] = observation_id
+        return result
+
+    def _capture_search(self, library_id, query, top_k, articles, hits):
+        """Publish one search observation for the configured evaluation library, else ``None``.
+
+        Called inside the index lock with the exact articles the hit mapping used, so the snapshot is
+        authoritative rather than a second read that could see a later revision. Capture is limited to
+        the configured library; a capture failure never changes the public search result.
+        """
+        capture = self.settings.capture if self.settings is not None else None
+        # The route passes a UUID object; the configured library is its canonical string form.
+        library_id = str(library_id)
+        if not capture or capture["library_id"] != library_id:
+            return None
+        snapshot = capture_adapter.build_snapshot(
+            [{"filename": a["filename"], "content": a["content"]} for a in articles.values()]
+        )
+        observation = {
+            "schema_version": 1,
+            "artifact_type": "observation",
+            "artifact_id": str(uuid4()),
+            "library_id": library_id,
+            "product_revision": None,
+            "revision_provenance": "unknown",
+            "observed_at": _utc_now(),
+            "subject_kind": "search",
+            "subject_id": uuid4().hex,
+            "dataset": None,
+            "case_id": None,
+            "operation_id": None,
+            "operation_record": None,
+            "disposition": "completed",
+            "source_bindings": {"state": "complete", "items": []},
+            "snapshots": {"state": "complete", "items": [snapshot]},
+            "published_snapshot_sha256": None,
+            "retrievals": {
+                "state": "complete",
+                "items": [
+                    {
+                        "run_id": None,
+                        "query": query,
+                        "top_k": top_k,
+                        "snapshot_sha256": snapshot["snapshot_sha256"],
+                        "hits": {
+                            "state": "complete",
+                            "items": [
+                                {
+                                    "unit_id": f"{h['document']['filename']}#L{h['document']['start_line']}"
+                                    f"-L{h['document']['end_line']}",
+                                    "original_rank": h["original_rank"],
+                                    "score": h["score"],
+                                    "filename": h["document"]["filename"],
+                                    "start_line": h["document"]["start_line"],
+                                    "end_line": h["document"]["end_line"],
+                                    "mapping_status": h["mapping_status"],
+                                    "source_refs": h["source_refs"],
+                                }
+                                for h in hits
+                            ],
+                        },
+                    }
+                ],
+            },
+            "reads": {"state": "complete", "items": []},
+            "attempted_references": {"state": "complete", "items": []},
+            "answer": None,
+            "limitations": [],
+            "source_inspections": {"state": "unavailable", "items": None},
+        }
+        try:
+            capture_adapter.write_observation(capture["capture_root"], observation)
+        except (ValueError, OSError):
+            return None
+        return observation["artifact_id"]
 
     # -- AI Wiki generation (LL-F19) ---------------------------------------
     def generate(self, library_id):
