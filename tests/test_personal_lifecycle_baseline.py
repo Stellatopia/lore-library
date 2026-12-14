@@ -297,7 +297,7 @@ def test_served_source_replacement_preserves_predecessor_and_resolves_actual_ver
         content=b"# Policy v3\nLimit: 3000 USD\n",
         headers={"content-type": "application/octet-stream", "if-match": etag1},
     )
-    assert again.status_code in (409, 412)
+    assert again.status_code == 412
 
 
 @pytest.mark.usefixtures("fresh")
@@ -408,3 +408,47 @@ def test_real_qmd_status_detects_same_count_filename_swap_drift(rigs, fake, qmd_
     assert status["current"] is False, (
         "count-only qmd.status() falsely reported current=True after filename swap in real QMD"
     )
+
+
+@pytest.mark.usefixtures("fresh")
+def test_served_batch_wiki_change_is_atomic_and_revision_bound(rigs, qmd_bin):
+    rig = rigs("lc-batch-atomic", qmd=qmd_bin, model=False)
+    lib_id = rig.library()["id"]
+    base = rig.url(lib_id)
+    changes = base + "/wiki/changes"
+    first = "# First\nOriginal.\n"
+    peer = "# Peer\nPreserve exactly.\n"
+    initial = rig.c.post(
+        changes,
+        json={"upserts": {"01-first.md": first, "02-peer.md": peer}, "deletes": []},
+        headers={"if-match": '"0"'},
+    )
+    assert initial.status_code == 200, initial.text
+    assert initial.json()["state"]["knowledge_revision"] == 1
+    assert initial.json()["index_current"] is True
+    before = rig.c.get(base + "/wiki/02-peer.md").content
+    bad = rig.c.post(
+        changes,
+        json={"upserts": {"01-first.md": "# Changed\n"}, "deletes": ["03-missing.md"]},
+        headers={"if-match": '"1"'},
+    )
+    assert bad.status_code == 404, bad.text
+    state = rig.c.get(base + "/wiki/lifecycle").json()
+    assert state["knowledge_revision"] == 1
+    assert state["manifest_sha256"] == _canonical_manifest(
+        [{"filename": "01-first.md", "content": first}, {"filename": "02-peer.md", "content": peer}]
+    )
+    stale = rig.c.post(
+        changes,
+        json={"upserts": {"01-first.md": "# Changed\n"}, "deletes": []},
+        headers={"if-match": '"0"'},
+    )
+    assert stale.status_code == 412
+    good = rig.c.post(
+        changes,
+        json={"upserts": {"01-first.md": "# Changed\n"}, "deletes": []},
+        headers={"if-match": '"1"'},
+    )
+    assert good.status_code == 200, good.text
+    assert good.json()["state"]["knowledge_revision"] == 2
+    assert rig.c.get(base + "/wiki/02-peer.md").content == before
