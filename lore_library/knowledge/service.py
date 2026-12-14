@@ -1116,7 +1116,7 @@ class KnowledgeService:
                     record=session.operation.record_ref,
                     retrievals=[entry["retrieval"] for entry in captured["retrievals"]],
                     snapshots=snapshots,
-                    published=published,
+                    published=published["snapshot_sha256"] if published is not None else None,
                     reads=list(captured["reads"]),
                     attempted=attempted,
                     answer={
@@ -1159,10 +1159,11 @@ class KnowledgeService:
     def _fail_operation(self, operation, problem):
         """Finalize an admitted operation that ended in an exception.
 
-        A known Problem is ``failed``; anything unexpected, or a mutation whose disposition is not
-        known, is ``unknown``. The admitted Problem carries the same correlation fields as a result.
+        A known Problem is ``failed``, except commit-outcome-unknown and anything unexpected, which
+        are ``unknown``. The public Problem response itself is unchanged (protected baseline).
         """
-        outcome, kind = ("failed", problem.kind) if problem is not None else ("unknown", None)
+        unknown = problem is None or problem.kind == "commit-outcome-unknown"
+        outcome, kind = ("unknown", None) if unknown else ("failed", problem.kind)
         self._publish_operation(operation, outcome, problem, problem_type=kind)
 
     def _operation_observation(
@@ -1270,9 +1271,6 @@ class KnowledgeService:
         if isinstance(payload, dict):  # a public result
             payload["operation_id"] = operation.operation_id
             payload["evidence_status"] = status
-        elif payload is not None:  # the admitted Problem; a second finalization correlates nothing new
-            payload.operation_id = operation.operation_id
-            payload.evidence_status = status
         operation.record_ref = record
 
     def _keep(self, library_id, kind, payload):

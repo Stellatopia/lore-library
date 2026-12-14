@@ -1,6 +1,8 @@
 """Candidate CP2: actual served operation correlation using existing real dependencies."""
 
 import json
+import threading
+import uuid
 
 import pytest
 from pipeline import (
@@ -15,8 +17,9 @@ from pipeline import (
     read_step,
     ref,
     topic,
-    wiki,
 )
+
+from lore_library.knowledge import service as service_module
 
 pytestmark = pytest.mark.usefixtures("fresh")
 
@@ -114,32 +117,53 @@ def test_ranked_unit_identity_changes_with_the_article_bytes():
     assert unit(first) == f"{first['snapshot_sha256']}:01-rules.md:{digest}:2:3"
 
 
-def test_admitted_adapter_failure_is_finalized_and_correlated(rigs, fake, monkeypatch):
-    """COR-02: an admitted run whose adapter raises ends in a failed record and a correlated Problem."""
-    from lore_library.knowledge import service as service_module
+def test_admitted_adapter_failure_is_finalized(tmp_path):
+    """COR-02: an admitted run whose adapter raises ends in a failed record; nothing is masked.
 
-    rig = rigs("admitted-adapter-failure")
-    library, (policy, _) = prepared(rig)
-    library_id = library["id"]
+    The failure is injected at the adapter seam of the service object itself: the served rig runs in
+    a subprocess, where an in-process monkeypatch cannot be seen.
+    """
+    from types import SimpleNamespace
+    from unittest import mock
 
-    def refused(*_args, **_kwargs):
+    from lore_library.knowledge import opencode
+    from lore_library.knowledge.service import KnowledgeService
+    from lore_library.problems import Problem
+
+    service = object.__new__(KnowledgeService)
+    service.settings = SimpleNamespace(
+        capture=None, runtime_dir=tmp_path, model="test/model", variant="", output_limit=None
+    )
+    service.repo = service.store = None
+    service._run_lock, service._index_lock = threading.Lock(), threading.Lock()
+    service.sessions, service._drafts, service._reads = {}, {}, {}
+    begun = {}
+
+    def refused(settings, session, prompt, name, *_key):
+        begun["run_id"] = session.operation.turns[-1]["run_id"]
         raise OSError("adapter refused before any trace")
 
-    monkeypatch.setattr(service_module.opencode, "run", refused)
-    response = rig.c.post(rig.url(library_id) + "/wiki/generate")
-    assert response.status_code == 503, response.text
-    problem = response.json()
-    assert problem["type"] == "urn:lorelibrary:problem:runtime-unavailable"
-    assert problem["evidence_status"] == "available" and problem["operation_id"]
-    assert (
-        {"type", "title", "status"}
-        <= set(problem)
-        <= {"type", "title", "status", "operation_id", "evidence_status"}
-    )
-    record = read_record(rig, library_id, problem)
+    with (
+        mock.patch.object(service, "require_model"),
+        mock.patch.object(service, "require_library"),
+        mock.patch.object(service, "_keep"),
+        mock.patch.object(opencode, "prepare"),
+        mock.patch.object(opencode, "run", side_effect=refused),
+        mock.patch.object(service_module.sources, "library_sources", return_value=[{"id": "s"}]),
+        mock.patch.object(service_module.sources, "require_store"),
+    ):
+        with pytest.raises(Problem) as raised:
+            service.generate(uuid.uuid4())
+        assert not service._run_lock.locked()  # the session was released
+    problem = raised.value
+    assert problem.kind == "runtime-unavailable"  # the original exception, not masked
+    assert set(json.loads(problem.response().body)) == {"type", "title", "status"}  # unchanged
+    records = sorted((tmp_path / "evidence" / "v1").glob("*/*.json"))
+    assert len(records) == 1
+    record = json.loads(records[0].read_text(encoding="utf-8"))
     assert record["kind"] == "generate" and record["outcome"] == "failed"
     assert record["problem_type"] == "urn:lorelibrary:problem:runtime-unavailable"
-    assert [(turn["launched"], turn["outcome"], turn["purpose"]) for turn in record["turns"]] == [
+    assert [(t["launched"], t["outcome"], t["purpose"]) for t in record["turns"]] == [
         (True, "unknown", "plan")
     ]
-    assert wiki(rig, library_id) == {}  # nothing was published by a run that never returned
+    assert record["turns"][0]["run_id"] == begun["run_id"]  # the identity existed before invocation
