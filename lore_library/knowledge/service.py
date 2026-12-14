@@ -1265,7 +1265,10 @@ class KnowledgeService:
                 record = {**record, "path": path}
             except (ValueError, OSError):
                 record = None  # never cite a record the run cannot verify
-        if payload is not None:  # a second finalization of one operation correlates nothing new
+        if isinstance(payload, dict):  # a public result
+            payload["operation_id"] = operation.operation_id
+            payload["evidence_status"] = status
+        elif payload is not None:  # the admitted Problem; a second finalization correlates nothing new
             payload.operation_id = operation.operation_id
             payload.evidence_status = status
         operation.record_ref = record

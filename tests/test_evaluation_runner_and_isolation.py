@@ -59,7 +59,12 @@ def _spy(tamper=None):
             }
             response.update(
                 status=201,
-                json={"id": identity, "version": 1, "sha256": stored[f"{path}/{identity}"]["sha256"]},
+                json={
+                    "id": identity,
+                    "version": 1,
+                    "filename": stored[f"{path}/{identity}"]["filename"],
+                    "sha256": stored[f"{path}/{identity}"]["sha256"],
+                },
             )
         elif path.endswith("/content"):
             response.update(content=stored[path[: -len("/content")]]["content"])
@@ -242,10 +247,12 @@ def test_importer_never_credits_a_mismatched_observation(tmp_path, variant, subj
     """RUN-01: wrong library, subject, operation or unverifiable record is not credited."""
     kwargs = {"record": variant != "record", "operation": variant != "operation"}
     root, operation_id = _capture_fixture(tmp_path, **kwargs)
-    if variant == "library":
-        (root / "v1" / "10000000-0000-4000-8000-000000000009").rename(root / "v1" / LIBRARY)
-    if variant == "subject":
-        path = root / "v1" / LIBRARY / f"{operation_id}.json"
+    path = root / "v1" / LIBRARY / f"{operation_id}.json"
+    if variant == "library":  # filed under this library, but naming another one
+        path.write_text(
+            json.dumps({**json.loads(path.read_text()), "library_id": "10000000-0000-4000-8000-000000000009"})
+        )
+    if variant == "subject":  # a Wiki publication offered as an Ask
         path.write_text(json.dumps({**json.loads(path.read_text()), "subject_kind": "wiki"}))
     if variant == "operation":
         path = root / "v1" / LIBRARY / f"{operation_id}.json"
