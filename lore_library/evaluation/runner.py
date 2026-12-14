@@ -93,10 +93,13 @@ def execute_input_plan(plan, endpoint, library_id, request_fn):
     prefix = f"{base}/v1/libraries/{library_id}"
     outcomes = {"uploads": [], "cases": []}
     for document in plan["documents"]:
+        # The raw-source route takes an octet-stream body and the filename as a query parameter.
         upload = request_fn(
             "POST",
             f"{prefix}/sources",
-            files={"file": (document["filename"], document["content"])},
+            params={"filename": document["filename"]},
+            content=document["content"],
+            headers={"Content-Type": "application/octet-stream"},
         )
         outcomes["uploads"].append({"key": document["key"], "response": upload})
     for case in plan["cases"]:
