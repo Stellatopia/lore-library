@@ -61,7 +61,7 @@ def _spy(tamper=None):
         elif path.endswith("/content"):
             response.update(content=stored[path[: -len("/content")]]["content"])
         elif path.endswith("/sources/resolve"):
-            source = stored[path[: -len("/sources/resolve")]]
+            source = stored[f"{path[: -len('/sources/resolve')]}/{kwargs['json']['source_ref']['source_id']}"]
             response["json"] = {"status": "resolved", "content_sha256": source["sha256"], "line_count": 3}
         elif path.endswith("/sources"):
             response["json"] = {"items": []}
