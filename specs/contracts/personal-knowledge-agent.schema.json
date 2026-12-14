@@ -78,7 +78,7 @@
         "mode": { "enum": ["ask", "personal_query"] },
         "question": { "type": "string", "minLength": 1, "maxLength": 2000 },
         "answer": { "type": "string", "minLength": 1 },
-        "evidence_status": {
+        "grounding_status": {
           "enum": [
             "source_grounded",
             "mixed_source_and_personal",
@@ -103,7 +103,7 @@
         "mode",
         "question",
         "answer",
-        "evidence_status",
+        "grounding_status",
         "source_references",
         "wiki_references",
         "run_ok"

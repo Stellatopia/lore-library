@@ -96,7 +96,7 @@ def test_personal_agent_schema_accepts_distinct_refs_and_rejects_leakage():
             "mode": "personal_query",
             "question": "What did my personal note say?",
             "answer": "Note states calibration is quarterly.",
-            "evidence_status": "personal_wiki_only",
+            "grounding_status": "personal_wiki_only",
             "source_references": [],
             "wiki_references": [wiki_ref],
             "run_ok": True,
@@ -110,7 +110,7 @@ def test_personal_agent_schema_accepts_distinct_refs_and_rejects_leakage():
             "mode": "personal_query",
             "question": "Q",
             "answer": "A",
-            "evidence_status": "source_grounded",
+            "grounding_status": "source_grounded",
             "source_references": [wiki_ref],
             "wiki_references": [],
             "run_ok": True,
@@ -123,7 +123,7 @@ def test_personal_agent_schema_accepts_distinct_refs_and_rejects_leakage():
             "mode": "personal_query",
             "question": "Compare policy and note",
             "answer": "Policy says 2500 USD; note adds caveat.",
-            "evidence_status": "mixed_source_and_personal",
+            "grounding_status": "mixed_source_and_personal",
             "source_references": [source_ref],
             "wiki_references": [wiki_ref],
             "run_ok": True,
@@ -194,6 +194,40 @@ def test_runtime_tool_api_refuses_untokenized_and_forged_requests(rigs):
         bad_tok = rig.c.request(method, path, headers={"authorization": "Bearer forged-token"}, **kwargs)
         assert no_tok.status_code == 401
         assert bad_tok.status_code == 401
+
+
+def test_personal_agent_contract_does_not_reuse_evaluation_evidence_status():
+    """KA-01 guard: answer basis is `grounding_status`; `evidence_status` stays owned by evaluation.
+
+    `evidence_status` (available | unavailable) is the execution-evidence field of AI-F43/F44 on
+    Generate/Ask (PR #46/#49). The personal-agent contract must not reuse that name for answer basis.
+    """
+    validator = _schema_validator()
+    result = validator.schema["$defs"]["PersonalQueryResult"]
+    assert "grounding_status" in result["properties"]
+    assert "evidence_status" not in json.dumps(validator.schema)
+    # Agent vocabulary: neither the evaluation values nor Ask's `grounded`.
+    assert set(result["properties"]["grounding_status"]["enum"]) == {
+        "source_grounded",
+        "mixed_source_and_personal",
+        "personal_wiki_only",
+        "insufficient_evidence",
+        "failed",
+    }
+    # A result carrying the evaluation-owned name instead of the basis field is invalid.
+    assert not validator.is_valid(
+        {
+            "schema_version": 1,
+            "contract_type": "personal_query_result",
+            "mode": "personal_query",
+            "question": "Q",
+            "answer": "A",
+            "evidence_status": "available",
+            "source_references": [],
+            "wiki_references": [],
+            "run_ok": True,
+        }
+    )
 
 
 # -- Live Node.js plugin fail-closed probe (meaningful Red on current main) -----
@@ -283,7 +317,7 @@ def test_personal_query_never_promotes_wiki_ref_to_source_grounded():
         wiki_refs=[wiki_ref],
         run_ok=True,
     )
-    assert outcome["evidence_status"] == "personal_wiki_only"
+    assert outcome["grounding_status"] == "personal_wiki_only"
     assert outcome["source_references"] == []
     assert outcome["wiki_references"] == [wiki_ref]
 
@@ -296,7 +330,7 @@ def test_personal_query_never_promotes_wiki_ref_to_source_grounded():
         wiki_refs=[wiki_ref],
         run_ok=True,
     )
-    assert strict["evidence_status"] == "insufficient_evidence"
+    assert strict["grounding_status"] == "insufficient_evidence"
     assert strict["source_references"] == []
 
 

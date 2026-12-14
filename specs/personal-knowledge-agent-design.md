@@ -41,7 +41,7 @@ Every runtime session binds one `library_id` and one closed `mode`:
 - Additive `personal_query` mode emits two **strictly distinct** reference arrays:
   - `source_references`: canonical `SourceRef` verified against actual active original lines read in the session.
   - `wiki_references`: canonical `WikiRef` (`{library_id, filename, content_sha256, knowledge_revision, start_line, end_line}`) verified against actual current Wiki lines read in the session.
-- **No Promotion Invariant**: a `WikiRef` (including an uncited personal note) MUST NEVER be promoted into `source_references` or reported as `evidence_status = "source_grounded"`. Closed `evidence_status` vocabulary:
+- **No Promotion Invariant**: a `WikiRef` (including an uncited personal note) MUST NEVER be promoted into `source_references` or reported as `grounding_status = "source_grounded"`. Closed `grounding_status` vocabulary (named `grounding_status`, not `evidence_status`: that name belongs to AI-F43/F44 evaluation on Generate/Ask as execution-evidence `available | unavailable`, and the existing Ask response already emits `grounding_status`):
   - `source_grounded`: verified original `source_references` non-empty, no unverified personal-only reliance.
   - `mixed_source_and_personal`: both verified `source_references` and `wiki_references` cited, explicitly separated.
   - `personal_wiki_only`: grounded only in personal `wiki_references` (explicitly labeled unverified against external originals).
