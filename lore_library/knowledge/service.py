@@ -10,13 +10,14 @@ Data boundaries:
   whose token admits one library and one mode while the run is active.
 """
 
+import contextvars
 import hashlib
 import json
 import re
 import secrets
 import threading
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from uuid import UUID, uuid4
 
 from psycopg import sql
@@ -42,6 +43,8 @@ INSUFFICIENT_ANSWER = (
 FAILED_ANSWER = (
     "The answer could not be produced because the model run failed; no generated claim is returned."
 )
+# The session whose Ask turn is currently running a tool search; a direct (HTTP) search has none.
+_TOOL_SESSION = contextvars.ContextVar("lore_library_tool_search_session", default=None)
 
 
 @dataclass(frozen=True)
@@ -52,6 +55,8 @@ class Session:
     library_id: str
     mode: str
     operation: "_Operation | None" = None
+    # Actual tool evidence of this run, kept only while private capture covers the library.
+    capture: dict | None = field(default=None, compare=False, repr=False)
 
 
 class _Operation:
@@ -73,6 +78,7 @@ class _Operation:
         self.adapter = adapter
         self.turns: list[dict] = []
         self._last_attempt: dict[str, dict] = {}  # purpose -> previous turn
+        self.record_ref = None  # reference of the published record, once it exists
 
     def record(self, purpose, started_mono, started_at, trace):
         """Append one launched turn from an actual trace."""
@@ -117,6 +123,20 @@ class _Operation:
 
 def _utc_now():
     return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+
+
+def _resolved(result):
+    return isinstance(result, dict) and result.get("status") == "resolved"
+
+
+def _distinct(snapshots):
+    """Snapshots by digest, first occurrence first."""
+    seen, kept = set(), []
+    for snapshot in snapshots:
+        if snapshot["snapshot_sha256"] not in seen:
+            seen.add(snapshot["snapshot_sha256"])
+            kept.append(snapshot)
+    return kept
 
 
 USAGE_KEYS = ("input", "output", "reasoning", "cache_read", "cache_write")
@@ -242,15 +262,22 @@ class KnowledgeService:
             self._run_lock.release()
             raise
         token = secrets.token_urlsafe(32)
+        collector = {"reads": [], "retrievals": []} if self._capture_for(str(library_id)) else None
         session = Session(
             token,
             str(library_id),
             mode,
             _Operation(str(library_id), mode, time.monotonic(), self._adapter_identity()),
+            collector,
         )
         self.sessions[token] = session
         self._drafts[session.library_id] = {"plan": None, "articles": {}}
         return session
+
+    def _capture_for(self, library_id):
+        """The private capture configuration when it covers this library, else ``None``."""
+        capture = self.settings.capture if self.settings is not None else None
+        return capture if capture and capture["library_id"] == str(library_id) else None
 
     def _release(self, session):
         self.sessions.pop(session.token, None)
@@ -478,6 +505,7 @@ class KnowledgeService:
             session.library_id, {"source_id": body.get("source_id"), "start_line": start, "end_line": end}
         )
         if result["status"] == "resolved":
+            self._collect_read(session, result)
             numbered = [f"{n}: {line}" for n, line in enumerate(result["text"].split("\n"), start)]
             result["text"] = "\n".join(numbered)
         return result
@@ -486,10 +514,16 @@ class KnowledgeService:
         """Read original lines while answering; a successful read is the session's read evidence."""
         result = self.resolve(session.library_id, body)
         if result["status"] == "resolved":
+            self._collect_read(session, result)
             self._reads.setdefault(session.library_id, {}).setdefault(result["source_id"], []).append(
                 (result["start_line"], result["end_line"])
             )
         return result
+
+    def _collect_read(self, session, result):
+        """Keep the canonical range actually returned by one successful read (run id bound later)."""
+        if session.capture is not None:
+            session.capture["reads"].append({"run_id": None, "source_ref": canonical(result)})
 
     def tool_search(self, session, body):
         if not isinstance(body, dict) or "query" not in body or set(body) - {"query", "top_k"}:
@@ -498,7 +532,11 @@ class KnowledgeService:
         top_k = body.get("top_k", 5)
         if not nonempty_text(query) or len(query) > 500 or not is_int(top_k) or not 1 <= top_k <= 20:
             raise Problem("invalid-input")
-        return self.search(session.library_id, query.strip(), top_k)
+        scoped = _TOOL_SESSION.set(session)
+        try:
+            return self.search(session.library_id, query.strip(), top_k)
+        finally:
+            _TOOL_SESSION.reset(scoped)
 
     def tool_write_wiki(self, session, filename, content):
         if not isinstance(filename, str) or not wiki.FILENAME.match(filename):
@@ -601,6 +639,11 @@ class KnowledgeService:
                     }
                 )
         result = {"query": query, "engine": "qmd", "mode": "bm25", "hits": hits}
+        session = _TOOL_SESSION.get()
+        if session is not None:
+            # A retrieval inside an Ask turn: no standalone observation; it joins that operation.
+            self._collect_retrieval(session, query, top_k, articles, hits)
+            return result
         observation_id = self._capture_search(library_id, query, top_k, articles, hits)
         if observation_id is not None:
             result["observation_id"] = observation_id
@@ -613,10 +656,8 @@ class KnowledgeService:
         authoritative rather than a second read that could see a later revision. Capture is limited to
         the configured library; a capture failure never changes the public search result.
         """
-        capture = self.settings.capture if self.settings is not None else None
-        # The route passes a UUID object; the configured library is its canonical string form.
         library_id = str(library_id)
-        if not capture or capture["library_id"] != library_id:
+        if self._capture_for(library_id) is None:
             return None
         snapshot = capture_adapter.build_snapshot(
             [{"filename": a["filename"], "content": a["content"]} for a in articles.values()]
@@ -641,31 +682,7 @@ class KnowledgeService:
             "published_snapshot_sha256": None,
             "retrievals": {
                 "state": "complete",
-                "items": [
-                    {
-                        "run_id": None,
-                        "query": query,
-                        "top_k": top_k,
-                        "snapshot_sha256": snapshot["snapshot_sha256"],
-                        "hits": {
-                            "state": "complete",
-                            "items": [
-                                {
-                                    "unit_id": f"{h['document']['filename']}#L{h['document']['start_line']}"
-                                    f"-L{h['document']['end_line']}",
-                                    "original_rank": h["original_rank"],
-                                    "score": h["score"],
-                                    "filename": h["document"]["filename"],
-                                    "start_line": h["document"]["start_line"],
-                                    "end_line": h["document"]["end_line"],
-                                    "mapping_status": h["mapping_status"],
-                                    "source_refs": h["source_refs"],
-                                }
-                                for h in hits
-                            ],
-                        },
-                    }
-                ],
+                "items": [self._retrieval(None, query, top_k, snapshot, hits)],
             },
             "reads": {"state": "complete", "items": []},
             "attempted_references": {"state": "complete", "items": []},
@@ -674,10 +691,55 @@ class KnowledgeService:
             "source_inspections": {"state": "unavailable", "items": None},
         }
         try:
-            capture_adapter.write_observation(capture["capture_root"], observation)
+            capture_adapter.write_observation(self.settings.capture["capture_root"], observation)
         except (ValueError, OSError):
             return None
         return observation["artifact_id"]
+
+    @staticmethod
+    def _retrieval(run_id, query, top_k, snapshot, hits):
+        """One actual retrieval: the ranking and the snapshot it was mapped against."""
+        return {
+            "run_id": run_id,
+            "query": query,
+            "top_k": top_k,
+            "snapshot_sha256": snapshot["snapshot_sha256"],
+            "hits": {
+                "state": "complete",
+                "items": [
+                    {
+                        "unit_id": f"{h['document']['filename']}#L{h['document']['start_line']}"
+                        f"-L{h['document']['end_line']}",
+                        "original_rank": h["original_rank"],
+                        "score": h["score"],
+                        "filename": h["document"]["filename"],
+                        "start_line": h["document"]["start_line"],
+                        "end_line": h["document"]["end_line"],
+                        "mapping_status": h["mapping_status"],
+                        "source_refs": h["source_refs"],
+                    }
+                    for h in hits
+                ],
+            },
+        }
+
+    def _collect_retrieval(self, session, query, top_k, articles, hits):
+        """Append the retrieval to the Ask operation's collector; never changes the search result."""
+        if session.capture is None:
+            return
+        snapshot = capture_adapter.build_snapshot(
+            [{"filename": a["filename"], "content": a["content"]} for a in articles.values()]
+        )
+        session.capture["retrievals"].append(
+            {"snapshot": snapshot, "retrieval": self._retrieval(None, query, top_k, snapshot, hits)}
+        )
+
+    def _publish_observation(self, observation):
+        """Publish one operation-bound observation (id = operation id); never raises."""
+        try:
+            capture_adapter.write_observation(self.settings.capture["capture_root"], observation)
+        except (ValueError, OSError):
+            pass  # a capture failure is distinct from the public result
 
     # -- AI Wiki generation (LL-F19) ---------------------------------------
     def generate(self, library_id):
@@ -700,13 +762,26 @@ class KnowledgeService:
             "completed_count": 0,
         }
         operation = session.operation
+        snapshot = None
         try:
-            self._generate(session, report)
+            snapshot = self._generate(session, report)
         finally:
             self._release(session)
         report["duration_s"] = round(time.time() - started, 2)
         self._publish_operation(operation, "complete" if report["published"] else "incomplete", report)
         self._keep(library_id, "generate", report)
+        if snapshot is not None:
+            # The Wiki as committed at the publication boundary; its operation record now exists.
+            self._publish_observation(
+                self._operation_observation(
+                    operation,
+                    "wiki",
+                    "completed",
+                    record=operation.record_ref,
+                    snapshots=[snapshot],
+                    published=snapshot["snapshot_sha256"],
+                )
+            )
         return report
 
     def _plan(self, session, report):
@@ -744,11 +819,12 @@ class KnowledgeService:
         return planned
 
     def _generate(self, session, report):
+        """Run plan and articles and publish once; return the published Wiki snapshot when captured."""
         try:
             planned = self._plan(session, report)
         except PlanInvalid as exc:
             report["failure_reason"] = str(exc)
-            return
+            return None
         names = [filename for filename, _ in planned]
         verified, records = {}, []
         for filename, topic in planned:
@@ -770,15 +846,20 @@ class KnowledgeService:
         if len(verified) != len(planned):
             missing = [name for name in names if name not in verified]
             report["failure_reason"] = "articles not delivered as validly sourced text: " + ", ".join(missing)
-            return  # the previous Wiki and its index stay untouched
+            return None  # the previous Wiki and its index stay untouched
+        snapshot = None
         with self._index_lock:  # publication and the rebuild of its index are one serialized step
             self.store_articles(session.library_id, verified)
+            if self._capture_for(session.library_id):
+                # Incomplete candidate content is not a snapshot: read back what was committed.
+                snapshot = capture_adapter.build_snapshot(self.articles(session.library_id))
             index, error = self._rebuild_index(session.library_id)
         if index is not None:
             report["index"] = index
         else:
             report["index_error"] = error
         report.update(status="complete", published=True)
+        return snapshot
 
     def _write_article(self, session, filename, topic, peers, report):
         """Write, verify, repair and retry one article (at most MAX_ATTEMPTS runs).
@@ -850,6 +931,12 @@ class KnowledgeService:
             raise Problem("index-missing")
         session = self._admit(library_id, "ask")
         started = time.time()
+        published = None
+        if session.capture is not None:
+            # The Wiki the answer is grounded against, captured with the status read above.
+            published = capture_adapter.build_snapshot(
+                [{"filename": a["filename"], "content": a["content"]} for a in articles]
+            )
         try:
             trace = self._run(session, wiki.ASK_PROMPT.format(question=question), "ask")
         finally:
@@ -858,6 +945,8 @@ class KnowledgeService:
         answer, references = self._split_refs(trace["text"])
         status, grounded = "failed", []
         run_ok = trace["ok"] and trace["finish_reason"] != "length"
+        # Model-attempted references stay private and separate from the final public ones.
+        attempted = {"state": "complete", "items": []} if run_ok else {"state": "unavailable", "items": None}
         if run_ok:
             # Each reported reference is verified again, independently of the model text, and must be
             # wholly covered by original ranges this session actually read.
@@ -867,16 +956,20 @@ class KnowledgeService:
                     result = self.resolve(library_id, ref)
                 except Problem:  # schema-invalid reference: no evidence
                     result = None
-                if (
-                    result is None
-                    or result["status"] != "resolved"
-                    or not covered(
-                        reads.get(result["source_id"], []), result["start_line"], result["end_line"]
-                    )
+                attempted["items"].append(
+                    {
+                        "reference": canonical(result) if _resolved(result) else None,
+                        "verification": "verified" if _resolved(result) else "invalid",
+                    }
+                )
+                if not _resolved(result) or not covered(
+                    reads.get(result["source_id"], []), result["start_line"], result["end_line"]
                 ):
                     status = "insufficient_evidence"
                     break
                 grounded.append(canonical(result))
+            if len(attempted["items"]) < len(references):
+                attempted["state"] = "partial"  # references after the failing one were not judged
             if not answer or not grounded:
                 status = "insufficient_evidence"
         if status != "grounded":  # no unverified model claim or reference leaves the service
@@ -894,14 +987,89 @@ class KnowledgeService:
         }
         self._publish_operation(session.operation, status, result)
         self._keep(library_id, "ask", result)
+        if session.capture is not None:
+            captured = session.capture
+            snapshots = [entry["snapshot"] for entry in captured["retrievals"]]
+            if published is not None:
+                snapshots.append(published)
+            self._publish_observation(
+                self._operation_observation(
+                    session.operation,
+                    "ask",
+                    "completed" if run_ok else "failed",
+                    record=session.operation.record_ref,
+                    retrievals=[entry["retrieval"] for entry in captured["retrievals"]],
+                    snapshots=snapshots,
+                    published=published,
+                    reads=list(captured["reads"]),
+                    attempted=attempted,
+                    answer={
+                        "question": question,
+                        "text": answer,
+                        "grounding_status": status,
+                        "final_references": {"state": "complete", "items": grounded},
+                    },
+                )
+            )
         return result
+
+    def _operation_observation(
+        self,
+        operation,
+        subject_kind,
+        disposition,
+        *,
+        record=None,
+        snapshots=(),
+        published=None,
+        retrievals=(),
+        reads=(),
+        attempted=None,
+        answer=None,
+    ):
+        """The observation of one admitted Generate/Ask operation: its id is the operation id.
+
+        Tool evidence is bound to the run of its turn. Collections the operation did not produce are
+        complete and empty; an unpublished operation record is a null reference, never an invented one.
+        """
+        run_id = operation.turns[-1]["run_id"] if operation.turns else None
+        for item in reads:
+            item["run_id"] = run_id
+        retrievals = [{**item, "run_id": run_id} for item in retrievals]
+        return {
+            "schema_version": 1,
+            "artifact_type": "observation",
+            "artifact_id": operation.operation_id,
+            "library_id": operation.library_id,
+            "product_revision": None,
+            "revision_provenance": "unknown",
+            "observed_at": _utc_now(),
+            "subject_kind": subject_kind,
+            "subject_id": operation.operation_id,
+            "dataset": None,
+            "case_id": None,
+            "operation_id": operation.operation_id,
+            "operation_record": record,
+            "disposition": disposition,
+            "source_bindings": {"state": "complete", "items": []},
+            "snapshots": {"state": "complete", "items": _distinct(snapshots)},
+            "published_snapshot_sha256": published,
+            "retrievals": {"state": "complete", "items": retrievals},
+            "reads": {"state": "complete", "items": list(reads)},
+            "attempted_references": attempted or {"state": "complete", "items": []},
+            "answer": answer,
+            "limitations": [],
+            "source_inspections": {"state": "unavailable", "items": None},
+        }
 
     def _publish_operation(self, operation, outcome, payload):
         """Finalize the immutable operation record and correlate it in the public response.
 
         An evidence write failure changes only ``evidence_status``; it never changes the original
-        result and never masks the original exception.
+        result and never masks the original exception. The reference of the record that was
+        published stays on the operation for the observation that cites it.
         """
+        status, record = "unavailable", None
         try:
             # The evidence root is service-owned. Creating it is best-effort: an operator-owned
             # obstruction (a file where the root belongs) must never fail or undo the public result.
@@ -909,12 +1077,18 @@ class KnowledgeService:
             base.mkdir(exist_ok=True)
             root = base / "v1"  # the operation writer publishes under <root>/<library>/<operation>
             root.mkdir(exist_ok=True)
-            evidence.write_operation(root, operation.finalize(outcome))
+            target = evidence.write_operation(root, operation.finalize(outcome))
             status = "available"
+            record = {
+                "artifact_id": operation.operation_id,
+                "path": f"v1/{operation.library_id}/{operation.operation_id}.json",
+                "sha256": hashlib.sha256(target.read_bytes()).hexdigest(),
+            }
         except (ValueError, OSError):
             status = "unavailable"
         payload["operation_id"] = operation.operation_id
         payload["evidence_status"] = status
+        operation.record_ref = record
 
     def _keep(self, library_id, kind, payload):
         """Keep a copy of a model run's result in the runtime directory: a run outlives its client."""
