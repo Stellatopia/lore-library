@@ -92,11 +92,10 @@ def test_execution_requests_carry_inputs_but_never_oracle_material(tmp_path):
     outcomes = _runner("execute_input_plan", plan, ENDPOINT, LIBRARY, request)
     assert calls, "the executor must issue requests through the injected transport"
     # Spec section 4 order: upload with readback, generate once, verify the index, then per case.
-    assert [
-        call[1].rsplit("/v1/", 1)[1].split("/", 1)[1]
-        for call in calls
-        if call[1].endswith(("/wiki/generate", "/index", "/ask"))
-    ][:1] == ["wiki/generate"]
+    ordered = [
+        call[1].rsplit("/", 1)[1] for call in calls if call[1].endswith(("/wiki/generate", "/index", "/ask"))
+    ]
+    assert ordered[0] == "generate" and ordered.index("index") < ordered.index("ask")
     assert outcomes["generation"]["disposition"] == outcomes["index"]["disposition"] == "completed"
     assert [import_["disposition"] for import_ in outcomes["imports"]] == ["completed", "completed"]
     assert all(
