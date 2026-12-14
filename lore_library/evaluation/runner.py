@@ -167,10 +167,13 @@ def _body(response):
 
 
 def _problem(response):
-    """The public problem kind of a refusal, or ``None`` when the body names none."""
+    """The public problem type of a refusal, or ``None`` when the body names none.
+
+    The manifest keeps the full ``urn:lorelibrary:problem:<kind>`` type, as the integration schema
+    requires of ``Step.problem_type``.
+    """
     kind = _body(response).get("type")
-    match = PROBLEM_RE.match(kind) if isinstance(kind, str) else None
-    return match.group(1) if match else None
+    return kind if isinstance(kind, str) and PROBLEM_RE.fullmatch(kind) else None
 
 
 def _outcome(response):
@@ -572,8 +575,12 @@ def _importer(capture_root, library_id, output, base_rel):
 
 
 def _limitations(execution):
-    """A completed step whose observation was not captured is stated, never credited."""
-    steps = [("generation", execution["generation"]), ("index", execution["index"])]
+    """A completed step whose observation was not captured is stated, never credited.
+
+    Index verification has no observation of its own: the index it verified is the one the
+    following searches and asks were captured against.
+    """
+    steps = [("generation", execution["generation"])]
     steps += [
         (f"case {case['case_id']} {kind}", case[kind])
         for case in execution["cases"]
