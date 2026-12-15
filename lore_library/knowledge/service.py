@@ -10,6 +10,9 @@ Data boundaries:
   operations are serialized so retrieval never mixes two committed snapshots.
 - The model and the retrieval engine see exactly one library: every tool call is bound to a session
   whose token admits one library and one mode while the run is active.
+- A personal query (LL #52) reads the same originals and the committed Wiki of one library and
+  reports what it relied on as two strictly distinct kinds of reference: a verified original is a
+  source reference; a Wiki passage is the owner's note, never a verified original.
 """
 
 import hashlib
@@ -19,13 +22,20 @@ import secrets
 import threading
 import time
 from dataclasses import dataclass
-from uuid import UUID
+from uuid import UUID, uuid4
 
 from psycopg import sql
 
 from lore_library import sources
 from lore_library.knowledge import opencode, wiki
 from lore_library.knowledge import qmd as qmd_adapter
+from lore_library.knowledge.agent_contract import (
+    PERSONAL_QUERY,
+    SOURCE_FIELDS,
+    build_operation_context,
+    classify_personal_query_outcome,
+    is_int,
+)
 from lore_library.lifecycle import (
     compute_wiki_manifest,
     derive_freshness,
@@ -38,14 +48,28 @@ ARTICLE_COLUMNS = "filename, title, content, sha256, citations, unverified, crea
 ARTICLE_KEYS = ("title", "content", "citations", "unverified")  # what a change set compares and writes
 MAX_CONTEXT_LINES = 20
 MAX_SPAN_LINES = 400
-MAX_ARTICLE_BYTES = 262144
 MAX_READ_LINES = 200
 MAX_ATTEMPTS = 3
+MAX_PROMPT_SOURCES = 200  # catalog entries of one personal query prompt; search reaches the rest
 RUN_FAILURES = (opencode.OpenCodeError, OSError, RuntimeError)
 CANONICAL = ("library_id", "source_id", "version", "filename", "start_line", "end_line", "content_sha256")
+WIKI_REF = (
+    "ref_kind",
+    "library_id",
+    "filename",
+    "knowledge_revision",
+    "content_sha256",
+    "start_line",
+    "end_line",
+)
+WIKI_REF_FIELDS = frozenset(WIKI_REF)
 INSUFFICIENT_ANSWER = (
     "The library does not establish enough verified evidence to answer this question: "
     "the answer could not be grounded in original lines that were read."
+)
+QUERY_INSUFFICIENT_ANSWER = (
+    "The library does not provide enough read evidence to answer this question: "
+    "the answer could not be grounded in original lines or Wiki passages that were read."
 )
 FAILED_ANSWER = (
     "The answer could not be produced because the model run failed; no generated claim is returned."
@@ -68,10 +92,6 @@ class PlanInvalid(ValueError):
 def slug(value):
     """File-name slug: lowercase letters, digits and single hyphens."""
     return re.sub(r"[^a-z0-9]+", "-", str(value).lower()).strip("-")[:40] or "topic"
-
-
-def is_int(value):
-    return isinstance(value, int) and not isinstance(value, bool)
 
 
 def nonempty_text(value):
@@ -130,7 +150,8 @@ class KnowledgeService:
         self.settings = settings  # model and QMD adapters; None when no runtime directory is configured
         self.sessions = {}  # token -> Session, only while a model run is active
         self._drafts = {}  # library_id -> {"plan": ..., "articles": {filename: content}}
-        self._reads = {}  # library_id -> {source_id: [(start, end), ...]} of the active ask session
+        self._reads = {}  # library_id -> {source_id: [(start, end), ...]} of the active session's reads
+        self._wiki_reads = {}  # library_id -> {filename: {"revision", "sha256", "ranges"}} of the same
         self._run_lock = threading.Lock()
         self._index_lock = threading.Lock()  # Wiki publication and every use of the QMD collection
 
@@ -165,6 +186,7 @@ class KnowledgeService:
         self.sessions.pop(session.token, None)
         self._drafts.pop(session.library_id, None)
         self._reads.pop(session.library_id, None)
+        self._wiki_reads.pop(session.library_id, None)
         self._run_lock.release()
 
     def _run(self, session, prompt, name):
@@ -276,15 +298,17 @@ class KnowledgeService:
             "unverified": sum(c["status"] != "verified" for c in citations),
         }
 
-    def articles(self, library_id):
-        with self.repo.transaction() as conn:
-            sources.require_library(conn, library_id)
-            rows = conn.execute(
-                sql.SQL("SELECT {} FROM public.wiki_article WHERE library_id = %s ORDER BY filename").format(
-                    sql.SQL(ARTICLE_COLUMNS)
-                ),
-                (library_id,),
-            ).fetchall()
+    def articles(self, library_id, *, conn=None):
+        if conn is None:
+            with self.repo.transaction() as conn:
+                return self.articles(library_id, conn=conn)
+        sources.require_library(conn, library_id)
+        rows = conn.execute(
+            sql.SQL("SELECT {} FROM public.wiki_article WHERE library_id = %s ORDER BY filename").format(
+                sql.SQL(ARTICLE_COLUMNS)
+            ),
+            (library_id,),
+        ).fetchall()
         return [
             {
                 "filename": r[0],
@@ -495,7 +519,7 @@ class KnowledgeService:
     def tool_write_wiki(self, session, filename, content):
         if not isinstance(filename, str) or not wiki.FILENAME.match(filename):
             raise Problem("invalid-input")
-        if not isinstance(content, str) or len(content) > MAX_ARTICLE_BYTES:
+        if not isinstance(content, str) or len(content) > wiki.MAX_ARTICLE_BYTES:
             raise Problem("invalid-input")
         self._drafts[session.library_id]["articles"][filename] = content
         return {"saved": filename, "bytes": len(content.encode("utf-8"))}
@@ -505,6 +529,67 @@ class KnowledgeService:
         if draft is None:
             raise Problem("wiki-not-found")
         return draft
+
+    def tool_list_wiki(self, session):
+        """The committed Wiki of the session's library as catalog metadata: never article content."""
+        with self.repo.transaction() as conn:
+            articles = self.articles(session.library_id, conn=conn)
+            revision, _, _ = knowledge_state(conn, session.library_id)
+        return {
+            "knowledge_revision": revision,
+            "count": len(articles),
+            "articles": [
+                {
+                    "filename": a["filename"],
+                    "title": a["title"],
+                    "line_count": len(wiki.lines_of(a["content"])),
+                    "citations": a["citations"],
+                    "unverified": a["unverified"],
+                }
+                for a in articles
+            ],
+        }
+
+    def tool_read_wiki_passage(self, session, filename, start, end):
+        """Read at most MAX_READ_LINES lines of one committed article; the result names exactly what
+        was returned.
+
+        The reference is the canonical WikiRef of the passage: the article, the knowledge revision
+        and the digest of the content it was read from, and the inclusive lines. A successful read
+        is the session's Wiki read evidence, bound to that revision and digest.
+        """
+        if not is_int(start) or not is_int(end) or start < 1 or end < start:
+            raise Problem("invalid-input")
+        with self.repo.transaction() as conn:
+            row = conn.execute(
+                "SELECT content FROM public.wiki_article WHERE library_id = %s AND filename = %s",
+                (session.library_id, filename),
+            ).fetchone()
+            revision, _, _ = knowledge_state(conn, session.library_id)
+        if row is None:
+            raise Problem("wiki-not-found")
+        lines = wiki.lines_of(row[0])
+        if end > len(lines) or end - start + 1 > MAX_READ_LINES:
+            raise Problem("invalid-input")
+        digest = hashlib.sha256(row[0].encode("utf-8")).hexdigest()
+        read = self._wiki_reads.setdefault(session.library_id, {}).setdefault(
+            filename, {"revision": revision, "sha256": digest, "ranges": []}
+        )
+        if (read["revision"], read["sha256"]) != (revision, digest):
+            read.update(revision=revision, sha256=digest, ranges=[])  # the article changed in between
+        read["ranges"].append((start, end))
+        return {
+            "reference": {
+                "ref_kind": "wiki_passage",
+                "library_id": session.library_id,
+                "filename": filename,
+                "knowledge_revision": revision,
+                "content_sha256": digest,
+                "start_line": start,
+                "end_line": end,
+            },
+            "text": "\n".join(lines[start - 1 : end]),
+        }
 
     def tool_write_plan(self, session, plan):
         """Keep the plan as written; generation validates it as a whole before any article."""
@@ -797,6 +882,152 @@ class KnowledgeService:
         }
         self._keep(library_id, "ask", result)
         return result
+
+    # -- personal knowledge query (LL #52) ---------------------------------
+    def personal_query(self, library_id, question):
+        """Answer one owner question from the originals and the committed Wiki of one library.
+
+        Separate from the strict ask: a Wiki passage grounds as the owner's note, reported in
+        ``wiki_references``, never as a verified original. The service fixes the scope (the path's
+        library, its sources and its committed Wiki) and the mode is read-only; the model only
+        chooses what to read. Every reference the model reports is verified again against what this
+        session actually read, so one reference that is not such evidence voids the whole answer.
+        """
+        self.require_library(library_id, active=True)
+        self.require_model()
+        try:
+            opencode.prepare(self.settings)
+        except opencode.OpenCodeError as exc:
+            raise Problem("runtime-unavailable") from exc
+        context = self._query_context(library_id, question)
+        session = self._admit(library_id, PERSONAL_QUERY)
+        try:
+            trace = self._run(session, self._query_prompt(context), PERSONAL_QUERY)
+        finally:
+            reads = self._reads.pop(session.library_id, {})
+            wiki_reads = self._wiki_reads.pop(session.library_id, {})
+            self._release(session)
+        answer, references = self._split_refs(trace["text"])
+        run_ok = trace["ok"] and trace["finish_reason"] != "length"
+        evidence = self._query_evidence(library_id, references, reads, wiki_reads) if run_ok else None
+        # One claimed reference that is not evidence of this session's reads voids them all.
+        source_refs, wiki_refs = evidence if evidence is not None else ([], [])
+        outcome = classify_personal_query_outcome(
+            mode=PERSONAL_QUERY,
+            answer=answer,
+            source_refs=source_refs,
+            wiki_refs=wiki_refs,
+            run_ok=run_ok,
+        )
+        status = outcome["grounding_status"]
+        if status == "failed":
+            answer = FAILED_ANSWER
+        elif status == "insufficient_evidence":
+            answer = QUERY_INSUFFICIENT_ANSWER
+        result = {
+            "schema_version": 1,
+            "contract_type": "personal_query_result",
+            "mode": PERSONAL_QUERY,
+            "question": question,
+            "answer": answer,
+            "grounding_status": status,
+            "source_references": outcome["source_references"],
+            "wiki_references": outcome["wiki_references"],
+            "run_ok": run_ok,
+        }
+        self._keep(library_id, PERSONAL_QUERY, {**result, "run": opencode.public(trace)})
+        return result
+
+    def _query_context(self, library_id, question):
+        """The server-authorized context of one personal query: the library, the owner's question, the
+        Wiki revision the query starts from and the catalog of the library's sources."""
+        with self.repo.transaction() as conn:
+            sources.require_library(conn, library_id)
+            revision, _, _ = knowledge_state(conn, library_id)
+            catalog = sources.catalog(conn, library_id)
+        return build_operation_context(
+            instruction=question,
+            operation_kind=PERSONAL_QUERY,
+            library_id=str(library_id),
+            run_id=str(uuid4()),
+            wiki_revision=revision,
+            active_sources=[{key: source[key] for key in SOURCE_FIELDS} for source in catalog],
+            mutation_scope="read_only",
+        )
+
+    @staticmethod
+    def _query_prompt(context):
+        catalog = context["active_sources"]
+        listed = json.dumps(catalog[:MAX_PROMPT_SOURCES], ensure_ascii=False)
+        if len(catalog) > MAX_PROMPT_SOURCES:
+            listed += f" (the first {MAX_PROMPT_SOURCES} of {len(catalog)}; search reaches the rest)"
+        return wiki.PERSONAL_QUERY_PROMPT.format(sources=listed, question=context["instruction"])
+
+    def _query_evidence(self, library_id, references, reads, wiki_reads):
+        """(source_references, wiki_references) a personal query may report, or None when any claimed
+        reference is not evidence of what the session read."""
+        source_refs, wiki_refs = [], []
+        for ref in references:
+            if isinstance(ref, dict) and "ref_kind" in ref:
+                wiki_ref = self._wiki_reference(library_id, ref, wiki_reads)
+                if wiki_ref is None:
+                    return None
+                wiki_refs.append(wiki_ref)
+                continue
+            # Each reported source reference is verified again, independently of the model text, and
+            # must be wholly covered by original ranges this session actually read.
+            try:
+                result = self.resolve(library_id, ref)
+            except Problem:  # schema-invalid reference: no evidence
+                result = None
+            if (
+                result is None
+                or result["status"] != "resolved"
+                or not covered(reads.get(result["source_id"], []), result["start_line"], result["end_line"])
+            ):
+                return None
+            source_refs.append(canonical(result))
+        return source_refs, wiki_refs
+
+    def _wiki_reference(self, library_id, ref, wiki_reads):
+        """The canonical WikiRef a claimed reference names, or None. It must be a WikiRef of this
+        library whose revision, digest and lines are those of a passage this session actually read,
+        and that passage must still be the committed one."""
+        if (
+            not isinstance(ref, dict)
+            or set(ref) != WIKI_REF_FIELDS
+            or ref["ref_kind"] != "wiki_passage"
+            or ref["library_id"] != str(library_id)
+            or not isinstance(ref["filename"], str)
+            or not wiki.FILENAME.fullmatch(ref["filename"])
+            or not is_int(ref["knowledge_revision"])
+            or not isinstance(ref["content_sha256"], str)
+            or not re.fullmatch(r"[0-9a-f]{64}", ref["content_sha256"])
+            or not is_int(ref["start_line"])
+            or not is_int(ref["end_line"])
+            or ref["start_line"] < 1
+            or ref["end_line"] < ref["start_line"]
+        ):
+            return None
+        read = wiki_reads.get(ref["filename"])
+        if (
+            read is None
+            or (read["revision"], read["sha256"]) != (ref["knowledge_revision"], ref["content_sha256"])
+            or not covered(read["ranges"], ref["start_line"], ref["end_line"])
+        ):
+            return None
+        with self.repo.transaction() as conn:
+            row = conn.execute(
+                "SELECT content FROM public.wiki_article WHERE library_id = %s AND filename = %s",
+                (library_id, ref["filename"]),
+            ).fetchone()
+            revision, _, _ = knowledge_state(conn, library_id)
+        if row is None or (revision, hashlib.sha256(row[0].encode("utf-8")).hexdigest()) != (
+            ref["knowledge_revision"],
+            ref["content_sha256"],
+        ):
+            return None  # the Wiki changed since the passage was read
+        return {key: ref[key] for key in WIKI_REF}
 
     def _keep(self, library_id, kind, payload):
         """Keep a copy of a model run's result in the runtime directory: a run outlives its client."""
