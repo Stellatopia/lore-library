@@ -1,0 +1,51 @@
+{
+  "description": "Literal rows of Ratio-contract values and the hand-computed summary reserve item L02 must produce. Values are exact binary fractions so no rounding is involved.",
+  "rows": [
+    {
+      "precision": {"status": "measured", "numerator": 2, "denominator": 4, "value": 0.5, "counts": {"relevant": 2, "irrelevant": 2}},
+      "recall": {"status": "lower_bound", "numerator": 1, "denominator": 4, "value": 0.25, "counts": {"unjudged": 1}},
+      "citation_support": {"status": "not_applicable", "numerator": 0, "denominator": 0, "value": null, "counts": {}}
+    },
+    {
+      "precision": {"status": "measured", "numerator": 3, "denominator": 4, "value": 0.75, "counts": {"relevant": 3, "irrelevant": 1}},
+      "recall": {"status": "measured", "numerator": 4, "denominator": 4, "value": 1.0, "counts": {}},
+      "citation_support": {"status": "measured", "numerator": 1, "denominator": 2, "value": 0.5, "counts": {"supported": 1, "refuted": 1}}
+    },
+    {
+      "precision": {"status": "unknown", "numerator": null, "denominator": 4, "value": null, "counts": {"unjudged": 2}},
+      "recall": {"status": "not_applicable", "numerator": 0, "denominator": 0, "value": null, "counts": {"total_relevant": 0}},
+      "citation_support": {"status": "measured", "numerator": 2, "denominator": 2, "value": 1.0, "counts": {"supported": 2}}
+    }
+  ],
+  "expected": {
+    "citation_support": {
+      "metric": "citation_support",
+      "pooled": {"status": "measured", "numerator": 3, "denominator": 4, "value": 0.75, "counts": {"cases": 3, "measured": 2, "lower_bound": 0, "unknown": 0, "not_applicable": 1}},
+      "averaged": {"status": "measured", "numerator": null, "denominator": 2, "value": 0.75, "counts": {"cases": 3, "measured": 2, "lower_bound": 0, "unknown": 0, "not_applicable": 1}}
+    },
+    "precision": {
+      "metric": "precision",
+      "pooled": {"status": "unknown", "numerator": null, "denominator": 8, "value": null, "counts": {"cases": 3, "measured": 2, "lower_bound": 0, "unknown": 1, "not_applicable": 0}},
+      "averaged": {"status": "unknown", "numerator": null, "denominator": null, "value": null, "counts": {"cases": 3, "measured": 2, "lower_bound": 0, "unknown": 1, "not_applicable": 0}}
+    },
+    "recall": {
+      "metric": "recall",
+      "pooled": {"status": "lower_bound", "numerator": 5, "denominator": 8, "value": 0.625, "counts": {"cases": 3, "measured": 1, "lower_bound": 1, "unknown": 0, "not_applicable": 1}},
+      "averaged": {"status": "lower_bound", "numerator": null, "denominator": 2, "value": 0.625, "counts": {"cases": 3, "measured": 1, "lower_bound": 1, "unknown": 0, "not_applicable": 1}}
+    }
+  },
+  "invalid": [
+    {"name": "missing-counts", "ratio": {"status": "measured", "numerator": 1, "denominator": 2, "value": 0.5}},
+    {"name": "unknown-key", "ratio": {"status": "measured", "numerator": 1, "denominator": 2, "value": 0.5, "counts": {}, "note": "x"}},
+    {"name": "bad-status", "ratio": {"status": "ok", "numerator": 1, "denominator": 2, "value": 0.5, "counts": {}}},
+    {"name": "value-mismatch", "ratio": {"status": "measured", "numerator": 1, "denominator": 3, "value": 0.5, "counts": {}}},
+    {"name": "numerator-above-denominator", "ratio": {"status": "measured", "numerator": 3, "denominator": 2, "value": 1.5, "counts": {}}},
+    {"name": "zero-denominator-valued", "ratio": {"status": "lower_bound", "numerator": 0, "denominator": 0, "value": 0.0, "counts": {}}},
+    {"name": "boolean-count", "ratio": {"status": "measured", "numerator": 1, "denominator": 2, "value": 0.5, "counts": {"relevant": true}}},
+    {"name": "value-on-unknown", "ratio": {"status": "unknown", "numerator": null, "denominator": 2, "value": 0.0, "counts": {}}},
+    {"name": "numerator-on-unknown", "ratio": {"status": "unknown", "numerator": 1, "denominator": 2, "value": null, "counts": {}}},
+    {"name": "not-applicable-non-zero", "ratio": {"status": "not_applicable", "numerator": 0, "denominator": 2, "value": null, "counts": {}}},
+    {"name": "negative-count", "ratio": {"status": "unknown", "numerator": null, "denominator": null, "value": null, "counts": {"relevant": -1}}},
+    {"name": "not-a-mapping", "ratio": [1, 2]}
+  ]
+}
