@@ -4,6 +4,10 @@ QMD owns tokenisation, indexing and scoring; this module only invokes its CLI an
 output. The authoritative wiki lives in PostgreSQL; each refresh rewrites the collection's file
 directory from the stored articles, so the index can be dropped and rebuilt at any time. The QMD
 config and index live under the runtime directory (XDG overrides) and nowhere else.
+
+The index is current only when QMD lists exactly the stored articles, the files it read carry the
+committed bytes and the published marker says so: a count alone cannot tell a swapped filename
+or an edited file.
 """
 
 import hashlib
@@ -12,6 +16,8 @@ import os
 import re
 import subprocess
 import time
+
+from lore_library.lifecycle import verify_qmd_index_inventory
 
 HUNK = re.compile(r"@@ -(\d+)(?:,(\d+))? @@")
 
@@ -51,6 +57,28 @@ def _collections(settings):
     return _qmd(settings, "collection", "list")
 
 
+def _exists(settings, name):
+    return re.search(rf"^{name} \(qmd://", _collections(settings), re.M) is not None
+
+
+def _indexed_uris(settings, name):
+    """The qmd:// URIs QMD lists for the collection (an empty collection prints a notice instead)."""
+    uris = []
+    for line in _qmd(settings, "ls", name).splitlines():
+        tokens = line.split()
+        if tokens and tokens[-1].startswith("qmd://"):
+            uris.append(tokens[-1])
+    return uris
+
+
+def _materialized_digests(settings, library_id):
+    """Digests of the Markdown files actually present in the collection directory."""
+    directory = settings.library_wiki_dir(library_id)
+    return {
+        path.name: hashlib.sha256(path.read_bytes()).hexdigest() for path in sorted(directory.glob("*.md"))
+    }
+
+
 def _materialize(settings, library_id, articles):
     """Write stored articles to the collection directory; return {filename: sha256}."""
     directory = settings.library_wiki_dir(library_id)
@@ -86,36 +114,42 @@ def _publish_manifest(settings, library_id, manifest):
     os.replace(temporary, path)
 
 
-def status(settings, library_id, articles):
-    """Index status; `current` means the index was built from exactly these articles."""
-    name = collection(library_id)
-    exists = re.search(rf"^{name} \(qmd://", _collections(settings), re.M) is not None
-    base = {"engine": "qmd", "mode": "bm25", "collection": name, "wiki_articles": len(articles)}
-    if not exists:
-        return {**base, "files_indexed": 0, "current": False}
-    listing = _qmd(settings, "ls", name)
-    files = [line.split()[-1] for line in listing.splitlines() if line.strip()]
+def _stored_manifest(settings, library_id):
     manifest_path = _manifest_path(settings, library_id)
     try:
-        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+        return json.loads(manifest_path.read_text(encoding="utf-8"))
     except (OSError, ValueError):
-        manifest = None  # absent, or withdrawn and half-replaced by a crash: not current
-    now = {a["filename"]: hashlib.sha256(a["content"].encode("utf-8")).hexdigest() for a in articles}
-    return {**base, "files_indexed": len(files), "current": manifest == now and len(files) == len(articles)}
+        return None  # absent, or withdrawn and half-replaced by a crash: not current
+
+
+def status(settings, library_id, articles):
+    """Index status; `current` means the index holds exactly these committed articles."""
+    name = collection(library_id)
+    base = {"engine": "qmd", "mode": "bm25", "collection": name, "wiki_articles": len(articles)}
+    if not _exists(settings, name):
+        return {**base, "files_indexed": 0, "current": False}
+    indexed = _indexed_uris(settings, name)
+    current = verify_qmd_index_inventory(
+        collection_name=name,
+        articles=articles,
+        indexed_uris=indexed,
+        materialized_digests=_materialized_digests(settings, library_id),
+        stored_manifest=_stored_manifest(settings, library_id),
+    )
+    return {**base, "files_indexed": len(indexed), "current": current}
 
 
 def build(settings, library_id, articles):
-    """Rebuild from exactly these articles. The marker is current only after a successful update."""
+    """Rebuild from exactly these articles. The marker is published only after a successful update;
+    `status` then holds the index to it, so a drift the update did not repair stays not current."""
     started = time.time()
     name = collection(library_id)
     _invalidate(settings, library_id)
     manifest = _materialize(settings, library_id, articles)
-    if re.search(rf"^{name} \(qmd://", _collections(settings), re.M) is None:
+    if not _exists(settings, name):
         _qmd(settings, "collection", "add", str(settings.library_wiki_dir(library_id)), "--name", name)
     _qmd(settings, "update")
-    # The withdrawn marker makes `status` not current; compare the indexed files with the snapshot.
-    if status(settings, library_id, articles)["files_indexed"] == len(articles):
-        _publish_manifest(settings, library_id, manifest)
+    _publish_manifest(settings, library_id, manifest)
     return {**status(settings, library_id, articles), "duration_s": round(time.time() - started, 2)}
 
 

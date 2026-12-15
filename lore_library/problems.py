@@ -14,6 +14,7 @@ PROBLEMS = {
     "commit-outcome-unknown": (503, "Commit outcome unknown"),
     "source-not-found": (404, "Source not found"),
     "source-too-large": (413, "Source too large"),
+    "wiki-article-too-large": (413, "Wiki article too large"),
     "unsupported-media-type": (415, "Unsupported media type"),
     "upload-timeout": (408, "Upload timeout"),
     "source-integrity-failure": (500, "Source integrity failure"),

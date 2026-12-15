@@ -1,6 +1,9 @@
-"""Knowledge pipeline routes (LL-F19, LL-F20, LL-F22) and raw source routes (LL-F18).
+"""Knowledge pipeline routes (LL-F19, LL-F20, LL-F22), raw source routes (LL-F18) and the
+personal lifecycle routes (LL #50 B1: source replacement and removal, direct Wiki mutation).
 
-Contracts: specs/contracts/raw-source-ingestion.openapi.json and knowledge-pipeline.openapi.json.
+Contracts: specs/contracts/raw-source-ingestion.openapi.json and knowledge-pipeline.openapi.json;
+the lifecycle routes follow the not yet served knowledge-lifecycle candidate and stay out of the
+served OpenAPI document until it is promoted.
 """
 
 import asyncio
@@ -15,7 +18,7 @@ from starlette.concurrency import run_in_threadpool
 from starlette.requests import ClientDisconnect
 
 from lore_library import sources
-from lore_library.knowledge.service import KnowledgeService
+from lore_library.knowledge.service import MAX_ARTICLE_BYTES, KnowledgeService
 from lore_library.problems import Problem
 
 LIBRARIES = "/v1/libraries/{library_id}"
@@ -64,18 +67,28 @@ Service = Annotated[KnowledgeService, Depends(service)]
 
 # -- LL-F18: raw sources ---------------------------------------------------
 async def upload_body(request: Request):
-    """Receive at most MAX_BYTES of the body within UPLOAD_DEADLINE seconds.
+    """Receive at most MAX_BYTES of a source upload within UPLOAD_DEADLINE seconds."""
+    return await receive(request, "application/octet-stream", MAX_BYTES, "source-too-large")
+
+
+async def article_body(request: Request):
+    """Receive at most MAX_ARTICLE_BYTES of Markdown within UPLOAD_DEADLINE seconds."""
+    return await receive(request, "text/markdown", MAX_ARTICLE_BYTES, "wiki-article-too-large")
+
+
+async def receive(request, media_type, max_bytes, too_large):
+    """Receive at most ``max_bytes`` of the body within UPLOAD_DEADLINE seconds.
 
     A longer or stalled body is rejected and its connection closed: the rest of the request is
     neither read nor buffered.
     """
     encoding = request.headers.get("content-encoding", "identity").strip().lower()
     media = request.headers.get("content-type", "").split(";", 1)[0].strip().lower()
-    if media != "application/octet-stream" or encoding not in ("", "identity"):
+    if media != media_type or encoding not in ("", "identity"):
         raise Problem("unsupported-media-type")
     declared = request.headers.get("content-length")
-    if declared and (not declared.isdigit() or int(declared) > MAX_BYTES):
-        raise Problem("source-too-large", close=True)
+    if declared and (not declared.isdigit() or int(declared) > max_bytes):
+        raise Problem(too_large, close=True)
     loop = asyncio.get_running_loop()
     deadline = loop.time() + UPLOAD_DEADLINE
     chunks, received = [], 0
@@ -85,8 +98,8 @@ async def upload_body(request: Request):
                 if loop.time() > deadline:
                     raise Problem("upload-timeout", close=True)
                 received += len(chunk)
-                if received > MAX_BYTES:
-                    raise Problem("source-too-large", close=True)
+                if received > max_bytes:
+                    raise Problem(too_large, close=True)
                 chunks.append(chunk)
     except (TimeoutError, ClientDisconnect):
         raise Problem("upload-timeout", close=True) from None
@@ -101,7 +114,41 @@ async def filename_parameter(request: Request):
 
 
 Body = Annotated[bytes, Depends(upload_body)]
+Article = Annotated[bytes, Depends(article_body)]
 Filename = Annotated[str, Depends(filename_parameter)]
+CHANGE_FIELDS = {"upserts", "deletes"}
+
+
+def if_match(request):
+    """The precondition of a lifecycle or Wiki mutation: absent, or exactly one strong decimal ETag."""
+    values = request.headers.getlist("if-match")
+    return None if not values else ", ".join(values)  # several headers are never one strong tag
+
+
+def check_article(content):
+    """An owner-written article is non-blank UTF-8 Markdown text without NUL, at most MAX_ARTICLE_BYTES."""
+    if not isinstance(content, str) or not content.strip() or "\0" in content:
+        raise Problem("invalid-input")
+    try:
+        size = len(content.encode("utf-8"))
+    except UnicodeError:  # lone surrogates are not text PostgreSQL can store
+        raise Problem("invalid-input") from None
+    if size > MAX_ARTICLE_BYTES:
+        raise Problem("wiki-article-too-large")
+    return content
+
+
+def decode_article(data):
+    try:
+        return check_article(data.decode("utf-8"))
+    except UnicodeDecodeError:
+        raise Problem("invalid-input") from None
+
+
+def mutation_response(result):
+    state, index, error = result
+    body = {"state": state, "index_current": bool(index and index["current"]), "index_error": error}
+    return JSONResponse(body, headers={"ETag": f'"{state["knowledge_revision"]}"'})
 
 
 def register(app, *, repository, knowledge, store):
@@ -125,6 +172,44 @@ def register(app, *, repository, knowledge, store):
     @app.get(LIBRARIES + "/sources/{source_id}", operation_id="getSource")
     async def get_source(library_id: UUID, source_id: UUID):
         return await run_in_threadpool(sources.get_source, repository(), library_id, source_id)
+
+    # -- LL #50 B1: source lifecycle (candidate contract, not served) ------
+    @app.get(
+        LIBRARIES + "/sources/{source_id}/lifecycle",
+        include_in_schema=False,
+        operation_id="getSourceLifecycle",
+    )
+    async def source_lifecycle(library_id: UUID, source_id: UUID):
+        state = await run_in_threadpool(sources.get_lifecycle, repository(), library_id, source_id)
+        return JSONResponse(state, headers={"ETag": f'"{state["revision"]}"'})
+
+    @app.post(
+        LIBRARIES + "/sources/{source_id}/versions",
+        status_code=201,
+        include_in_schema=False,
+        operation_id="replaceSource",
+    )
+    async def replace_source(
+        library_id: UUID, source_id: UUID, request: Request, data: Body, filename: Filename
+    ):
+        record, etag = await run_in_threadpool(
+            sources.replace, repository(), store(), library_id, source_id, filename, data, if_match(request)
+        )
+        return JSONResponse(
+            record,
+            status_code=201,
+            headers={
+                "ETag": etag,
+                "Location": f"{LIBRARIES.format(library_id=library_id)}/sources/{record['id']}",
+            },
+        )
+
+    @app.delete(LIBRARIES + "/sources/{source_id}", include_in_schema=False, operation_id="removeLocalSource")
+    async def remove_source(library_id: UUID, source_id: UUID, request: Request):
+        state = await run_in_threadpool(
+            sources.remove, repository(), library_id, source_id, if_match(request)
+        )
+        return JSONResponse(state, headers={"ETag": f'"{state["revision"]}"'})
 
     @app.get(LIBRARIES + "/sources/{source_id}/content", operation_id="readSourceContent")
     async def read_source(library_id: UUID, source_id: UUID):
@@ -153,12 +238,69 @@ def register(app, *, repository, knowledge, store):
     async def read_wiki_index(library_id: UUID):
         invalid()  # the Wiki listing is GET /wiki; an empty filename is not an article name
 
+    # -- LL #50 B1: direct Wiki mutation (candidate contract, not served) --
+    # Registered before /wiki/{filename}: "lifecycle" is the knowledge state, never an article.
+    @app.get(LIBRARIES + "/wiki/lifecycle", include_in_schema=False, operation_id="getKnowledgeLifecycle")
+    async def knowledge_lifecycle(library_id: UUID, knowledge: Service):
+        state = await run_in_threadpool(knowledge.knowledge_state, library_id)
+        return JSONResponse(state, headers={"ETag": f'"{state["knowledge_revision"]}"'})
+
+    @app.post(LIBRARIES + "/wiki/changes", include_in_schema=False, operation_id="applyWikiChanges")
+    async def apply_wiki_changes(library_id: UUID, request: Request, knowledge: Service):
+        values = await json_body(request, CHANGE_FIELDS, CHANGE_FIELDS)
+        upserts, deletes = values["upserts"], values["deletes"]
+        if not isinstance(upserts, dict) or not isinstance(deletes, list):
+            invalid()
+        if any(not FILE_NAME.match(name) for name in upserts) or not all(
+            isinstance(name, str) and FILE_NAME.match(name) for name in deletes
+        ):
+            invalid()
+        if len(set(deletes)) != len(deletes) or set(deletes) & set(upserts):
+            invalid()  # one change set names each article once, as an edit or as a removal
+        for content in upserts.values():
+            check_article(content)
+        result = await run_in_threadpool(
+            knowledge.change_wiki,
+            library_id,
+            upserts=upserts,
+            deletes=deletes,
+            if_match=if_match(request),
+        )
+        return mutation_response(result)
+
     @app.get(LIBRARIES + "/wiki/{filename}", operation_id="readWikiArticle")
     async def read_wiki(library_id: UUID, filename: str, knowledge: Service):
         if not FILE_NAME.match(filename):
             invalid()
         content = await run_in_threadpool(knowledge.read_article, library_id, filename)
         return PlainTextResponse(content, media_type="text/markdown")
+
+    @app.put(LIBRARIES + "/wiki/{filename}", include_in_schema=False, operation_id="replaceWikiArticle")
+    async def replace_wiki(
+        library_id: UUID, filename: str, request: Request, data: Article, knowledge: Service
+    ):
+        if not FILE_NAME.match(filename):
+            invalid()
+        result = await run_in_threadpool(
+            knowledge.change_wiki,
+            library_id,
+            upserts={filename: decode_article(data)},
+            if_match=if_match(request),
+        )
+        return mutation_response(result)
+
+    @app.delete(LIBRARIES + "/wiki/{filename}", include_in_schema=False, operation_id="removeWikiArticle")
+    async def remove_wiki(library_id: UUID, filename: str, request: Request, knowledge: Service):
+        if not FILE_NAME.match(filename):
+            invalid()
+        result = await run_in_threadpool(
+            knowledge.change_wiki,
+            library_id,
+            deletes=[filename],
+            if_match=if_match(request),
+            is_delete=True,
+        )
+        return mutation_response(result)
 
     # -- LL-F20: index and retrieval ---------------------------------------
     @app.get(LIBRARIES + "/index", operation_id="getIndex")
