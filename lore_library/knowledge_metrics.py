@@ -64,7 +64,7 @@ def validate_ratio(ratio: object) -> dict[str, Any]:
             raise MetricsError("a valued ratio needs a finite value in [0, 1]")
         if not math.isclose(value, numerator / denominator, rel_tol=0.0, abs_tol=1e-12):
             raise MetricsError("value does not equal numerator / denominator")
-        return dict(ratio)
+        return _copy(ratio)
 
     if value is not None:
         raise MetricsError("a ratio without a value must have value null")
@@ -75,7 +75,14 @@ def validate_ratio(ratio: object) -> dict[str, Any]:
         raise MetricsError(f"an {status} ratio has no numerator")
     if status != "not_applicable" and denominator is not None and denominator < 1:
         raise MetricsError("a null-able denominator is either null or at least 1")
-    return dict(ratio)
+    return _copy(ratio)
+
+
+def _copy(ratio: Mapping[str, Any]) -> dict[str, Any]:
+    """A copy whose counts are copied too, so the caller owns the result."""
+    validated = dict(ratio)
+    validated["counts"] = dict(ratio["counts"])
+    return validated
 
 
 def _ratio(
