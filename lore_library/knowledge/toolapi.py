@@ -24,7 +24,6 @@ from lore_library.problems import Problem
 LOGGER = logging.getLogger(__name__)
 FILE_NAME = re.compile(r"^[0-9]{2}-[a-z0-9]+(?:-[a-z0-9]+)*\.md$")
 GENERATE = "generate"
-ASK = "ask"
 LINE = re.compile(r"[1-9][0-9]{0,8}")  # a 1-based line number, short enough to be one
 PASSAGE_PARAMETERS = {"start_line", "end_line"}
 
