@@ -731,7 +731,7 @@ def test_upgrade_from_accepted_f17_preserves_library_and_history(disposable, tmp
         before = admin.execute("SELECT * FROM library WHERE id = %s", (library_id,)).fetchone()
         ledger = admin.execute("SELECT * FROM schema_migration ORDER BY version").fetchall()
     upgraded = apply(d.admin_dsn)
-    assert upgraded == ["0002_raw_source", "0003_wiki_article"]
+    assert upgraded == ["0002_raw_source", "0003_wiki_article", "0004_personal_lifecycle"]
     assert apply(d.admin_dsn) == []
     with d.admin_connect() as admin:
         assert admin.execute("SELECT * FROM library WHERE id = %s", (library_id,)).fetchone() == before
