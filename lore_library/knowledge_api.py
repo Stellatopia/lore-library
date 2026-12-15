@@ -15,6 +15,7 @@ from uuid import UUID
 from fastapi import Depends, Request
 from fastapi.responses import JSONResponse, PlainTextResponse
 from starlette.concurrency import run_in_threadpool
+from starlette.convertors import Convertor, register_url_convertor
 from starlette.requests import ClientDisconnect
 
 from lore_library import sources
@@ -25,6 +26,24 @@ LIBRARIES = "/v1/libraries/{library_id}"
 MAX_BYTES = sources.MAX_BYTES
 UPLOAD_DEADLINE = 15  # seconds for receiving one upload body, counted from request admission
 FILE_NAME = re.compile(r"^[0-9]{2}-[a-z0-9]+(?:-[a-z0-9]+)*\.md$")
+SOURCE = "{source_id:uuid}"  # a source is named only by a UUID; siblings keep their own methods
+ARTICLE = "{filename:article}"
+
+
+class ArticleName(Convertor[str]):
+    """Path convertor of a Wiki article name: the mutation routes claim only addresses that can
+    name an article, so sibling operations (POST /wiki/generate) keep their own method set."""
+
+    regex = FILE_NAME.pattern.removeprefix("^").removesuffix("$")
+
+    def convert(self, value):
+        return value
+
+    def to_string(self, value):
+        return str(value)
+
+
+register_url_convertor("article", ArticleName())
 
 
 def invalid():
@@ -175,7 +194,7 @@ def register(app, *, repository, knowledge, store):
 
     # -- LL #50 B1: source lifecycle (candidate contract, not served) ------
     @app.get(
-        LIBRARIES + "/sources/{source_id}/lifecycle",
+        LIBRARIES + "/sources/" + SOURCE + "/lifecycle",
         include_in_schema=False,
         operation_id="getSourceLifecycle",
     )
@@ -184,7 +203,7 @@ def register(app, *, repository, knowledge, store):
         return JSONResponse(state, headers={"ETag": f'"{state["revision"]}"'})
 
     @app.post(
-        LIBRARIES + "/sources/{source_id}/versions",
+        LIBRARIES + "/sources/" + SOURCE + "/versions",
         status_code=201,
         include_in_schema=False,
         operation_id="replaceSource",
@@ -204,7 +223,7 @@ def register(app, *, repository, knowledge, store):
             },
         )
 
-    @app.delete(LIBRARIES + "/sources/{source_id}", include_in_schema=False, operation_id="removeLocalSource")
+    @app.delete(LIBRARIES + "/sources/" + SOURCE, include_in_schema=False, operation_id="removeLocalSource")
     async def remove_source(library_id: UUID, source_id: UUID, request: Request):
         state = await run_in_threadpool(
             sources.remove, repository(), library_id, source_id, if_match(request)
@@ -275,12 +294,10 @@ def register(app, *, repository, knowledge, store):
         content = await run_in_threadpool(knowledge.read_article, library_id, filename)
         return PlainTextResponse(content, media_type="text/markdown")
 
-    @app.put(LIBRARIES + "/wiki/{filename}", include_in_schema=False, operation_id="replaceWikiArticle")
+    @app.put(LIBRARIES + "/wiki/" + ARTICLE, include_in_schema=False, operation_id="replaceWikiArticle")
     async def replace_wiki(
         library_id: UUID, filename: str, request: Request, data: Article, knowledge: Service
     ):
-        if not FILE_NAME.match(filename):
-            invalid()
         result = await run_in_threadpool(
             knowledge.change_wiki,
             library_id,
@@ -289,10 +306,8 @@ def register(app, *, repository, knowledge, store):
         )
         return mutation_response(result)
 
-    @app.delete(LIBRARIES + "/wiki/{filename}", include_in_schema=False, operation_id="removeWikiArticle")
+    @app.delete(LIBRARIES + "/wiki/" + ARTICLE, include_in_schema=False, operation_id="removeWikiArticle")
     async def remove_wiki(library_id: UUID, filename: str, request: Request, knowledge: Service):
-        if not FILE_NAME.match(filename):
-            invalid()
         result = await run_in_threadpool(
             knowledge.change_wiki,
             library_id,
