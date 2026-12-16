@@ -15,11 +15,7 @@ def reference(source_id, library_id="synthetic-library", **changes):
 
 
 def resolved(ref, **changes):
-    return (
-        ref
-        | {"status": "resolved", "content_hash_verified": True, "text": "evidence"}
-        | changes
-    )
+    return ref | {"status": "resolved", "content_hash_verified": True, "text": "evidence"} | changes
 
 
 class EvidenceTests(unittest.TestCase):
@@ -43,8 +39,11 @@ class EvidenceTests(unittest.TestCase):
         snippets = [foreign, stale, unrelated]
         page = [good, never_read]
         actual = choose_ref(
-            "synthetic-library", {"source_refs": snippets}, iter(page),
-            resolve, lambda text: text == "evidence",
+            "synthetic-library",
+            {"source_refs": snippets},
+            iter(page),
+            resolve,
+            lambda text: text == "evidence",
         )
         self.assertIs(actual, good)
         self.assertEqual(inspected, ["stale", "unrelated", "good"])
@@ -59,10 +58,15 @@ class EvidenceTests(unittest.TestCase):
         def unexpected(_):
             self.fail("invalid reference reached the resolver")
 
-        self.assertIsNone(choose_ref(
-            "synthetic-library", {"source_refs": [None, incomplete, wrong_type]},
-            [], unexpected, unexpected,
-        ))
+        self.assertIsNone(
+            choose_ref(
+                "synthetic-library",
+                {"source_refs": [None, incomplete, wrong_type]},
+                [],
+                unexpected,
+                unexpected,
+            )
+        )
 
     def test_evidence_callback_requires_actual_verified_text(self):
         ref = reference("source")
@@ -70,19 +74,34 @@ class EvidenceTests(unittest.TestCase):
         def unexpected(_):
             self.fail("invalid resolver result reached the evidence callback")
 
-        for result in (None, [], {"status": "resolved"}, resolved(ref, text=4),
-                       resolved(ref, content_hash_verified=1),
-                       resolved(ref, start_line=True)):
+        for result in (
+            None,
+            [],
+            {"status": "resolved"},
+            resolved(ref, text=4),
+            resolved(ref, content_hash_verified=1),
+            resolved(ref, start_line=True),
+        ):
             with self.subTest(result=result):
-                self.assertIsNone(choose_ref(
-                    "synthetic-library", {"source_refs": []}, [ref],
-                    lambda _: result, unexpected,
-                ))
+                self.assertIsNone(
+                    choose_ref(
+                        "synthetic-library",
+                        {"source_refs": []},
+                        [ref],
+                        lambda _, result=result: result,
+                        unexpected,
+                    )
+                )
 
     def test_empty_paths_and_indeterminate_support(self):
         ref = reference("source")
         self.assertIsNone(choose_ref("synthetic-library", {}, [], resolved, lambda _: True))
-        self.assertIsNone(choose_ref(
-            "synthetic-library", {"source_refs": [ref]}, [],
-            resolved, lambda _: 1,
-        ))
+        self.assertIsNone(
+            choose_ref(
+                "synthetic-library",
+                {"source_refs": [ref]},
+                [],
+                resolved,
+                lambda _: 1,
+            )
+        )

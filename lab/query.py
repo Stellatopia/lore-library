@@ -1,7 +1,8 @@
 """Read-only companion to the served LoreLibrary v1 API."""
+
 import argparse
 import json
-from urllib.request import urlopen, Request
+from urllib.request import Request, urlopen
 from uuid import UUID
 
 from page import answer
@@ -45,11 +46,16 @@ if __name__ == "__main__":
     args = cli.parse_args()
 
     def request(path, data=None, text=False):
-        req = Request(f"http://127.0.0.1:{args.port}" + path,
-                      json.dumps(data).encode() if data else None,
-                      {"Content-Type": "application/json"})
+        req = Request(
+            f"http://127.0.0.1:{args.port}" + path,
+            json.dumps(data).encode() if data else None,
+            {"Content-Type": "application/json"},
+        )
         with urlopen(req, timeout=60) as response:
             return response.read().decode() if text else json.load(response)
 
-    print(json.dumps(query(request, str(args.library), args.terms,
-                           lambda text: supports_fact(args.subject, text))))
+    print(
+        json.dumps(
+            query(request, str(args.library), args.terms, lambda text: supports_fact(args.subject, text))
+        )
+    )

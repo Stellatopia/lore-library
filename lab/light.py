@@ -1,5 +1,7 @@
 """Offline LightRAG graph store. Curated facts, deterministic embeddings, no generative calls."""
+
 import hashlib
+
 import numpy as np
 from lightrag import LightRAG
 from lightrag.utils import EmbeddingFunc, Tokenizer
@@ -22,9 +24,13 @@ async def offline(*args, **kwargs):
 
 
 async def build(folder, name, sources, edges=()):
-    rag = LightRAG(working_dir=folder, workspace=name,
-                   tokenizer=Tokenizer("local", Characters()), llm_model_func=offline,
-                   embedding_func=EmbeddingFunc(embedding_dim=32, max_token_size=2048, func=embed))
+    rag = LightRAG(
+        working_dir=folder,
+        workspace=name,
+        tokenizer=Tokenizer("local", Characters()),
+        llm_model_func=offline,
+        embedding_func=EmbeddingFunc(embedding_dim=32, max_token_size=2048, func=embed),
+    )
     await rag.initialize_storages()
     chunks, entities, relations = [], [], []
     for entity, source in sources.items():
@@ -33,11 +39,19 @@ async def build(folder, name, sources, edges=()):
         chunks.append(dict(content=source.text, **info))
         entities.append(dict(entity_name=entity, entity_type="Place", description=source.text, **info))
     for left, label, right in edges:
-        relations.append(dict(src_id=left, tgt_id=right, description=label, keywords=label,
-                              source_id=sources[left].ref(1)["source_id"], weight=1.0,
-                              file_path=sources[left].library + "/" + sources[left].filename))
+        relations.append(
+            dict(
+                src_id=left,
+                tgt_id=right,
+                description=label,
+                keywords=label,
+                source_id=sources[left].ref(1)["source_id"],
+                weight=1.0,
+                file_path=sources[left].library + "/" + sources[left].filename,
+            )
+        )
     try:
-        await rag.ainsert_custom_kg(dict(chunks=chunks,entities=entities,relationships=relations))
+        await rag.ainsert_custom_kg(dict(chunks=chunks, entities=entities, relationships=relations))
         return rag
     except Exception:
         await rag.finalize_storages()
@@ -60,4 +74,4 @@ async def ingest(folder, scope, libraries):
                 selected[entity] = source
         finally:
             await rag.finalize_storages()
-    return {k:v for k,v in selected.items() if scope.allows(v.library)}
+    return {k: v for k, v in selected.items() if scope.allows(v.library)}

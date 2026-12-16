@@ -29,11 +29,13 @@ def valid(ref):
     """
     if not isinstance(ref, dict):
         return False
-    if not all((
-        _matches(_UUID_RE, ref.get("library_id")),
-        _matches(_UUID_RE, ref.get("source_id")),
-        _matches(_SHA256_RE, ref.get("content_sha256")),
-    )):
+    if not all(
+        (
+            _matches(_UUID_RE, ref.get("library_id")),
+            _matches(_UUID_RE, ref.get("source_id")),
+            _matches(_SHA256_RE, ref.get("content_sha256")),
+        )
+    ):
         return False
     version = ref.get("version")
     start = ref.get("start_line")

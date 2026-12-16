@@ -48,7 +48,7 @@ class Source:
 
     def __post_init__(self) -> None:
         _require_positive_int(self.version, "version")
-        if not all(isinstance(s,str) and s and "\0" not in s for s in (self.library, self.filename)):
+        if not all(isinstance(s, str) and s and "\0" not in s for s in (self.library, self.filename)):
             raise ValueError("invalid identity")
 
     def ref(self, line: int) -> dict:
@@ -56,8 +56,11 @@ class Source:
         if line > len(self.text.splitlines()):
             raise ValueError("line out of bounds")
         return {
-            "library_id": self.library, "filename": self.filename, "version": self.version,
+            "library_id": self.library,
+            "filename": self.filename,
+            "version": self.version,
             "content_sha256": sha256(self.text.encode("utf-8")).hexdigest(),
-            "start_line": line, "end_line": line,
+            "start_line": line,
+            "end_line": line,
             "source_id": str(uuid5(_SOURCE_NS, f"{self.library}\0{self.filename}")),
         }
