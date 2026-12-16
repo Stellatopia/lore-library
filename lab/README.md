@@ -22,3 +22,11 @@ The app uses a least-privilege TCP login. The database and bridge are ephemeral.
 Scripted Wiki generation, real served QMD and F22. Two trail.md files in separate libraries.
 Expect snippet, page and insufficient for each. Run from ll against a live lab:
 PYTHONPATH=. python lab/query.py PORT LIBRARY_UUID quartzlookupmarker beacon
+
+## Graph boundary
+
+Two original synthetic guides occupy separate LightRAG workspaces. Each has its own
+source ID and raw digest. An operator-supplied allowlist bounds in-memory membership.
+A request must retain authorization through result assembly. A stale graph alone must
+never authorize a citation. No sync daemon, learned embeddings or generative extraction.
+Install graph-requirements.txt in a Python 3.12 venv. Run python -m unittest test_membership test_light.
