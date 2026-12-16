@@ -10,3 +10,15 @@ a page-generation snapshot of each source version. Relevance is a deterministic 
 the two synthetic color questions, not a general semantic judge.
 
 Run from lab with the base Python environment: PYTHONPATH=.. python -m unittest -v
+
+## Real retrieval replay
+
+From a parent directory containing this checkout as ll and env/node_modules/.bin/qmd
+(@tobilu/qmd 2.9.0, Node 26.15.0), set PY to the absolute Python executable in
+the LL dependency environment. Use Docker with postgres:16 (tested 16.16).
+Run bash ll/lab/replay-pg.sh tests/test_f20_index.py tests/test_f22_resolution.py
+The private 0700 directory socket connects to the disposable container's Unix socket.
+The app uses a least-privilege TCP login. The database and bridge are ephemeral.
+Scripted Wiki generation, real served QMD and F22. Two trail.md files in separate libraries.
+Expect snippet, page and insufficient for each. Run from ll against a live lab:
+PYTHONPATH=. python lab/query.py PORT LIBRARY_UUID quartzlookupmarker beacon
