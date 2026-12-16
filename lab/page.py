@@ -1,9 +1,14 @@
 """Page path: fall back from a hit's own refs to the refs cited on its page."""
 from evidence import choose_ref
+from reliability import valid
 from lore_library.knowledge import wiki
 
 
 def answer(library_id, hit, read, meta, resolve, supports):
+    f22 = resolve
+    def resolve(ref):
+        return f22(ref) if valid(ref) else None
+
     # Snippet path: the hit's own refs only (no page refs yet).
     ref = choose_ref(library_id, hit, [], resolve, supports)
     if ref is not None:
