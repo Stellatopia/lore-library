@@ -30,3 +30,10 @@ source ID and raw digest. An operator-supplied allowlist bounds in-memory member
 A request must retain authorization through result assembly. A stale graph alone must
 never authorize a citation. No sync daemon, learned embeddings or generative extraction.
 Install graph-requirements.txt in a Python 3.12 venv. Run python -m unittest test_membership test_light.
+
+Run python network.py and python -m unittest test_network. The same question is
+tokenized against FTS5 and used to select a one-hop LightRAG subgraph.
+The relation is curated from two exact synthetic sentence forms. Entity matching
+and the single question form are deliberately bounded. The raw snapshot is
+checked against live library identity, version and bytes before returning the path.
+Revocation invalidates this two-member graph. Rebuild for a different membership set.
