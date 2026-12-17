@@ -7,6 +7,8 @@ database is configured and read the failures:
 
 - The way an original was provided (owner's file or external Agent) is not stored: ``Source`` is a
   closed contract and the table has no column for it. It is reported in response headers only.
+- An Agent cannot submit parsed statements next to an original: the entry takes the original bytes
+  only, so ``accept_parsed`` has no request to verify. A payload for it would be a new contract.
 - TXT, JSON and HTML originals cannot be stored: the ``format`` column accepts md, csv and jsonl by
   a database constraint. Locating their content works on bytes (``tests/test_locate.py``).
 """
@@ -49,3 +51,44 @@ def test_txt_json_and_html_originals_can_be_stored(rigs, name, content):
     lid = rig.library()["id"]
     response = upload(rig, lid, name, content)
     assert response.status_code == 201, response.text  # today: 415 unsupported media type
+
+
+@pytest.mark.usefixtures("fresh")
+def test_an_agent_can_submit_parsed_statements_and_only_verified_ones_are_recorded(rigs):
+    from lore_library.locate import accept_parsed, digest
+
+    original = b'{"item": "Revenue", "amount": -1234.50}\n'
+    rig = rigs("ll62-gap-parsed")
+    lid = rig.library()["id"]
+    submitted = upload(
+        rig, lid, "lines.jsonl", original, **{"Submission": "agent", "Digest": digest(original)}
+    )
+    assert submitted.status_code == 201, submitted.text
+    # The function that would verify them works on the stored bytes...
+    stored = rig.c.get(rig.url(lid) + f"/sources/{submitted.json()['id']}/content").content
+    good = accept_parsed(
+        stored,
+        declared_sha256=digest(stored),
+        locator={"kind": "jsonl", "line": 1, "key": "amount"},
+        claimed_text="-1234.50",
+    )
+    forged = accept_parsed(
+        stored,
+        declared_sha256=digest(stored),
+        locator={"kind": "jsonl", "line": 1, "key": "amount"},
+        claimed_text="999",
+    )
+    assert (good["verified"], forged["verified"]) == (True, False)
+    # ...but there is no request that carries a statement to the entry.
+    with_statements = rig.c.post(
+        rig.url(lid) + "/sources",
+        params={"filename": "lines.jsonl"},
+        content=original,
+        headers={
+            **UPLOAD_MEDIA,
+            "Submission": "agent",
+            "Digest": digest(original),
+            "X-Parsed-Statement": "999",
+        },
+    )
+    assert "verified" in with_statements.json(), "the entry does not accept or report parsed statements"
