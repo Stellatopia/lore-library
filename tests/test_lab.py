@@ -5,6 +5,7 @@ from test_mac_acceptance import MacAcceptance
 from test_membership import Membership
 from test_membership_failure import MembershipFailure
 from test_page import Page
+from test_query_cli import QueryCLI
 from test_reliability import Trust
 
 __all__ = [
@@ -14,5 +15,6 @@ __all__ = [
     "Membership",
     "MembershipFailure",
     "Page",
+    "QueryCLI",
     "Trust",
 ]
