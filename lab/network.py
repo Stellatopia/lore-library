@@ -23,13 +23,26 @@ def curated_edges(sources):
                 yield left, "drains to", right
 
 
+def current_original(live, library, entity):
+    """The original a library holds for this entity now, or None when it holds none.
+
+    ``live[library]`` is one ``(entity, original)`` or a list of them when the library has several
+    originals under one file name.
+    """
+    held = live.get(library)
+    for name, source in held if isinstance(held, list) else [held] if held else []:
+        if name == entity:
+            return source
+    return None
+
+
 async def compare(question, graph, snapshot, scope, live):
     words = re.findall(r"[a-z]+", question.lower())
     # Index only currently admitted sources. The returned names identify matching documents.
     with closing(sqlite3.connect(":memory:")) as db:
         db.execute("CREATE VIRTUAL TABLE docs USING fts5(entity,body)")
         for name, source in snapshot.items():
-            if scope.allows(source.library) and live.get(source.library) == (name, source):
+            if scope.allows(source.library) and current_original(live, source.library, name) == source:
                 db.execute("INSERT INTO docs VALUES (?,?)", (name, source.text))
         terms = " OR ".join(f'"{w}"' for w in words if w not in {"does", "where"})
         seeds = (
@@ -68,10 +81,9 @@ async def compare(question, graph, snapshot, scope, live):
         refs = []
         for entity, claim in [(start, f"{start} drains to {end}"), (end, f"{end} is a basin")]:
             source = snapshot[entity]
-            current = live.get(source.library)
-            if not current or current[0] != entity:
+            raw = current_original(live, source.library, entity)
+            if raw is None:
                 break
-            raw = current[1]
 
             def resolve(_, raw=raw):
                 return dict(raw.ref(1), status="resolved", content_hash_verified=True, text=raw.text)

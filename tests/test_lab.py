@@ -9,6 +9,7 @@ from test_page import Page
 from test_query_cli import QueryCLI
 from test_reliability import Trust
 from test_revocation import Revocation
+from test_same_name import SameName
 
 __all__ = [
     "EvidenceTests",
@@ -23,5 +24,6 @@ __all__ = [
     "Page",
     "QueryCLI",
     "Revocation",
+    "SameName",
     "Trust",
 ]

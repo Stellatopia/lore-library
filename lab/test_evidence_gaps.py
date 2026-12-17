@@ -84,14 +84,6 @@ class SourceDates(unittest.TestCase):
 class IdentityAndDerivatives(unittest.TestCase):
     """#60 steps 1, 4 and 5: same-name originals, and a derivative left without its source."""
 
-    def test_same_filename_in_one_library_keeps_two_identities(self):
-        service = Library()
-        first_upload = service.upload(REPORTS, "guide.md", "The west ferry leaves at 09:15.")
-        second_upload = Source(REPORTS, "guide.md", 1, "The east ferry leaves at 11:40.")
-        self.assertNotEqual(
-            first_upload.ref(1)["source_id"], second_upload.ref(1)["source_id"]
-        )  # identity is the filename: the second upload would replace the first
-
     def test_page_left_without_its_source_is_reported_as_affected(self):
         service = Library()
         scope = Scope([WEST, EAST])

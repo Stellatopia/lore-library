@@ -7,7 +7,10 @@ from dataclasses import dataclass
 from hashlib import sha256
 from uuid import NAMESPACE_URL, uuid5
 
-# Fixed namespace + NUL-joined name keeps source_id stable and unambiguous.
+# Fixed namespace + NUL-joined library, file name and content digest: an original is the bytes
+# stored under that name in that library. Two originals with one file name are two sources, and
+# the same bytes again are the same source. The revision number is not part of the identity: it is
+# carried by each reference and checked there, so it can never stand in for validity.
 _SOURCE_NS = uuid5(NAMESPACE_URL, "membership.py/Source")
 
 
@@ -162,6 +165,15 @@ class Source:
         if not all(isinstance(s, str) and s and "\0" not in s for s in (self.library, self.filename)):
             raise ValueError("invalid identity")
 
+    @property
+    def source_id(self) -> str:
+        return str(
+            uuid5(
+                _SOURCE_NS,
+                f"{self.library}\0{self.filename}\0{sha256(self.text.encode('utf-8')).hexdigest()}",
+            )
+        )
+
     def ref(self, line: int) -> dict:
         _require_positive_int(line, "line")
         if line > len(self.text.splitlines()):
@@ -173,5 +185,5 @@ class Source:
             "content_sha256": sha256(self.text.encode("utf-8")).hexdigest(),
             "start_line": line,
             "end_line": line,
-            "source_id": str(uuid5(_SOURCE_NS, f"{self.library}\0{self.filename}")),
+            "source_id": self.source_id,
         }

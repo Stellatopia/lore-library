@@ -59,19 +59,24 @@ async def build(folder, name, sources, edges=()):
 
 
 async def ingest(folder, scope, libraries):
-    """Validate each individual index before assembling a query-scoped network."""
+    """Validate each individual index before assembling a query-scoped network.
+
+    ``libraries[key]`` holds one ``(entity, original)`` of the member ``key``, or a list of them
+    when the library has several originals under one file name.
+    """
     selected = {}
     for key in scope.snapshot():
-        entity, source = libraries[key]
-        if key != source.library or entity in selected:
-            raise ValueError("ambiguous owner or entity")
-        rag = await build(folder, key, {entity: source})
-        try:
-            nodes = (await rag.get_knowledge_graph(entity)).nodes
-            if len(nodes) != 1 or nodes[0].properties["description"] != source.text:
-                raise ValueError("unverified import")
-            if scope.allows(key):
-                selected[entity] = source
-        finally:
-            await rag.finalize_storages()
+        items = libraries[key]
+        for entity, source in items if isinstance(items, list) else [items]:
+            if key != source.library or entity in selected:
+                raise ValueError("ambiguous owner or entity")
+            rag = await build(folder, key, {entity: source})
+            try:
+                nodes = (await rag.get_knowledge_graph(entity)).nodes
+                if len(nodes) != 1 or nodes[0].properties["description"] != source.text:
+                    raise ValueError("unverified import")
+                if scope.allows(key):
+                    selected[entity] = source
+            finally:
+                await rag.finalize_storages()
     return {k: v for k, v in selected.items() if scope.allows(v.library)}

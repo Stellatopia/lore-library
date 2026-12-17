@@ -100,3 +100,14 @@ applies the record and rewrites the list when storage answers (`pending_revocati
 still unwritten). When nothing can be written the error says the removal holds only in this process.
 Saved content that is not a list of names admits no one; content that cannot be parsed refuses to
 open. Re-adding a removed library goes through the existing approved path and withdraws its record.
+
+## Two originals with one file name in one library
+
+`PYTHONPATH=.:lab python -m pytest -q lab/test_same_name.py` (collected by `tests/test_lab.py`) and,
+in the graph environment, `PYTHONPATH=..:. python -m unittest test_same_name_graph`. The lab
+identity of an original is now its library, file name and content digest. Before, it was the
+library and file name only, so a second upload under one name replaced the first. The reference
+contract is unchanged; identifiers computed before this change no longer match, which matters only
+for references stored outside a single run (there are none in the lab). A revision number is still
+carried by each reference and checked there, never used as validity. `ingest` and `compare` accept
+several originals for one member library.
