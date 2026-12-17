@@ -55,3 +55,19 @@ libraries. The same marker and beacon question must follow the changed fact
 and line. Reuse each actual QMD response across predicates. This does not
 exercise a mutable document update within one library. CI without QMD skips
 the real replay. Keep that result separate from the fast suite.
+
+## Evidence regression for #60
+
+Original synthetic files are in `fixtures/evidence` (invented company, far-future dates).
+`PYTHONPATH=.:lab python -m pytest -q lab/test_evidence_integration.py` runs nine checks through the
+candidate's own `Scope`, `Source`, `choose_ref`, `answer` and `query`: same file name in two
+libraries, three independent originals in one library, removal and reopen, page citations under
+live permission, a summary line never being evidence, technical revision as identity only, and an
+outage raising where missing evidence returns `insufficient`. A test double stands in for resolve;
+PostgreSQL and LightRAG paths are not exercised here.
+
+`python -m pytest -q lab/test_evidence_gaps.py` is expected to FAIL until the interfaces exist. Each
+failure is the evidence for one missing behaviour: conditional exceptions decided by the case,
+publication and validity dates on a source, the time of a question, a removal surviving a failed
+save, two originals with one file name in one library, and a derivative left without its source
+being reported. It is not part of `tests/test_lab.py`.
