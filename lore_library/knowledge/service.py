@@ -112,6 +112,16 @@ def parse_source_ref(ref, library_id):
     return UUID(source_id), start, end, version, digest
 
 
+def cites_missing_original(citations):
+    """Whether any of these citations names an original the library no longer has.
+
+    Such an article cannot be split safely from what it derived from the missing original. It is
+    kept as history but left out of retrieval and of answers; other articles stay usable. The
+    citation list is the result of ``KnowledgeService.verify_citations``.
+    """
+    return any(c["status"] != "verified" and c.get("error") == "source_not_found" for c in citations)
+
+
 def covered(ranges, start, end):
     """Whether the successful reads ``ranges`` contain [start, end]; adjacent reads count together."""
     merged = []
@@ -338,20 +348,6 @@ class KnowledgeService:
             (library_id, sources.REMOVED, list(cited)),
         ).fetchall()
         return {str(row[0]) for row in rows}
-
-    def isolated_articles(self, library_id, articles, conn=None):
-        """Articles that cite an original which is not in the library any more.
-
-        Such an article cannot be split safely from what it derived from the missing original, so
-        it is kept (history) but left out of retrieval and of answers. Other articles stay usable.
-        """
-        isolated = set()
-        for article in articles:
-            for citation in self.verify_citations(library_id, article["content"], conn=conn):
-                if citation["status"] != "verified" and citation.get("error") == "source_not_found":
-                    isolated.add(article["filename"])
-                    break
-        return isolated
 
     def affected_articles(self, library_id, source_id):
         """How many stored articles cite this original."""
@@ -598,17 +594,15 @@ class KnowledgeService:
             self.require_qmd()
             if not self._index_status(library_id, list(articles.values()))["current"]:
                 raise Problem("index-missing")
-            isolated = self.isolated_articles(library_id, list(articles.values()))
             hits = []
             for raw in qmd_adapter.search(self.settings, library_id, query, top_k):
                 article = articles.get(raw["filename"])
-                if article is None or article["filename"] in isolated:
-                    continue  # not a committed article, or one left without an original it cites
-                inside = [
-                    c
-                    for c in self.verify_citations(library_id, article["content"])
-                    if raw["start_line"] <= c["wiki_line"] <= raw["end_line"]
-                ]
+                if article is None:
+                    continue
+                citations = self.verify_citations(library_id, article["content"])
+                if cites_missing_original(citations):
+                    continue  # left without an original it cites: kept as history, not retrieved
+                inside = [c for c in citations if raw["start_line"] <= c["wiki_line"] <= raw["end_line"]]
                 good = [c for c in inside if c["status"] == "verified"]
                 refs = {}
                 for citation in good:

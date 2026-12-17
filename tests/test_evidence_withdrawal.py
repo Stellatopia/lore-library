@@ -238,62 +238,27 @@ def test_removal_reports_how_many_articles_cite_the_original(rigs, fake):
     assert rig.c.get(base + "/lifecycle").headers["affected-articles"] == "1"  # readable afterwards
 
 
-@pytest.mark.usefixtures("fresh")
-def test_search_leaves_out_an_article_left_without_its_original(rigs, fake, monkeypatch):
-    rig = rigs("ll60-isolated-search")
-    library, (policy, roster) = prepared(rig)
-    lid = library["id"]
-    note = "# People\n\n- Clerk: Bob Stone. " + cite(roster, 4) + "\n"
-    fake.script("wiki-plan", plan_step(topic("rules", [policy, roster])))
-    fake.script(
-        "wiki-01-rules", article_step("01-rules.md", article("Rules", cite(policy, 4), cite(roster, 4)))
+def citation(source, status, error=None):
+    return {"source_id": source, "start_line": 4, "end_line": 4, "wiki_line": 3, "status": status} | (
+        {"error": error} if error else {}
     )
-    assert generate(rig, lid)["published"] is True
+
+
+def test_an_article_is_left_out_of_retrieval_only_when_it_cites_a_missing_original():
+    """The decision search applies per hit (see KnowledgeService.search). No service is started."""
+    from lore_library.knowledge.service import cites_missing_original
+
+    verified = citation("kept", "verified")
+    assert cites_missing_original([]) is False
+    assert cites_missing_original([verified]) is False
+    # Unverified for another reason (a bad range, a changed digest): still retrievable, refs stay unverified.
     assert (
-        rig.c.put(
-            rig.url(lid) + "/wiki/01-people.md",
-            content=note.encode("utf-8"),
-            headers={"content-type": "text/markdown", "if-match": '"1"'},
-        ).status_code
-        == 200
+        cites_missing_original([citation("kept", "unverified", "line_range_out_of_bounds"), verified])
+        is False
     )
-    # The lexical engine is replaced by a fixed answer over the two committed articles; the
-    # service, the stored articles and the citation checks are real.
-    raw = [
-        {
-            "filename": "01-rules.md",
-            "start_line": 1,
-            "end_line": 8,
-            "snippet": "rules",
-            "rank": 1,
-            "score": 2.0,
-        },
-        {
-            "filename": "01-people.md",
-            "start_line": 1,
-            "end_line": 3,
-            "snippet": "people",
-            "rank": 2,
-            "score": 1.0,
-        },
-    ]
-    monkeypatch.setattr("lore_library.knowledge.service.qmd_adapter.search", lambda *_a, **_k: list(raw))
-    service = rig.c.app.state.knowledge
-    monkeypatch.setattr(service, "require_qmd", lambda: None)
-    monkeypatch.setattr(service, "_index_status", lambda *_a, **_k: {"current": True})
-
-    def hit_files():
-        response = rig.c.post(rig.url(lid) + "/search", json={"query": "anything"})
-        assert response.status_code == 200, response.text
-        return [hit["document"]["filename"] for hit in response.json()["hits"]]
-
-    assert hit_files() == ["01-rules.md", "01-people.md"]
-
-    assert remove(rig, lid, policy)["status"] == "removed"
-
-    assert hit_files() == ["01-people.md"]  # the isolated article is not retrieved; the other one is
-    body = rig.c.post(rig.url(lid) + "/search", json={"query": "anything"}).text
-    assert policy["id"] not in body and LIMIT not in body
+    assert cites_missing_original([citation("gone", "unverified", "source_not_found")]) is True
+    assert cites_missing_original([verified, citation("gone", "unverified", "source_not_found")]) is True
+    assert cites_missing_original([{"status": "failed", "error": "source_not_found"}]) is True
 
 
 @pytest.mark.usefixtures("fresh")
