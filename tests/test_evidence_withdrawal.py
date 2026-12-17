@@ -99,12 +99,18 @@ def test_removing_one_cited_original_keeps_the_other_and_the_unrelated_article(r
     rig = rigs("ll60-dependencies")
     library, (policy, roster) = prepared(rig)
     lid = library["id"]
-    both = article("Rules", cite(policy, 4), cite(roster, 4))
-    unrelated = article("People", cite(roster, 4))
-    fake.script("wiki-plan", plan_step(topic("rules", [policy, roster]), topic("people", [roster])))
-    fake.script("wiki-01-rules", article_step("01-rules.md", both))
-    fake.script("wiki-01-people", article_step("01-people.md", unrelated))
+    dependent_text = article("Rules", cite(policy, 4), cite(roster, 4))  # loses one of its two sources
+    unrelated = "# People\n\n- Clerk: Bob Stone. " + cite(roster, 4) + "\n"  # an owner-written note
+    fake.script("wiki-plan", plan_step(topic("rules", [policy, roster])))
+    fake.script("wiki-01-rules", article_step("01-rules.md", dependent_text))
     assert generate(rig, lid)["published"] is True
+    note = rig.c.put(
+        rig.url(lid) + "/wiki/01-people.md",
+        content=unrelated.encode("utf-8"),
+        headers={"content-type": "text/markdown", "if-match": '"1"'},
+    )
+    assert note.status_code == 200, note.text
+    assert note.json()["state"]["knowledge_revision"] == 2
     before = wiki(rig, lid)
 
     assert remove(rig, lid, policy)["status"] == "removed"
@@ -114,6 +120,7 @@ def test_removing_one_cited_original_keeps_the_other_and_the_unrelated_article(r
     # The unrelated derivative did not change; the dependent one is retained, not rewritten.
     after = wiki(rig, lid)
     assert after["01-people.md"] == before["01-people.md"]
+    assert before["01-people.md"]["citations"] == 1 and before["01-people.md"]["unverified"] == 0
     assert {k: after["01-rules.md"][k] for k in ("sha256", "citations", "unverified")} == {
         k: before["01-rules.md"][k] for k in ("sha256", "citations", "unverified")
     }
@@ -158,8 +165,10 @@ def test_removal_needs_the_current_etag_and_happens_once(rigs):
 
 
 @pytest.mark.usefixtures("fresh")
-def test_historical_read_of_the_removed_original_is_refused_under_the_current_permission(dependent):
-    rig, lid, policy, _ = dependent
+def test_historical_read_of_the_removed_original_is_refused_under_the_current_permission(rigs):
+    rig = rigs("ll60-historical")
+    library, (policy, _) = prepared(rig)
+    lid = library["id"]
     assert resolved_line(rig, lid, policy, 4)["status"] == "resolved"
     assert remove(rig, lid, policy)["status"] == "removed"
     # A question about an earlier time is still answered under the permission of now.
