@@ -111,3 +111,12 @@ contract is unchanged; identifiers computed before this change no longer match, 
 for references stored outside a single run (there are none in the lab). A revision number is still
 carried by each reference and checked there, never used as validity. `ingest` and `compare` accept
 several originals for one member library.
+
+Subject isolation on the graph path, in the graph environment:
+`PYTHONPATH=..:. python -m unittest test_subject_isolation` (4 tests). Two scopes share one graph
+and one snapshot. After one scope loses a library, the same question is closed under that scope
+and answered in full under the other, across repeated alternating calls, after each scope is
+reopened from its saved list, and on a graph rebuilt for either membership. An earlier result
+cannot be used where the access is gone. Either side of a relation is the only support of that
+side; losing it closes that relation and leaves the unrelated one. The graph path keeps no state
+between calls, so there is no warm cache across calls to test.
