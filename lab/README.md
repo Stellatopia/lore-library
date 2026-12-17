@@ -37,3 +37,21 @@ The relation is curated from two exact synthetic sentence forms. Entity matching
 and the single question form are deliberately bounded. The raw snapshot is
 checked against live library identity, version and bytes before returning the path.
 Revocation invalidates this two-member graph. Rebuild for a different membership set.
+
+## Evidence regression
+
+From the checkout run python -m pytest tests/test_lab.py for the fast checks.
+LL01–08 use original-line resolution and two deliberately different facts.
+LL09 persists membership only for a single local writer. Reopening intersects
+saved membership with the current allowlist. It never owns source files.
+Run PYTHONPATH=.:lab python -m unittest test_light test_network in the graph
+environment for LL10–14. The two-hop import accepts explicit venue and park
+sentences. It checks each returned edge against its content chunk and the
+original library, revision, line and SHA-256 after retrieval. FTS5 returns
+entity keyword hits, not a second generated answer. No model extraction.
+
+The PostgreSQL replay above uses two immutable originals, scoped to different
+libraries. The same marker and beacon question must follow the changed fact
+and line. Reuse each actual QMD response across predicates. This does not
+exercise a mutable document update within one library. CI without QMD skips
+the real replay. Keep that result separate from the fast suite.

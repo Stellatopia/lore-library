@@ -105,3 +105,72 @@ async def demo():
 
 if __name__ == "__main__":
     print(json.dumps(asyncio.run(demo()), indent=2))
+
+
+def venue_graph(scope, live):
+    """Import two explicit relation forms. Reject ambiguous ownership."""
+    nodes, refs, edges = {}, {}, []
+    for key in scope.snapshot():
+        doc = live[key]
+        if doc.library != key:
+            raise ValueError("library")
+        for line, text in enumerate(doc.text.splitlines(), 1):
+            for pattern, label in [
+                (r"(.+?)的场地编号是 ([A-Z][0-9]+)。", "venue"),
+                (r"([A-Z][0-9]+) 所在园区是(.+?)。", "park"),
+            ]:
+                match = re.fullmatch(pattern, text)
+                if match:
+                    left, right = match.groups()
+                    if left in nodes:
+                        raise ValueError("ambiguous subject")
+                    nodes[left] = doc
+                    edge = (left, label, right)
+                    edges.append(edge)
+                    refs[edge] = doc.ref(line)
+    for left, _, right in edges:
+        nodes.setdefault(right, nodes[left])
+    return nodes, edges, refs
+
+
+async def trace_venue(question, search, scope, live, refs):
+    """Recheck both original lines and live permissions after graph I/O."""
+    empty = dict(keywords=[], answer=None, path=[], sources=[])
+    match = re.fullmatch(r"(.+?)所在的园区是什么？", question)
+    if not match:
+        return empty
+    start = match[1]
+    view = await search(start)
+    nodes, _, current = venue_graph(scope, live)
+    with closing(sqlite3.connect(":memory:")) as db:
+        db.execute("CREATE VIRTUAL TABLE docs USING fts5(entity)")
+        db.executemany("INSERT INTO docs VALUES (?)", [(name,) for name in nodes])
+        query = '"' + start.replace('"', '""') + '"'
+        empty["keywords"] = [r[0] for r in db.execute("SELECT entity FROM docs WHERE docs MATCH ?", (query,))]
+    path, sources = [start], []
+    for label in ["venue", "park"]:
+        matches = []
+        for edge in view.edges:
+            if path[-1] not in (edge.source, edge.target):
+                continue
+            end = edge.target if edge.source == path[-1] else edge.source
+            key = path[-1], label, end
+            ref = refs.get(key)
+            if not ref or current.get(key) != ref:
+                continue
+            if edge.properties.get("description") != label:
+                continue
+            from lightrag.utils import compute_mdhash_id, sanitize_text_for_encoding
+
+            content = sanitize_text_for_encoding(live[ref["library_id"]].text)
+            if edge.properties.get("source_id") != compute_mdhash_id(content, prefix="chunk-"):
+                continue
+            if edge.properties.get("file_path") != ref["filename"]:
+                continue
+            matches.append((end, ref))
+        if len(matches) != 1:
+            return empty
+        end, ref = matches[0]
+        path.append(end)
+        sources.append(ref)
+    return dict(empty, path=path, sources=sources, answer=path[-1])

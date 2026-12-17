@@ -7,14 +7,17 @@ from reliability import supports_fact
 
 
 @pytest.mark.usefixtures("fresh")
-def test_same_name_two_libraries(rig, fake):
-    for color, needle in [("amber", "beacon"), ("violet", "lantern")]:
-        raw = f"# Canyon\n{needle} color: {color}\naltitude: 812\n".encode()
+def test_same_name_two_libraries(rig, fake, subtests):
+    for color, needle, line in [("amber", "beacon", 2), ("violet", "lantern", 3)]:
+        facts = ["beacon color: " + color, "lantern color: violet"]
+        if line == 3:
+            facts.reverse()
+        raw = ("# Canyon\n" + "\n".join(facts) + "\naltitude: 812\n").encode()
         lib, (src,) = prepared(rig, sources=(("trail.md", raw),))
         lid = lib["id"]
         gap = "".join(f"\n## Marker {n}\n\n" + "Ordinary map notes. " * 32 + "\n" for n in range(28))
         doc = (
-            f"# Trail\n\n{needle} color: {color} {cite(src, 2)}\n"
+            f"# Trail\n\n{facts[0]} {cite(src, 2)}\n{facts[1]} {cite(src, 3)}\n"
             + gap
             + "\n## Location\n\nquartzlookupmarker\n"
         )
@@ -22,37 +25,63 @@ def test_same_name_two_libraries(rig, fake):
         fake.script("wiki-01-trail", article_step("01-trail.md", doc))
         assert generate(rig, lid)["index"]["current"]
 
+        cache = {}
         for term, key, expected in [
             (needle, needle, "snippet"),
-            ("quartzlookupmarker", needle, "page"),
+            ("quartzlookupmarker", "beacon", "page"),
+            ("quartzlookupmarker", "lantern", "page"),
             ("quartzlookupmarker", "cairn", "insufficient"),
         ]:
-            data = search(rig, lid, term).json()
-            assert data["engine"] == "qmd"
-            hit = data["hits"][0]
-            assert bool(hit["source_refs"]) == (expected == "snippet")
-            seen = []
+            with subtests.test(library=lid, term=term, target=key):
+                if term not in cache:
+                    cache[term] = search(rig, lid, term).json()
+                data = cache[term]
+                assert data["engine"] == "qmd"
+                hit = data["hits"][0]
+                assert bool(hit["source_refs"]) == (expected == "snippet")
+                seen = []
 
-            def request(path, data=None, text=False, seen=seen):
-                response = rig.c.post(path, json=data) if data else rig.c.get(path)
-                response.raise_for_status()
-                if path.endswith("/resolve"):
-                    seen.append(response.json())
-                return response.text if text else response.json()
+                def request(path, data=None, text=False, seen=seen, cache=cache):
+                    if path.endswith("/search"):
+                        return cache[data["query"]]
+                    response = rig.c.post(path, json=data) if data else rig.c.get(path)
+                    response.raise_for_status()
+                    if path.endswith("/resolve"):
+                        seen.append(response.json())
+                    return response.text if text else response.json()
 
-            res = query(request, lid, term, lambda text, key=key: supports_fact(key, text))
-            print(needle, term, key, res["path"], res["reference"])
-            assert res["path"] == expected
-            assert seen and seen[-1]["text"] == f"{needle} color: {color}"
-            if expected == "insufficient":
-                assert res["reference"] is None
-            else:
-                ref = res["reference"]
-                assert (
-                    ref["library_id"],
-                    ref["source_id"],
-                    ref["start_line"],
-                    ref["end_line"],
-                    ref["version"],
-                    ref["content_sha256"],
-                ) == (lid, src["id"], 2, 2, 1, src["sha256"])
+                res = query(request, lid, term, lambda text, key=key: supports_fact(key, text))
+                print(needle, term, key, res["path"], res["reference"])
+                assert res["path"] == expected
+                assert seen
+                if expected == "insufficient":
+                    assert res["reference"] is None
+                else:
+                    target = line if key == "beacon" else 5 - line
+                    assert res["text"] == seen[-1]["text"] == facts[target - 2]
+                    ref = res["reference"]
+                    assert (
+                        ref["library_id"],
+                        ref["source_id"],
+                        ref["start_line"],
+                        ref["end_line"],
+                        ref["version"],
+                        ref["content_sha256"],
+                    ) == (lid, src["id"], target, target, 1, src["sha256"])
+        for change, error in [
+            (dict(version=2), "version_mismatch"),
+            (dict(content_sha256="0" * 64), "content_hash_mismatch"),
+            (dict(start_line=33, end_line=33), "line_range_out_of_bounds"),
+        ]:
+            with subtests.test(library=lid, fault=error):
+                original = dict(
+                    source_id=src["id"],
+                    version=1,
+                    content_sha256=src["sha256"],
+                    start_line=line,
+                    end_line=line,
+                )
+                failed = rig.c.post(
+                    rig.url(lid) + "/sources/resolve", json={"source_ref": original | change}
+                ).json()
+                assert failed["status"] == "failed" and failed["error"] == error and "text" not in failed

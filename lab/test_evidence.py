@@ -105,3 +105,42 @@ class EvidenceTests(unittest.TestCase):
                 lambda _: 1,
             )
         )
+
+
+class Venue(unittest.TestCase):
+    def test_scope_and_claim(self):
+        from evidence import locate
+        from membership import Source
+
+        north = Source("North", "guide.md", 3, "项目清单\n纸鸢展的场地编号是 H72。\n开放日为周六。\n")
+        other = Source("Other", "guide.md", 9, "场地清单\nH72 所在园区是石门。\n")
+        good, wrong = north.ref(2), north.ref(3)
+        self.assertEqual(
+            good["content_sha256"], "be469fbc30808e37e7107d79d5da3bfb3ad17d5a48ed1c4c8b9ae74a20ae56a2"
+        )
+        docs = {x.ref(1)["source_id"]: x for x in (other, north)}
+        for case, hits, page, path in [
+            ("LL01", [wrong, good], [], "snippet"),
+            ("LL02", [], [good, wrong], "page"),
+            ("LL03", [wrong], [wrong, good], "page"),
+            ("LL04", [], [wrong, other.ref(2)], "insufficient"),
+            ("LL05", [], [other.ref(2), wrong], "insufficient"),
+            ("LL06", [], [dict(good, version=2), wrong], "insufficient"),
+            ("LL07", [], [dict(good, content_sha256="0" * 64), wrong], "insufficient"),
+            ("LL08", [], [dict(good, start_line=33, end_line=33), wrong], "insufficient"),
+        ]:
+            with self.subTest(case=case):
+                found = locate("纸鸢展在哪个场地？", "North", docs, hits, page)
+                self.assertEqual(found, (path, None, None) if path == "insufficient" else (path, "H72", good))
+
+    def test_order_target_and_abstention(self):
+        from evidence import locate
+        from membership import Source
+
+        source = Source("North", "guide.md", 4, "灯展的场地编号是 A17。\n纸鸢展的场地编号是 B42。")
+        a, b = source.ref(1), source.ref(2)
+        for rows in [[a, b], [b, a]]:
+            for target, number, ref in [("灯展", "A17", a), ("纸鸢展", "B42", b), ("船展", None, None)]:
+                with self.subTest(first=rows[0]["start_line"], target=target):
+                    result = locate(target + "在哪个场地？", "North", {a["source_id"]: source}, rows, [])
+                    self.assertEqual(result, ("snippet" if number else "insufficient", number, ref))

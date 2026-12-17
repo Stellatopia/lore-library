@@ -1,5 +1,6 @@
 """Library membership scope and immutable source references."""
 
+import json
 from collections.abc import Iterable
 from dataclasses import dataclass
 from hashlib import sha256
@@ -20,17 +21,27 @@ def _require_positive_int(value: object, name: str) -> None:
 class Scope:
     """Approved library names are fixed at creation; membership starts empty."""
 
-    def __init__(self, approved: Iterable[str]) -> None:
+    def __init__(self, approved: Iterable[str], state=None) -> None:
         self._approved = frozenset(approved)
-        self._active: set[str] = set()
+        self.state = state
+        saved = json.loads(state.read_text()) if state and state.exists() else []
+        self._active = set(saved).intersection(self._approved)
+
+    def _persist(self):
+        if self.state:
+            temp = self.state.with_suffix(".partial")
+            temp.write_text(json.dumps(self.snapshot()))
+            temp.replace(self.state)
 
     def add(self, name: str) -> None:
         if name not in self._approved:
             raise PermissionError(f"library not approved: {name}")
         self._active.add(name)
+        self._persist()
 
     def remove(self, name: str) -> None:
         self._active.discard(name)
+        self._persist()
 
     def allows(self, name: str) -> bool:
         return name in self._active

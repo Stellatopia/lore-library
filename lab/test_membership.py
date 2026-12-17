@@ -22,3 +22,22 @@ class Membership(unittest.TestCase):
         for line in [0, 2, True]:
             with self.assertRaises((TypeError, ValueError, IndexError)):
                 a.ref(line)
+
+    def test_LL09_restart(self):
+        import tempfile
+        from pathlib import Path
+
+        with tempfile.TemporaryDirectory() as tmp:
+            state = Path(tmp) / "members.json"
+            original = Path(tmp) / "guide.md"
+            original.write_bytes(b"personal")
+            approved = ["North", "South"]
+            scope = Scope(approved, state)
+            for name in ["North", "South", "South"]:
+                scope.add(name)
+            restored = Scope(approved, state)
+            self.assertEqual(restored.snapshot(), tuple(approved))
+            restored.remove("South")
+            self.assertEqual(Scope(approved, state).snapshot(), ("North",))
+            self.assertEqual(original.read_bytes(), b"personal")
+            self.assertEqual(Scope(["South"], state).snapshot(), ())

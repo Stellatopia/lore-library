@@ -25,15 +25,20 @@ def query(request, library, terms, supports):
                 offset = page["next_offset"]
         return request(root + "/wiki/" + name, text=True)
 
+    verified = {}
+
     def resolve(ref):
         fields = ("source_id", "version", "start_line", "end_line", "content_sha256")
-        return request(root + "/sources/resolve", {"source_ref": {k: ref[k] for k in fields}})
+        resolved = request(root + "/sources/resolve", {"source_ref": {k: ref[k] for k in fields}})
+
+        verified[id(ref)] = resolved
+        return resolved
 
     meta = {}
     for hit in hits:
         result = answer(library, hit, read, meta, resolve, supports)
         if result["reference"]:
-            return result
+            return dict(result, text=verified[id(result["reference"])]["text"])
     return {"path": "insufficient", "reference": None}
 
 
