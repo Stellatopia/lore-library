@@ -7,8 +7,8 @@ from test_membership import Membership
 from test_membership_failure import MembershipFailure
 from test_page import Page
 from test_query_cli import QueryCLI
-from test_revocation import Revocation
 from test_reliability import Trust
+from test_revocation import Revocation
 
 __all__ = [
     "EvidenceTests",
