@@ -5,6 +5,7 @@ text). Its UUID is the stable identity; the filename is display metadata only.
 """
 
 import hashlib
+import re
 import unicodedata
 from datetime import UTC
 from uuid import uuid4
@@ -91,6 +92,65 @@ def require_library(conn, library_id, *, lock=False, active=False):
     if active and row[0] != "active":
         raise Problem("library-archived")
     return row[0]
+
+
+PROVISIONS = ("direct", "agent")
+
+
+def check_digest(data, declared):
+    """``sha-256=<hex>`` (or a bare hex digest) must equal the digest of the bytes, or nothing is stored."""
+    if not isinstance(declared, str):
+        raise Problem("invalid-input")
+    value = declared.strip()
+    if value[:8].lower() == "sha-256=":
+        value = value[8:]
+    if not re.fullmatch(r"[0-9a-fA-F]{64}", value) or value.lower() != hashlib.sha256(data).hexdigest():
+        raise Problem("invalid-input")
+    return value.lower()
+
+
+def find_by_digest(repo, library_id, sha256):
+    """A stored original of this library with exactly these bytes, or None."""
+    with repo.transaction() as conn:
+        require_library(conn, library_id)
+        row = conn.execute(
+            sql.SQL(
+                "SELECT {} FROM public.raw_source WHERE library_id = %s AND sha256 = %s "
+                "ORDER BY created_at LIMIT 1"
+            ).format(sql.SQL(META)),
+            (library_id, sha256),
+        ).fetchone()
+    return serialize(row) if row else None
+
+
+def intake(repo, store, library_id, filename, data, *, provision="direct", save=True, declared_digest=None):
+    """One intake for an owner's file and for an external Agent's submission (LL #62).
+
+    ``provision`` is ``direct`` or ``agent``. Saving needs the caller's explicit request
+    (``save``); a request that is not a save returns before anything is read or written, so a
+    temporary question leaves no trace. With a declared digest the bytes must match it before
+    anything is stored. An Agent's retry of bytes the library already holds returns that original
+    instead of storing a second copy; the same file name with other bytes stays a separate source.
+    The size limit and the stored metadata are those of the ordinary upload.
+    """
+    from lore_library.locate import save_decision
+
+    if provision not in PROVISIONS:
+        raise Problem("invalid-input")
+    if not save_decision(requested=save):
+        return {"saved": False, "provision": provision, "source": None}
+    if declared_digest is not None:
+        check_digest(data, declared_digest)
+    if provision == "agent":
+        held = find_by_digest(repo, library_id, hashlib.sha256(data).hexdigest())
+        if held is not None:
+            return {"saved": True, "provision": provision, "source": held, "reused": True}
+    return {
+        "saved": True,
+        "provision": provision,
+        "source": create(repo, store, library_id, filename, data),
+        "reused": False,
+    }
 
 
 def create(repo, store, library_id, filename, data):

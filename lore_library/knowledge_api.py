@@ -108,12 +108,38 @@ def register(app, *, repository, knowledge, store):
     # `repository()` is resolved per request: the app state is attached at startup.
 
     @app.post(LIBRARIES + "/sources", status_code=201, operation_id="createSource")
-    async def create_source(library_id: UUID, data: Body, filename: Filename):
-        record = await run_in_threadpool(sources.create, repository(), store(), library_id, filename, data)
+    async def create_source(library_id: UUID, request: Request, data: Body, filename: Filename):
+        """Upload an original, or submit one as an external Agent (LL #62).
+
+        ``Submission: agent`` marks an Agent's explicit request to save. Such a request carries
+        ``Digest: sha-256=<hex>`` of the bytes; a mismatch stores nothing. A retry of bytes the
+        library already holds returns the stored original. The way an original was provided and its
+        digest are reported in response headers: the stored record is a closed contract and has no
+        field for them.
+        """
+        if request.headers.get("submission", "direct").strip().lower() not in sources.PROVISIONS:
+            raise Problem("invalid-input")
+        outcome = await run_in_threadpool(
+            sources.intake,
+            repository(),
+            store(),
+            library_id,
+            filename,
+            data,
+            provision=request.headers.get("submission", "direct").strip().lower(),
+            save=True,
+            declared_digest=request.headers.get("digest"),
+        )
+        record = outcome["source"]
         return JSONResponse(
             record,
             status_code=201,
-            headers={"Location": f"{LIBRARIES.format(library_id=library_id)}/sources/{record['id']}"},
+            headers={
+                "Location": f"{LIBRARIES.format(library_id=library_id)}/sources/{record['id']}",
+                "Provision": outcome["provision"],
+                "Source-Digest": record["sha256"],
+                "Source-Reused": str(outcome["reused"]).lower(),
+            },
         )
 
     @app.get(LIBRARIES + "/sources", operation_id="listSources")
