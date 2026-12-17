@@ -71,3 +71,12 @@ failure is the evidence for one missing behaviour: conditional exceptions decide
 publication and validity dates on a source, the time of a question, a removal surviving a failed
 save, two originals with one file name in one library, a saved list that is not a list, and a
 derivative left without its source being reported. It is not part of `tests/test_lab.py`.
+
+Graph path of #60, in the graph environment, from `lab`:
+`PYTHONPATH=..:. python -m unittest test_light test_network test_graph_withdrawal` (7 tests) covers
+two independent relations in one graph: a removed library leaves no path or source on the stale
+graph and after a restart, a rebuild for the smaller membership imports nothing of the removed
+original (no node, no edge), readmission restores a path only where the edge exists, and a failing
+graph lookup raises instead of answering empty. `PYTHONPATH=..:. python -m unittest test_graph_gaps`
+is expected to FAIL: `compare` returns nothing for every subject as soon as any member library is
+out, so an unaffected relation is closed too, until the graph is rebuilt.
