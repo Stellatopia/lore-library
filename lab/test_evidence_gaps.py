@@ -11,10 +11,7 @@ When an interface is added, move the matching test into ``test_evidence_integrat
 """
 
 import json
-import tempfile
 import unittest
-from pathlib import Path
-from unittest import mock
 
 from evidence import choose_ref
 from membership import Scope, Source
@@ -82,29 +79,6 @@ class SourceDates(unittest.TestCase):
 
         for function in (choose_ref, answer):
             self.assertIn("as_of", inspect.signature(function).parameters)
-
-
-class WithdrawalPersistence(unittest.TestCase):
-    """#60 step 3: a removal must survive a failed save; a restart must not give access back."""
-
-    def test_removed_library_stays_removed_after_a_failed_save_and_restart(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            state = Path(tmp) / "members.json"
-            scope = Scope([WEST, EAST], state)
-            scope.add(EAST)
-            with mock.patch.object(Path, "replace", side_effect=OSError("synthetic storage failure")):
-                with self.assertRaises(OSError):
-                    scope.remove(EAST)
-            self.assertFalse(scope.allows(EAST))  # effective at once in this process
-            reopened = Scope([WEST, EAST], state)
-            self.assertFalse(reopened.allows(EAST), "the saved list still admits the removed library")
-
-    def test_a_saved_list_that_is_not_a_list_is_refused(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            state = Path(tmp) / "members.json"
-            state.write_text(json.dumps({WEST: True}))  # an object, not the list the scope writes
-            reopened = Scope([WEST, EAST], state)
-            self.assertEqual(reopened.snapshot(), (), "keys of an object were read as admitted libraries")
 
 
 class IdentityAndDerivatives(unittest.TestCase):

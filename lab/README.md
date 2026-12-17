@@ -78,9 +78,8 @@ PostgreSQL and LightRAG paths are not exercised here.
 
 `python -m pytest -q lab/test_evidence_gaps.py` is expected to FAIL until the interfaces exist. Each
 failure is the evidence for one missing behaviour: conditional exceptions decided by the case,
-publication and validity dates on a source, the time of a question, a removal surviving a failed
-save, two originals with one file name in one library, a saved list that is not a list, and a
-derivative left without its source being reported. It is not part of `tests/test_lab.py`.
+publication and validity dates on a source, the time of a question, two originals with one
+file name in one library, and a derivative left without its source being reported. It is not part of `tests/test_lab.py`.
 
 Graph path of #60, in the graph environment, from `lab`:
 `PYTHONPATH=..:. python -m unittest test_light test_network test_graph_withdrawal` (7 tests) covers
@@ -90,3 +89,14 @@ original (no node, no edge), readmission restores a path only where the edge exi
 graph lookup raises instead of answering empty. `PYTHONPATH=..:. python -m unittest test_graph_gaps`
 is expected to FAIL: `compare` returns nothing for every subject as soon as any member library is
 out, so an unaffected relation is closed too, until the graph is rebuilt.
+
+## Revocation persistence for #71
+
+`PYTHONPATH=.:lab python -m pytest -q lab/test_revocation.py` (also collected by
+`tests/test_lab.py`). `Scope` keeps a `.revoked` record next to the saved list. A removal is refused
+at once, its intent is appended and flushed first, and only then is the list replaced. A failed or
+interrupted replacement therefore cannot bring the library back after a restart: opening the scope
+applies the record and rewrites the list when storage answers (`pending_revocations` names what is
+still unwritten). When nothing can be written the error says the removal holds only in this process.
+Saved content that is not a list of names admits no one; content that cannot be parsed refuses to
+open. Re-adding a removed library goes through the existing approved path and withdraws its record.

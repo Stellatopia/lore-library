@@ -39,9 +39,10 @@ class Revocation(unittest.TestCase):
             with self.assertRaises(OSError):
                 self.scope.remove(EAST)
         self.assertEqual(self.scope.snapshot(), (NORTH, WEST))  # refused at once
-        reopened = self.reopen()
+        with failing(Path, "replace"):  # storage is still down: denied, and the list is not rewritten
+            reopened = self.reopen()
         self.assertEqual(reopened.snapshot(), (NORTH, WEST))
-        self.assertEqual(reopened.pending_revocations, (EAST,))  # the list on disk is not rewritten yet
+        self.assertEqual(reopened.pending_revocations, (EAST,))
         # Storage is back: the next open rewrites the list and clears the record.
         recovered = self.reopen()
         self.assertEqual(recovered.snapshot(), (NORTH, WEST))
@@ -50,7 +51,8 @@ class Revocation(unittest.TestCase):
 
     def test_recovery_interrupted_keeps_denying_until_it_can_finish(self):
         with failing(Path, "replace"):
-            self.scope.remove(EAST)  # raises: the list is not replaced
+            with self.assertRaises(OSError):
+                self.scope.remove(EAST)  # the list is not replaced
         with failing(Path, "replace"):  # the recovery write is interrupted too: opening still works
             interrupted = self.reopen()
         self.assertFalse(interrupted.allows(EAST))
@@ -92,8 +94,11 @@ class Revocation(unittest.TestCase):
 
     def test_explicit_re_add_uses_the_existing_authorized_path(self):
         with failing(Path, "replace"):
-            self.scope.remove(EAST)
-        self.assertFalse(self.reopen().allows(EAST))
+            with self.assertRaises(OSError):
+                self.scope.remove(EAST)
+        with failing(Path, "replace"):
+            self.assertFalse(self.reopen().allows(EAST))  # denied while storage is down
+        self.assertFalse(self.reopen().allows(EAST))  # and after it answers
         with self.assertRaises(PermissionError):
             self.reopen().add("other")
         with failing(Path, "replace"):  # the re-add cannot be saved: still out, now and after a restart
@@ -107,8 +112,10 @@ class Revocation(unittest.TestCase):
 
     def test_allowlist_still_bounds_a_saved_list_and_ignores_unknown_records(self):
         with failing(Path, "replace"):
-            self.scope.remove(EAST)
-        (self.dir / "members.revoked").write_text(json.dumps({"west": True}))  # garbage, not names
+            with self.assertRaises(OSError):
+                self.scope.remove(EAST)
+        with (self.dir / "members.revoked").open("a") as record:
+            record.write(json.dumps({"west": True}) + "\n\n")  # garbage lines, not names
         self.assertEqual(self.reopen().snapshot(), (NORTH, WEST))
         self.assertEqual(Scope([EAST, NORTH], self.state).snapshot(), (NORTH,))
         self.assertFalse(Scope([EAST], self.state).allows(EAST))
@@ -134,7 +141,9 @@ class Revocation(unittest.TestCase):
 
     def test_without_persisted_state_nothing_is_written(self):
         scope = Scope(APPROVED)
-        scope.add(EAST)
-        scope.remove(EAST)
-        self.assertEqual(list(self.dir.iterdir()), [])
-        self.assertEqual(scope.pending_revocations, ())
+        with tempfile.TemporaryDirectory() as tmp:
+            scope.add(EAST)
+            scope.remove(EAST)
+            self.assertEqual(list(Path(tmp).iterdir()), [])  # no list and no record
+            self.assertEqual(scope.pending_revocations, ())
+            self.assertEqual(scope.snapshot(), ())  # nothing was ever persisted

@@ -1,6 +1,7 @@
 """Library membership scope and immutable source references."""
 
 import json
+import os
 from collections.abc import Iterable
 from dataclasses import dataclass
 from hashlib import sha256
@@ -18,43 +19,129 @@ def _require_positive_int(value: object, name: str) -> None:
         raise ValueError(f"{name} must be >= 1, got {value}")
 
 
+def _persist_list(path, names):
+    """Replace the saved list atomically. A failure raises and leaves the file as it was."""
+    temp = path.with_suffix(".partial")
+    try:
+        temp.write_text(json.dumps(sorted(names)))
+        temp.replace(path)
+    except BaseException:
+        try:
+            temp.unlink(missing_ok=True)
+        except OSError:
+            pass  # report the original failure; a leftover partial file is never read back
+        raise
+
+
+def _append_line(path, name):
+    """Append one name and flush it: the removal is on disk before the list is rewritten."""
+    with path.open("a", encoding="utf-8") as record:
+        record.write(name + "\n")
+        record.flush()
+        os.fsync(record.fileno())
+
+
 class Scope:
-    """Approved library names are fixed at creation; membership starts empty."""
+    """Library membership for one local writer.
+
+    Approved library names are fixed at creation. Membership starts empty and is saved in
+    ``state`` when one is given. Two files are used:
+
+    - ``state``: the saved list of names, replaced atomically.
+    - a sibling ``.revoked`` record: one name per line, appended before the list is rewritten.
+
+    A removal is refused at once in this process. Its intent is appended first, so a failed or
+    interrupted replacement of the list cannot bring the library back after a restart: opening the
+    scope applies the record, then rewrites the list when storage answers. Only a list of names is
+    read; any other saved content admits no one. Content that cannot be parsed refuses to open.
+    """
 
     def __init__(self, approved: Iterable[str], state=None) -> None:
         self._approved = frozenset(approved)
         self.state = state
-        saved = json.loads(state.read_text()) if state and state.exists() else []
-        self._active = set(saved).intersection(self._approved)
+        self._record = state.with_suffix(".revoked") if state else None
+        if any(not isinstance(name, str) or not name or "\n" in name for name in self._approved):
+            raise ValueError("invalid library name")
+        saved = self._load()
+        revoked = self._recorded()
+        # A removal that is recorded but not yet written into the list.
+        self._pending = frozenset(revoked & saved)
+        self._active = (saved - revoked) & self._approved
+        if self._pending:
+            self._rewrite()
 
-    def _persist(self, names):
-        """Replace the saved list atomically. A failure raises and leaves the file as it was."""
-        if self.state:
-            temp = self.state.with_suffix(".partial")
-            try:
-                temp.write_text(json.dumps(sorted(names)))
-                temp.replace(self.state)
-            except BaseException:
-                # The partial file is not a saved list; never leave it to be mistaken for one.
-                try:
-                    temp.unlink(missing_ok=True)
-                except OSError:
-                    pass  # report the original failure; a leftover partial file is never read back
-                raise
+    @property
+    def pending_revocations(self) -> tuple[str, ...]:
+        """Removals that are recorded and in force, whose list on disk is not rewritten yet."""
+        return tuple(sorted(self._pending))
+
+    def _load(self) -> set[str]:
+        if not (self.state and self.state.exists()):
+            return set()
+        saved = json.loads(self.state.read_text())
+        if not isinstance(saved, list) or not all(isinstance(s, str) and s and "\n" not in s for s in saved):
+            return set()  # not a list of names: nothing in it can be relied on, so no one is admitted
+        return set(saved)
+
+    def _recorded(self) -> set[str]:
+        if not (self._record and self._record.exists()):
+            return set()
+        return {line for line in self._record.read_text(encoding="utf-8").split("\n") if line}
+
+    def _rewrite(self):
+        """Write the list without the recorded removals, then drop the record. Best effort."""
+        try:
+            _persist_list(self.state, self._active)
+        except OSError:
+            return  # the record stays in force; the next opening tries again
+        try:
+            _persist_list(self._record, ())
+        except OSError:
+            pass  # the list already excludes the names; the record only repeats them
+        self._pending = frozenset()
 
     def add(self, name: str) -> None:
         if name not in self._approved:
             raise PermissionError(f"library not approved: {name}")
-        # A new member becomes queryable only after the saved list contains it, so a
-        # failed write cannot widen this process or a reopened one.
+        # An earlier removal of this library must be withdrawn before it can be saved as a member.
+        if name in self._recorded():
+            _persist_list(self._record, self._recorded() - {name})
+        # A new member becomes queryable only after the saved list contains it.
         updated = self._active | {name}
-        self._persist(updated)
+        if self.state:
+            _persist_list(self.state, updated)
         self._active = updated
 
     def remove(self, name: str) -> None:
-        # Removal takes effect in this process first; a failed save raises but never re-adds.
-        self._active.discard(name)
-        self._persist(self._active)
+        if name not in self._active:
+            return  # already out: nothing to write and nothing to report
+        self._active.discard(name)  # refused from now on, whatever the storage does
+        if self.state is None:
+            return  # nothing is persisted, so there is nothing to record
+        try:
+            if self._record is None:
+                raise OSError("no persisted state")
+            _append_line(self._record, name)
+            recorded = True
+        except OSError:
+            recorded = False
+        self._pending = self._pending | {name}
+        try:
+            _persist_list(self.state, self._active)
+        except OSError as failure:
+            if recorded:
+                raise OSError(
+                    f"membership list not updated; the removal of {name} is recorded and "
+                    "applies after a restart"
+                ) from failure
+            raise OSError(
+                f"the removal of {name} could not be persisted; it holds only in this process"
+            ) from failure
+        try:
+            _persist_list(self._record, self._recorded() - self._active - {name})
+        except OSError:
+            pass
+        self._pending = frozenset()
 
     def allows(self, name: str) -> bool:
         return name in self._active

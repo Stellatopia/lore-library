@@ -301,11 +301,18 @@ class RestartRecovery(unittest.TestCase):
 
     def test_a_damaged_saved_list_refuses_to_start_instead_of_admitting_anyone(self):
         with tempfile.TemporaryDirectory() as tmp:
-            for content in ["", "[WEST,", "null"]:  # unreadable as a list of names
+            for content in ["", "[WEST,", "not json"]:  # unreadable as a file
                 with self.subTest(content=content):
                     state = self.state(tmp, content)
                     with self.assertRaises((ValueError, AttributeError, TypeError)):
                         Scope([WEST, EAST], state)
+
+    def test_saved_content_that_is_not_a_list_of_names_admits_no_one(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            for content in ["null", "{}", json.dumps({WEST: True}), '["west", 3]']:
+                with self.subTest(content=content):
+                    reopened = Scope([WEST, EAST], self.state(tmp, content))
+                    self.assertEqual(reopened.snapshot(), ())  # no key or value of it is a member
 
     def test_an_empty_saved_list_admits_no_one(self):
         with tempfile.TemporaryDirectory() as tmp:
