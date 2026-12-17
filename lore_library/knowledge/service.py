@@ -299,19 +299,68 @@ class KnowledgeService:
         ]
 
     def list_articles(self, library_id):
-        return {
-            "items": [
-                {
-                    "filename": a["filename"],
-                    "title": a["title"],
-                    "sha256": a["sha256"],
-                    "citations": a["citations"],
-                    "unverified": a["unverified"],
-                    "created_at": a["created_at"].isoformat(timespec="microseconds").replace("+00:00", "Z"),
-                }
-                for a in self.articles(library_id)
-            ]
-        }
+        """Stored articles with their citation status as it is now.
+
+        The counts are checked against the current originals on each listing. The stored ones were
+        right when the article was written; a later removal of an original changes them. An article
+        that cites a removed original also lists those originals in ``removed_sources``, which
+        separates a withdrawal from a merely stale Wiki.
+        """
+        items = []
+        with self.repo.transaction() as conn:
+            sources.require_library(conn, library_id)
+            for article in self.articles(library_id):
+                citations = self.verify_citations(library_id, article["content"], conn=conn)
+                removed = self.withdrawn(conn, library_id, [c["source_id"] for c in citations])
+                items.append(
+                    {
+                        "filename": article["filename"],
+                        "title": article["title"],
+                        "sha256": article["sha256"],
+                        "citations": len(citations),
+                        "unverified": sum(c["status"] != "verified" for c in citations),
+                        "created_at": article["created_at"]
+                        .isoformat(timespec="microseconds")
+                        .replace("+00:00", "Z"),
+                        "removed_sources": sorted(removed),
+                    }
+                )
+        return {"items": items}
+
+    @staticmethod
+    def withdrawn(conn, library_id, cited):
+        """The cited originals of this library that the owner has removed."""
+        if not cited:
+            return set()
+        rows = conn.execute(
+            "SELECT source_id FROM public.raw_source_lifecycle "
+            "WHERE library_id = %s AND status = %s AND source_id = ANY(%s::uuid[])",
+            (library_id, sources.REMOVED, list(cited)),
+        ).fetchall()
+        return {str(row[0]) for row in rows}
+
+    def isolated_articles(self, library_id, articles, conn=None):
+        """Articles that cite an original which is not in the library any more.
+
+        Such an article cannot be split safely from what it derived from the missing original, so
+        it is kept (history) but left out of retrieval and of answers. Other articles stay usable.
+        """
+        isolated = set()
+        for article in articles:
+            for citation in self.verify_citations(library_id, article["content"], conn=conn):
+                if citation["status"] != "verified" and citation.get("error") == "source_not_found":
+                    isolated.add(article["filename"])
+                    break
+        return isolated
+
+    def affected_articles(self, library_id, source_id):
+        """How many stored articles cite this original."""
+        with self.repo.transaction() as conn:
+            return conn.execute(
+                "SELECT count(*) FROM public.wiki_article "
+                "WHERE library_id = %s AND position(%s IN content) > 0",
+                (library_id, str(source_id)),
+            ).fetchone()[0]
 
     def read_article(self, library_id, filename):
         for article in self.articles(library_id):
@@ -549,11 +598,12 @@ class KnowledgeService:
             self.require_qmd()
             if not self._index_status(library_id, list(articles.values()))["current"]:
                 raise Problem("index-missing")
+            isolated = self.isolated_articles(library_id, list(articles.values()))
             hits = []
             for raw in qmd_adapter.search(self.settings, library_id, query, top_k):
                 article = articles.get(raw["filename"])
-                if article is None:
-                    continue
+                if article is None or article["filename"] in isolated:
+                    continue  # not a committed article, or one left without an original it cites
                 inside = [
                     c
                     for c in self.verify_citations(library_id, article["content"])

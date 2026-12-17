@@ -164,6 +164,19 @@ def decode_article(data):
         raise Problem("invalid-input") from None
 
 
+AFFECTED_ARTICLES = "Affected-Articles"
+
+
+def lifecycle_response(state, knowledge, library_id, source_id):
+    """The lifecycle state with its ETag, and how many stored Wiki articles cite this original.
+
+    The count travels in a header: the lifecycle body is a closed contract. It says what a removal
+    leaves behind without exposing any content.
+    """
+    cited = knowledge.affected_articles(library_id, source_id)
+    return JSONResponse(state, headers={"ETag": f'"{state["revision"]}"', AFFECTED_ARTICLES: str(cited)})
+
+
 def mutation_response(result):
     state, index, error = result
     body = {"state": state, "index_current": bool(index and index["current"]), "index_error": error}
@@ -198,9 +211,9 @@ def register(app, *, repository, knowledge, store):
         include_in_schema=False,
         operation_id="getSourceLifecycle",
     )
-    async def source_lifecycle(library_id: UUID, source_id: UUID):
+    async def source_lifecycle(library_id: UUID, source_id: UUID, knowledge: Service):
         state = await run_in_threadpool(sources.get_lifecycle, repository(), library_id, source_id)
-        return JSONResponse(state, headers={"ETag": f'"{state["revision"]}"'})
+        return await run_in_threadpool(lifecycle_response, state, knowledge, library_id, source_id)
 
     @app.post(
         LIBRARIES + "/sources/" + SOURCE + "/versions",
@@ -224,11 +237,11 @@ def register(app, *, repository, knowledge, store):
         )
 
     @app.delete(LIBRARIES + "/sources/" + SOURCE, include_in_schema=False, operation_id="removeLocalSource")
-    async def remove_source(library_id: UUID, source_id: UUID, request: Request):
+    async def remove_source(library_id: UUID, source_id: UUID, request: Request, knowledge: Service):
         state = await run_in_threadpool(
             sources.remove, repository(), library_id, source_id, if_match(request)
         )
-        return JSONResponse(state, headers={"ETag": f'"{state["revision"]}"'})
+        return await run_in_threadpool(lifecycle_response, state, knowledge, library_id, source_id)
 
     @app.get(LIBRARIES + "/sources/{source_id}/content", operation_id="readSourceContent")
     async def read_source(library_id: UUID, source_id: UUID):

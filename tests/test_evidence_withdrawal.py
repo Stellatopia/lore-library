@@ -120,10 +120,10 @@ def test_removing_one_cited_original_keeps_the_other_and_the_unrelated_article(r
     # The unrelated derivative did not change; the dependent one is retained, not rewritten.
     after = wiki(rig, lid)
     assert after["01-people.md"] == before["01-people.md"]
-    assert before["01-people.md"]["citations"] == 1 and before["01-people.md"]["unverified"] == 0
-    assert {k: after["01-rules.md"][k] for k in ("sha256", "citations", "unverified")} == {
-        k: before["01-rules.md"][k] for k in ("sha256", "citations", "unverified")
-    }
+    assert (before["01-people.md"]["citations"], before["01-people.md"]["unverified"]) == (1, 0)
+    same = ("filename", "title", "sha256", "citations", "created_at")
+    assert {k: after["01-rules.md"][k] for k in same} == {k: before["01-rules.md"][k] for k in same}
+    assert before["01-rules.md"]["removed_sources"] == []
     assert state_of(rig, lid)["freshness"] == "possibly_stale"
 
 
@@ -177,3 +177,143 @@ def test_historical_read_of_the_removed_original_is_refused_under_the_current_pe
     state = lifecycle_of(rig, lid, policy).json()
     assert state["status"] == "removed" and state["revision"] == 2
     assert "source" in state  # identity of what was removed, without serving its bytes
+
+
+# -- what a removal leaves behind, reported and isolated (LL #60, batch 2) ------------------
+
+
+@pytest.mark.usefixtures("fresh")
+def test_listing_shows_the_citations_that_lost_their_original(rigs, fake):
+    rig = rigs("ll60-live-status")
+    library, (policy, roster) = prepared(rig)
+    lid = library["id"]
+    note = "# People\n\n- Clerk: Bob Stone. " + cite(roster, 4) + "\n"
+    fake.script("wiki-plan", plan_step(topic("rules", [policy, roster])))
+    fake.script(
+        "wiki-01-rules", article_step("01-rules.md", article("Rules", cite(policy, 4), cite(roster, 4)))
+    )
+    assert generate(rig, lid)["published"] is True
+    assert (
+        rig.c.put(
+            rig.url(lid) + "/wiki/01-people.md",
+            content=note.encode("utf-8"),
+            headers={"content-type": "text/markdown", "if-match": '"1"'},
+        ).status_code
+        == 200
+    )
+    before = wiki(rig, lid)
+    assert before["01-rules.md"]["removed_sources"] == []
+    assert before["01-rules.md"]["unverified"] == 0
+
+    assert remove(rig, lid, policy)["status"] == "removed"
+
+    after = wiki(rig, lid)
+    rules, people = after["01-rules.md"], after["01-people.md"]
+    # The dependent article: still two citations, one of them without an original, and that
+    # original is named. Withdrawal is told apart from the Wiki merely being stale.
+    assert (rules["citations"], rules["unverified"], rules["removed_sources"]) == (2, 1, [policy["id"]])
+    assert rules["sha256"] == before["01-rules.md"]["sha256"]  # retained, not rewritten
+    # The unrelated article is fully verified and names nothing.
+    assert (people["citations"], people["unverified"], people["removed_sources"]) == (1, 0, [])
+    assert state_of(rig, lid)["freshness"] == "possibly_stale"
+
+
+@pytest.mark.usefixtures("fresh")
+def test_removal_reports_how_many_articles_cite_the_original(rigs, fake):
+    rig = rigs("ll60-affected-count")
+    library, (policy, roster) = prepared(rig)
+    lid = library["id"]
+    uncited = rig.c.get(rig.url(lid) + f"/sources/{roster['id']}/lifecycle")
+    assert uncited.headers["affected-articles"] == "0" and uncited.headers["etag"] == '"1"'
+    assert "affected" not in uncited.text  # the lifecycle body is a closed contract
+    fake.script("wiki-plan", plan_step(topic("rules", [policy])))
+    fake.script("wiki-01-rules", article_step("01-rules.md", article("Rules", cite(policy, 4))))
+    assert generate(rig, lid)["published"] is True
+    base = rig.url(lid) + f"/sources/{policy['id']}"
+    current = rig.c.get(base + "/lifecycle")
+    assert current.headers["affected-articles"] == "1"
+    removed = rig.c.delete(base, headers={"if-match": current.headers["etag"]})
+    assert removed.status_code == 200 and removed.json()["status"] == "removed"
+    assert removed.headers["affected-articles"] == "1"
+    assert rig.c.get(base + "/lifecycle").headers["affected-articles"] == "1"  # readable afterwards
+
+
+@pytest.mark.usefixtures("fresh")
+def test_search_leaves_out_an_article_left_without_its_original(rigs, fake, monkeypatch):
+    rig = rigs("ll60-isolated-search")
+    library, (policy, roster) = prepared(rig)
+    lid = library["id"]
+    note = "# People\n\n- Clerk: Bob Stone. " + cite(roster, 4) + "\n"
+    fake.script("wiki-plan", plan_step(topic("rules", [policy, roster])))
+    fake.script(
+        "wiki-01-rules", article_step("01-rules.md", article("Rules", cite(policy, 4), cite(roster, 4)))
+    )
+    assert generate(rig, lid)["published"] is True
+    assert (
+        rig.c.put(
+            rig.url(lid) + "/wiki/01-people.md",
+            content=note.encode("utf-8"),
+            headers={"content-type": "text/markdown", "if-match": '"1"'},
+        ).status_code
+        == 200
+    )
+    # The lexical engine is replaced by a fixed answer over the two committed articles; the
+    # service, the stored articles and the citation checks are real.
+    raw = [
+        {
+            "filename": "01-rules.md",
+            "start_line": 1,
+            "end_line": 8,
+            "snippet": "rules",
+            "rank": 1,
+            "score": 2.0,
+        },
+        {
+            "filename": "01-people.md",
+            "start_line": 1,
+            "end_line": 3,
+            "snippet": "people",
+            "rank": 2,
+            "score": 1.0,
+        },
+    ]
+    monkeypatch.setattr("lore_library.knowledge.service.qmd_adapter.search", lambda *_a, **_k: list(raw))
+    service = rig.c.app.state.knowledge
+    monkeypatch.setattr(service, "require_qmd", lambda: None)
+    monkeypatch.setattr(service, "_index_status", lambda *_a, **_k: {"current": True})
+
+    def hit_files():
+        response = rig.c.post(rig.url(lid) + "/search", json={"query": "anything"})
+        assert response.status_code == 200, response.text
+        return [hit["document"]["filename"] for hit in response.json()["hits"]]
+
+    assert hit_files() == ["01-rules.md", "01-people.md"]
+
+    assert remove(rig, lid, policy)["status"] == "removed"
+
+    assert hit_files() == ["01-people.md"]  # the isolated article is not retrieved; the other one is
+    body = rig.c.post(rig.url(lid) + "/search", json={"query": "anything"}).text
+    assert policy["id"] not in body and LIMIT not in body
+
+
+@pytest.mark.usefixtures("fresh")
+def test_a_replaced_original_is_not_a_withdrawal(rigs, fake):
+    """Superseding is expiry by replacement; it is reported apart from an owner's removal."""
+    rig = rigs("ll60-replaced")
+    library, (policy, _) = prepared(rig)
+    lid = library["id"]
+    fake.script("wiki-plan", plan_step(topic("rules", [policy])))
+    fake.script("wiki-01-rules", article_step("01-rules.md", article("Rules", cite(policy, 4))))
+    assert generate(rig, lid)["published"] is True
+    base = rig.url(lid) + f"/sources/{policy['id']}"
+    current = rig.c.get(base + "/lifecycle")
+    replaced = rig.c.post(
+        base + "/versions",
+        params={"filename": policy["filename"]},
+        content=POLICY,
+        headers={"content-type": "application/octet-stream", "if-match": current.headers["etag"]},
+    )
+    assert replaced.status_code == 201, replaced.text
+    listed = wiki(rig, lid)["01-rules.md"]
+    assert listed["removed_sources"] == [] and listed["unverified"] == 0
+    assert rig.c.get(base + "/lifecycle").json()["status"] == "superseded"
