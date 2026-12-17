@@ -282,6 +282,38 @@ class Withdrawal(unittest.TestCase):
         self.assertEqual(ask(correction_citation), {"path": "insufficient", "reference": None})
 
 
+class RestartRecovery(unittest.TestCase):
+    """#60 steps 3 and 4: what a restart reads after an interrupted save or a damaged list."""
+
+    def state(self, tmp, content=None):
+        state = Path(tmp) / "members.json"
+        if content is not None:
+            state.write_text(content)
+        return state
+
+    def test_a_leftover_partial_file_is_never_read_as_the_saved_list(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            state = self.state(tmp, json.dumps([WEST]))
+            (Path(tmp) / "members.partial").write_text(json.dumps([WEST, EAST]))  # an interrupted save
+            reopened = Scope([WEST, EAST], state)
+            self.assertEqual(reopened.snapshot(), (WEST,))  # only the replaced list counts
+            self.assertIsNone(Library().resolver(reopened, [])(Source(EAST, "harbor.md", 1, "x").ref(1)))
+
+    def test_a_damaged_saved_list_refuses_to_start_instead_of_admitting_anyone(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            for content in ["", "[WEST,", "null", "{}"]:
+                with self.subTest(content=content):
+                    state = self.state(tmp, content)
+                    with self.assertRaises((ValueError, AttributeError, TypeError)):
+                        Scope([WEST, EAST], state)
+
+    def test_an_empty_saved_list_admits_no_one(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            reopened = Scope([WEST, EAST], self.state(tmp, "[]"))
+            self.assertEqual(reopened.snapshot(), ())
+            self.assertFalse(reopened.allows(WEST))
+
+
 class FailureSeparation(unittest.TestCase):
     """An unavailable service raises; missing evidence is a result that carries no text."""
 

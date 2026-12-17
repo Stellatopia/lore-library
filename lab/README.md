@@ -69,5 +69,5 @@ PostgreSQL and LightRAG paths are not exercised here.
 `python -m pytest -q lab/test_evidence_gaps.py` is expected to FAIL until the interfaces exist. Each
 failure is the evidence for one missing behaviour: conditional exceptions decided by the case,
 publication and validity dates on a source, the time of a question, a removal surviving a failed
-save, two originals with one file name in one library, and a derivative left without its source
-being reported. It is not part of `tests/test_lab.py`.
+save, two originals with one file name in one library, a saved list that is not a list, and a
+derivative left without its source being reported. It is not part of `tests/test_lab.py`.
