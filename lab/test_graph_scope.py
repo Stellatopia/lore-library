@@ -58,10 +58,10 @@ class RelationScope(unittest.IsolatedAsyncioTestCase):
         scope.remove("north")
         aster, cedar = await self.check_both(scope, graph, snapshot)
         self.assertEqual(aster["path"], ["Aster", "Birch"])
-        self.assertEqual(cedar, closed(["Cedar"]))
+        self.assertEqual(cedar, closed([]))  # its first member is out, so no keyword is matched either
         scope.remove("east")
         aster, cedar = await self.check_both(scope, graph, snapshot)
-        self.assertEqual((aster, cedar), (closed(["Aster"]), closed(["Cedar"])))
+        self.assertEqual((aster, cedar), (closed(["Aster"]), closed([])))
 
     async def test_a_changed_original_closes_only_its_relation(self):
         scope, graph, snapshot = await self.scenario()
@@ -91,15 +91,11 @@ class RelationScope(unittest.IsolatedAsyncioTestCase):
     async def test_an_edge_without_the_provenance_of_the_verified_original_is_refused(self):
         scope, _, snapshot = await self.scenario()
         aster, birch = self.live["west"][1], self.live["east"][1]
-        good = SimpleNamespace(
-            source="Aster",
-            target="Birch",
-            properties={
-                "description": "drains to",
-                "source_id": aster.ref(1)["source_id"],
-                "file_path": "west/guide.md",
-            },
-        )
+        from lightrag.utils import compute_mdhash_id, sanitize_text_for_encoding
+
+        chunk = compute_mdhash_id(sanitize_text_for_encoding(aster.text), prefix="chunk-")
+        own = {"description": "drains to", "source_id": chunk, "file_path": "guide.md"}
+        good = SimpleNamespace(source="Aster", target="Birch", properties=dict(own))
 
         async def view(edges):
             async def get_knowledge_graph(_start, **_options):
@@ -110,10 +106,10 @@ class RelationScope(unittest.IsolatedAsyncioTestCase):
         found = await compare(ASTER, await view([good]), snapshot, scope, self.live)
         self.assertEqual(found["path"], ["Aster", "Birch"])
         for label, changed in [
-            ("other source", dict(good.properties, source_id=birch.ref(1)["source_id"])),
-            ("no source", {"description": "drains to", "file_path": "west/guide.md"}),
-            ("other file", dict(good.properties, file_path="east/guide.md")),
-            ("no file", {"description": "drains to", "source_id": aster.ref(1)["source_id"]}),
+            ("other text", dict(own, source_id=compute_mdhash_id(birch.text, prefix="chunk-"))),
+            ("no source", {"description": "drains to", "file_path": "guide.md"}),
+            ("other file", dict(own, file_path="other.md")),
+            ("no file", {"description": "drains to", "source_id": chunk}),
             ("injected edge", {"description": "drains to"}),
         ]:
             with self.subTest(edge=label):

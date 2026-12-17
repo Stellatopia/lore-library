@@ -41,8 +41,6 @@ async def compare(question, graph, snapshot, scope, live):
     if len(seeds) != 1:
         return empty
     start = seeds[0]
-    if any(not scope.allows(doc.library) for doc in snapshot.values()):
-        return dict(empty, keywords=seeds)
     view = await graph.get_knowledge_graph(start, max_depth=1)
     if not scope.allows(snapshot[start].library):
         return empty
@@ -54,6 +52,18 @@ async def compare(question, graph, snapshot, scope, live):
             continue
         end = edge.target if edge.source == start else edge.source
         if end not in snapshot or not scope.allows(snapshot[end].library):
+            continue  # this relation depends on a library that is out; the relation is refused
+        # The edge itself must come from the verified original of the first member: the store
+        # keeps the digest of that original's text and its file name (see trace_venue). An edge
+        # without them may be stale or injected, so its relation is refused.
+        from lightrag.utils import compute_mdhash_id, sanitize_text_for_encoding
+
+        first = snapshot[start]
+        provenance = compute_mdhash_id(sanitize_text_for_encoding(first.text), prefix="chunk-")
+        if (
+            edge.properties.get("source_id") != provenance
+            or edge.properties.get("file_path") != first.filename
+        ):
             continue
         refs = []
         for entity, claim in [(start, f"{start} drains to {end}"), (end, f"{end} is a basin")]:

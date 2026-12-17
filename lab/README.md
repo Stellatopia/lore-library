@@ -86,7 +86,7 @@ Graph path of #60, in the graph environment, from `lab`:
 two independent relations in one graph: a removed library leaves no path or source on the stale
 graph and after a restart, a rebuild for the smaller membership imports nothing of the removed
 original (no node, no edge), readmission restores a path only where the edge exists, and a failing
-graph lookup raises instead of answering empty. `PYTHONPATH=..:. python -m unittest test_graph_gaps`
+graph lookup raises instead of answering empty. `PYTHONPATH=..:. python -m unittest test_graph_scope` (6 tests) checks that each relation is confirmed on its own: with east out, Aster returns no path, no source and no Birch, while Cedar drains to Dahlia still traces to north and south; the same after a restart and after a rebuild; an edge whose stored provenance is not the verified original of its first member is refused; a member whose current original is unknown closes the relations that could touch it.
 is expected to FAIL: `compare` returns nothing for every subject as soon as any member library is
 out, so an unaffected relation is closed too, until the graph is rebuilt.
 

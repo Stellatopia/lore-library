@@ -7,7 +7,7 @@ Needs the graph environment (``lab/graph-requirements.txt`` in a Python 3.12 ven
 Runs the candidate's own ``Scope``, ``build``, ``ingest``, ``curated_edges`` and ``compare`` with
 deterministic local embeddings and no model. Two independent relations share one graph so that a
 removal can be checked against an unaffected subject. Not collected by ``tests/test_lab.py``.
-What the candidate does not do is in ``test_graph_gaps.py``.
+Per-relation authorization is checked in ``test_graph_scope.py``.
 """
 
 import tempfile
