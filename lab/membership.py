@@ -27,21 +27,34 @@ class Scope:
         saved = json.loads(state.read_text()) if state and state.exists() else []
         self._active = set(saved).intersection(self._approved)
 
-    def _persist(self):
+    def _persist(self, names):
+        """Replace the saved list atomically. A failure raises and leaves the file as it was."""
         if self.state:
             temp = self.state.with_suffix(".partial")
-            temp.write_text(json.dumps(self.snapshot()))
-            temp.replace(self.state)
+            try:
+                temp.write_text(json.dumps(sorted(names)))
+                temp.replace(self.state)
+            except BaseException:
+                # The partial file is not a saved list; never leave it to be mistaken for one.
+                try:
+                    temp.unlink(missing_ok=True)
+                except OSError:
+                    pass  # report the original failure; a leftover partial file is never read back
+                raise
 
     def add(self, name: str) -> None:
         if name not in self._approved:
             raise PermissionError(f"library not approved: {name}")
-        self._active.add(name)
-        self._persist()
+        # A new member becomes queryable only after the saved list contains it, so a
+        # failed write cannot widen this process or a reopened one.
+        updated = self._active | {name}
+        self._persist(updated)
+        self._active = updated
 
     def remove(self, name: str) -> None:
+        # Removal takes effect in this process first; a failed save raises but never re-adds.
         self._active.discard(name)
-        self._persist()
+        self._persist(self._active)
 
     def allows(self, name: str) -> bool:
         return name in self._active

@@ -3,7 +3,16 @@
 from test_evidence import EvidenceTests, Venue
 from test_mac_acceptance import MacAcceptance
 from test_membership import Membership
+from test_membership_failure import MembershipFailure
 from test_page import Page
 from test_reliability import Trust
 
-__all__ = ["EvidenceTests", "Venue", "MacAcceptance", "Membership", "Page", "Trust"]
+__all__ = [
+    "EvidenceTests",
+    "Venue",
+    "MacAcceptance",
+    "Membership",
+    "MembershipFailure",
+    "Page",
+    "Trust",
+]
