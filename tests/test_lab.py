@@ -4,6 +4,15 @@ from test_evidence import EvidenceTests, Venue
 from test_mac_acceptance import MacAcceptance
 from test_membership import Membership
 from test_page import Page
+from test_query_cli import QueryCLI
 from test_reliability import Trust
 
-__all__ = ["EvidenceTests", "Venue", "MacAcceptance", "Membership", "Page", "Trust"]
+__all__ = [
+    "EvidenceTests",
+    "Venue",
+    "MacAcceptance",
+    "Membership",
+    "Page",
+    "QueryCLI",
+    "Trust",
+]
