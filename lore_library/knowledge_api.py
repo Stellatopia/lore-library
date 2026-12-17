@@ -311,6 +311,7 @@ def register(app, *, repository, knowledge, store):
         result = await run_in_threadpool(
             knowledge.change_wiki,
             library_id,
+            upserts={},  # required keyword: a removal is a change set that writes nothing
             deletes=[filename],
             if_match=if_match(request),
             is_delete=True,
