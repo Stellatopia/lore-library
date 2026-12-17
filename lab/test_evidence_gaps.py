@@ -99,6 +99,13 @@ class WithdrawalPersistence(unittest.TestCase):
             reopened = Scope([WEST, EAST], state)
             self.assertFalse(reopened.allows(EAST), "the saved list still admits the removed library")
 
+    def test_a_saved_list_that_is_not_a_list_is_refused(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            state = Path(tmp) / "members.json"
+            state.write_text(json.dumps({WEST: True}))  # an object, not the list the scope writes
+            reopened = Scope([WEST, EAST], state)
+            self.assertEqual(reopened.snapshot(), (), "keys of an object were read as admitted libraries")
+
 
 class IdentityAndDerivatives(unittest.TestCase):
     """#60 steps 1, 4 and 5: same-name originals, and a derivative left without its source."""

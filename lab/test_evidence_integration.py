@@ -301,7 +301,7 @@ class RestartRecovery(unittest.TestCase):
 
     def test_a_damaged_saved_list_refuses_to_start_instead_of_admitting_anyone(self):
         with tempfile.TemporaryDirectory() as tmp:
-            for content in ["", "[WEST,", "null", "{}"]:
+            for content in ["", "[WEST,", "null"]:  # unreadable as a list of names
                 with self.subTest(content=content):
                     state = self.state(tmp, content)
                     with self.assertRaises((ValueError, AttributeError, TypeError)):
