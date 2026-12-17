@@ -55,3 +55,13 @@ libraries. The same marker and beacon question must follow the changed fact
 and line. Reuse each actual QMD response across predicates. This does not
 exercise a mutable document update within one library. CI without QMD skips
 the real replay. Keep that result separate from the fast suite.
+
+## Query companion exit codes
+
+`python lab/query.py PORT LIBRARY_UUID TERMS beacon|lantern` prints one JSON line. Exit 0: a result
+(`snippet` or `page` with a verified reference, `empty` when search returned no hit, `insufficient`
+when hits exist but none supports the question). Exit 2 `index-missing`, exit 3 `runtime-unavailable`
+or `service-unreachable`, exit 4 `request-failed`; the line is `{"error", "http_status"}` and never
+contains response text. Page text is reused for one library and file name within one query only.
+Every reference is resolved again and a later query asks for the page again. Synthetic loopback
+cases: PYTHONPATH=.:lab python -m pytest -q lab/test_query_cli.py.
