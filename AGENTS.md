@@ -19,3 +19,13 @@ DomainBricks is the authority for shared architecture, SDD, documentation, prote
 - Work within the approved repository, topic branch, execution scope, permissions, environment and tool/network/model budget. Apply the adopted stop and approval requirements. Writes to main, shared-history rewrites, unrelated repository changes and merge require separate authorization.
 - Engineering Issues use English and Simplified Chinese descriptions, one stable ID, one hierarchy and one Project status. Sensitive cross-visibility relationships use approved private mappings.
 - Use the Reviewer Bot for formal PR decisions under the adopted Review Standard, including mandatory independent pre-merge review and applicable CP6 independent acceptance. Merge requires authorized preflight of current revisions, Bot approval, blocking finding dispositions, CI and applicable independent acceptance; do not rely on native required-approval counts as a substitute.
+
+## Delivery within approved scope
+
+- **Outcome First** — Resolve the main delivery blocker. Evidence and analysis support a working result.
+- **Happy Path First** — Name the smallest useful success case. Reproduce bugs first. Preserve approvals, test-first baselines, safety, data integrity and core invariants throughout. Run the main flow early, then required boundary, failure and regression checks.
+- **Continuous Execution** — Implement, test and repair within authority. Respect existing stop rules, continue independent work and change course when retries yield no new evidence.
+- **Minimum Sufficient Solution** — Reuse existing capabilities. Defer unrelated optimization and speculative abstractions.
+- **Delivery Evidence** — Give the revision, reproducible steps, observed results and gaps. Local tests alone cannot establish business success or independent acceptance.
+
+For each dispatch, launch or continuation, include the outcome, runnable scenario, mandatory checks, deferrals, authorized actions and stop conditions. Carry applicable rules inline when context loading is disabled. Resume from verified progress.
