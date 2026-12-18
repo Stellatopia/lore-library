@@ -292,12 +292,28 @@ _LOCATORS = {
 }
 
 
+_FIELDS = {  # what each kind of locator names, its kind included
+    "lines": frozenset(("kind", "start_line", "end_line")),
+    "text": frozenset(("kind", "fragment")),
+    "csv": frozenset(("kind", "record", "field")),
+    "jsonl": frozenset(("kind", "line", "key")),
+    "json": frozenset(("kind", "key")),
+    "html": frozenset(("kind", "fragment")),
+}
+
+
 def locate(original, locator):
-    """The original span a locator names: ``start_line``, ``end_line`` and its exact ``text``."""
+    """The original span a locator names: ``start_line``, ``end_line`` and its exact ``text``.
+
+    A locator names the fields of its own kind and no other. One that also names a field of
+    another kind (a JSON locator with a line, a CSV locator with a fragment) is refused, whatever
+    the value of that field: it states a position that this locator does not locate, and a
+    verified receipt must not keep it. A field that is missing keeps its own error code.
+    """
     if not isinstance(locator, dict) or locator.get("kind") not in KINDS:
         raise NotLocated("invalid_locator")
-    if set(locator) - {"kind", "start_line", "end_line", "fragment", "record", "field", "line", "key"}:
-        raise NotLocated("invalid_locator")
+    if set(locator) - _FIELDS[locator["kind"]]:
+        raise NotLocated("invalid_locator")  # a field of another kind, or one no kind has
     try:
         return _LOCATORS[locator["kind"]](original, locator)
     except TypeError:  # a missing locator field
