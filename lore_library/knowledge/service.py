@@ -702,7 +702,6 @@ class KnowledgeService:
         self.require_model()
         if not sources.library_sources(self.repo, library_id):
             raise Problem("invalid-input")  # nothing to generate from
-        self._prepare_model()
         session = self._admit(library_id, "generate")
         started = time.time()
         report = {
@@ -717,6 +716,7 @@ class KnowledgeService:
             "completed_count": 0,
         }
         try:
+            self._prepare_model()
             self._generate(session, report)
         finally:
             self._release(session)
