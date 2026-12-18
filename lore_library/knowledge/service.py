@@ -177,6 +177,12 @@ class KnowledgeService:
         self._reads.pop(session.library_id, None)
         self._run_lock.release()
 
+    def _prepare_model(self):
+        try:
+            opencode.prepare(self.settings)
+        except RUN_FAILURES as exc:
+            raise Problem("runtime-unavailable") from exc
+
     def _run(self, session, prompt, name):
         """One OpenCode turn; a runtime that cannot run is reported, never faked."""
         try:
@@ -677,10 +683,7 @@ class KnowledgeService:
         self.require_model()
         if not sources.library_sources(self.repo, library_id):
             raise Problem("invalid-input")  # nothing to generate from
-        try:
-            opencode.prepare(self.settings)
-        except opencode.OpenCodeError as exc:
-            raise Problem("runtime-unavailable") from exc
+        self._prepare_model()
         session = self._admit(library_id, "generate")
         started = time.time()
         report = {
@@ -826,12 +829,18 @@ class KnowledgeService:
         return record
 
     # -- evidence-grounded answers -----------------------------------------
+    def _answer_revision(self, library_id):
+        # Scoped to one library. No transaction or index lock spans a model turn.
+        with self.repo.transaction() as conn:
+            return knowledge_state(conn, library_id)
+
     def ask(self, library_id, question):
         self.require_library(library_id, active=True)
         sources.require_store(self.store)
         self.require_model()
         self.require_qmd()
         with self._index_lock:
+            revision = self._answer_revision(library_id)
             articles = self.articles(library_id)  # unknown library: library-not-found
             current = bool(articles) and self._index_status(library_id, articles)["current"]
         if not current:
@@ -839,6 +848,7 @@ class KnowledgeService:
         session = self._admit(library_id, "ask")
         started = time.time()
         try:
+            self._prepare_model()  # A manually written Wiki may never have run generate.
             trace = self._run(session, wiki.ASK_PROMPT.format(question=question), "ask")
         finally:
             reads = self._reads.pop(session.library_id, {})
@@ -865,8 +875,11 @@ class KnowledgeService:
                     status = "insufficient_evidence"
                     break
                 grounded.append(canonical(result))
-            if not grounded:
-                status = "insufficient_evidence"
+            # A model can read more than it cites. Reject the entire reply on a concurrent
+            # change, even if every reported citation remains resolvable.
+            with self._index_lock:
+                if not grounded or self._answer_revision(library_id) != revision:
+                    status = "insufficient_evidence"
         if status != "grounded":  # no unverified model claim or reference leaves the service
             answer = FAILED_ANSWER if status == "failed" else INSUFFICIENT_ANSWER
             grounded = []
