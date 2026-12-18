@@ -9,6 +9,7 @@ from urllib.request import Request, urlopen
 from uuid import UUID
 
 from page import answer
+from query_hits import solve as usable_hits
 from reliability import supports_fact
 
 # Exit codes. A failed request is never printed as a result.
@@ -79,9 +80,10 @@ def query(request, library, terms, supports):
         raise QueryError("request-failed") from None
     root = f"/v1/libraries/{library}"
     response = request(root + "/search", {"query": terms})
-    hits = response["hits"] if isinstance(response, dict) and isinstance(response.get("hits"), list) else None
-    if hits is None:
+    indices = usable_hits(response)
+    if indices is None:
         raise QueryError("request-failed")
+    hits = response["hits"]
     if not hits:
         return {"path": "empty", "reference": None}
 
@@ -112,9 +114,8 @@ def query(request, library, terms, supports):
         verified[id(ref)] = resolved
         return resolved
 
-    for hit in hits:
-        if not isinstance(hit, dict) or not isinstance(hit.get("document"), dict):
-            continue  # an unreadable hit supports nothing; later hits keep their rank
+    for index in indices:
+        hit = hits[index]
         result = answer(library, hit, read, meta, resolve, supports)
         if result["reference"]:
             text = verified[id(result["reference"])].get("text")
