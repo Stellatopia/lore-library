@@ -109,17 +109,16 @@ def check_digest(data, declared):
     return value.lower()
 
 
-def find_by_digest(repo, library_id, sha256):
-    """A stored original of this library with exactly these bytes, or None."""
-    with repo.transaction() as conn:
-        require_library(conn, library_id)
-        row = conn.execute(
-            sql.SQL(
-                "SELECT {} FROM public.raw_source WHERE library_id = %s AND sha256 = %s "
-                "ORDER BY created_at LIMIT 1"
-            ).format(sql.SQL(META)),
-            (library_id, sha256),
-        ).fetchone()
+def _locked_original(conn, library_id, sha256):
+    """Lock before the lookup so the next writer sees the previous commit at READ COMMITTED."""
+    require_library(conn, library_id, lock=True, active=True)
+    row = conn.execute(
+        sql.SQL(
+            "SELECT {} FROM public.raw_source WHERE library_id = %s AND sha256 = %s "
+            "ORDER BY created_at, id LIMIT 1"
+        ).format(sql.SQL(META)),
+        (library_id, sha256),
+    ).fetchone()
     return serialize(row) if row else None
 
 
@@ -141,19 +140,16 @@ def intake(repo, store, library_id, filename, data, *, provision="direct", save=
         return {"saved": False, "provision": provision, "source": None}
     if declared_digest is not None:
         check_digest(data, declared_digest)
-    if provision == "agent":
-        held = find_by_digest(repo, library_id, hashlib.sha256(data).hexdigest())
-        if held is not None:
-            return {"saved": True, "provision": provision, "source": held, "reused": True}
-    return {
-        "saved": True,
-        "provision": provision,
-        "source": create(repo, store, library_id, filename, data),
-        "reused": False,
-    }
+    source, reused = _store(repo, store, library_id, filename, data, deduplicate=provision == "agent")
+    return {"saved": True, "provision": provision, "source": source, "reused": reused}
 
 
 def create(repo, store, library_id, filename, data):
+    source, _ = _store(repo, store, library_id, filename, data, deduplicate=False)
+    return source
+
+
+def _store(repo, store, library_id, filename, data, *, deduplicate):
     """Publish the file, then commit its metadata under the library's active-state lock.
 
     The file is durable before the commit. A failure known to precede the commit removes the file this
@@ -162,9 +158,14 @@ def create(repo, store, library_id, filename, data):
     source_format = validate_upload(filename, data)
     require_store(store)
     source_id = uuid4()
+    digest = hashlib.sha256(data).hexdigest()
     published = False
     try:
         with repo.transaction(mutation=True) as conn:
+            if deduplicate:
+                held = _locked_original(conn, library_id, digest)
+                if held is not None:
+                    return held, True
             require_library(conn, library_id, lock=True, active=True)
             row = conn.execute(
                 sql.SQL(
@@ -178,7 +179,7 @@ def create(repo, store, library_id, filename, data):
                     source_format,
                     len(data),
                     count_lines(data),
-                    hashlib.sha256(data).hexdigest(),
+                    digest,
                 ),
             ).fetchone()
             store.publish(str(library_id), str(source_id), data)
@@ -188,7 +189,7 @@ def create(repo, store, library_id, filename, data):
         if published and not uncertain:
             store.discard(str(library_id), str(source_id))
         raise
-    return serialize(row)
+    return serialize(row), False
 
 
 def list_sources(repo, library_id, limit, offset):
