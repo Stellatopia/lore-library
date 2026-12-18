@@ -13,7 +13,7 @@ import json
 import re
 import unicodedata
 from datetime import UTC
-from uuid import uuid4
+from uuid import UUID, uuid4
 
 from psycopg import sql
 
@@ -156,33 +156,58 @@ def check_digest(data, declared):
     return value.lower()
 
 
-def _locked_original(conn, library_id, sha256):
-    """Lock before the lookup so the next writer sees the previous commit at READ COMMITTED."""
+# RFC 9562 UUIDv8 layout for new managed source IDs. Four custom bits
+# bind the storage form to the committed row, leaving 118 random bits.
+# Never use the tag as authority, publisher identity, or a validity date.
+_DIRECT, _AGENT, _DECLARED = 0x80, 0x81, 0x82
+
+
+def _identity(tag):
+    value = bytearray(uuid4().bytes)
+    value[6] = tag
+    return UUID(bytes=bytes(value))
+
+
+def _form(source_id):
+    return UUID(str(source_id)).bytes[6]
+
+
+def _locked_original(conn, store, library_id, sha256):
+    """An anonymous retry may reuse only an original without a publication claim."""
     require_library(conn, library_id, lock=True, active=True)
-    row = conn.execute(
+    cursor = conn.execute(
         editions(
-            " AND s.sha256 = %s ORDER BY (COALESCE(l.status, 'current') = 'current') DESC,"
-            " s.created_at, s.id LIMIT 1"
+            " AND s.sha256 = %s ORDER BY (COALESCE(l.status, 'current') = 'current') DESC, s.created_at, s.id"
         ),
         (library_id, sha256),
-    ).fetchone()
-    if row is None:
-        return None
-    if row[STATUS] != CURRENT:
-        raise Problem("inactive-original")
-    return serialize(row)
+    )
+    while (row := cursor.fetchone()) is not None:
+        if row[STATUS] != CURRENT:
+            raise Problem("inactive-original")
+        if _receipt(store, library_id, row[0], sha256) is None:
+            return serialize(row)
+    return None
 
 
 def _receipt(store, library_id, source_id, digest):
     # Addressed only by committed UUIDs. No user-supplied filename or path.
+    form = _form(source_id)
+    if form in (_DIRECT, _AGENT):
+        return None
     data = store.read_optional(str(library_id), str(source_id) + ".origin")
     if data is None:
+        if form == _DECLARED:
+            raise Problem("source-integrity-failure")
+        # Pre-tag UUIDv4 sources have no durable declaration marker.
         return None
     try:
         record = json.loads(data)
         if record["source_id"] != str(source_id) or record["sha256"] != digest:
             raise ValueError
-        return record["claims"]
+        claims = record["claims"]
+        if not isinstance(claims, dict) or claims.get("verification") != "unverified":
+            raise ValueError
+        return claims
     except (ValueError, KeyError, TypeError):
         raise Problem("source-integrity-failure") from None
 
@@ -198,7 +223,14 @@ def provenance(repo, store, library_id, source_id):
             "source_id": str(source_id),
             "ingested_at": serialize(row)["created_at"],
             "sha256": row[6],
-            **(claims or {"verification": "unknown", "published_at": None}),
+            **(
+                claims
+                or {
+                    "verification": "unknown",
+                    "published_at": None,
+                    "provision": {_DIRECT: "direct", _AGENT: "agent"}.get(_form(source_id), "unknown"),
+                }
+            ),
         }
 
 
@@ -268,14 +300,14 @@ def _store(repo, store, library_id, filename, data, *, deduplicate, claims=None)
     """
     source_format = validate_upload(filename, data)
     require_store(store)
-    source_id = uuid4()
+    source_id = _identity(_DECLARED if claims is not None else (_AGENT if deduplicate else _DIRECT))
     digest = hashlib.sha256(data).hexdigest()
     published = receipt_saved = False
     try:
         with repo.transaction(mutation=True) as conn:
             if deduplicate:
                 held = (
-                    _locked_original(conn, library_id, digest)
+                    _locked_original(conn, store, library_id, digest)
                     if claims is None
                     else _match_claim(conn, store, library_id, digest, claims)
                 )
@@ -309,7 +341,7 @@ def replace(repo, store, library_id, source_id, filename, data, if_match):
     """
     source_format = validate_upload(filename, data)
     require_store(store)
-    new_id = uuid4()
+    new_id = _identity(_DIRECT)
     published = False
     try:
         with repo.transaction(mutation=True) as conn:
