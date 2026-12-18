@@ -66,3 +66,30 @@ def test_budget_includes_final_response(total):
         else:
             with pytest.raises(ValueError, match="^snapshot-refused$"):
                 replay(START, handle, requested=True, fetched_at=AT)
+
+
+def test_slow_single_attempt_is_discarded():
+    clock = [0]
+
+    def handle(_):
+        clock[0] = 5_001_000_000
+        return httpx.Response(200, headers={"Content-Type": "text/plain"}, content=b"late")
+
+    with (
+        patch("snapshot.monotonic_ns", side_effect=lambda: clock[0]),
+        pytest.raises(ValueError, match="^snapshot-refused$"),
+    ):
+        replay(START, handle, requested=True, fetched_at=AT)
+
+
+def test_vectors_budget_and_media():
+    import json
+    from pathlib import Path
+
+    import snapshot_budget
+    import snapshot_media
+
+    vectors = json.loads(Path(__file__).with_name("limit_vectors.json").read_text())
+    for module in (snapshot_budget, snapshot_media):
+        for item, expected in vectors[module.__name__]:
+            assert module.solve(item) == expected
