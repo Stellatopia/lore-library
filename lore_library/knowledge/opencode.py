@@ -220,9 +220,8 @@ def verify(settings, *, generating=False):
         home / "config",
         home / "data",
         home / "state",
-        home / "generate",
-        home / "ask",
         home / "runs",
+        *(home / mode for mode in rt.MODE_WORKDIRS),
     ):
         if generating and not directory.exists() and not directory.is_symlink():
             continue
