@@ -12,6 +12,7 @@ PROBLEMS = {
     "internal-error": (500, "Unexpected internal failure"),
     "persistence-unavailable": (503, "Persistence unavailable"),
     "commit-outcome-unknown": (503, "Commit outcome unknown"),
+    "inactive-original": (409, "Original no longer current"),
     "source-not-found": (404, "Source not found"),
     "source-too-large": (413, "Source too large"),
     "wiki-article-too-large": (413, "Wiki article too large"),

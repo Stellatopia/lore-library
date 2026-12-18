@@ -18,7 +18,7 @@ from starlette.concurrency import run_in_threadpool
 from starlette.convertors import Convertor, register_url_convertor
 from starlette.requests import ClientDisconnect
 
-from lore_library import sources
+from lore_library import sources, submission
 from lore_library.knowledge.service import MAX_ARTICLE_BYTES, KnowledgeService
 from lore_library.problems import Problem
 
@@ -88,6 +88,13 @@ Service = Annotated[KnowledgeService, Depends(service)]
 async def upload_body(request: Request):
     """Receive at most MAX_BYTES of a source upload within UPLOAD_DEADLINE seconds."""
     return await receive(request, "application/octet-stream", MAX_BYTES, "source-too-large")
+
+
+async def intake_body(request: Request):
+    media = request.headers.get("content-type", "").split(";", 1)[0].strip().lower()
+    if media == submission.MEDIA:
+        return await receive(request, media, submission.ENVELOPE_LIMIT, "source-too-large")
+    return await upload_body(request)
 
 
 async def article_body(request: Request):
@@ -187,12 +194,38 @@ def register(app, *, repository, knowledge, store):
     # `repository()` is resolved per request: the app state is attached at startup.
 
     @app.post(LIBRARIES + "/sources", status_code=201, operation_id="createSource")
-    async def create_source(library_id: UUID, data: Body, filename: Filename):
-        record = await run_in_threadpool(sources.create, repository(), store(), library_id, filename, data)
+    async def create_source(
+        library_id: UUID, request: Request, data: Annotated[bytes, Depends(intake_body)], filename: Filename
+    ):
+        """Upload an original, or submit one as an external Agent (LL #62).
+
+        Legacy agent submissions accept an optional digest. The opt-in agent-verified
+        envelope requires an explicit save, original digest and verified statement list.
+        The stored record remains unchanged.
+        """
+        mode, data, count = await run_in_threadpool(submission.check, request.headers, data)
+        outcome = await run_in_threadpool(
+            sources.intake,
+            repository(),
+            store(),
+            library_id,
+            filename,
+            data,
+            provision=mode,
+            save=True,
+            declared_digest=request.headers.get("digest"),
+        )
+        record = outcome["source"]
         return JSONResponse(
             record,
             status_code=201,
-            headers={"Location": f"{LIBRARIES.format(library_id=library_id)}/sources/{record['id']}"},
+            headers={
+                "Location": f"{LIBRARIES.format(library_id=library_id)}/sources/{record['id']}",
+                "Provision": outcome["provision"],
+                **({"Verified-Statements": str(count)} if count is not None else {}),
+                "Source-Digest": record["sha256"],
+                "Source-Reused": str(outcome["reused"]).lower(),
+            },
         )
 
     @app.get(LIBRARIES + "/sources", operation_id="listSources")
@@ -238,9 +271,7 @@ def register(app, *, repository, knowledge, store):
 
     @app.delete(LIBRARIES + "/sources/" + SOURCE, include_in_schema=False, operation_id="removeLocalSource")
     async def remove_source(library_id: UUID, source_id: UUID, request: Request, knowledge: Service):
-        state = await run_in_threadpool(
-            knowledge.remove_source, library_id, source_id, if_match(request)
-        )
+        state = await run_in_threadpool(knowledge.remove_source, library_id, source_id, if_match(request))
         return await run_in_threadpool(lifecycle_response, state, knowledge, library_id, source_id)
 
     @app.get(LIBRARIES + "/sources/{source_id}/content", operation_id="readSourceContent")

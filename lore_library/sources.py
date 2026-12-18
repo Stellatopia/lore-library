@@ -9,6 +9,7 @@ citation credit.
 """
 
 import hashlib
+import re
 import unicodedata
 from datetime import UTC
 from uuid import uuid4
@@ -139,7 +140,66 @@ def start_lifecycle(conn, source_id, library_id, predecessor=None):
     ).fetchone()[0]
 
 
+PROVISIONS = ("direct", "agent")
+
+
+def check_digest(data, declared):
+    """``sha-256=<hex>`` (or a bare hex digest) must equal the digest of the bytes, or nothing is stored."""
+    if not isinstance(declared, str):
+        raise Problem("invalid-input")
+    value = declared.strip()
+    if value[:8].lower() == "sha-256=":
+        value = value[8:]
+    if not re.fullmatch(r"[0-9a-fA-F]{64}", value) or value.lower() != hashlib.sha256(data).hexdigest():
+        raise Problem("invalid-input")
+    return value.lower()
+
+
+def _locked_original(conn, library_id, sha256):
+    """Lock before the lookup so the next writer sees the previous commit at READ COMMITTED."""
+    require_library(conn, library_id, lock=True, active=True)
+    row = conn.execute(
+        editions(
+            " AND s.sha256 = %s ORDER BY (COALESCE(l.status, 'current') = 'current') DESC,"
+            " s.created_at, s.id LIMIT 1"
+        ),
+        (library_id, sha256),
+    ).fetchone()
+    if row is None:
+        return None
+    if row[STATUS] != CURRENT:
+        raise Problem("inactive-original")
+    return serialize(row)
+
+
+def intake(repo, store, library_id, filename, data, *, provision="direct", save=True, declared_digest=None):
+    """One intake for an owner's file and for an external Agent's submission (LL #62).
+
+    ``provision`` is ``direct`` or ``agent``. Saving needs the caller's explicit request
+    (``save``); a request that is not a save returns before anything is read or written, so a
+    temporary question leaves no trace. With a declared digest the bytes must match it before
+    anything is stored. An Agent's retry of bytes the library already holds returns that original
+    instead of storing a second copy; the same file name with other bytes stays a separate source.
+    The size limit and the stored metadata are those of the ordinary upload.
+    """
+    from lore_library.locate import save_decision
+
+    if provision not in PROVISIONS:
+        raise Problem("invalid-input")
+    if not save_decision(requested=save):
+        return {"saved": False, "provision": provision, "source": None}
+    if declared_digest is not None:
+        check_digest(data, declared_digest)
+    source, reused = _store(repo, store, library_id, filename, data, deduplicate=provision == "agent")
+    return {"saved": True, "provision": provision, "source": source, "reused": reused}
+
+
 def create(repo, store, library_id, filename, data):
+    source, _ = _store(repo, store, library_id, filename, data, deduplicate=False)
+    return source
+
+
+def _store(repo, store, library_id, filename, data, *, deduplicate):
     """Publish the file, then commit its metadata under the library's active-state lock.
 
     The file is durable before the commit. A failure known to precede the commit removes the file this
@@ -148,9 +208,14 @@ def create(repo, store, library_id, filename, data):
     source_format = validate_upload(filename, data)
     require_store(store)
     source_id = uuid4()
+    digest = hashlib.sha256(data).hexdigest()
     published = False
     try:
         with repo.transaction(mutation=True) as conn:
+            if deduplicate:
+                held = _locked_original(conn, library_id, digest)
+                if held is not None:
+                    return held, True
             require_library(conn, library_id, lock=True, active=True)
             row = insert_edition(conn, source_id, library_id, filename, source_format, 1, data)
             start_lifecycle(conn, source_id, library_id)
@@ -162,7 +227,7 @@ def create(repo, store, library_id, filename, data):
         if published and not uncertain:
             store.discard(str(library_id), str(source_id))
         raise
-    return serialize(row)
+    return serialize(row), False
 
 
 def replace(repo, store, library_id, source_id, filename, data, if_match):
