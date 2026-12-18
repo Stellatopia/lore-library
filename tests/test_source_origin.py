@@ -56,3 +56,36 @@ def test_independent_publications(rigs):
     assert rig.c.delete(a.headers["location"], headers={"if-match": tag}).is_success
     assert rig.c.get(a.headers["location"] + "/provenance").status_code == 404
     assert rig.c.get(b.headers["location"] + "/provenance").json()["publisher"] == "Regulator"
+
+
+@pytest.mark.usefixtures("fresh")
+def test_ambiguous_digest_and_missing_declaration(rigs):
+    from test_intake import OTHER, listed, upload
+
+    rig = rigs("distinct-origins")
+    lid = rig.library()["id"]
+    fields = FIELDS | {"publisher": "A", "valid_from": "2024-12-01", "basis": "notice"}
+    a = send(rig, lid, fields)
+    b = send(rig, lid, FIELDS | {"publisher": "B"})
+    unknown = send(rig, lid, FIELDS)
+    assert len({res.json()["id"] for res in (a, b, unknown)}) == 3
+    assert send(rig, lid, FIELDS).json()["id"] == unknown.json()["id"]
+    data = rig.c.get(unknown.headers["location"] + "/provenance").json()
+    assert data.get("publisher") is None and data.get("valid_from") is None
+    assert data["provision"] == "agent"
+    direct = upload(rig, lid, "sample.md", OTHER)
+    assert rig.c.get(direct.headers["location"] + "/provenance").json()["provision"] == "direct"
+    before = listed(rig, lid)
+    receipt = rig.root / lid / (a.json()["id"] + ".origin")
+    parked = receipt.with_suffix(".parked")
+    receipt.rename(parked)
+    try:
+        rig.restart()
+        assert rig.c.get(a.headers["location"] + "/provenance").status_code == 500
+        assert send(rig, lid, fields).status_code == 500
+        assert listed(rig, lid) == before
+    finally:
+        parked.rename(receipt)
+    rig.restart()
+    assert send(rig, lid, fields).json()["id"] == a.json()["id"]
+    assert listed(rig, lid) == before
