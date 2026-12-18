@@ -48,7 +48,7 @@ class M03(unittest.TestCase):
         )
 
     def test_a_name_glued_to_an_empty_older_list_is_still_a_revocation(self):
-        self.stored(APPROVED, [B, C], "[]B\n")
+        self.stored(APPROVED, [B, C], f"[]{B}\n")
         for _ in range(2):  # reopening twice changes nothing
             reopened = self.reopen()
             self.assertEqual(reopened.snapshot(), (C,))
@@ -56,13 +56,13 @@ class M03(unittest.TestCase):
         self.assertEqual((self.state.read_text(), self.record.read_text()), ('["charlie"]', ""))
 
     def test_a_name_glued_to_an_older_list_keeps_both_the_history_and_the_new_name(self):
-        self.stored(APPROVED, [A, B, C], '["A"]B\n')
+        self.stored(APPROVED, [A, B, C], f'["{A}"]{B}\n')
         reopened = self.reopen()
         self.assertEqual(reopened.snapshot(), (C,))  # A from the older list, B from the glued name
         self.assertEqual(self.reopen().snapshot(), (C,))
 
     def test_glued_names_survive_a_failed_re_add_and_clear_on_a_normal_one(self):
-        self.stored(APPROVED, [B, C], "[]B\n")
+        self.stored(APPROVED, [B, C], f"[]{B}\n")
         with self.failing_list():
             with self.assertRaises(OSError):
                 self.reopen().add(B)
@@ -97,12 +97,13 @@ class M03(unittest.TestCase):
                 self.assertNotIn(out, reopened.snapshot())
 
     def test_a_new_name_is_never_glued_to_an_older_record_without_a_line_break(self):
-        self.stored(APPROVED, [A, B, C], '["A"]')  # an older record with no final line break
-        scope = self.reopen()
-        self.assertEqual(scope.snapshot(), (B, C))
-        with self.failing_list():
+        self.stored(APPROVED, [A, B, C], f'["{A}"]')  # an older record with no final line break
+        with self.failing_list():  # the list cannot be replaced, so the record is what stays
+            held = self.reopen()  # recovery cannot rewrite either file
+            self.assertEqual(held.snapshot(), (B, C))
+            self.assertEqual(self.record.read_text(encoding="utf-8"), f'["{A}"]')  # still no line break
             with self.assertRaises(OSError):
-                scope.remove(B)  # the list cannot be replaced, so the record is what stays
+                held.remove(B)
         text = self.record.read_text(encoding="utf-8")
         self.assertTrue(text.endswith("\n" + B + "\n"))  # on a line of its own
         self.assertNotIn("]" + B, text)

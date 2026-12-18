@@ -37,8 +37,15 @@ def _persist_list(path, names):
 
 
 def _append_line(path, name):
-    """Append one name and flush it: the removal is on disk before the list is rewritten."""
+    """Append one name on a line of its own and flush it.
+
+    The removal is on disk before the list is rewritten. An older record may end without a line
+    break; a line break is written first then, so the new name is never glued to what is there.
+    """
+    unfinished = path.exists() and path.stat().st_size and not path.read_bytes().endswith(b"\n")
     with path.open("a", encoding="utf-8") as record:
+        if unfinished:
+            record.write("\n")
         record.write(name + "\n")
         record.flush()
         os.fsync(record.fileno())
@@ -58,21 +65,35 @@ def _write_record(path, names):
         raise
 
 
+def _valid_name(name):
+    return isinstance(name, str) and bool(name) and "\n" not in name
+
+
 def _recorded_names(text):
-    """The names in a record: one per line. An older writer left a JSON list on one line; such a
-    line is read too, so a record from before the one-format rule keeps its meaning."""
+    """The names a record revokes. What this writer produces is one plain name per line.
+
+    An older writer cleared the record by writing a JSON list without a line break, and a name
+    appended after that was glued to it (``[]B``, ``["A"]B``). Such a line is read in every way it
+    can mean, and all of them are refused: the names of the list, the name glued after it, and the
+    whole line as a plain name. The last one matters because a library may itself be named like a
+    list (``["x"]``); reading that line as "only x is revoked" would let the library back in. A
+    line that is not a list followed by something is only the plain name it is.
+    """
     names = set()
     for line in text.split("\n"):
         if not line:
             continue
+        names.add(line)  # the line as it was written: a plain name
+        if not line.startswith("["):
+            continue
         try:
-            older = json.loads(line)
+            history, end = json.JSONDecoder().raw_decode(line, 0)  # where the list ends exactly
         except ValueError:
-            older = None
-        if isinstance(older, list):
-            names.update(item for item in older if isinstance(item, str) and item and "\n" not in item)
-        else:
-            names.add(line)
+            continue  # not a list: only the plain name above
+        if isinstance(history, list):
+            names.update(item for item in history if _valid_name(item))
+        if _valid_name(line[end:]):
+            names.add(line[end:])  # a name glued right after the list
     return names
 
 
