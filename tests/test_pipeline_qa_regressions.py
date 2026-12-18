@@ -239,7 +239,19 @@ def _unit_service(tmp_path, monkeypatch):
         token_command=("echo", "test-key"),
         base_url="http://127.0.0.1:1/v1",
     )
-    repo = SimpleNamespace(transaction=lambda **_kwargs: nullcontext(object()))
+
+    # The integrated Ask path reads a revision at both ends of a turn. The
+    # isolated admission fixture has no state row and must not accept writes.
+    def read_revision(query, params):
+        assert (
+            query.startswith("SELECT ")
+            and " FROM public.library_knowledge_state WHERE library_id = %s" in query
+        )
+        assert len(params) == 1
+        return SimpleNamespace(fetchone=lambda: None)
+
+    connection = SimpleNamespace(execute=read_revision)
+    repo = SimpleNamespace(transaction=lambda **_kwargs: nullcontext(connection))
     service = KnowledgeService(repo, settings, store=object())
     article_row = {
         "filename": "01-rules.md",
@@ -513,7 +525,7 @@ def test_qmd_adapter_normalizes_timeout_and_malformed_output(tmp_path, monkeypat
         assert "PRIVATE-QMD-TIMEOUT" not in str(exc.value)
     elif case == "timeout-rebuild":
         monkeypatch.setattr(qmd.subprocess, "run", timeout_run)
-        index, error = service._rebuild_index(library_id)
+        index, error = service._index_state(library_id, rebuild=True)
         assert index is None and error
         assert "PRIVATE-QMD-TIMEOUT" not in error
     else:
