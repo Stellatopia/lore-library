@@ -138,8 +138,8 @@ def venue_graph(scope, live):
             raise ValueError("library")
         for line, text in enumerate(doc.text.splitlines(), 1):
             for pattern, label in [
-                (r"(.+?)的场地编号是 ([A-Z][0-9]+)。", "venue"),
-                (r"([A-Z][0-9]+) 所在园区是(.+?)。", "park"),
+                (r"(.+?) ?的场地编号是 ([A-Z][a-zA-Z0-9]+)。", "venue"),
+                (r"([A-Z][a-zA-Z0-9]+) 所在园区是 ?(.+?)。", "park"),
             ]:
                 match = re.fullmatch(pattern, text)
                 if match:
