@@ -30,6 +30,8 @@ from json.decoder import WHITESPACE, py_scanstring
 KINDS = ("lines", "text", "csv", "jsonl", "json", "html")
 _SKIPPED = ("script", "style")
 _DECODER = json.JSONDecoder()
+_NOT_JSON = ("NaN", "Infinity", "-Infinity")
+MAX_DEPTH = 200  # levels of braces and brackets a located JSON value may have
 
 
 class NotLocated(ValueError):
@@ -130,16 +132,23 @@ def _blank(source, index):
     return index
 
 
-def _walk(source, index, wanted, found):
+def _walk(source, index, wanted, found, depth=0):
     """Walk one JSON value from ``index`` and return the index after it.
 
     For every member whose decoded name is ``wanted``, at any depth, the index where its value
     starts is appended to ``found``. Only member names count: text inside a string is never a name.
+
+    The whole value is walked, so a bare ``NaN``, ``Infinity`` or ``-Infinity`` anywhere makes it
+    malformed: those are not JSON. A string that spells them is a string and is kept as written.
+    Nesting deeper than ``MAX_DEPTH`` is malformed too, instead of exhausting the interpreter's
+    own recursion.
     """
     index = _blank(source, index)
     if index >= len(source):
         raise NotLocated("malformed")
     if source[index] in "{[":
+        if depth >= MAX_DEPTH:
+            raise NotLocated("malformed")
         opening = source[index]
         closing = "}" if opening == "{" else "]"
         index = _blank(source, index + 1)
@@ -159,7 +168,7 @@ def _walk(source, index, wanted, found):
                 index = _blank(source, index + 1)
                 if name == wanted:
                     found.append(index)
-            index = _walk(source, index, wanted, found)
+            index = _walk(source, index, wanted, found, depth + 1)
             index = _blank(source, index)
             if source[index : index + 1] == ",":
                 index = _blank(source, index + 1)
@@ -171,6 +180,8 @@ def _walk(source, index, wanted, found):
         _, end = _DECODER.raw_decode(source, index)
     except ValueError:
         raise NotLocated("malformed") from None
+    if source[index:end] in _NOT_JSON:
+        raise NotLocated("malformed")  # the Python decoder reads these; JSON does not have them
     return end
 
 
@@ -292,12 +303,28 @@ _LOCATORS = {
 }
 
 
+_FIELDS = {  # what each kind of locator names, its kind included
+    "lines": frozenset(("kind", "start_line", "end_line")),
+    "text": frozenset(("kind", "fragment")),
+    "csv": frozenset(("kind", "record", "field")),
+    "jsonl": frozenset(("kind", "line", "key")),
+    "json": frozenset(("kind", "key")),
+    "html": frozenset(("kind", "fragment")),
+}
+
+
 def locate(original, locator):
-    """The original span a locator names: ``start_line``, ``end_line`` and its exact ``text``."""
+    """The original span a locator names: ``start_line``, ``end_line`` and its exact ``text``.
+
+    A locator names the fields of its own kind and no other. One that also names a field of
+    another kind (a JSON locator with a line, a CSV locator with a fragment) is refused, whatever
+    the value of that field: it states a position that this locator does not locate, and a
+    verified receipt must not keep it. A field that is missing keeps its own error code.
+    """
     if not isinstance(locator, dict) or locator.get("kind") not in KINDS:
         raise NotLocated("invalid_locator")
-    if set(locator) - {"kind", "start_line", "end_line", "fragment", "record", "field", "line", "key"}:
-        raise NotLocated("invalid_locator")
+    if set(locator) - _FIELDS[locator["kind"]]:
+        raise NotLocated("invalid_locator")  # a field of another kind, or one no kind has
     try:
         return _LOCATORS[locator["kind"]](original, locator)
     except TypeError:  # a missing locator field
