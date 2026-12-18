@@ -19,11 +19,18 @@ DATE_FIELDS = ("published", "ingested", "valid_from", "valid_until")
 _DAY = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}")
 
 
-def _day(value):
-    """A ``YYYY-MM-DD`` day as a date. Anything else, including a day that does not exist, is refused."""
+def day(value):
+    """A ``YYYY-MM-DD`` day as a date. Anything else, including a day that does not exist, is refused.
+
+    Shared by the dates of an original and by the day of a question put to one, so both are
+    checked the same way.
+    """
     if not isinstance(value, str) or not _DAY.fullmatch(value):
         raise ValueError("not a YYYY-MM-DD day")
     return date(int(value[0:4]), int(value[5:7]), int(value[8:10]))
+
+
+_day = day  # the name the rest of this module uses
 
 
 def _require_positive_int(value: object, name: str) -> None:

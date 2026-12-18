@@ -1,5 +1,7 @@
 """Select the first verified reference that supports the caller's question."""
 
+from membership import DATE_FIELDS, day
+
 _REFERENCE_FIELDS = (
     ("library_id", str),
     ("source_id", str),
@@ -8,10 +10,60 @@ _REFERENCE_FIELDS = (
     ("start_line", int),
     ("end_line", int),
 )
+_BOUNDS = ("valid_from", "valid_until")
 
 
-def choose_ref(library_id, hit, page_refs, resolve, supports):
-    """Try the hit's references first, then the Wiki page's references in order."""
+def dates_on(result, as_of):
+    """The four dates a resolved reference carries, when they cover the day of the question.
+
+    Only what the resolving side returned is read. ``valid_from`` and ``valid_until`` must both be
+    there, ``None`` meaning that bound is unknown. Returns ``None`` when the reference cannot be
+    used on that day: a date is damaged, a bound is missing, the bounds are the wrong way round or
+    equal, or the day lies outside them. The bounds are left closed and right open, as for an
+    original's own dates.
+    """
+    dates = {}
+    for name in DATE_FIELDS:
+        if name not in result:
+            if name in _BOUNDS:
+                return None
+            dates[name] = None  # publication and ingestion may be absent: unknown
+            continue
+        value = result[name]
+        if value is None:
+            dates[name] = None
+            continue
+        try:
+            day(value)
+        except ValueError:
+            return None  # a damaged date is not guessed at
+        dates[name] = value
+    if (
+        dates["valid_from"] is not None
+        and dates["valid_until"] is not None
+        and day(dates["valid_from"]) >= day(dates["valid_until"])
+    ):
+        return None
+    asked = day(as_of)
+    if dates["valid_from"] is not None and asked < day(dates["valid_from"]):
+        return None
+    if dates["valid_until"] is not None and asked >= day(dates["valid_until"]):
+        return None
+    return dates
+
+
+def choose_ref(library_id, hit, page_refs, resolve, supports, *, as_of=None):
+    """Try the hit's references first, then the Wiki page's references in order.
+
+    With ``as_of``, a day as ``YYYY-MM-DD``, a reference is chosen only when the resolving side
+    says its original's stated validity covers that day. Dates written on the hit or on the page
+    are not read. A reference that cannot be used on that day is passed over and the next one is
+    tried. What is returned then holds the reference's six identity fields and the four dates the
+    resolving side gave, and nothing else. Without ``as_of`` nothing changes: the reference
+    itself is returned, as before.
+    """
+    if as_of is not None:
+        day(as_of)  # refused here, before anything is resolved or read
     for references in (hit.get("source_refs", ()), page_refs):
         for ref in references:
             if not isinstance(ref, dict) or ref.get("library_id") != library_id:
@@ -28,9 +80,14 @@ def choose_ref(library_id, hit, page_refs, resolve, supports):
                 for field, kind in _REFERENCE_FIELDS
             ):
                 continue
+            dates = None if as_of is None else dates_on(result, as_of)
+            if as_of is not None and dates is None:
+                continue
             text = result.get("text")
             if isinstance(text, str) and supports(text) is True:
-                return ref
+                if as_of is None:
+                    return ref
+                return {field: ref[field] for field, _kind in _REFERENCE_FIELDS} | dates
     return None
 
 
