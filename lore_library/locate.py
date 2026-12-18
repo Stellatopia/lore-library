@@ -232,28 +232,86 @@ def locate_json(data, key):
     return _json_member(_text(data), key)
 
 
+_VOID = frozenset(  # elements with no subtree: they can neither open nor close a hidden one
+    (
+        "area",
+        "base",
+        "br",
+        "col",
+        "embed",
+        "hr",
+        "img",
+        "input",
+        "link",
+        "meta",
+        "param",
+        "source",
+        "track",
+        "wbr",
+    )
+)
+
+
+def _carries_hidden(attrs):
+    """Whether an attribute of the element is ``hidden``.
+
+    Its value does not matter: ``hidden="false"`` hides as well. HTMLParser is not the tokenizer
+    of a browser and glues a character that follows straight after the name onto it, so a
+    malformed ``<div hidden<>`` gives an attribute called ``hidden<``. A browser hides that
+    element. So a name that is ``hidden`` followed by a character no attribute name is made of is
+    taken as ``hidden`` too. A name such as ``hidden-note`` is another attribute.
+    """
+    for name, _value in attrs:
+        head, _cut, tail = name.partition("hidden")
+        if not head and not (tail and (tail[0].isalnum() or tail[0] in "_-")):
+            return True
+    return False
+
+
+def _not_shown(tag, attrs):
+    """Whether an element's subtree is not shown to a reader of the page.
+
+    Decided from the markup only: a ``template``, a ``script`` or ``style``, or any element that
+    carries a ``hidden`` attribute, whatever its value (``hidden="false"`` hides as well).
+    Styles, ARIA attributes and class names are not read.
+    """
+    return tag in _SKIPPED or tag == "template" or _carries_hidden(attrs)
+
+
 class _VisibleText(HTMLParser):
-    """Text of an HTML snapshot outside script and style elements. Nothing is executed or fetched.
+    """Text of an HTML snapshot that is shown, as the markup says. Nothing is executed or fetched.
 
     ``parts`` are the text pieces as the parser hands them over, each with the line and the
     character offset it starts at. A tag, an entity or a comment separates two pieces.
+
+    ``hiding`` holds the names of the elements whose subtree is not shown, innermost last. An end
+    tag closes the element it names when that element is open, and with it anything opened inside;
+    an end tag that matches nothing open closes nothing. A void element has no subtree and is
+    skipped. A self-closing form is read as what it is in HTML, a start tag: the element stays
+    open until an end tag closes it. An element that is never closed hides to the end: refusing
+    is the safe side. What follows the closing tag is shown, whether or not a child of the hidden
+    element was left open.
     """
 
     def __init__(self, *, decode_entities):
         super().__init__(convert_charrefs=decode_entities)
-        self.skipping = 0
+        self.hiding = []
         self.parts = []  # (start_line, start_offset, text)
 
     def handle_starttag(self, tag, attrs):
-        if tag in _SKIPPED:
-            self.skipping += 1
+        if tag not in _VOID and _not_shown(tag, attrs):
+            self.hiding.append(tag)
+
+    def handle_startendtag(self, tag, attrs):
+        self.handle_starttag(tag, attrs)  # `<template/>` opens a template in HTML
 
     def handle_endtag(self, tag):
-        if tag in _SKIPPED and self.skipping:
-            self.skipping -= 1
+        if tag in self.hiding:
+            while self.hiding and self.hiding.pop() != tag:
+                pass  # close what was opened inside it as well
 
     def handle_data(self, data):
-        if not self.skipping and data.strip():
+        if not self.hiding and data.strip():
             line, offset = self.getpos()
             self.parts.append((line, offset, data))
 
