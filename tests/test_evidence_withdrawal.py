@@ -12,6 +12,7 @@ from pipeline import (
     ROSTER,
     article,
     article_step,
+    article_text,
     cite,
     generate,
     plan_step,
@@ -113,6 +114,18 @@ def test_removing_one_cited_original_keeps_the_other_and_the_unrelated_article(r
     assert note.json()["state"]["knowledge_revision"] == 2
     before = wiki(rig, lid)
 
+    def stored_article():
+        return rig.db.execute(
+            "SELECT title, content, sha256, citations, created_at FROM public.wiki_article "
+            "WHERE library_id = %s AND filename = %s",
+            (lid, "01-rules.md"),
+        ).fetchone()
+
+    original = stored_article()
+    assert original[0] == before["01-rules.md"]["title"] == "Rules"
+    assert original[1] == article_text(rig, lid, "01-rules.md")
+    assert "purchase limit" in original[1]
+
     assert remove(rig, lid, policy)["status"] == "removed"
 
     assert resolved_line(rig, lid, policy, 4)["status"] == "failed"
@@ -121,7 +134,13 @@ def test_removing_one_cited_original_keeps_the_other_and_the_unrelated_article(r
     after = wiki(rig, lid)
     assert after["01-people.md"] == before["01-people.md"]
     assert (before["01-people.md"]["citations"], before["01-people.md"]["unverified"]) == (1, 0)
-    same = ("filename", "title", "sha256", "citations", "created_at")
+    # LC-03: keep the original title and text in storage, never in the ordinary projection.
+    assert stored_article() == original
+    assert after["01-rules.md"]["title"] == "Source removed"
+    assert after["01-rules.md"]["removed_sources"] == [policy["id"]]
+    assert after["01-rules.md"]["unverified"] == 1
+    assert article_text(rig, lid, "01-rules.md") == "# Source removed\n\nPending independent support.\n"
+    same = ("filename", "sha256", "citations", "created_at")
     assert {k: after["01-rules.md"][k] for k in same} == {k: before["01-rules.md"][k] for k in same}
     assert before["01-rules.md"]["removed_sources"] == []
     assert state_of(rig, lid)["freshness"] == "possibly_stale"
