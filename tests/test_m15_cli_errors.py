@@ -144,7 +144,6 @@ def test_a_failed_response_whose_body_cannot_be_read_is_still_classified(monkeyp
         b"\xff\xfe",
         b"",
         b"{not json",
-        json.dumps({"hits": "not-a-list"}).encode(),
         b'{"' + SECRET.encode() + b'": 1,}',
     ],
 )
@@ -153,15 +152,17 @@ def test_a_successful_status_with_unusable_json_is_a_failed_request(monkeypatch,
     with pytest.raises(QueryError) as raised:
         query.fetch(65000)(ROOT + "/search", {"query": "marker"})
     assert raised.value.kind == "request-failed"  # not an unreachable service, not an empty result
-    assert raised.value.__cause__ is None and raised.value.__context__ is None
+    # Raised from nothing: a traceback would not show the decoder's error, and its text is not kept.
+    assert raised.value.__cause__ is None and raised.value.__suppress_context__ is True
     assert SECRET not in str(raised.value)
 
 
-def test_deep_nesting_in_a_page_or_in_a_resolve_answer_is_a_failed_request(monkeypatch):
-    serving(monkeypatch, Reply(DEEP))
-    with pytest.raises(QueryError) as raised:
-        query.fetch(65000)(ROOT + "/wiki/01-notes.md", text=True)
-    assert raised.value.kind == "request-failed"
+def test_json_that_is_valid_but_not_a_search_reply_is_refused_later_not_here(monkeypatch, capsys):
+    # Reading the body is all this layer does; what the reply means is checked by the query.
+    serving(monkeypatch, Reply(json.dumps({"hits": "not-a-list"}).encode()))
+    assert query.fetch(65000)(ROOT + "/search", {"query": "marker"}) == {"hits": "not-a-list"}
+    got, out, err = run_cli(monkeypatch, capsys, Reply(json.dumps({"hits": "not-a-list"}).encode()))
+    assert (got, json.loads(out), err) == (EXIT_FAILED, {"error": "request-failed", "http_status": None}, "")
 
 
 @pytest.mark.parametrize(

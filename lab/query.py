@@ -65,14 +65,30 @@ class QueryError(Exception):
         return {"error": self.kind, "http_status": self.status}
 
 
-def classify(status, body):
-    """Category of one failed HTTP response, from its status and, when readable, its problem type."""
+def _problem_type(body):
+    """The problem type a failed response names, or None when it cannot be read.
+
+    Anything that stops the body from being read as one object with a string ``type`` gives None:
+    not JSON, bytes that are not UTF-8, an empty body, another kind of value, a type that is not a
+    string, or nesting too deep for the decoder. Nothing of the body is kept.
+    """
     try:
         problem = json.loads(body)
-        type_ = problem["type"] if isinstance(problem, dict) else None
-    except (ValueError, TypeError, UnicodeDecodeError):
-        type_ = None
-    if isinstance(type_, str) and type_.startswith(PROBLEM_TYPE):
+    except (ValueError, TypeError, UnicodeDecodeError, RecursionError):
+        return None
+    type_ = problem.get("type") if isinstance(problem, dict) else None
+    return type_ if isinstance(type_, str) else None
+
+
+def classify(status, body):
+    """Category of one failed HTTP response, from its status and, when readable, its problem type.
+
+    A readable problem type decides. Without one the status alone decides: 409 is a missing or
+    stale index, 503 an unavailable runtime, anything else a failed request. The caller always
+    gets one of these three, whatever the body holds.
+    """
+    type_ = _problem_type(body)
+    if type_ is not None and type_.startswith(PROBLEM_TYPE):
         name = type_[len(PROBLEM_TYPE) :]
         if name.isascii() and name.replace("-", "").isalnum():
             # A readable problem decides; only its two recoverable kinds are told apart.
@@ -200,13 +216,18 @@ def fetch(port):
             try:
                 body = failure.read(MAX_ERROR_BYTES)
             except Exception:
-                body = b""
+                body = b""  # a body that cannot be read is an unreadable one: the status decides
+            try:
+                failure.close()  # best effort: the reply is not needed any more
+            except Exception:
+                pass
             raise QueryError(classify(failure.code, body), failure.code) from None
-        except (URLError, OSError, HTTPException, ValueError) as failure:
+        except (URLError, OSError, HTTPException, ValueError, RecursionError) as failure:
             # connection refused or timeout: the service did not answer; anything else is an
-            # unusable reply. Nothing from it is shown.
+            # unusable reply. JSON that cannot be read, nesting too deep included, is a failed
+            # request: not an unreachable service and never an empty result. Nothing is shown.
             unreachable = isinstance(failure, URLError) or not isinstance(
-                failure, (HTTPException, ValueError)
+                failure, (HTTPException, ValueError, RecursionError)
             )
             raise QueryError("service-unreachable" if unreachable else "request-failed") from None
 
