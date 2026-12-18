@@ -30,6 +30,8 @@ from json.decoder import WHITESPACE, py_scanstring
 KINDS = ("lines", "text", "csv", "jsonl", "json", "html")
 _SKIPPED = ("script", "style")
 _DECODER = json.JSONDecoder()
+_NOT_JSON = ("NaN", "Infinity", "-Infinity")
+MAX_DEPTH = 200  # levels of braces and brackets a located JSON value may have
 
 
 class NotLocated(ValueError):
@@ -130,16 +132,23 @@ def _blank(source, index):
     return index
 
 
-def _walk(source, index, wanted, found):
+def _walk(source, index, wanted, found, depth=0):
     """Walk one JSON value from ``index`` and return the index after it.
 
     For every member whose decoded name is ``wanted``, at any depth, the index where its value
     starts is appended to ``found``. Only member names count: text inside a string is never a name.
+
+    The whole value is walked, so a bare ``NaN``, ``Infinity`` or ``-Infinity`` anywhere makes it
+    malformed: those are not JSON. A string that spells them is a string and is kept as written.
+    Nesting deeper than ``MAX_DEPTH`` is malformed too, instead of exhausting the interpreter's
+    own recursion.
     """
     index = _blank(source, index)
     if index >= len(source):
         raise NotLocated("malformed")
     if source[index] in "{[":
+        if depth >= MAX_DEPTH:
+            raise NotLocated("malformed")
         opening = source[index]
         closing = "}" if opening == "{" else "]"
         index = _blank(source, index + 1)
@@ -159,7 +168,7 @@ def _walk(source, index, wanted, found):
                 index = _blank(source, index + 1)
                 if name == wanted:
                     found.append(index)
-            index = _walk(source, index, wanted, found)
+            index = _walk(source, index, wanted, found, depth + 1)
             index = _blank(source, index)
             if source[index : index + 1] == ",":
                 index = _blank(source, index + 1)
@@ -171,6 +180,8 @@ def _walk(source, index, wanted, found):
         _, end = _DECODER.raw_decode(source, index)
     except ValueError:
         raise NotLocated("malformed") from None
+    if source[index:end] in _NOT_JSON:
+        raise NotLocated("malformed")  # the Python decoder reads these; JSON does not have them
     return end
 
 

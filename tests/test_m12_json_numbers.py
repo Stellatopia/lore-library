@@ -65,9 +65,9 @@ def test_strings_and_exact_number_tokens_are_kept_as_written(token):
 def test_jsonl_refuses_the_located_line_and_only_that_line():
     assert locate(b'{"k": 1}\n', {"kind": "jsonl", "line": 1, "key": "k"})["text"] == "1"
     for constant in BARE:
-        refused(('{"k": %s}\n' % constant).encode(), {"kind": "jsonl", "line": 1, "key": "k"}, "malformed")
+        refused(('{"k": ' + constant + "}\n").encode(), {"kind": "jsonl", "line": 1, "key": "k"}, "malformed")
         # A constant on another line does not reach the located one.
-        others = b'{"k": 1}\n' + ('{"k": %s}\n' % constant).encode() + b'{"k": 2}\n'
+        others = b'{"k": 1}\n' + ('{"k": ' + constant + "}\n").encode() + b'{"k": 2}\n'
         assert locate(others, {"kind": "jsonl", "line": 1, "key": "k"})["text"] == "1"
         assert locate(others, {"kind": "jsonl", "line": 3, "key": "k"})["text"] == "2"
     assert locate(b'{"k": "NaN"}\n', {"kind": "jsonl", "line": 1, "key": "k"})["text"] == '"NaN"'
