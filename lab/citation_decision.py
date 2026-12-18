@@ -20,7 +20,11 @@ def decide(parsed):
     if first["label"] != "current" or not first["verified"]:
         return "insufficient", []
     general = [[first["id"], *first["line"]]]
-    if condition is False or second["removed"] or not second["applicable"]:
+    if condition is False:
+        return "A", general
+    if second["label"] == "restricted":
+        return "insufficient", []
+    if second["removed"] or not second["applicable"]:
         return "A", general
     if second["label"] == "unavailable":
         return "unavailable", []
