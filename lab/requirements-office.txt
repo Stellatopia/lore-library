@@ -1,0 +1,7 @@
+# Optional synthetic file-evidence tests only. Keep parsers out of the service.
+# pypdf 7.4.1 drops final newlines; do not normalize text to pass verification.
+pypdf==6.21.4
+python-docx==1.2.0
+lxml==6.1.1
+openpyxl==3.1.5
+reportlab==4.4.9
