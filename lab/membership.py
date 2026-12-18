@@ -322,6 +322,10 @@ class Source:
             )
         )
 
+    def dated_ref(self, line: int) -> dict:
+        """An explicit metadata view. Bare citation identities remain date-independent."""
+        return self.ref(line) | self.dates()
+
     def ref(self, line: int) -> dict:
         _require_positive_int(line, "line")
         if line > len(self.text.splitlines()):
