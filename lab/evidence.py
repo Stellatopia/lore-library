@@ -52,7 +52,32 @@ def dates_on(result, as_of):
     return dates
 
 
-def choose_ref(library_id, hit, page_refs, resolve, supports, *, as_of=None):
+def rule_pair(library_id, hit, page_refs, rule_case, as_of):
+    """Bind roles by explicit source ID. Ambiguous lines never choose by rank."""
+    if type(rule_case) is not dict or set(rule_case) != {"general_id", "exception_id", "condition"}:
+        raise ValueError("expected both source IDs and condition")
+    day(as_of)
+    if rule_case["condition"] is not None and type(rule_case["condition"]) is not bool:
+        raise ValueError("invalid condition")
+    ids = rule_case["general_id"], rule_case["exception_id"]
+    if not all(type(key) is str and key.strip() for key in ids) or ids[0] == ids[1]:
+        raise ValueError("distinct rule sources required")
+    pair = {}
+    for ref in (*hit.get("source_refs", ()), *page_refs):
+        if not isinstance(ref, dict) or ref.get("library_id") != library_id:
+            continue
+        key = ref.get("source_id")
+        if key not in ids:
+            continue
+        if any(type(ref.get(field)) is not kind for field, kind in _REFERENCE_FIELDS):
+            return None
+        identity = {field: ref[field] for field, _ in _REFERENCE_FIELDS}
+        if pair.setdefault(key, identity) != identity:
+            return None
+    return tuple(pair[key] for key in ids) if len(pair) == 2 else None
+
+
+def choose_ref(library_id, hit, page_refs, resolve, supports, *, as_of=None, rule_case=None):
     """Try the hit's references first, then the Wiki page's references in order.
 
     With ``as_of``, a day as ``YYYY-MM-DD``, a reference is chosen only when the resolving side
@@ -62,6 +87,15 @@ def choose_ref(library_id, hit, page_refs, resolve, supports, *, as_of=None):
     resolving side gave, and nothing else. Without ``as_of`` nothing changes: the reference
     itself is returned, as before.
     """
+    if rule_case is not None:
+        from rule_answer import decide
+
+        pair = rule_pair(library_id, hit, page_refs, rule_case, as_of)
+        if pair is None:
+            return None
+        return decide(library_id, *pair, resolve, supports, as_of=as_of, condition=rule_case["condition"])[
+            "reference"
+        ]
     if as_of is not None:
         day(as_of)  # refused here, before anything is resolved or read
     for references in (hit.get("source_refs", ()), page_refs):
