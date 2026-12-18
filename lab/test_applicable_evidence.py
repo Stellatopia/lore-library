@@ -6,7 +6,8 @@ from pathlib import Path
 
 from affected_items import solve as affected
 from select_rule import solve as select
-from test_evidence_gaps import REPORTS, first, mentioning, rule_library
+from test_evidence_gaps import REPORTS, mentioning, rule_library
+from test_evidence_integration import first
 
 
 class Applicability(unittest.TestCase):
