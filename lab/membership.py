@@ -55,7 +55,8 @@ def _write_record(path, names):
     """Rewrite the record atomically in its one format, one name per line (none makes it empty)."""
     temp = path.with_name(path.name + ".partial")
     try:
-        temp.write_text("".join(name + "\n" for name in sorted(names)), encoding="utf-8")
+        # Bytes, so that a line break is written as LF and never as the platform's own.
+        temp.write_bytes("".join(name + "\n" for name in sorted(names)).encode("utf-8"))
         temp.replace(path)
     except BaseException:
         try:
@@ -149,7 +150,11 @@ class Scope:
     def _recorded(self) -> set[str]:
         if not (self._record and self._record.exists()):
             return set()
-        return _recorded_names(self._record.read_text(encoding="utf-8"))
+        # The raw bytes as strict UTF-8, cut on LF only. A library may be named with a CR in
+        # its name (the saved list is JSON and keeps it as \\r). Reading the record as text would
+        # translate that CR into a line break, and a revoked "A<CR>2" would come back as "A" and
+        # "2": the first denied instead, and the second admitted again after a restart.
+        return _recorded_names(self._record.read_bytes().decode("utf-8"))
 
     def _rewrite(self):
         """Write the list without the recorded removals, then drop the record. Best effort."""

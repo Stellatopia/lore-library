@@ -61,7 +61,7 @@ class CarriageReturn(unittest.TestCase):
         self.assertNotIn(b"A\n2", self.record_bytes())  # written as the name is, not as two lines
         reopened = Scope(approved, self.state)
         self.assertFalse(reopened.allows(INSIDE))
-        self.assertEqual(reopened.snapshot(), ("A", "2", B))  # the short names are not hit by it
+        self.assertEqual(reopened.snapshot(), ("2", "A", B))  # the short names are not hit by it
         self.assertEqual(json.loads(self.state.read_text()), sorted(["A", "2", B]))
 
     def test_a_name_with_a_trailing_cr_stays_revoked_and_the_short_name_stays(self):
@@ -83,7 +83,7 @@ class CarriageReturn(unittest.TestCase):
         self.assertFalse(reopened.allows("A"))
         self.assertTrue(reopened.allows(INSIDE))  # a different library
         self.assertTrue(reopened.allows("2"))
-        self.assertEqual(reopened.snapshot(), sorted([INSIDE, "2", B]))
+        self.assertEqual(reopened.snapshot(), tuple(sorted([INSIDE, "2", B])))
 
     def test_adjacent_short_names_are_read_as_themselves(self):
         approved = ["A", "2", B]
