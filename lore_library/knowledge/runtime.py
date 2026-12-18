@@ -21,6 +21,8 @@ RUNTIME_VERSION = "1.19.6"
 # Initial-profile client context bound used with an output limit; not a provider maximum.
 MODEL_CONTEXT_LIMIT = 200_000
 MODEL_OUTPUT_CEILING = 32_000
+# Each mode the service admits runs in its own private working directory under the runtime home.
+MODE_WORKDIRS = ("generate", "ask", "personal_query")
 # The model, its provider endpoint and the credential command are configuration of the deployment;
 # the product ships no provider default, so no run can reach a provider nobody authorized.
 KEY_ENV = "LORE_LIBRARY_LLM_API_KEY"
@@ -201,5 +203,5 @@ class RuntimeSettings:
         config = json.dumps(self.opencode_config(), indent=2)
         if not config_file.exists() or config_file.read_text(encoding="utf-8") != config:
             config_file.write_text(config, encoding="utf-8")
-        for name in ("data", "cache", "state", "generate", "ask", "runs"):
+        for name in ("data", "cache", "state", "runs", *MODE_WORKDIRS):
             (home / name).mkdir(parents=True, exist_ok=True)

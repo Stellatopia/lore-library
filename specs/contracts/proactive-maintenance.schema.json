@@ -1,0 +1,141 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://stellatopia.local/schemas/proactive-maintenance.schema.json",
+  "title": "LoreLibrary Proactive Maintenance Signals and Bounded Report (LL-F25 Candidate)",
+  "type": "object",
+  "oneOf": [
+    { "$ref": "#/$defs/MaintenanceSignal" },
+    { "$ref": "#/$defs/HealthCheckReport" },
+    { "$ref": "#/$defs/MaintenanceApplyPlan" }
+  ],
+  "$defs": {
+    "Uuid": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
+    },
+    "IsoDate": {
+      "type": "string",
+      "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}$"
+    },
+    "MaintenanceSignal": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "finding_kind": {
+          "enum": [
+            "stale_reference_superseded",
+            "broken_reference_removed",
+            "broken_reference_invalid_range",
+            "unreferenced_current_source",
+            "declared_expiry_reached",
+            "index_noncurrent"
+          ]
+        },
+        "locator": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "filename": { "type": ["string", "null"] },
+            "wiki_line": { "type": ["integer", "null"], "minimum": 1 },
+            "source_id": {
+              "anyOf": [{ "$ref": "#/$defs/Uuid" }, { "type": "null" }]
+            },
+            "successor_source_id": {
+              "anyOf": [{ "$ref": "#/$defs/Uuid" }, { "type": "null" }]
+            }
+          },
+          "required": ["filename", "wiki_line", "source_id", "successor_source_id"]
+        },
+        "observed_knowledge_revision": { "type": "integer", "minimum": 0 },
+        "observed_corpus_revision": { "type": "integer", "minimum": 0 },
+        "evidence": { "type": "string", "minLength": 1, "maxLength": 500 },
+        "limitation": { "type": "string", "minLength": 1, "maxLength": 500 },
+        "proposed_action": {
+          "enum": [
+            "review_and_update_article",
+            "clean_or_retain_derived_note",
+            "consider_incorporating_source",
+            "review_declared_expiry",
+            "rebuild_qmd_index"
+          ]
+        },
+        "model_invoked": { "const": false }
+      },
+      "required": [
+        "finding_kind",
+        "locator",
+        "observed_knowledge_revision",
+        "observed_corpus_revision",
+        "evidence",
+        "limitation",
+        "proposed_action",
+        "model_invoked"
+      ]
+    },
+    "HealthCheckReport": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "schema_version": { "const": 1 },
+        "contract_type": { "const": "maintenance_health_report" },
+        "library_id": { "$ref": "#/$defs/Uuid" },
+        "mode": { "const": "inspect_only" },
+        "observed_knowledge_revision": { "type": "integer", "minimum": 0 },
+        "observed_corpus_revision": { "type": "integer", "minimum": 0 },
+        "as_of": {
+          "anyOf": [{ "$ref": "#/$defs/IsoDate" }, { "type": "null" }]
+        },
+        "mutated": { "const": false },
+        "model_invoked": { "const": false },
+        "signals": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/MaintenanceSignal" }
+        }
+      },
+      "required": [
+        "schema_version",
+        "contract_type",
+        "library_id",
+        "mode",
+        "observed_knowledge_revision",
+        "observed_corpus_revision",
+        "as_of",
+        "mutated",
+        "model_invoked",
+        "signals"
+      ]
+    },
+    "MaintenanceApplyPlan": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "schema_version": { "const": 1 },
+        "contract_type": { "const": "maintenance_apply_plan" },
+        "mode": { "enum": ["inspect_only", "apply"] },
+        "mutated": { "type": "boolean" },
+        "rebuild_required": { "type": "boolean" },
+        "changed_filenames": {
+          "type": "array",
+          "uniqueItems": true,
+          "items": { "type": "string", "minLength": 1 }
+        },
+        "preserved_filenames": {
+          "type": "array",
+          "uniqueItems": true,
+          "items": { "type": "string", "minLength": 1 }
+        },
+        "resulting_revision": { "type": "integer", "minimum": 0 }
+      },
+      "required": [
+        "schema_version",
+        "contract_type",
+        "mode",
+        "mutated",
+        "rebuild_required",
+        "changed_filenames",
+        "preserved_filenames",
+        "resulting_revision"
+      ]
+    }
+  }
+}

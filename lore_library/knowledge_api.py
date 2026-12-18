@@ -1,9 +1,10 @@
-"""Knowledge pipeline routes (LL-F19, LL-F20, LL-F22), raw source routes (LL-F18) and the
-personal lifecycle routes (LL #50 B1: source replacement and removal, direct Wiki mutation).
+"""Knowledge pipeline routes (LL-F19, LL-F20, LL-F22), raw source routes (LL-F18), the personal
+lifecycle routes (LL #50 B1: source replacement and removal, direct Wiki mutation) and the personal
+knowledge query (LL #52 C1/C2).
 
 Contracts: specs/contracts/raw-source-ingestion.openapi.json and knowledge-pipeline.openapi.json;
-the lifecycle routes follow the not yet served knowledge-lifecycle candidate and stay out of the
-served OpenAPI document until it is promoted.
+the lifecycle routes follow the not yet served knowledge-lifecycle candidate and the query the
+personal-knowledge-agent schema; both stay out of the served OpenAPI document until promoted.
 """
 
 import asyncio
@@ -19,7 +20,8 @@ from starlette.convertors import Convertor, register_url_convertor
 from starlette.requests import ClientDisconnect
 
 from lore_library import sources, submission
-from lore_library.knowledge.service import MAX_ARTICLE_BYTES, KnowledgeService
+from lore_library.knowledge.service import KnowledgeService
+from lore_library.knowledge.wiki import MAX_ARTICLE_BYTES
 from lore_library.problems import Problem
 
 LIBRARIES = "/v1/libraries/{library_id}"
@@ -404,3 +406,12 @@ def register(app, *, repository, knowledge, store):
         if not isinstance(question, str) or not question.strip() or len(question) > 2000:
             invalid()
         return await run_in_threadpool(knowledge.ask, library_id, question.strip())
+
+    # -- LL #52 C1/C2: personal knowledge query (candidate contract, not served) --
+    @app.post(LIBRARIES + "/query", include_in_schema=False, operation_id="personalQuery")
+    async def personal_query(library_id: UUID, request: Request, knowledge: Service):
+        values = await json_body(request, {"question"}, {"question"})
+        question = values["question"]
+        if not isinstance(question, str) or not question.strip() or len(question) > 2000:
+            invalid()
+        return await run_in_threadpool(knowledge.personal_query, library_id, question.strip())
