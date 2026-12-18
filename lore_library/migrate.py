@@ -60,7 +60,7 @@ def protect(conn, table, immutable):
     """Withdraw the privileges ``immutable`` on ``table`` from PUBLIC and from every non-owner grantee.
 
     Runtime roles receive default row grants; migration history and originals must stay read-only
-    (history) or append-only (originals) for them.
+    (history) or append-only (originals), and lifecycle state is never deleted, for them.
     """
     if conn.execute("SELECT to_regclass(%s)", (f"public.{table}",)).fetchone()[0] is None:
         return
@@ -107,6 +107,9 @@ def apply(conninfo, migrations_dir=None):
                 )
                 # Originals are immutable: the runtime role keeps SELECT/INSERT only on raw_source.
                 protect(conn, "raw_source", ("UPDATE", "DELETE", "TRUNCATE"))
+                # Lifecycle rows only change state (superseded, removed): the runtime never deletes them.
+                protect(conn, "raw_source_lifecycle", ("DELETE", "TRUNCATE"))
+                protect(conn, "library_knowledge_state", ("DELETE", "TRUNCATE"))
             completed.append(version)
     return completed
 

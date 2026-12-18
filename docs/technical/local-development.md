@@ -33,7 +33,10 @@ mechanism. Never commit credentials or copy them to execution reports.
   Migration `0002` withdraws `UPDATE`, `DELETE` and `TRUNCATE` on `raw_source` from every
   non-owner grantee of the migrated database: originals are immutable for the runtime login,
   which keeps `SELECT` and `INSERT` only. Startup refuses a runtime login that could modify
-  originals or migration history.
+  originals or migration history. Migration `0004` likewise withdraws `DELETE` and `TRUNCATE`
+  on the lifecycle tables `raw_source_lifecycle` and `library_knowledge_state`: the runtime
+  login keeps `SELECT`, `INSERT` and `UPDATE` on them, so it changes lifecycle state and never
+  deletes it.
 
 The knowledge pipeline ([specification](../../specs/knowledge-pipeline.md),
 [raw source ingestion](../../specs/raw-source-ingestion.md)) adds these optional settings.

@@ -43,12 +43,53 @@ WIKI_COLUMNS = {
     "unverified": ("integer", "NO"),
     "created_at": ("timestamp with time zone", "NO"),
 }
+LIFECYCLE_COLUMNS = {
+    "source_id": ("uuid", "NO"),
+    "library_id": ("uuid", "NO"),
+    "status": ("text", "NO"),
+    "revision": ("integer", "NO"),
+    "predecessor_source_id": ("uuid", "YES"),
+}
+STATE_COLUMNS = {
+    "library_id": ("uuid", "NO"),
+    "knowledge_revision": ("bigint", "NO"),
+    "corpus_revision": ("bigint", "NO"),
+    "generation_corpus_revision": ("bigint", "YES"),
+}
+STATE = "knowledge_revision, corpus_revision, generation_corpus_revision"
 UNAVAILABLE = (
     psycopg.OperationalError,
     psycopg.InterfaceError,
     psycopg.errors.QueryCanceled,
     psycopg.errors.LockNotAvailable,
 )
+
+
+def knowledge_state(conn, library_id, *, tracked=False):
+    """(knowledge_revision, corpus_revision, generation_corpus_revision) of one library.
+
+    A library inserted outside the service has no state row and is at the initial 0/0/None;
+    ``tracked`` creates that row first, so a change set under the library's row lock can advance it.
+    """
+    if tracked:
+        conn.execute(
+            "INSERT INTO public.library_knowledge_state (library_id) VALUES (%s) ON CONFLICT DO NOTHING",
+            (library_id,),
+        )
+    row = conn.execute(
+        f"SELECT {STATE} FROM public.library_knowledge_state WHERE library_id = %s", (library_id,)
+    ).fetchone()
+    return row or (0, 0, None)
+
+
+def advance_corpus(conn, library_id):
+    """Count one corpus change (an upload, a replacement or a removal); returns the new revision."""
+    knowledge_state(conn, library_id, tracked=True)
+    return conn.execute(
+        "UPDATE public.library_knowledge_state SET corpus_revision = corpus_revision + 1 "
+        "WHERE library_id = %s RETURNING corpus_revision",
+        (library_id,),
+    ).fetchone()[0]
 
 
 def serialize(row):
@@ -124,6 +165,8 @@ class Repository:
                 ("library", EXPECTED_COLUMNS),
                 ("raw_source", SOURCE_COLUMNS),
                 ("wiki_article", WIKI_COLUMNS),
+                ("raw_source_lifecycle", LIFECYCLE_COLUMNS),
+                ("library_knowledge_state", STATE_COLUMNS),
             ):
                 columns = dict(
                     conn.execute(
@@ -153,11 +196,14 @@ class Repository:
             ).fetchone()[0]:
                 raise ValueError("Runtime login may modify migration history")
             # Verify that the available privileges are exactly the expected ones: originals cannot be
-            # mutated, the other tables keep their accepted row privileges.
-            for table, required in (
-                ("library", {"SELECT", "INSERT", "UPDATE", "DELETE"}),
-                ("raw_source", {"SELECT", "INSERT"}),
-                ("wiki_article", {"SELECT", "INSERT", "UPDATE", "DELETE"}),
+            # mutated and lifecycle state is never deleted; the other tables keep their accepted row
+            # privileges.
+            for table, required, exact in (
+                ("library", {"SELECT", "INSERT", "UPDATE", "DELETE"}, False),
+                ("raw_source", {"SELECT", "INSERT"}, True),
+                ("wiki_article", {"SELECT", "INSERT", "UPDATE", "DELETE"}, False),
+                ("raw_source_lifecycle", {"SELECT", "INSERT", "UPDATE"}, True),
+                ("library_knowledge_state", {"SELECT", "INSERT", "UPDATE"}, True),
             ):
                 held = {
                     privilege
@@ -166,7 +212,7 @@ class Repository:
                         "SELECT has_table_privilege(%s, %s)", (f"public.{table}", privilege)
                     ).fetchone()[0]
                 }
-                if not required <= held or (table == "raw_source" and held - required):
+                if not required <= held or (exact and held - required):
                     raise ValueError("Unexpected runtime table privilege")
 
     def create(self, values):
@@ -175,6 +221,7 @@ class Repository:
                 f"INSERT INTO public.library (id, name, description) VALUES (%s, %s, %s) RETURNING {COLUMNS}",
                 (uuid4(), values["name"], values.get("description")),
             ).fetchone()
+            conn.execute("INSERT INTO public.library_knowledge_state (library_id) VALUES (%s)", (row[0],))
             return serialize(row)
 
     def get(self, library_id):
