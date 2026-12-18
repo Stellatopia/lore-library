@@ -127,6 +127,9 @@ class Scope:
         # A removal that is recorded but not yet written into the list.
         self._pending = frozenset(revoked & saved)
         self._active = (saved - revoked) & self._approved
+        # Removals of this process that could not be written anywhere. They are refused here and
+        # asking for them again tries to persist them; after a restart without that they are lost.
+        self._unsaved = set()
         if self._pending:
             self._rewrite()
 
@@ -180,36 +183,48 @@ class Scope:
                     "withdrawn; the library stays out after a restart until it is added again"
                 ) from failure
         self._active = updated
+        self._unsaved.discard(name)  # a removal that was never written has nothing to withdraw
 
     def remove(self, name: str) -> None:
         if name not in self._active:
+            if name in self._unsaved:
+                self._persist_removal(name)  # asked for again: try once more to put it on disk
             return  # already out: nothing to write and nothing to report
         self._active.discard(name)  # refused from now on, whatever the storage does
         if self.state is None:
             return  # nothing is persisted, so there is nothing to record
+        self._persist_removal(name)
+
+    def _persist_removal(self, name: str) -> None:
+        """Put a removal that this process already refuses on disk: the intent first, the list after."""
         try:
             if self._record is None:
                 raise OSError("no persisted state")
             _append_line(self._record, name)
-            recorded = True
+            written = True
         except OSError:
-            recorded = False
-        self._pending = self._pending | {name}
+            written = False
+        if written:
+            self._pending = self._pending | {name}  # on disk as an intent, waiting for the list
         try:
             _persist_list(self.state, self._active)
         except OSError as failure:
-            if recorded:
+            if written:
                 raise OSError(
                     f"membership list not updated; the removal of {name} is recorded and "
                     "applies after a restart"
                 ) from failure
+            self._unsaved.add(name)
             raise OSError(
-                f"the removal of {name} could not be persisted; it holds only in this process"
+                f"the removal of {name} could not be persisted; it holds only in this process. "
+                "Ask for it again to retry once storage is back; after a restart without that "
+                "the library is admitted again"
             ) from failure
         try:
             _write_record(self._record, self._recorded() - self._active - {name})
         except OSError:
             pass
+        self._unsaved.discard(name)
         self._pending = frozenset()
 
     def allows(self, name: str) -> bool:

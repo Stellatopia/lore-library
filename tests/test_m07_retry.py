@@ -64,7 +64,7 @@ class M07(unittest.TestCase):
         self.assertEqual(reopened.snapshot(), (B, C))  # A stays out after a restart
 
     def test_two_double_failures_in_a_row_keep_reporting_and_do_not_touch_b(self):
-        for attempt in (1, 2):
+        for _attempt in (1, 2):
             with both_failing():
                 with self.assertRaises(OSError) as again:
                     self.scope.remove(A)
