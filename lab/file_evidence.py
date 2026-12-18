@@ -15,8 +15,10 @@ from parse_record import solve as provenance
 from pypdf import PdfReader
 from pypdf.errors import PyPdfError
 from sheet_evidence import solve as check_cell
+from sheet_fragments import solve as sheet_items
 from verify_bundle import solve as compare_pages
 from word_evidence import solve as check_word
+from word_fragments import solve as word_items
 
 
 def check(kind, raw, declared_sha256, locator, expected):
@@ -31,7 +33,7 @@ def check(kind, raw, declared_sha256, locator, expected):
         return "invalid"
 
 
-def _reader(kind, raw, warnings):
+def _reader(kind, raw, warnings, *, fragments=None):
     stream = BytesIO(raw)
     if kind == "pdf":
         pdf = PdfReader(stream, strict=True)
@@ -40,11 +42,15 @@ def _reader(kind, raw, warnings):
         pages = [page.extract_text() for page in pdf.pages]
         if any(not page.strip() for page in pages):
             raise ValueError
+        if fragments is not None and 0 < len(pages) <= 100:
+            fragments.append([None, [[i, text] for i, text in enumerate(pages, 1)]])
         return lambda locator, expected: compare_pages([pages, expected]) if locator is None else "invalid"
     if kind == "docx":
         doc = Document(stream)
         paragraphs = [p.text for p in doc.paragraphs]
         tables = [[[c.text for c in row.cells] for row in t.rows] for t in doc.tables]
+        if fragments is not None:
+            fragments.extend(word_items([paragraphs, tables]) or [])
         return lambda locator, expected: check_word([paragraphs, tables, locator, expected])
     if kind == "xlsx":
         # Preserve formulas as literal expressions. No calculation or cached value fallback.
@@ -63,18 +69,29 @@ def _reader(kind, raw, warnings):
                             rows.append([sheet.title, cell.coordinate, tag, str(cell.value)])
         finally:
             book.close()
+        if fragments is not None and "unsupported_cell" not in warnings:
+            fragments.extend(sheet_items(rows) or [])
         return lambda locator, expected: check_cell([rows, locator, expected])
     raise ValueError
 
 
 def report(kind, raw, declared_sha256, claims):
     """One parse, a local provenance record and all-or-nothing acceptance of the requested claims."""
+    return _report(kind, raw, declared_sha256, claims, extracting=False)
+
+
+def extract(kind, raw, declared_sha256):
+    """Return all supported nonblank body fragments of a small, trusted synthetic document."""
+    return _report(kind, raw, declared_sha256, [], extracting=True)
+
+
+def _report(kind, raw, declared_sha256, claims, *, extracting):
     invalid = {"status": "invalid", "accepted": 0}
     if (
         not isinstance(raw, bytes)
         or not 0 < len(raw) <= 1048576
         or not isinstance(claims, list)
-        or not 1 <= len(claims) <= 100
+        or (not extracting and not 1 <= len(claims) <= 100)
     ):
         return invalid
     digest = hashlib.sha256(raw).hexdigest()
@@ -84,7 +101,9 @@ def report(kind, raw, declared_sha256, claims):
         return invalid
     warnings = set()
     try:
-        compare = _reader(kind, raw, warnings)
+        compare = _reader(kind, raw, warnings, fragments=claims if extracting else None)
+        if not 1 <= len(claims) <= 100:
+            return invalid
         checks = [[loc, compare(loc, claim)] for loc, claim in claims]
     except (ValueError, KeyError, BadZipFile, PyPdfError):
         return invalid
@@ -104,4 +123,8 @@ def report(kind, raw, declared_sha256, claims):
             size=len(raw),
         )
     )
-    return (origin | result) if origin else invalid
+    if not origin:
+        return invalid
+    if extracting and result["status"] == "verified":
+        result["fragments"] = claims
+    return origin | result
