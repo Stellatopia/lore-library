@@ -59,7 +59,11 @@ class Service:
 
     def __init__(self, hits, pages=None, article=PAGE):
         self.hits = hits
-        self.pages = pages if pages is not None else [{"items": [record()], "next_offset": None}]
+        self.pages = (
+            pages
+            if pages is not None
+            else [{"offset": 0, "page": {"items": [record()], "next_offset": None}}]
+        )
         self.article = article
         self.catalog_calls = 0
         self.wiki_reads = []
@@ -103,7 +107,7 @@ def refused(service):
         assert CANARY not in str(failure) and failure.__cause__ is None
         return failure.kind
     except Bounded as runaway:
-        raise AssertionError(f"the catalog was requested {runaway} : the run does not finish")
+        raise AssertionError(f"the catalog was requested {runaway} : the run does not finish") from runaway
     raise AssertionError("the malformed reply was accepted")
 
 

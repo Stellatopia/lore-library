@@ -2,6 +2,7 @@
 
 import argparse
 import json
+import re
 import sys
 from http.client import HTTPException
 from urllib.error import HTTPError, URLError
@@ -23,6 +24,27 @@ EXIT_BY_KIND = {
 UNAVAILABLE_TYPES = ("runtime-", "persistence-", "commit-")
 PROBLEM_TYPE = "urn:lorelibrary:problem:"
 MAX_ERROR_BYTES = 65536
+MAX_CATALOG_PAGES = 1000  # one query never pages further than this through the source catalog
+_SHA256 = re.compile(r"[0-9a-f]{64}")
+
+
+class _Catalog(dict):
+    """The library's source catalog: read on first use, at most once per query.
+
+    It is needed only when a hit falls back to a whole page and that page cites something, so a
+    snippet hit never asks for it. An empty catalog counts as read; so does one that was refused.
+    """
+
+    def __init__(self, load):
+        super().__init__()
+        self._load = load
+        self._read = False
+
+    def get(self, key, default=None):
+        if not self._read:
+            self._read = True  # set first: a failed or empty read is not repeated in this query
+            self.update(self._load())
+        return super().get(key, default)
 
 
 class QueryError(Exception):
@@ -87,20 +109,59 @@ def query(request, library, terms, supports):
     if not hits:
         return {"path": "empty", "reference": None}
 
-    meta = {}
     pages = {}
+
+    def catalog():
+        """The library's source catalog in one forward pass, or QueryError("request-failed").
+
+        Each page is checked before it is used: an object with ``items`` and ``next_offset``; records
+        with a non-empty ``id``, a positive integer ``version`` and a 64-digit lowercase ``sha256``;
+        no repeated identifier, which would silently replace one record by another. ``next_offset``
+        is either null or an integer strictly beyond the offset just read, and an empty page ends
+        the catalog. A reply that breaks any of these is refused as a whole and nothing of it is
+        kept, so the query always ends and never loops.
+        """
+        try:
+            records, offset = {}, 0
+            for _ in range(MAX_CATALOG_PAGES):
+                page = request(root + f"/sources?limit=100&offset={offset}")
+                if type(page) is not dict or "items" not in page or "next_offset" not in page:
+                    raise ValueError("page")
+                items, following = page["items"], page["next_offset"]
+                if type(items) is not list:
+                    raise ValueError("items")
+                for item in items:
+                    if (
+                        type(item) is not dict
+                        or type(item.get("id")) is not str
+                        or not item["id"]
+                        or type(item.get("version")) is not int
+                        or item["version"] < 1
+                        or type(item.get("sha256")) is not str
+                        or not _SHA256.fullmatch(item["sha256"])
+                    ):
+                        raise ValueError("record")
+                    if item["id"] in records:
+                        raise ValueError("repeated identifier")
+                    records[item["id"]] = item
+                if following is None:
+                    return records  # an empty catalog is a loaded catalog too
+                if type(following) is not int or following <= offset or not items:
+                    raise ValueError("next_offset")
+                offset = following
+            raise ValueError("too many pages")
+        except QueryError:
+            raise  # a request that failed keeps its own category
+        except Exception:
+            raise QueryError("request-failed") from None  # nothing of the reply is reported
+
+    meta = _Catalog(catalog)
 
     def read(scope, name):
         if scope != library:
             raise QueryError("request-failed")
         # Page text is reused for this query only. A later query asks the service again, so the
         # service decides access each time; whether a reference is evidence is never reused.
-        if not meta:  # the library's source catalog is loaded once, as before the change
-            offset = 0
-            while offset is not None:
-                page = request(root + f"/sources?limit=100&offset={offset}")
-                meta.update({r["id"]: r for r in page["items"]})
-                offset = page["next_offset"]
         if name not in pages:
             pages[name] = request(root + "/wiki/" + name, text=True)
         return pages[name]
