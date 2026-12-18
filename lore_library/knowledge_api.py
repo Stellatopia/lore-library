@@ -239,7 +239,7 @@ def register(app, *, repository, knowledge, store):
     @app.delete(LIBRARIES + "/sources/" + SOURCE, include_in_schema=False, operation_id="removeLocalSource")
     async def remove_source(library_id: UUID, source_id: UUID, request: Request, knowledge: Service):
         state = await run_in_threadpool(
-            sources.remove, repository(), library_id, source_id, if_match(request)
+            knowledge.remove_source, library_id, source_id, if_match(request)
         )
         return await run_in_threadpool(lifecycle_response, state, knowledge, library_id, source_id)
 
@@ -324,6 +324,7 @@ def register(app, *, repository, knowledge, store):
         result = await run_in_threadpool(
             knowledge.change_wiki,
             library_id,
+            upserts={},  # required keyword: a removal is a change set that writes nothing
             deletes=[filename],
             if_match=if_match(request),
             is_delete=True,

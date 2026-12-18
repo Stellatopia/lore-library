@@ -286,7 +286,16 @@ class KnowledgeService:
             "unverified": sum(c["status"] != "verified" for c in citations),
         }
 
-    def articles(self, library_id):
+    def remove_source(self, library_id, source_id, if_match):
+        # Serialize with publication and searches in this single-service candidate.
+        # A failed refresh cannot restore access: status checks projected digests.
+        with self._index_lock:
+            state = sources.remove(self.repo, library_id, source_id, if_match)
+            if self.affected_articles(library_id, source_id):
+                self._index_state(library_id, rebuild=True)
+            return state
+
+    def articles(self, library_id, *, stored=False):
         with self.repo.transaction() as conn:
             sources.require_library(conn, library_id)
             rows = conn.execute(
@@ -295,18 +304,33 @@ class KnowledgeService:
                 ),
                 (library_id,),
             ).fetchall()
-        return [
-            {
-                "filename": r[0],
-                "title": r[1],
-                "content": r[2],
-                "sha256": r[3],
-                "citations": r[4],
-                "unverified": r[5],
-                "created_at": r[6],
-            }
-            for r in rows
-        ]
+            removed = (
+                set()
+                if stored
+                else self.withdrawn(
+                    conn, library_id, {m[1] for row in rows for m in wiki.CITE.finditer(row[2])}
+                )
+            )
+        items = []
+        for name, title, content, digest, count, unverified, created in rows:
+            hidden = any(m[1] in removed for m in wiki.CITE.finditer(content))
+            if hidden:
+                title = "Source removed"
+                content = "# Source removed\n\nPending independent support.\n"
+                digest = hashlib.sha256(content.encode()).hexdigest()
+            items.append(
+                dict(
+                    filename=name,
+                    title=title,
+                    content=content,
+                    sha256=digest,
+                    citations=count,
+                    unverified=unverified,
+                    created_at=created,
+                    hidden=hidden,
+                )
+            )
+        return items
 
     def list_articles(self, library_id):
         """Stored articles with their citation status as it is now.
@@ -319,13 +343,13 @@ class KnowledgeService:
         items = []
         with self.repo.transaction() as conn:
             sources.require_library(conn, library_id)
-            for article in self.articles(library_id):
+            for article in self.articles(library_id, stored=True):
                 citations = self.verify_citations(library_id, article["content"], conn=conn)
                 removed = self.withdrawn(conn, library_id, [c["source_id"] for c in citations])
                 items.append(
                     {
                         "filename": article["filename"],
-                        "title": article["title"],
+                        "title": "Source removed" if removed else article["title"],
                         "sha256": article["sha256"],
                         "citations": len(citations),
                         "unverified": sum(c["status"] != "verified" for c in citations),
@@ -587,6 +611,20 @@ class KnowledgeService:
         except RUN_FAILURES:
             return None, "index-build-failed"
 
+    def _ranked_candidates(self, library_id, query, top_k, size):
+        """Fetch the normal page first. Expand only if the caller exhausts it."""
+        seen = set()
+        limit = top_k
+        while True:
+            page = qmd_adapter.search(self.settings, library_id, query, limit)
+            for hit in page:
+                if hit["filename"] not in seen:
+                    seen.add(hit["filename"])
+                    yield hit
+            if len(page) < limit or limit >= size:
+                return
+            limit = min(size, 2 * limit)
+
     def search(self, library_id, query, top_k):
         with self._index_lock:
             articles = {a["filename"]: a for a in self.articles(library_id)}  # unknown library: 404
@@ -595,9 +633,10 @@ class KnowledgeService:
             if not self._index_status(library_id, list(articles.values()))["current"]:
                 raise Problem("index-missing")
             hits = []
-            for raw in qmd_adapter.search(self.settings, library_id, query, top_k):
+            # Preserve engine ranks while filling holes left by filtered hits.
+            for raw in self._ranked_candidates(library_id, query, top_k, len(articles)):
                 article = articles.get(raw["filename"])
-                if article is None:
+                if article is None or article.get("hidden"):
                     continue
                 citations = self.verify_citations(library_id, article["content"])
                 if cites_missing_original(citations):
@@ -627,6 +666,8 @@ class KnowledgeService:
                         "source_refs": [canonical(c) for c in refs.values()],
                     }
                 )
+                if len(hits) == top_k:
+                    break
         return {"query": query, "engine": "qmd", "mode": "bm25", "hits": hits}
 
     # -- AI Wiki generation (LL-F19) ---------------------------------------
