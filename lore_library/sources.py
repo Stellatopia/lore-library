@@ -1,21 +1,29 @@
-"""Raw source ingestion (LL-F18): original bytes in managed local storage, metadata in PostgreSQL.
+"""Raw source ingestion (LL-F18) and its personal lifecycle (LL #50 B1).
 
-A source is immutable version 1 of one uploaded text file (Markdown, CSV or JSONL read as UTF-8
-text). Its UUID is the stable identity; the filename is display metadata only.
+Original bytes live in managed local storage, metadata in PostgreSQL. A source is one immutable
+edition of one uploaded text file (Markdown, CSV or JSONL read as UTF-8 text): the first upload is
+version 1, an owner replacement publishes a new UUID as the next version and keeps its predecessor
+resolvable. Its UUID is the stable identity; the filename is display metadata only. A source the
+owner removed stays stored but is no longer evidence: it is absent from listings, resolution and
+citation credit.
 """
 
 import hashlib
+import re
 import unicodedata
 from datetime import UTC
 from uuid import uuid4
 
 from psycopg import sql
 
+from lore_library.lifecycle import validate_source_precondition
 from lore_library.problems import Problem
+from lore_library.repository import advance_corpus
 
 MAX_BYTES = 1_048_576
 FORMATS = {".md": "md", ".csv": "csv", ".jsonl": "jsonl"}
 META = "id, library_id, filename, format, version, byte_size, sha256, created_at"
+STATUS = 9  # position of the lifecycle status in an edition row (META, line_count, status)
 SOURCE_COLUMNS = {
     "id": ("uuid", "NO"),
     "library_id": ("uuid", "NO"),
@@ -28,6 +36,17 @@ SOURCE_COLUMNS = {
     "created_at": ("timestamp with time zone", "NO"),
 }
 RUNTIME_PRIVILEGES = {"SELECT", "INSERT"}  # originals are immutable: no mutation for the runtime
+CURRENT, SUPERSEDED, REMOVED = "current", "superseded", "removed"
+
+
+def editions(suffix):
+    """The library's edition rows, each joined with its lifecycle status, filtered by ``suffix``."""
+    columns = sql.SQL(", ").join(sql.SQL(f"s.{name}") for name in (META + ", line_count").split(", "))
+    return sql.SQL(
+        "SELECT {columns}, COALESCE(l.status, 'current') FROM public.raw_source s "
+        "LEFT JOIN public.raw_source_lifecycle l "
+        "ON (l.source_id, l.library_id) = (s.id, s.library_id) WHERE s.library_id = %s"
+    ).format(columns=columns) + sql.SQL(suffix)
 
 
 def require_store(store):
@@ -93,7 +112,94 @@ def require_library(conn, library_id, *, lock=False, active=False):
     return row[0]
 
 
+def insert_edition(conn, source_id, library_id, filename, source_format, version, data):
+    return conn.execute(
+        sql.SQL(
+            "INSERT INTO public.raw_source (id, library_id, filename, format, version, byte_size, "
+            "line_count, sha256) VALUES (%s, %s, %s, %s, %s, %s, %s, %s) RETURNING {}"
+        ).format(sql.SQL(META)),
+        (
+            source_id,
+            library_id,
+            filename,
+            source_format,
+            version,
+            len(data),
+            count_lines(data),
+            hashlib.sha256(data).hexdigest(),
+        ),
+    ).fetchone()
+
+
+def start_lifecycle(conn, source_id, library_id, predecessor=None):
+    """Open the lifecycle of a new edition as current; returns its revision (1)."""
+    return conn.execute(
+        "INSERT INTO public.raw_source_lifecycle (source_id, library_id, predecessor_source_id) "
+        "VALUES (%s, %s, %s) RETURNING revision",
+        (source_id, library_id, predecessor),
+    ).fetchone()[0]
+
+
+PROVISIONS = ("direct", "agent")
+
+
+def check_digest(data, declared):
+    """``sha-256=<hex>`` (or a bare hex digest) must equal the digest of the bytes, or nothing is stored."""
+    if not isinstance(declared, str):
+        raise Problem("invalid-input")
+    value = declared.strip()
+    if value[:8].lower() == "sha-256=":
+        value = value[8:]
+    if not re.fullmatch(r"[0-9a-fA-F]{64}", value) or value.lower() != hashlib.sha256(data).hexdigest():
+        raise Problem("invalid-input")
+    return value.lower()
+
+
+def _locked_original(conn, library_id, sha256):
+    """Lock before the lookup so the next writer sees the previous commit at READ COMMITTED."""
+    require_library(conn, library_id, lock=True, active=True)
+    row = conn.execute(
+        editions(
+            " AND s.sha256 = %s ORDER BY (COALESCE(l.status, 'current') = 'current') DESC,"
+            " s.created_at, s.id LIMIT 1"
+        ),
+        (library_id, sha256),
+    ).fetchone()
+    if row is None:
+        return None
+    if row[STATUS] != CURRENT:
+        raise Problem("inactive-original")
+    return serialize(row)
+
+
+def intake(repo, store, library_id, filename, data, *, provision="direct", save=True, declared_digest=None):
+    """One intake for an owner's file and for an external Agent's submission (LL #62).
+
+    ``provision`` is ``direct`` or ``agent``. Saving needs the caller's explicit request
+    (``save``); a request that is not a save returns before anything is read or written, so a
+    temporary question leaves no trace. With a declared digest the bytes must match it before
+    anything is stored. An Agent's retry of bytes the library already holds returns that original
+    instead of storing a second copy; the same file name with other bytes stays a separate source.
+    The size limit and the stored metadata are those of the ordinary upload.
+    """
+    from lore_library.locate import save_decision
+
+    if provision not in PROVISIONS:
+        raise Problem("invalid-input")
+    if not save_decision(requested=save):
+        return {"saved": False, "provision": provision, "source": None}
+    if declared_digest is not None:
+        check_digest(data, declared_digest)
+    source, reused = _store(repo, store, library_id, filename, data, deduplicate=provision == "agent")
+    return {"saved": True, "provision": provision, "source": source, "reused": reused}
+
+
 def create(repo, store, library_id, filename, data):
+    source, _ = _store(repo, store, library_id, filename, data, deduplicate=False)
+    return source
+
+
+def _store(repo, store, library_id, filename, data, *, deduplicate):
     """Publish the file, then commit its metadata under the library's active-state lock.
 
     The file is durable before the commit. A failure known to precede the commit removes the file this
@@ -102,25 +208,18 @@ def create(repo, store, library_id, filename, data):
     source_format = validate_upload(filename, data)
     require_store(store)
     source_id = uuid4()
+    digest = hashlib.sha256(data).hexdigest()
     published = False
     try:
         with repo.transaction(mutation=True) as conn:
+            if deduplicate:
+                held = _locked_original(conn, library_id, digest)
+                if held is not None:
+                    return held, True
             require_library(conn, library_id, lock=True, active=True)
-            row = conn.execute(
-                sql.SQL(
-                    "INSERT INTO public.raw_source (id, library_id, filename, format, byte_size, line_count, "
-                    "sha256) VALUES (%s, %s, %s, %s, %s, %s, %s) RETURNING {}"
-                ).format(sql.SQL(META)),
-                (
-                    source_id,
-                    library_id,
-                    filename,
-                    source_format,
-                    len(data),
-                    count_lines(data),
-                    hashlib.sha256(data).hexdigest(),
-                ),
-            ).fetchone()
+            row = insert_edition(conn, source_id, library_id, filename, source_format, 1, data)
+            start_lifecycle(conn, source_id, library_id)
+            advance_corpus(conn, library_id)
             store.publish(str(library_id), str(source_id), data)
             published = True
     except BaseException as exc:
@@ -128,17 +227,96 @@ def create(repo, store, library_id, filename, data):
         if published and not uncertain:
             store.discard(str(library_id), str(source_id))
         raise
-    return serialize(row)
+    return serialize(row), False
+
+
+def replace(repo, store, library_id, source_id, filename, data, if_match):
+    """Publish the next edition of a current source and supersede its predecessor in one transaction.
+
+    Returns (edition metadata, lifecycle ETag). Only one replacement of an edition can commit:
+    the loser sees the superseded state. File and fault semantics are those of ``create``.
+    """
+    source_format = validate_upload(filename, data)
+    require_store(store)
+    new_id = uuid4()
+    published = False
+    try:
+        with repo.transaction(mutation=True) as conn:
+            require_library(conn, library_id, lock=True, active=True)
+            row = find_source(conn, library_id, source_id)
+            _admit_lifecycle_change(conn, library_id, source_id, if_match)
+            new_row = insert_edition(conn, new_id, library_id, filename, source_format, row[4] + 1, data)
+            revision = start_lifecycle(conn, new_id, library_id, predecessor=source_id)
+            _transition(conn, library_id, source_id, SUPERSEDED)
+            advance_corpus(conn, library_id)
+            store.publish(str(library_id), str(new_id), data)
+            published = True
+    except BaseException as exc:
+        uncertain = isinstance(exc, Problem) and exc.kind == "commit-outcome-unknown"
+        if published and not uncertain:
+            store.discard(str(library_id), str(new_id))
+        raise
+    return serialize(new_row), f'"{revision}"'
+
+
+def remove(repo, library_id, source_id, if_match):
+    """Logically remove a current source: its lifecycle, not its bytes, changes. Returns its state."""
+    with repo.transaction(mutation=True) as conn:
+        require_library(conn, library_id, lock=True, active=True)
+        row = find_source(conn, library_id, source_id)
+        _admit_lifecycle_change(conn, library_id, source_id, if_match)
+        _transition(conn, library_id, source_id, REMOVED)
+        advance_corpus(conn, library_id)
+        return lifecycle(conn, library_id, source_id) | {"source": serialize(row)}
+
+
+def get_lifecycle(repo, library_id, source_id):
+    with repo.transaction() as conn:
+        row = find_source(conn, library_id, source_id)
+        return lifecycle(conn, library_id, source_id) | {"source": serialize(row)}
+
+
+def lifecycle(conn, library_id, source_id):
+    """The public lifecycle of one source; an edition without a row is current at revision 1."""
+    status, revision, predecessor = conn.execute(
+        "SELECT status, revision, predecessor_source_id FROM public.raw_source_lifecycle "
+        "WHERE source_id = %s AND library_id = %s",
+        (source_id, library_id),
+    ).fetchone() or (CURRENT, 1, None)
+    return {
+        "status": status,
+        "revision": revision,
+        "predecessor_source_id": str(predecessor) if predecessor is not None else None,
+    }
+
+
+def _admit_lifecycle_change(conn, library_id, source_id, if_match):
+    """A lifecycle change needs the ETag of a current edition; a superseded or removed one is stale."""
+    state = lifecycle(conn, library_id, source_id)
+    validate_source_precondition(if_match, state["revision"])
+    if state["status"] != CURRENT:
+        raise Problem("stale-revision")
+
+
+def _transition(conn, library_id, source_id, status):
+    """Move an edition to ``status`` and advance its lifecycle revision (row created if absent)."""
+    conn.execute(
+        "INSERT INTO public.raw_source_lifecycle (source_id, library_id, status, revision) "
+        "VALUES (%s, %s, %s, 2) ON CONFLICT (source_id, library_id) DO UPDATE "
+        "SET status = EXCLUDED.status, revision = public.raw_source_lifecycle.revision + 1",
+        (source_id, library_id, status),
+    )
 
 
 def list_sources(repo, library_id, limit, offset):
+    """The current editions of the library; superseded and removed ones are retained, not listed."""
     with repo.transaction() as conn:
         require_library(conn, library_id)
         rows = conn.execute(
-            sql.SQL(
-                "SELECT {} FROM public.raw_source WHERE library_id = %s "
-                "ORDER BY created_at, id LIMIT %s OFFSET %s"
-            ).format(sql.SQL(META)),
+            editions(
+                " AND COALESCE(l.status, 'current') = 'current' "
+                "ORDER BY s.created_at, s.id LIMIT %s OFFSET %s"
+            ),
             (library_id, limit + 1, offset),
         ).fetchall()
         return {
@@ -148,12 +326,7 @@ def list_sources(repo, library_id, limit, offset):
 
 
 def find_source(conn, library_id, source_id):
-    row = conn.execute(
-        sql.SQL("SELECT {} FROM public.raw_source WHERE library_id = %s AND id = %s").format(
-            sql.SQL(META + ", line_count")
-        ),
-        (library_id, source_id),
-    ).fetchone()
+    row = conn.execute(editions(" AND s.id = %s"), (library_id, source_id)).fetchone()
     if row is None:
         # An unknown library and a source of another library are indistinguishable.
         require_library(conn, library_id)
@@ -166,32 +339,48 @@ def get_source(repo, library_id, source_id):
         return serialize(find_source(conn, library_id, source_id)[:8])
 
 
-def load_source(repo, store, library_id, source_id):
-    """Return (metadata, exact bytes); bytes are checked against the committed size and digest first."""
-    with repo.transaction() as conn:
-        row = find_source(conn, library_id, source_id)
+def stored_bytes(store, library_id, source_id, byte_size, sha256):
+    """Exact stored bytes, checked against the committed size and digest first."""
     require_store(store)
     data = store.read(str(library_id), str(source_id))
-    if len(data) != row[5] or hashlib.sha256(data).hexdigest() != row[6]:
+    if len(data) != byte_size or hashlib.sha256(data).hexdigest() != sha256:
         raise Problem("source-integrity-failure")  # no corrupt bytes leave the service
-    return serialize(row), data
+    return data
 
 
-def library_sources(repo, library_id):
-    """Lightweight catalog used by citation lookup: id, filename, line count, digest."""
+def load_source(repo, store, library_id, source_id):
+    """Return (metadata, exact bytes) of a retained edition; a removed source is not served."""
     with repo.transaction() as conn:
-        require_library(conn, library_id)
-        rows = conn.execute(
-            "SELECT id, filename, line_count, sha256 FROM public.raw_source "
-            "WHERE library_id = %s ORDER BY created_at, id",
-            (library_id,),
-        ).fetchall()
+        row = find_source(conn, library_id, source_id)
+    if row[STATUS] == REMOVED:
+        raise Problem("source-not-found")
+    return serialize(row), stored_bytes(store, library_id, source_id, row[5], row[6])
+
+
+def catalog(conn, library_id):
+    """Lightweight catalog of the library's retained originals, for citation lookup and planning."""
+    rows = conn.execute(
+        "SELECT s.id, s.filename, s.line_count, s.sha256, s.version, s.byte_size "
+        "FROM public.raw_source s "
+        "LEFT JOIN public.raw_source_lifecycle l ON (l.source_id, l.library_id) = (s.id, s.library_id) "
+        "WHERE s.library_id = %s AND COALESCE(l.status, 'current') <> %s ORDER BY s.created_at, s.id",
+        (library_id, REMOVED),
+    ).fetchall()
     return [
         {
             "source_id": str(r[0]),
             "filename": r[1],
             "line_count": r[2],
             "content_sha256": r[3],
+            "version": r[4],
+            "byte_size": r[5],
         }
         for r in rows
     ]
+
+
+def library_sources(repo, library_id):
+    """The catalog as seen by a model run; removed originals are not inputs."""
+    with repo.transaction() as conn:
+        require_library(conn, library_id)
+        return catalog(conn, library_id)

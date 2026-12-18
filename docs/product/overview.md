@@ -9,7 +9,7 @@ LoreLibrary helps people, AI agents and applications build, maintain and connect
 - Connect independently managed libraries through authorized federation while preserving source ownership and access boundaries.
 - Support human and agent-assisted knowledge maintenance, query and domain-specific evaluation through native interfaces and optional integrations.
 
-A single library can be used independently of federation. Source libraries retain authority over their knowledge; applications integrate their own identity and authorization policies. Generic AI engineering capabilities are optional integrations rather than prerequisites for basic library use.
+A personal library is autonomous: its owner controls generation, edits, deletion and maintenance without mandatory semantic review, publication approval or evidence curation. The Knowledge Network is a distinct shared-governance boundary. Initial admission and every subsequent network-affecting operation must pass applicable trust, provenance, authorization and governance checks before shared material becomes or remains visible; revocation immediately removes eligibility. Joining does not transfer ownership or require unrelated private operations to enter the network workflow. Source libraries retain authority over their knowledge; applications integrate their own identity and authorization policies. Generic AI engineering capabilities are optional integrations rather than prerequisites for basic library use.
 
 ## Development status
 

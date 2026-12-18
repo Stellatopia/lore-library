@@ -2,8 +2,10 @@
 
 Data boundaries:
 - raw_source metadata (PostgreSQL) and its original bytes (managed root) are the authority.
-- AI Wiki articles are written by the model and replace the previous set in one transaction only when
-  the whole plan produced validly sourced articles.
+- The Wiki changes only through one change-set transaction (direct owner edits, batch changes and
+  generation alike): it advances knowledge_revision, and a generation also records the corpus
+  revision it was computed from. Generation replaces the previous set only when the whole plan
+  produced validly sourced articles.
 - The QMD collection is rebuilt from the stored articles (disposable); a publication and the index
   operations are serialized so retrieval never mixes two committed snapshots.
 - The model and the retrieval engine see exactly one library: every tool call is bound to a session
@@ -24,9 +26,16 @@ from psycopg import sql
 from lore_library import sources
 from lore_library.knowledge import opencode, wiki
 from lore_library.knowledge import qmd as qmd_adapter
+from lore_library.lifecycle import (
+    compute_wiki_manifest,
+    derive_freshness,
+    validate_wiki_mutation_precondition,
+)
 from lore_library.problems import Problem
+from lore_library.repository import knowledge_state
 
 ARTICLE_COLUMNS = "filename, title, content, sha256, citations, unverified, created_at"
+ARTICLE_KEYS = ("title", "content", "citations", "unverified")  # what a change set compares and writes
 MAX_CONTEXT_LINES = 20
 MAX_SPAN_LINES = 400
 MAX_ARTICLE_BYTES = 262144
@@ -103,6 +112,16 @@ def parse_source_ref(ref, library_id):
     return UUID(source_id), start, end, version, digest
 
 
+def cites_missing_original(citations):
+    """Whether any of these citations names an original the library no longer has.
+
+    Such an article cannot be split safely from what it derived from the missing original. It is
+    kept as history but left out of retrieval and of answers; other articles stay usable. The
+    citation list is the result of ``KnowledgeService.verify_citations``.
+    """
+    return any(c["status"] != "verified" and c.get("error") == "source_not_found" for c in citations)
+
+
 def covered(ranges, start, end):
     """Whether the successful reads ``ranges`` contain [start, end]; adjacent reads count together."""
     merged = []
@@ -131,8 +150,11 @@ class KnowledgeService:
             raise Problem("runtime-unavailable")
 
     def require_qmd(self):
-        if self.settings is None or not self.settings.qmd_ready():
+        if not self.qmd_ready():
             raise Problem("runtime-unavailable")
+
+    def qmd_ready(self):
+        return self.settings is not None and self.settings.qmd_ready()
 
     def require_library(self, library_id, *, active=False):
         with self.repo.transaction() as conn:
@@ -155,6 +177,12 @@ class KnowledgeService:
         self._reads.pop(session.library_id, None)
         self._run_lock.release()
 
+    def _prepare_model(self):
+        try:
+            opencode.prepare(self.settings)
+        except RUN_FAILURES as exc:
+            raise Problem("runtime-unavailable") from exc
+
     def _run(self, session, prompt, name):
         """One OpenCode turn; a runtime that cannot run is reported, never faked."""
         try:
@@ -163,7 +191,117 @@ class KnowledgeService:
             raise Problem("runtime-unavailable") from exc
 
     # -- stored wiki --------------------------------------------------------
-    def articles(self, library_id):
+    def _state(self, conn, library_id):
+        """The library's KnowledgeState from one connection; its ETag is "<knowledge_revision>"."""
+        articles = conn.execute(
+            "SELECT filename, content FROM public.wiki_article WHERE library_id = %s ORDER BY filename",
+            (library_id,),
+        ).fetchall()
+        knowledge_revision, corpus_revision, generated = knowledge_state(conn, library_id)
+        wiki_ = [{"filename": filename, "content": content} for filename, content in articles]
+        return {
+            "knowledge_revision": knowledge_revision,
+            "corpus_revision": corpus_revision,
+            "generation_corpus_revision": generated,
+            "manifest_sha256": compute_wiki_manifest(wiki_),
+            "freshness": derive_freshness(
+                has_wiki=bool(wiki_), corpus_revision=corpus_revision, generation_corpus_revision=generated
+            ),
+        }
+
+    def knowledge_state(self, library_id):
+        with self.repo.transaction() as conn:
+            sources.require_library(conn, library_id)
+            return self._state(conn, library_id)
+
+    def change_wiki(
+        self, library_id, *, upserts, deletes=(), if_match=None, is_delete=False, generated=False
+    ):
+        """Apply one Wiki change set atomically, then synchronize the index in the same serialized step.
+
+        ``upserts`` maps a filename to the owner's Markdown text, or for ``generated`` to the
+        verified record of a generated article; a generated set also removes every stored article
+        it no longer contains. Direct changes are bound to ``if_match`` (the knowledge_revision
+        ETag) and refuse a removal of an absent article. Nothing changes and no revision advances
+        for a byte-identical change set. Returns (KnowledgeState, index status or None, failure).
+        """
+        with self._index_lock:  # the change set and the rebuild of its index are one serialized step
+            with self.repo.transaction(mutation=True) as conn:
+                sources.require_library(conn, library_id, lock=True, active=True)
+                revision, _, _ = knowledge_state(conn, library_id, tracked=True)
+                if not generated:
+                    validate_wiki_mutation_precondition(if_match, revision, is_delete=is_delete)
+                stored = {
+                    row[0]: row[1:]
+                    for row in conn.execute(
+                        "SELECT filename, title, content, citations, unverified "
+                        "FROM public.wiki_article WHERE library_id = %s",
+                        (library_id,),
+                    ).fetchall()
+                }
+                removed = [name for name in stored if name not in upserts] if generated else list(deletes)
+                if any(name not in stored for name in removed):
+                    raise Problem("wiki-not-found")
+                written = {}
+                for name, item in upserts.items():
+                    record = item if generated else self._owner_article(conn, library_id, name, item)
+                    if stored.get(name) != tuple(record[key] for key in ARTICLE_KEYS):
+                        written[name] = record
+                if written or removed:
+                    conn.execute(
+                        "DELETE FROM public.wiki_article WHERE library_id = %s AND filename = ANY(%s)",
+                        (library_id, list(written) + removed),
+                    )
+                    for name, record in written.items():
+                        conn.execute(
+                            "INSERT INTO public.wiki_article (library_id, filename, title, content, sha256, "
+                            "citations, unverified) VALUES (%s, %s, %s, %s, %s, %s, %s)",
+                            (
+                                library_id,
+                                name,
+                                record["title"][:300],
+                                record["content"],
+                                record["sha256"],
+                                record["citations"],
+                                record["unverified"],
+                            ),
+                        )
+                    conn.execute(
+                        "UPDATE public.library_knowledge_state "
+                        "SET knowledge_revision = knowledge_revision + 1 WHERE library_id = %s",
+                        (library_id,),
+                    )
+                if generated:
+                    conn.execute(
+                        "UPDATE public.library_knowledge_state "
+                        "SET generation_corpus_revision = corpus_revision WHERE library_id = %s",
+                        (library_id,),
+                    )
+                state = self._state(conn, library_id)
+            index, error = self._index_state(library_id, rebuild=bool(written or removed))
+        return state, index, error
+
+    def _owner_article(self, conn, library_id, filename, content):
+        """The stored record of an owner-written article: its heading is the title, citations verified."""
+        citations = self.verify_citations(library_id, content, conn=conn)
+        return {
+            "title": wiki.title(filename, content),
+            "content": content,
+            "sha256": hashlib.sha256(content.encode("utf-8")).hexdigest(),
+            "citations": len(citations),
+            "unverified": sum(c["status"] != "verified" for c in citations),
+        }
+
+    def remove_source(self, library_id, source_id, if_match):
+        # Serialize with publication and searches in this single-service candidate.
+        # A failed refresh cannot restore access: status checks projected digests.
+        with self._index_lock:
+            state = sources.remove(self.repo, library_id, source_id, if_match)
+            if self.affected_articles(library_id, source_id):
+                self._index_state(library_id, rebuild=True)
+            return state
+
+    def articles(self, library_id, *, stored=False):
         with self.repo.transaction() as conn:
             sources.require_library(conn, library_id)
             rows = conn.execute(
@@ -172,33 +310,83 @@ class KnowledgeService:
                 ),
                 (library_id,),
             ).fetchall()
-        return [
-            {
-                "filename": r[0],
-                "title": r[1],
-                "content": r[2],
-                "sha256": r[3],
-                "citations": r[4],
-                "unverified": r[5],
-                "created_at": r[6],
-            }
-            for r in rows
-        ]
+            removed = (
+                set()
+                if stored
+                else self.withdrawn(
+                    conn, library_id, {m[1] for row in rows for m in wiki.CITE.finditer(row[2])}
+                )
+            )
+        items = []
+        for name, title, content, digest, count, unverified, created in rows:
+            hidden = any(m[1] in removed for m in wiki.CITE.finditer(content))
+            if hidden:
+                title = "Source removed"
+                content = "# Source removed\n\nPending independent support.\n"
+                digest = hashlib.sha256(content.encode()).hexdigest()
+            items.append(
+                dict(
+                    filename=name,
+                    title=title,
+                    content=content,
+                    sha256=digest,
+                    citations=count,
+                    unverified=unverified,
+                    created_at=created,
+                    hidden=hidden,
+                )
+            )
+        return items
 
     def list_articles(self, library_id):
-        return {
-            "items": [
-                {
-                    "filename": a["filename"],
-                    "title": a["title"],
-                    "sha256": a["sha256"],
-                    "citations": a["citations"],
-                    "unverified": a["unverified"],
-                    "created_at": a["created_at"].isoformat(timespec="microseconds").replace("+00:00", "Z"),
-                }
-                for a in self.articles(library_id)
-            ]
-        }
+        """Stored articles with their citation status as it is now.
+
+        The counts are checked against the current originals on each listing. The stored ones were
+        right when the article was written; a later removal of an original changes them. An article
+        that cites a removed original also lists those originals in ``removed_sources``, which
+        separates a withdrawal from a merely stale Wiki.
+        """
+        items = []
+        with self.repo.transaction() as conn:
+            sources.require_library(conn, library_id)
+            for article in self.articles(library_id, stored=True):
+                citations = self.verify_citations(library_id, article["content"], conn=conn)
+                removed = self.withdrawn(conn, library_id, [c["source_id"] for c in citations])
+                items.append(
+                    {
+                        "filename": article["filename"],
+                        "title": "Source removed" if removed else article["title"],
+                        "sha256": article["sha256"],
+                        "citations": len(citations),
+                        "unverified": sum(c["status"] != "verified" for c in citations),
+                        "created_at": article["created_at"]
+                        .isoformat(timespec="microseconds")
+                        .replace("+00:00", "Z"),
+                        "removed_sources": sorted(removed),
+                    }
+                )
+        return {"items": items}
+
+    @staticmethod
+    def withdrawn(conn, library_id, cited):
+        """The cited originals of this library that the owner has removed."""
+        if not cited:
+            return set()
+        rows = conn.execute(
+            "SELECT source_id FROM public.raw_source_lifecycle "
+            "WHERE library_id = %s AND status = %s AND source_id = ANY(%s::uuid[])",
+            (library_id, sources.REMOVED, list(cited)),
+        ).fetchall()
+        return {str(row[0]) for row in rows}
+
+    def affected_articles(self, library_id, source_id):
+        """How many stored articles cite this original."""
+        with self.repo.transaction() as conn:
+            return conn.execute(
+                "SELECT count(*) FROM public.wiki_article "
+                "WHERE library_id = %s AND position(%s IN content) > 0",
+                (library_id, str(source_id)),
+            ).fetchone()[0]
 
     def read_article(self, library_id, filename):
         for article in self.articles(library_id):
@@ -206,33 +394,16 @@ class KnowledgeService:
                 return article["content"]
         raise Problem("wiki-not-found")
 
-    def store_articles(self, library_id, verified):
-        """Swap the library's article set in one transaction."""
-        with self.repo.transaction(mutation=True) as conn:
-            sources.require_library(conn, library_id, lock=True, active=True)
-            conn.execute("DELETE FROM public.wiki_article WHERE library_id = %s", (library_id,))
-            for name, record in verified.items():
-                conn.execute(
-                    "INSERT INTO public.wiki_article (library_id, filename, title, content, sha256, "
-                    "citations, unverified) VALUES (%s, %s, %s, %s, %s, %s, %s)",
-                    (
-                        library_id,
-                        name,
-                        record["title"][:300],
-                        record["content"],
-                        record["sha256"],
-                        record["citations"],
-                        record["unverified"],
-                    ),
-                )
-
     # -- citation verification (LL-F22) ------------------------------------
-    def _catalog(self, library_id):
-        return {r["source_id"]: r for r in sources.library_sources(self.repo, library_id)}
+    def verify_citations(self, library_id, text, *, conn=None):
+        """Citations of an article, each verified against the library's stored originals by UUID.
 
-    def verify_citations(self, library_id, text):
-        """Citations of an article, each verified against the library's stored originals by UUID."""
-        catalog = self._catalog(library_id)
+        Removed originals are not evidence: their citations stay unverified.
+        """
+        if conn is None:
+            with self.repo.transaction() as conn:
+                return self.verify_citations(library_id, text, conn=conn)
+        catalog = {r["source_id"]: r for r in sources.catalog(conn, library_id)}
         integrity = {}
 
         def check(source_id, start, end):
@@ -248,7 +419,13 @@ class KnowledgeService:
                 return {**ref, "status": "unverified", "error": "range_too_large"}
             if record["source_id"] not in integrity:
                 try:
-                    sources.load_source(self.repo, self.store, library_id, record["source_id"])
+                    sources.stored_bytes(
+                        self.store,
+                        library_id,
+                        record["source_id"],
+                        record["byte_size"],
+                        record["content_sha256"],
+                    )
                     integrity[record["source_id"]] = True
                 except Problem:  # stored bytes no longer match the recorded digest
                     integrity[record["source_id"]] = False
@@ -259,7 +436,7 @@ class KnowledgeService:
                 "status": "verified",
                 "library_id": str(library_id),
                 "filename": record["filename"],
-                "version": 1,
+                "version": record["version"],
                 "content_sha256": record["content_sha256"],
             }
 
@@ -285,7 +462,18 @@ class KnowledgeService:
                     "error": "source_not_found",
                     "message": "no source of this library matches the reference",
                 }
-        base = {"source_id": str(source_id), "version": 1, "filename": row[2], "library_id": str(library_id)}
+            if row[sources.STATUS] == sources.REMOVED:
+                return {  # the owner removed it: its original is no longer evidence of anything
+                    **failure,
+                    "error": "source_not_found",
+                    "message": "the source was removed from this library",
+                }
+        base = {
+            "source_id": str(source_id),
+            "version": row[4],
+            "filename": row[2],
+            "library_id": str(library_id),
+        }
         line_count = row[8]
         if start > end:
             return {**failure, "error": "invalid_line_range", "message": "need start_line <= end_line"}
@@ -301,8 +489,8 @@ class KnowledgeService:
                 "error": "range_too_large",
                 "message": f"a reference spans at most {MAX_SPAN_LINES} lines",
             }
-        if version is not None and version != 1:
-            return {**failure, "error": "version_mismatch", "message": "the source is version 1"}
+        if version is not None and version != row[4]:
+            return {**failure, "error": "version_mismatch", "message": f"the source is version {row[4]}"}
         if digest is not None and digest != row[6]:
             return {
                 **failure,
@@ -375,9 +563,13 @@ class KnowledgeService:
         return result
 
     def tool_search(self, session, body):
-        if not isinstance(body, dict) or not nonempty_text(body.get("query")):
+        if not isinstance(body, dict) or "query" not in body or set(body) - {"query", "top_k"}:
             raise Problem("invalid-input")
-        return self.search(session.library_id, body["query"].strip(), body.get("top_k", 5))
+        query = body["query"]
+        top_k = body.get("top_k", 5)
+        if not nonempty_text(query) or len(query) > 500 or not is_int(top_k) or not 1 <= top_k <= 20:
+            raise Problem("invalid-input")
+        return self.search(session.library_id, query.strip(), top_k)
 
     def tool_write_wiki(self, session, filename, content):
         if not isinstance(filename, str) or not wiki.FILENAME.match(filename):
@@ -405,40 +597,76 @@ class KnowledgeService:
     def index_status(self, library_id):
         self.require_qmd()
         with self._index_lock:
-            return self._index_status(library_id, self.articles(library_id))
+            articles = self.articles(library_id)
+            try:
+                return self._index_status(library_id, articles)
+            except qmd_adapter.QmdError as exc:
+                raise Problem("runtime-unavailable") from exc
 
     def build_index(self, library_id):
         self.require_library(library_id, active=True)
         self.require_qmd()
         with self._index_lock:
-            return qmd_adapter.build(self.settings, library_id, self.articles(library_id))
+            articles = self.articles(library_id)
+            try:
+                return qmd_adapter.build(self.settings, library_id, articles)
+            except qmd_adapter.QmdError as exc:
+                raise Problem("runtime-unavailable") from exc
 
-    def _rebuild_index(self, library_id):
-        """Index the just-published Wiki; failures leave it not current and are reported, never raised."""
-        if not self.settings.qmd_ready():
+    def _index_state(self, library_id, *, rebuild):
+        """(index status or None, failure code or None) of the stored Wiki, for a change set.
+
+        A failed rebuild leaves the index not current and is reported, never raised: the Wiki is
+        committed either way. Without a rebuild only the current status is read.
+        """
+        if not self.qmd_ready():
             return None, "runtime-unavailable"
         try:
-            return qmd_adapter.build(self.settings, library_id, self.articles(library_id)), None
+            articles = self.articles(library_id)
+            if rebuild:
+                return qmd_adapter.build(self.settings, library_id, articles), None
+            return self._index_status(library_id, articles), None
         except RUN_FAILURES:
-            return None, "index build failed; the Wiki is committed and the index is not current"
+            return None, "index-build-failed"
+
+    def _ranked_candidates(self, library_id, query, top_k, size):
+        """Fetch the normal page first. Expand only if the caller exhausts it."""
+        seen = set()
+        limit = top_k
+        while True:
+            try:
+                page = qmd_adapter.search(self.settings, library_id, query, limit)
+            except qmd_adapter.QmdError as exc:
+                raise Problem("runtime-unavailable") from exc
+            for hit in page:
+                if hit["filename"] not in seen:
+                    seen.add(hit["filename"])
+                    yield hit
+            if len(page) < limit or limit >= size:
+                return
+            limit = min(size, 2 * limit)
 
     def search(self, library_id, query, top_k):
         with self._index_lock:
             articles = {a["filename"]: a for a in self.articles(library_id)}  # unknown library: 404
             sources.require_store(self.store)  # verified references need the originals
             self.require_qmd()
-            if not self._index_status(library_id, list(articles.values()))["current"]:
+            try:
+                current = self._index_status(library_id, list(articles.values()))["current"]
+            except qmd_adapter.QmdError as exc:
+                raise Problem("runtime-unavailable") from exc
+            if not current:
                 raise Problem("index-missing")
             hits = []
-            for raw in qmd_adapter.search(self.settings, library_id, query, top_k):
+            # Preserve engine ranks while filling holes left by filtered hits.
+            for raw in self._ranked_candidates(library_id, query, top_k, len(articles)):
                 article = articles.get(raw["filename"])
-                if article is None:
+                if article is None or article.get("hidden"):
                     continue
-                inside = [
-                    c
-                    for c in self.verify_citations(library_id, article["content"])
-                    if raw["start_line"] <= c["wiki_line"] <= raw["end_line"]
-                ]
+                citations = self.verify_citations(library_id, article["content"])
+                if cites_missing_original(citations):
+                    continue  # left without an original it cites: kept as history, not retrieved
+                inside = [c for c in citations if raw["start_line"] <= c["wiki_line"] <= raw["end_line"]]
                 good = [c for c in inside if c["status"] == "verified"]
                 refs = {}
                 for citation in good:
@@ -463,6 +691,8 @@ class KnowledgeService:
                         "source_refs": [canonical(c) for c in refs.values()],
                     }
                 )
+                if len(hits) == top_k:
+                    break
         return {"query": query, "engine": "qmd", "mode": "bm25", "hits": hits}
 
     # -- AI Wiki generation (LL-F19) ---------------------------------------
@@ -472,10 +702,7 @@ class KnowledgeService:
         self.require_model()
         if not sources.library_sources(self.repo, library_id):
             raise Problem("invalid-input")  # nothing to generate from
-        try:
-            opencode.prepare(self.settings)
-        except opencode.OpenCodeError as exc:
-            raise Problem("runtime-unavailable") from exc
+        self._prepare_model()
         session = self._admit(library_id, "generate")
         started = time.time()
         report = {
@@ -509,7 +736,7 @@ class KnowledgeService:
             raise PlanInvalid("the planning run failed")
         if not isinstance(proposed, list) or not proposed:
             raise PlanInvalid("the plan has no topics")
-        known = self._catalog(session.library_id)
+        known = {r["source_id"] for r in sources.library_sources(self.repo, session.library_id)}
         planned, names = [], set()
         for position, topic in enumerate(proposed, 1):
             if not isinstance(topic, dict) or not nonempty_text(topic.get("title")):
@@ -559,9 +786,7 @@ class KnowledgeService:
             missing = [name for name in names if name not in verified]
             report["failure_reason"] = "articles not delivered as validly sourced text: " + ", ".join(missing)
             return  # the previous Wiki and its index stay untouched
-        with self._index_lock:  # publication and the rebuild of its index are one serialized step
-            self.store_articles(session.library_id, verified)
-            index, error = self._rebuild_index(session.library_id)
+        _, index, error = self.change_wiki(session.library_id, upserts=verified, generated=True)
         if index is not None:
             report["index"] = index
         else:
@@ -623,19 +848,29 @@ class KnowledgeService:
         return record
 
     # -- evidence-grounded answers -----------------------------------------
+    def _answer_revision(self, library_id):
+        # Scoped to one library. No transaction or index lock spans a model turn.
+        with self.repo.transaction() as conn:
+            return knowledge_state(conn, library_id)
+
     def ask(self, library_id, question):
         self.require_library(library_id, active=True)
         sources.require_store(self.store)
         self.require_model()
         self.require_qmd()
         with self._index_lock:
+            revision = self._answer_revision(library_id)
             articles = self.articles(library_id)  # unknown library: library-not-found
-            current = bool(articles) and self._index_status(library_id, articles)["current"]
+            try:
+                current = bool(articles) and self._index_status(library_id, articles)["current"]
+            except qmd_adapter.QmdError as exc:
+                raise Problem("runtime-unavailable") from exc
         if not current:
             raise Problem("index-missing")
         session = self._admit(library_id, "ask")
         started = time.time()
         try:
+            self._prepare_model()  # A manually written Wiki may never have run generate.
             trace = self._run(session, wiki.ASK_PROMPT.format(question=question), "ask")
         finally:
             reads = self._reads.pop(session.library_id, {})
@@ -662,8 +897,11 @@ class KnowledgeService:
                     status = "insufficient_evidence"
                     break
                 grounded.append(canonical(result))
-            if not grounded:
-                status = "insufficient_evidence"
+            # A model can read more than it cites. Reject the entire reply on a concurrent
+            # change, even if every reported citation remains resolvable.
+            with self._index_lock:
+                if not answer or not grounded or self._answer_revision(library_id) != revision:
+                    status = "insufficient_evidence"
         if status != "grounded":  # no unverified model claim or reference leaves the service
             answer = FAILED_ANSWER if status == "failed" else INSUFFICIENT_ANSWER
             grounded = []

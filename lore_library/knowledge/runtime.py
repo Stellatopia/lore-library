@@ -129,7 +129,7 @@ class RuntimeSettings:
 
     def qmd_ready(self):
         """Lexical retrieval needs the QMD binary; no model or credential command is involved."""
-        return self.qmd_bin is not None and self.qmd_bin.is_file()
+        return self.qmd_bin is not None and self.qmd_bin.is_file() and os.access(self.qmd_bin, os.X_OK)
 
     # -- layout ------------------------------------------------------------
     @property

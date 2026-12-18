@@ -11,6 +11,17 @@ import re
 UUID = r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}"
 CITE = re.compile(rf"\[\[src:({UUID})#L(\d+)(?:-L(\d+))?\]\]")
 FILENAME = re.compile(r"^\d{2}-[a-z0-9]+(?:-[a-z0-9]+)*\.md$")
+HEADING = re.compile(r"#\s+(.+?)\s*")
+
+
+def title(filename, content):
+    """The title of an owner-written article: its first level-one heading, else its file name."""
+    for line in content.splitlines():
+        match = HEADING.fullmatch(line)
+        if match:
+            return match.group(1)[:300]
+    return filename[:-3].replace("-", " ").title()
+
 
 PLAN_PROMPT = """You are organising a company's raw documents into an internal knowledge wiki.
 Call `list_inputs` to see the documents, read what you need with `read_input`,

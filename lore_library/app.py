@@ -167,7 +167,10 @@ def create_app(*, connect=None, knowledge=None):
     @app.middleware("http")
     async def internal_problem(request, call_next):
         try:
-            return await call_next(request)
+            response = await call_next(request)
+            if request.url.path.startswith(COLLECTION + "/"):
+                response.headers["Cache-Control"] = "no-store"
+            return response
         except Exception:
             LOGGER.error("Unexpected internal failure", exc_info=True)
             return Problem("internal-error").response()
