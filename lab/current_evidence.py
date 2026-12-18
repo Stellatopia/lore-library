@@ -22,6 +22,17 @@ def active(read, lid, ref, as_of=None):
         if exc.status in (403, 404, 410):
             return False
         raise
+    # Undeclared sources use the exact short receipt returned by sources.provenance.
+    # A partially missing declaration must never be interpreted as open-ended.
+    if (
+        isinstance(record, dict)
+        and set(record) == {"source_id", "sha256", "published_at", "ingested_at", "verification", "provision"}
+        and record["verification"] == "unknown"
+        and record["published_at"] is None
+        and record["provision"] in ("agent", "direct", "unknown")
+        and isinstance(record["ingested_at"], str)
+    ):
+        record = dict(record, valid_from=None, valid_until=None)
     if (
         not isinstance(record, dict)
         or record.get("source_id") != sid

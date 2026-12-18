@@ -65,3 +65,26 @@ def test_recheck_on_day_change(monkeypatch):
 def test_mismatched_authority(change):
     req = ce.dated(reader(None, None, **change))
     assert "text" not in req(ROOT + "/sources/resolve", {"source_ref": REF})
+
+
+@pytest.mark.parametrize("provision", ["agent", "direct"])
+def test_undated_http_shape_and_broken_declaration(provision):
+    standard = reader(None, None)
+    record = {
+        "source_id": SID,
+        "sha256": REF["content_sha256"],
+        "published_at": None,
+        "ingested_at": "2026-12-18T15:33:30.437631Z",
+        "verification": "unknown",
+        "provision": provision,
+    }
+
+    def api(route, *args):
+        if route.endswith("/provenance"):
+            return record
+        return standard(route, *args)
+
+    dated_request = ce.dated(api)
+    assert dated_request(ROOT + "/sources/resolve", {"source_ref": REF})["text"]
+    record["valid_from"] = "2099-01-01"
+    assert "text" not in dated_request(ROOT + "/sources/resolve", {"source_ref": REF})
