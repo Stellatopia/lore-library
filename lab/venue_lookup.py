@@ -6,8 +6,6 @@ from dataclasses import dataclass
 from time import monotonic
 from uuid import UUID
 
-from light import build
-from network import trace_venue, venue_graph
 from query import QueryError
 
 
@@ -125,6 +123,11 @@ async def compare_served(service, question, request, requested=None):
             live[lid] = resolved
         if scope.snapshot() != scope.members:
             return report("insufficient")
+        # Loading the graph runtime for a membership or keyword read needlessly
+        # initializes the numerical stack in every short-lived client.
+        from light import build
+        from network import trace_venue, venue_graph
+
         nodes, edges, refs = venue_graph(scope, live)
         if term not in nodes or len(edges) < 2:
             return report("insufficient")

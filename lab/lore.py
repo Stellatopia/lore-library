@@ -73,13 +73,19 @@ class Library:
             headers={"content-type": "text/markdown", "if-match": tag},
         ).json()
 
-    def correct(self, lid, article, file):
+    def correct(self, lid, article, file, *, note=False):
         if not file.is_file() or file.stat().st_size > 262144:
             raise ValueError("invalid article")
         content = file.read_bytes()
         root = path(lid) + "/wiki/"
         tag = self.call(root + "lifecycle").headers["etag"]
         before = self.call(root + article).content
+        if note:
+            from personal import annotate
+
+            content = annotate(before, content)
+            if content == before:
+                return {"article": article, "unchanged": True}
         hashes = [hashlib.sha256(raw).hexdigest() for raw in (before, content)]
         with self.db:
             seq = self.db.execute(
@@ -93,7 +99,7 @@ class Library:
             self.db.execute("UPDATE edits SET state='saved' WHERE rowid=?", (seq,))
         return result
 
-    def add(self, lid, file, document=False):
+    def add(self, lid, file, document=False, *, personal=False):
         if file.name.startswith("doc-") and not document:
             raise ValueError("doc- prefix reserved")
         if not file.is_file() or file.stat().st_size > 1048576:
@@ -135,6 +141,8 @@ class Library:
             value = getattr(self.opts, field)
             if value is not None:
                 payload[field] = value
+        if personal:
+            payload["scope"] = "user-supplied"
         reply = self.call(
             path(lid) + "/sources",
             "POST",
@@ -147,6 +155,9 @@ class Library:
         article = "01-" + sid.replace("-", "") + ".md"
         with self.db:
             self.db.execute("INSERT OR IGNORE INTO uploads VALUES (?,?,?)", (lid, sid, article))
+        # Retrying an upload must not erase a later personal correction.
+        if self.db.execute("SELECT 1 FROM edits WHERE lid=? AND article=?", (lid, article)).fetchone():
+            raise ValueError(f"source {sid} already has a local edit; preserved existing article")
         try:
             result = self.wiki(lid, article, render(sid))
         except (httpx.HTTPError, ValueError) as error:
@@ -190,6 +201,23 @@ class Library:
 
     def run(self, args):
         match args:
+            case ["consult", file, question]:
+                from personal import consult
+
+                return consult(self, Path(file), question)
+            case ["remember", name, file]:
+                if self.opts.publisher or self.opts.scope:
+                    raise ValueError(
+                        "personal material cannot override publisher or scope; use --origin for a claim"
+                    )
+                return self.add(self.library(name), Path(file), personal=True)
+            case ["article", name, filename]:
+                if not re.fullmatch(r"[0-9]{2}-[a-z0-9-]+\.md", filename):
+                    raise ValueError("invalid wiki filename")
+                return {
+                    "article": filename,
+                    "content": self.call(path(self.library(name)) + "/wiki/" + filename).content.decode(),
+                }
             case ["new", name]:
                 return self.create(name)
             case ["list"]:
@@ -216,10 +244,10 @@ class Library:
                 return self.withdraw(self.library(name), uid(sid))
             case ["index", name]:
                 return self.call(path(self.library(name)) + "/index", "POST").json()
-            case ["edit", name, filename, file]:
+            case ["edit" | "annotate" as action, name, filename, file]:
                 if not re.fullmatch(r"[0-9]{2}-[a-z0-9-]+\.md", filename):
                     raise ValueError("invalid wiki filename")
-                return self.correct(self.library(name), filename, Path(file))
+                return self.correct(self.library(name), filename, Path(file), note=action == "annotate")
             case ["edits", name]:
                 return [
                     dict(zip(("article", "before", "after", "state", "utc"), row, strict=True))
@@ -277,7 +305,7 @@ def main():
     p.add_argument(
         "command",
         nargs="+",
-        help="new, list, add, fetch, inspect, document, provenance, "
+        help="new, list, consult, remember, annotate, article, add, fetch, inspect, document, provenance, "
         "sources, find, ask, rule, network, edit, edits, index, withdraw",
     )
     p.add_argument("--as-of", help="explicit day for find only (YYYY-MM-DD)")

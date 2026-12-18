@@ -56,3 +56,33 @@ This client binds one approved relationship per library to the exact source plus
 ## Effective dates
 
 Current find, ask, and network reads consult live provenance before accepting each resolved fact. The business day is UTC+08. A declared start is inclusive. A declared end is exclusive. Unknown bounds are open. Publication and ingestion timestamps are not validity dates. Explicit `--as-of YYYY-MM-DD find LIB TERM` can read a historical or future document under that date. The current graph excludes out-of-period contributions, including across restart. Current network proposals also require active evidence. A rule question supplies its own date.
+
+## Temporary questions, corrections and personal sources
+
+Use trusted UTF-8 synthetic material. A temporary question can select one of up to six short lines, or abstain. It does not submit material to the library. Only explicit operations can add a note or save an original. Use the Markdown filename returned in the article field of add.
+
+```bash
+lore consult note.md 'What time does Orchid start?'
+lore annotate Manual ARTICLE.md note.md
+lore article Manual ARTICLE.md
+lore edits Manual
+lore --origin "Unconfirmed announcement" remember Manual note.md
+```
+
+An owner note is appended and labelled unverified. Repeating the same final annotation has no effect. A note is not a verified original. The full edit command replaces a page. Re-uploading an original after an edit will not overwrite the corrected page. Remember uses the existing statement verifier, records personal provision as user-supplied scope and marks the claimed origin unverified. Publisher and scope overrides are not accepted for this command.
+
+## Searching two approved libraries
+
+Each library has one active sharing mode. Use all to include its current Wiki and corpus revisions in keyword search. This is a distinct approval from a single curated venue line. A pending replacement alone does not turn off a still-valid approval.
+
+```bash
+lore network propose Bulletin all
+lore network approve Bulletin DIGEST_A
+lore network propose Report all
+lore network approve Report DIGEST_B
+lore network search Zephyr Bulletin Report
+lore network search Zephyr Bulletin
+lore network remove Report
+```
+
+Search returns at most one verified literal match per selected whole-library approval. Each hit is checked against the live original, applicable dates and membership. An edit or intake suspends the entire affected snapshot until a fresh proposal is approved. Removal does not delete personal content. This is an owner-controlled local application, not a multi-user entitlement service.
