@@ -2,8 +2,10 @@
 
 import json
 import os
+import re
 from collections.abc import Iterable
-from dataclasses import dataclass
+from dataclasses import dataclass, field
+from datetime import date
 from hashlib import sha256
 from uuid import NAMESPACE_URL, uuid5
 
@@ -12,6 +14,16 @@ from uuid import NAMESPACE_URL, uuid5
 # the same bytes again are the same source. The revision number is not part of the identity: it is
 # carried by each reference and checked there, so it can never stand in for validity.
 _SOURCE_NS = uuid5(NAMESPACE_URL, "membership.py/Source")
+
+DATE_FIELDS = ("published", "ingested", "valid_from", "valid_until")
+_DAY = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}")
+
+
+def _day(value):
+    """A ``YYYY-MM-DD`` day as a date. Anything else, including a day that does not exist, is refused."""
+    if not isinstance(value, str) or not _DAY.fullmatch(value):
+        raise ValueError("not a YYYY-MM-DD day")
+    return date(int(value[0:4]), int(value[5:7]), int(value[8:10]))
 
 
 def _require_positive_int(value: object, name: str) -> None:
@@ -241,15 +253,58 @@ class Scope:
 
 @dataclass(frozen=True)
 class Source:
+    """One immutable original, with the dates that are known about it.
+
+    The four dates are optional keywords and are ``None`` when unknown: ``published``, when it
+    was published; ``ingested``, when it was taken in; ``valid_from`` and ``valid_until``, a
+    validity stated for it, from its first day up to and not including its last. Each must be a
+    real ``YYYY-MM-DD`` day, and both bounds together must be in order. They are facts beside the
+    original: the identity of the original (``source_id``, ``content_sha256``) is its library, its
+    file name and its bytes, and does not change with a date or with the technical version.
+    The dates are read with ``dates()``; ``ref`` stays the reference it always was.
+    """
+
     library: str
     filename: str
     version: int
     text: str
+    published: str | None = field(default=None, kw_only=True)
+    ingested: str | None = field(default=None, kw_only=True)
+    valid_from: str | None = field(default=None, kw_only=True)
+    valid_until: str | None = field(default=None, kw_only=True)
 
     def __post_init__(self) -> None:
         _require_positive_int(self.version, "version")
         if not all(isinstance(s, str) and s and "\0" not in s for s in (self.library, self.filename)):
             raise ValueError("invalid identity")
+        for name in DATE_FIELDS:
+            if getattr(self, name) is not None:  # unknown stays unknown and is not checked
+                _day(getattr(self, name))
+        if (
+            self.valid_from is not None
+            and self.valid_until is not None
+            and _day(self.valid_from) >= _day(self.valid_until)
+        ):
+            raise ValueError("valid_from must be before valid_until")
+
+    def applies_on(self, day: str) -> bool:
+        """Whether the original's stated validity covers a day: from ``valid_from`` up to, not
+        including, ``valid_until``. A bound that is unknown constrains nothing. Publication and
+        ingestion are not a validity. ``day`` must be a real ``YYYY-MM-DD`` day.
+        """
+        asked = _day(day)
+        if self.valid_from is not None and asked < _day(self.valid_from):
+            return False
+        return not (self.valid_until is not None and asked >= _day(self.valid_until))
+
+    def dates(self) -> dict:
+        """The four dates of this original as a view of their own, unknown ones as ``None``.
+
+        A reference (``ref``) is what the citation paths build and compare, field for field; it
+        names where an original is and carries no date. The dates are kept apart from it, so a
+        dated original and the same one without dates give the same reference.
+        """
+        return {name: getattr(self, name) for name in DATE_FIELDS}
 
     @property
     def source_id(self) -> str:
@@ -272,4 +327,4 @@ class Source:
             "start_line": line,
             "end_line": line,
             "source_id": self.source_id,
-        }
+        }  # a reference names where the original is; the dates are a separate view, see dates()

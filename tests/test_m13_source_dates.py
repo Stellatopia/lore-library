@@ -19,9 +19,9 @@ DATES = ("published", "ingested", "valid_from", "valid_until")
 class Dates(unittest.TestCase):
     def test_four_optional_dates_default_to_unknown(self):
         bare = Source(LIBRARY, NAME, 1, TEXT)
-        ref = bare.ref(2)
+        view = bare.dates()
         for field in DATES:
-            self.assertIsNone(ref[field])
+            self.assertIsNone(view[field])
         before = Source(LIBRARY, NAME, 1, TEXT)  # the four positional arguments still work
         self.assertEqual(before, bare)
 
@@ -37,33 +37,60 @@ class Dates(unittest.TestCase):
             valid_until="4023-09-01",
         )
         self.assertEqual(
-            tuple(full.ref(2)[field] for field in DATES),
+            tuple(full.dates()[field] for field in DATES),
             ("4023-03-10", "4023-04-02", "4023-06-01", "4023-09-01"),
         )
         only = Source(LIBRARY, NAME, 1, TEXT, ingested="4023-04-02")
-        self.assertEqual(tuple(only.ref(2)[field] for field in DATES), (None, "4023-04-02", None, None))
+        self.assertEqual(tuple(only.dates()[field] for field in DATES), (None, "4023-04-02", None, None))
 
-    def test_the_ref_keeps_its_reference_fields(self):
-        ref = Source(LIBRARY, NAME, 3, TEXT, published="4023-03-10").ref(2)
+    def test_a_reference_names_where_the_original_is_and_carries_no_date(self):
+        # A reference is what the citation paths build and compare field by field. The dates are
+        # a separate view: an existing test compares a page's reference with a reference of the
+        # original, and that must keep holding.
+        dated = Source(LIBRARY, NAME, 3, TEXT, published="4023-03-10", valid_until="4023-09-01")
+        ref = dated.ref(2)
+        self.assertEqual(
+            set(ref),
+            {"library_id", "filename", "version", "content_sha256", "start_line", "end_line", "source_id"},
+        )
         self.assertEqual(
             {key: ref[key] for key in ("library_id", "filename", "version", "start_line", "end_line")},
             {"library_id": LIBRARY, "filename": NAME, "version": 3, "start_line": 2, "end_line": 2},
         )
         self.assertEqual(len(ref["content_sha256"]), 64)
         self.assertEqual(len(ref["source_id"]), 36)
+        self.assertEqual(dated.ref(2), Source(LIBRARY, NAME, 3, TEXT).ref(2))
+
+    def test_the_date_view_is_separate_from_the_reference(self):
+        dated = Source(
+            LIBRARY,
+            NAME,
+            1,
+            TEXT,
+            published="4023-03-10",
+            ingested="4023-04-02",
+            valid_from="4023-06-01",
+            valid_until="4023-09-01",
+        )
         self.assertEqual(
-            set(ref),
+            dated.dates(),
             {
-                "library_id",
-                "filename",
-                "version",
-                "content_sha256",
-                "start_line",
-                "end_line",
-                "source_id",
-                *DATES,
+                "published": "4023-03-10",
+                "ingested": "4023-04-02",
+                "valid_from": "4023-06-01",
+                "valid_until": "4023-09-01",
             },
         )
+        self.assertEqual(set(dated.dates()), set(DATES))
+        self.assertEqual(
+            Source(LIBRARY, NAME, 1, TEXT).dates(),
+            {"published": None, "ingested": None, "valid_from": None, "valid_until": None},
+        )
+        view = dated.dates()
+        view["published"] = "9999-01-01"
+        self.assertEqual(dated.dates()["published"], "4023-03-10")  # a copy, not the original's state
+        with self.assertRaises(KeyError):
+            dated.ref(2)["published"]
 
     def test_identity_does_not_depend_on_dates_or_on_the_technical_version(self):
         bare = Source(LIBRARY, NAME, 1, TEXT)
@@ -91,7 +118,7 @@ class Dates(unittest.TestCase):
         originals = {first.source_id: first, later.source_id: later}
         self.assertEqual(len(originals), 2)
         self.assertEqual(
-            originals[first.source_id].ref(2)["published"], "4023-03-10"
+            originals[first.source_id].dates()["published"], "4023-03-10"
         )  # the earlier one is intact
         # The dates are data of each original: nothing here says that the later one ends the earlier.
         self.assertTrue(first.applies_on("4023-05-01"))
@@ -190,7 +217,7 @@ class Dates(unittest.TestCase):
         earlier_ingested = Source(LIBRARY, NAME, 1, TEXT, published="4023-03-10", ingested="4023-03-08")
         for source in (later_ingested, earlier_ingested):
             self.assertEqual(
-                (source.ref(1)["published"], source.ref(1)["ingested"]), ("4023-03-10", source.ingested)
+                (source.dates()["published"], source.dates()["ingested"]), ("4023-03-10", source.ingested)
             )
             self.assertTrue(source.applies_on("4023-03-09"))
 
