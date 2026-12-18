@@ -44,6 +44,38 @@ def _append_line(path, name):
         os.fsync(record.fileno())
 
 
+def _write_record(path, names):
+    """Rewrite the record atomically in its one format, one name per line (none makes it empty)."""
+    temp = path.with_name(path.name + ".partial")
+    try:
+        temp.write_text("".join(name + "\n" for name in sorted(names)), encoding="utf-8")
+        temp.replace(path)
+    except BaseException:
+        try:
+            temp.unlink(missing_ok=True)
+        except OSError:
+            pass  # report the original failure; a leftover partial file is never read back
+        raise
+
+
+def _recorded_names(text):
+    """The names in a record: one per line. An older writer left a JSON list on one line; such a
+    line is read too, so a record from before the one-format rule keeps its meaning."""
+    names = set()
+    for line in text.split("\n"):
+        if not line:
+            continue
+        try:
+            older = json.loads(line)
+        except ValueError:
+            older = None
+        if isinstance(older, list):
+            names.update(item for item in older if isinstance(item, str) and item and "\n" not in item)
+        else:
+            names.add(line)
+    return names
+
+
 class Scope:
     """Library membership for one local writer.
 
@@ -51,12 +83,16 @@ class Scope:
     ``state`` when one is given. Two files are used:
 
     - ``state``: the saved list of names, replaced atomically.
-    - a sibling ``.revoked`` record: one name per line, appended before the list is rewritten.
+    - a sibling ``.revoked`` record: one name per line, in every write.
 
-    A removal is refused at once in this process. Its intent is appended first, so a failed or
-    interrupted replacement of the list cannot bring the library back after a restart: opening the
-    scope applies the record, then rewrites the list when storage answers. Only a list of names is
-    read; any other saved content admits no one. Content that cannot be parsed refuses to open.
+    A removal is refused at once in this process. Its intent is appended and flushed first, and
+    only then is the list replaced, so a failed or interrupted replacement of the list cannot bring
+    the library back after a restart: opening the scope applies the record, then rewrites the list
+    when storage answers. A removal is never dropped from the record before the list without it is
+    on disk. A re-add is the other way round: the new list is saved first and the record is cleared
+    afterwards, so a re-add that cannot be saved, or is interrupted before the record is cleared,
+    leaves the library out after a restart. Only a list of names is read from the saved list; any
+    other saved content admits no one. Content that cannot be parsed refuses to open.
     """
 
     def __init__(self, approved: Iterable[str], state=None) -> None:
@@ -89,7 +125,7 @@ class Scope:
     def _recorded(self) -> set[str]:
         if not (self._record and self._record.exists()):
             return set()
-        return {line for line in self._record.read_text(encoding="utf-8").split("\n") if line}
+        return _recorded_names(self._record.read_text(encoding="utf-8"))
 
     def _rewrite(self):
         """Write the list without the recorded removals, then drop the record. Best effort."""
@@ -98,7 +134,7 @@ class Scope:
         except OSError:
             return  # the record stays in force; the next opening tries again
         try:
-            _persist_list(self._record, ())
+            _write_record(self._record, ())
         except OSError:
             pass  # the list already excludes the names; the record only repeats them
         self._pending = frozenset()
@@ -106,13 +142,22 @@ class Scope:
     def add(self, name: str) -> None:
         if name not in self._approved:
             raise PermissionError(f"library not approved: {name}")
-        # An earlier removal of this library must be withdrawn before it can be saved as a member.
-        if name in self._recorded():
-            _persist_list(self._record, self._recorded() - {name})
-        # A new member becomes queryable only after the saved list contains it.
+        # The new state goes on disk first. A new member becomes queryable only afterwards, and
+        # an earlier removal of this library is withdrawn from the record only once the list that
+        # has it is saved: until then the removal stays in force.
         updated = self._active | {name}
         if self.state:
             _persist_list(self.state, updated)
+        recorded = self._recorded()
+        if self.state and name in recorded:
+            try:
+                _write_record(self._record, recorded - {name})
+            except OSError as failure:
+                self._pending = self._pending | {name}
+                raise OSError(
+                    f"membership list updated, but the recorded removal of {name} could not be "
+                    "withdrawn; the library stays out after a restart until it is added again"
+                ) from failure
         self._active = updated
 
     def remove(self, name: str) -> None:
@@ -141,7 +186,7 @@ class Scope:
                 f"the removal of {name} could not be persisted; it holds only in this process"
             ) from failure
         try:
-            _persist_list(self._record, self._recorded() - self._active - {name})
+            _write_record(self._record, self._recorded() - self._active - {name})
         except OSError:
             pass
         self._pending = frozenset()

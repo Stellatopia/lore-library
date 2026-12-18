@@ -10,8 +10,8 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
-import membership
-from membership import Scope
+from lab import membership
+from lab.membership import Scope
 
 A, B, C = "alpha", "bravo", "charlie"
 APPROVED = [A, B, C]
@@ -34,14 +34,19 @@ class M01(unittest.TestCase):
 
     def failing(self, target):
         """Fail the replacement of ``target`` only; every other file is written for real."""
-        real = membership._persist_list
+        real_list, real_record = membership._persist_list, membership._write_record
 
-        def persist(path, names):
+        def refuse(path, names):
             if path == target:
                 raise OSError("synthetic replacement failure")
-            return real(path, names)
+            return real_list(path, names)
 
-        return mock.patch.object(membership, "_persist_list", side_effect=persist)
+        def refuse_record(path, names):
+            if path == target:
+                raise OSError("synthetic replacement failure")
+            return real_record(path, names)
+
+        return mock.patch.multiple(membership, _persist_list=refuse, _write_record=refuse_record)
 
     def record_lines(self):
         if not self.record.exists():
@@ -78,9 +83,10 @@ class M01(unittest.TestCase):
         with self.failing(self.state):
             with self.assertRaises(OSError):
                 self.reopen().add(B)  # the re-add cannot be saved either
-        self.assertFalse(self.reopen().allows(B))  # the earlier removal is still in force
-        self.assertEqual(self.reopen().pending_revocations, (B,))
-        self.assertEqual(self.reopen().snapshot(), (A, C))
+            held = self.reopen()  # storage is still down: nothing on disk has changed
+        self.assertFalse(held.allows(B))  # the earlier removal is still in force
+        self.assertEqual(held.pending_revocations, (B,))
+        self.assertEqual(held.snapshot(), (A, C))
         self.assertIn(B, self.record_lines())
 
     def test_normal_re_add_is_visible_after_a_restart_and_keeps_the_other_members(self):
@@ -100,8 +106,11 @@ class M01(unittest.TestCase):
             with self.assertRaises(OSError):
                 self.scope.remove(B)
         with self.failing(self.record):  # the list is saved, then the record cannot be cleared
-            with self.assertRaises(OSError):
-                self.reopen().add(B)
+            held = self.reopen()  # recovery rewrites the list but cannot drop the record
+            with self.assertRaises(OSError) as raised:
+                held.add(B)
+        self.assertIn("stays out after a restart", str(raised.exception))
+        self.assertFalse(held.allows(B))  # not admitted in this process either
         self.assertEqual(json.loads(self.state.read_text()), [A, B, C])  # the new state is on disk first
         self.assertIn(B, self.record_lines())  # the intent is cleared only afterwards
         self.assertFalse(self.reopen().allows(B))  # so a restart keeps refusing until the re-add is repeated
@@ -111,30 +120,35 @@ class M01(unittest.TestCase):
     def test_intent_record_has_one_format_for_every_write(self):
         self.scope.remove(A)  # intent appended, then the record rewritten without A
         self.assertEqual(self.record_lines(), [])
-        with self.failing(self.state):
-            self.scope.remove(B)
-        with self.failing(self.state):
-            self.scope.remove(C)
+        for name in (B, C):
+            with self.failing(self.state):
+                with self.assertRaises(OSError):
+                    self.scope.remove(name)
         lines = self.record_lines()
         self.assertEqual(sorted(lines), [B, C])  # one name per line, also after two appends
         self.assertNotIn("[]", self.record.read_text())
         with self.failing(self.state):
-            self.reopen().add(B)  # a re-add that cannot be saved leaves the record as it was
+            with self.assertRaises(OSError):
+                self.reopen().add(B)  # a re-add that cannot be saved leaves the record as it was
         self.assertEqual(sorted(self.record_lines()), [B, C])
         self.reopen()  # recovery rewrites both files
-        self.assertEqual((self.record_lines(), json.loads(self.state.read_text())), ([], [C]))
+        self.assertEqual((self.record_lines(), json.loads(self.state.read_text())), ([], []))
 
     def test_valid_older_records_are_still_read(self):
-        for content in [f"{A}\n{B}\n", "[]\n" + B + "\n", json.dumps([A, B]) + "\n", "\n\n" + B + "\n"]:
+        # One name per line is the one format. An older writer left a JSON list on one line.
+        for content, expected in [
+            (f"{A}\n{B}\n", (C,)),
+            (json.dumps([A, B]) + "\n", (C,)),
+            ("[]\n" + B + "\n", (A, C)),  # a list cleared by the older writer, then a line
+            ("\n\n" + B + "\n", (A, C)),
+        ]:
             with self.subTest(record=content):
                 self.state.write_text(json.dumps(APPROVED))
                 self.record.write_text(content, encoding="utf-8")
                 reopened = self.reopen()
-                self.assertEqual(reopened.snapshot(), (C,))
-                self.assertEqual(
-                    sorted(reopened.pending_revocations),
-                    sorted(set(self.record_lines()) - {"[]"} and [n for n in (A, B) if n in content]),
-                )
+                self.assertEqual((reopened.snapshot(), reopened.pending_revocations), (expected, ()))
+                self.assertEqual(json.loads(self.state.read_text()), list(expected))  # recovered
+                self.assertEqual(self.record_lines(), [])
 
     def test_damaged_state_does_not_admit_anyone(self):
         self.scope.remove(A)
