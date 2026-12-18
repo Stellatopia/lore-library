@@ -50,7 +50,12 @@ def _reader(kind, raw, warnings, *, fragments=None):
             fragments.append([None, [[i, text] for i, text in enumerate(pages, 1)]])
         return lambda locator, expected: compare_pages([pages, expected]) if locator is None else "invalid"
     if kind == "docx":
-        doc = Document(stream)
+        try:
+            doc = Document(stream)
+        except AttributeError as exc:
+            # python-docx expects typed XML roots when resolving package
+            # relationships and content types. A foreign root lacks those fields.
+            raise ValueError("invalid Word package metadata") from exc
         if getattr(doc.element, "body", None) is None:
             raise ValueError("missing Word document body")
         paragraphs = [p.text for p in doc.paragraphs]
@@ -60,7 +65,12 @@ def _reader(kind, raw, warnings, *, fragments=None):
         return lambda locator, expected: check_word([paragraphs, tables, locator, expected])
     if kind == "xlsx":
         # Preserve formulas as literal expressions. No calculation or cached value fallback.
-        book = load_workbook(stream, read_only=True, data_only=False, keep_links=False)
+        try:
+            book = load_workbook(stream, read_only=True, data_only=False, keep_links=False)
+        except OSError as exc:
+            # The input is in memory. openpyxl raises OSError when the
+            # package metadata cannot identify a valid workbook part.
+            raise ValueError("invalid spreadsheet package metadata") from exc
         rows = []
         try:
             for sheet in book:
