@@ -119,10 +119,10 @@ def test_a_single_value_is_on_the_line_of_its_own_characters():
         "end_line": 3,
         "text": "Tax rate: 12.5%.",
     }
-    assert locate(PAGE, {"kind": "html", "fragment": "Plain 7 units."})["start_line"] == 6
+    assert locate(PAGE, {"kind": "html", "fragment": "Plain 7 units."})["start_line"] == 7
     assert locate(PAGE, {"kind": "html", "fragment": "B; rate "}) == {
-        "start_line": 5,
-        "end_line": 5,
+        "start_line": 6,  # line 4 holds a line break, so this is the sixth line
+        "end_line": 6,
         "text": "B; rate ",
     }
 

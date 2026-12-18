@@ -14,6 +14,10 @@ Locators (all 1-based, inclusive):
 - ``{"kind": "json", "key": "..."}`` for a value under a key that occurs once in a JSON document
 - ``{"kind": "html", "fragment": "..."}`` for a text fragment of an HTML snapshot outside scripts
   and styles, where the fragment occurs exactly once in that visible text
+
+A key is its decoded name: ``total`` and ``\\u0074otal`` are the same key, so a document that has
+both has the key twice. Text that merely looks like a key inside a string is not a key. A final
+line break ends the last line; it does not start another one.
 """
 
 import csv
@@ -21,9 +25,11 @@ import hashlib
 import json
 import re
 from html.parser import HTMLParser
+from json.decoder import WHITESPACE, py_scanstring
 
 KINDS = ("lines", "text", "csv", "jsonl", "json", "html")
 _SKIPPED = ("script", "style")
+_DECODER = json.JSONDecoder()
 
 
 class NotLocated(ValueError):
@@ -66,30 +72,29 @@ def locate_lines(data, start_line, end_line):
     return {"start_line": start, "end_line": end, "text": "\n".join(rows[start - 1 : end])}
 
 
-def _unique(occurrences, reason):
-    if not occurrences:
-        raise NotLocated(reason)
-    if len(occurrences) > 1:
-        raise NotLocated("ambiguous")
-    return occurrences[0]
-
-
 def locate_text(data, fragment):
-    """A fragment that occurs exactly once in the original, with the lines it spans."""
+    """A fragment that occurs exactly once in the original, with the lines its characters occupy.
+
+    A line break at the very end of the fragment ends its last line; it does not start one more.
+    """
     text = _text(data)
-    if not isinstance(fragment, str) or not fragment:
+    if not isinstance(fragment, str) or not fragment.strip():
         raise NotLocated("invalid_fragment")
     first = text.find(fragment)
     if first < 0:
         raise NotLocated("not_found")
-    if text.find(fragment, first + 1) >= 0 or text.find(fragment) != first:
+    if text.find(fragment, first + 1) >= 0:
         raise NotLocated("ambiguous")
     start = text.count("\n", 0, first) + 1
-    return {"start_line": start, "end_line": start + fragment.count("\n"), "text": fragment}
+    return {"start_line": start, "end_line": start + fragment[:-1].count("\n"), "text": fragment}
 
 
 def locate_csv(data, record, field):
-    """The exact text of one CSV cell and the original lines it occupies (quotes may span lines)."""
+    """The exact text of one CSV cell and the original lines it occupies (quotes may span lines).
+
+    The whole file is read first. An unclosed quote anywhere makes it damaged, whatever record was
+    asked for.
+    """
     text = _text(data)
     record, field = _index(record, "record"), _index(field, "field")
     pulled = []
@@ -100,40 +105,92 @@ def locate_csv(data, record, field):
             pulled.append(line)
             yield line
 
-    reader = csv.reader(feed())
-    consumed = 0  # lines taken before this record began; a record never reads ahead of its end
+    rows, spans, consumed = [], [], 0
     try:
-        for number, row in enumerate(reader, start=1):
+        for row in csv.reader(feed(), strict=True):  # strict reports an unclosed quote at the end
             start, consumed = consumed + 1, len(pulled)
-            if number == record:
-                if field > len(row):
-                    raise NotLocated("out_of_bounds")
-                return {"start_line": start, "end_line": consumed, "text": row[field - 1]}
+            rows.append(row)
+            spans.append((start, consumed))
     except csv.Error:
         raise NotLocated("malformed") from None
-    raise NotLocated("out_of_bounds")
+    if record > len(rows):
+        raise NotLocated("out_of_bounds")
+    if field > len(rows[record - 1]):
+        raise NotLocated("out_of_bounds")
+    return {
+        "start_line": spans[record - 1][0],
+        "end_line": spans[record - 1][1],
+        "text": rows[record - 1][field - 1],
+    }
 
 
-def _json_value(source, key):
-    """The exact value token under ``key`` in one JSON object text, when the key occurs once."""
-    pattern = re.compile(r'"(' + re.escape(key) + r')"\s*:\s*')
-    found = [m for m in pattern.finditer(source) if json.loads(f'"{m.group(1)}"') == key]
-    start = _unique(found, "not_found").end()
+def _blank(source, index):
+    while (match := WHITESPACE.match(source, index)) and match.end() > index:  # its own whitespace
+        index = match.end()
+    return index
+
+
+def _walk(source, index, wanted, found):
+    """Walk one JSON value from ``index`` and return the index after it.
+
+    For every member whose decoded name is ``wanted``, at any depth, the index where its value
+    starts is appended to ``found``. Only member names count: text inside a string is never a name.
+    """
+    index = _blank(source, index)
+    if index >= len(source):
+        raise NotLocated("malformed")
+    if source[index] in "{[":
+        opening = source[index]
+        closing = "}" if opening == "{" else "]"
+        index = _blank(source, index + 1)
+        if source[index : index + 1] == closing:
+            return index + 1
+        while True:
+            if opening == "{":
+                if source[index : index + 1] != '"':
+                    raise NotLocated("malformed")
+                try:
+                    name, index = py_scanstring(source, index + 1)
+                except (StopIteration, ValueError):
+                    raise NotLocated("malformed") from None
+                index = _blank(source, index)
+                if source[index : index + 1] != ":":
+                    raise NotLocated("malformed")
+                index = _blank(source, index + 1)
+                if name == wanted:
+                    found.append(index)
+            index = _walk(source, index, wanted, found)
+            index = _blank(source, index)
+            if source[index : index + 1] == ",":
+                index = _blank(source, index + 1)
+            elif source[index : index + 1] == closing:
+                return index + 1
+            else:
+                raise NotLocated("malformed")
     try:
-        _, end = json.JSONDecoder().raw_decode(source, start)
+        _, end = _DECODER.raw_decode(source, index)
     except ValueError:
         raise NotLocated("malformed") from None
-    return source[start:end]
+    return end
 
 
-def _json_object(source):
-    try:
-        value = json.loads(source)
-    except ValueError:
-        raise NotLocated("malformed") from None
-    if not isinstance(value, dict):
-        raise NotLocated("not_an_object")
-    return value
+def _json_member(source, key, *, line=None):
+    """The value under ``key`` in one JSON object, as the exact text of its token and its offset."""
+    if not isinstance(key, str) or not key:
+        raise NotLocated("invalid_locator")
+    found = []
+    end = _walk(source, 0, key, found)
+    if _blank(source, end) != len(source) or source.lstrip()[:1] != "{":
+        raise NotLocated("malformed" if source.lstrip()[:1] != "[" else "not_an_object")
+    if not found:
+        raise NotLocated("not_found")
+    if len(found) > 1:
+        raise NotLocated("ambiguous")  # twice, also as the same decoded name at another depth
+    start = found[0]
+    _, end = _DECODER.raw_decode(source, start)
+    token = source[start:end]
+    first_line = (line or 1) + source.count("\n", 0, start)
+    return {"start_line": first_line, "end_line": first_line + token.count("\n"), "text": token}
 
 
 def locate_jsonl(data, line, key):
@@ -141,29 +198,24 @@ def locate_jsonl(data, line, key):
     line = _index(line, "line")
     if line > len(rows):
         raise NotLocated("out_of_bounds")
-    source = rows[line - 1]
-    if key not in _json_object(source):
-        raise NotLocated("not_found")
-    return {"start_line": line, "end_line": line, "text": _json_value(source, key)}
+    return _json_member(rows[line - 1], key, line=line)
 
 
 def locate_json(data, key):
-    text = _text(data)
-    if key not in _json_object(text):
-        raise NotLocated("not_found")
-    token = _json_value(text, key)
-    hits = [number for number, row in enumerate(text.split("\n"), start=1) if token in row]
-    start = _unique(hits, "not_found")
-    return {"start_line": start, "end_line": start + token.count("\n"), "text": token}
+    return _json_member(_text(data), key)
 
 
 class _VisibleText(HTMLParser):
-    """Text of an HTML snapshot outside script and style elements. Nothing is executed or fetched."""
+    """Text of an HTML snapshot outside script and style elements. Nothing is executed or fetched.
 
-    def __init__(self):
-        super().__init__(convert_charrefs=True)
+    ``parts`` are the text pieces as the parser hands them over, each with the line and the
+    character offset it starts at. A tag, an entity or a comment separates two pieces.
+    """
+
+    def __init__(self, *, decode_entities):
+        super().__init__(convert_charrefs=decode_entities)
         self.skipping = 0
-        self.fragments = []  # (start_line, start_offset, text)
+        self.parts = []  # (start_line, start_offset, text)
 
     def handle_starttag(self, tag, attrs):
         if tag in _SKIPPED:
@@ -176,26 +228,58 @@ class _VisibleText(HTMLParser):
     def handle_data(self, data):
         if not self.skipping and data.strip():
             line, offset = self.getpos()
-            self.fragments.append((line, offset, data))
+            self.parts.append((line, offset, data))
 
 
-def html_fragments(data):
-    """Visible text fragments of an HTML snapshot with the original line each starts on."""
-    parser = _VisibleText()
+def _parse(data, *, decode_entities):
+    parser = _VisibleText(decode_entities=decode_entities)
     try:
         parser.feed(_text(data))
         parser.close()
+    except NotLocated:
+        raise
     except Exception:  # the parser reports malformed markup by raising
         raise NotLocated("malformed") from None
-    return [{"start_line": line, "text": text} for line, offset, text in parser.fragments]
+    return parser.parts
+
+
+def html_fragments(data):
+    """Visible text of an HTML snapshot, entities decoded, with the original line each piece starts on."""
+    return [{"start_line": line, "text": text} for line, _offset, text in _parse(data, decode_entities=True)]
 
 
 def locate_html(data, fragment):
+    """A fragment of the visible text that occurs exactly once, on the line of its own characters.
+
+    It must lie inside one piece of text as the original holds it: not across a line break, a tag
+    or an entity. Through an entity the characters of the original are not the characters of the
+    text, so such a fragment is refused rather than guessed.
+    """
     if not isinstance(fragment, str) or not fragment.strip():
         raise NotLocated("invalid_fragment")
-    hits = [item["start_line"] for item in html_fragments(data) if fragment in item["text"]]
-    start = _unique(hits, "not_found")
-    return {"start_line": start, "end_line": start + fragment.count("\n"), "text": fragment}
+    if "\n" in fragment or "\r" in fragment:
+        raise NotLocated("spans_lines")
+    parts = _parse(data, decode_entities=False)
+    places = []
+    for line, offset, text in parts:
+        places.extend((line, offset, text, at) for at in _positions(text, fragment))
+    if not places:
+        if any(fragment in text for _line, _offset, text in _parse(data, decode_entities=True)):
+            raise NotLocated("entity_mapping")
+        raise NotLocated("not_found")
+    if len(places) > 1:
+        raise NotLocated("ambiguous")
+    line, offset, text, at = places[0]
+    if "\n" in text[:at] or "\r" in text[:at]:
+        raise NotLocated("spans_lines")  # the piece starts on an earlier line than the fragment
+    return {"start_line": line, "end_line": line, "text": fragment}
+
+
+def _positions(text, fragment):
+    at = text.find(fragment)
+    while at >= 0:
+        yield at
+        at = text.find(fragment, at + 1)
 
 
 _LOCATORS = {
