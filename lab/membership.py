@@ -187,7 +187,17 @@ class Scope:
             pass  # the list already excludes the names; the record only repeats them
         self._pending = frozenset()
 
+    def _refresh(self):
+        """Under the single-writer contract, never persist or query a stale member list."""
+        if self.state is None:
+            return
+        saved = self._load()
+        revoked = self._recorded()
+        self._pending = frozenset(revoked & saved)
+        self._active = (saved - revoked - self._unsaved) & self._approved
+
     def add(self, name: str) -> None:
+        self._refresh()
         if name not in self._approved:
             raise PermissionError(f"library not approved: {name}")
         # The new state goes on disk first. A new member becomes queryable only afterwards, and
@@ -210,6 +220,7 @@ class Scope:
         self._unsaved.discard(name)  # a removal that was never written has nothing to withdraw
 
     def remove(self, name: str) -> None:
+        self._refresh()
         if name not in self._active:
             if name in self._unsaved:
                 self._persist_removal(name)  # asked for again: try once more to put it on disk
@@ -252,9 +263,11 @@ class Scope:
         self._pending = frozenset()
 
     def allows(self, name: str) -> bool:
+        self._refresh()
         return name in self._active
 
     def snapshot(self) -> tuple[str, ...]:
+        self._refresh()
         return tuple(sorted(self._active))
 
 
