@@ -10,6 +10,7 @@ from zipfile import BadZipFile
 
 from claim_set import solve as consolidate
 from docx import Document
+from lxml.etree import XMLSyntaxError
 from openpyxl import load_workbook
 from parse_record import solve as provenance
 from pypdf import PdfReader
@@ -29,7 +30,7 @@ def check(kind, raw, declared_sha256, locator, expected):
         return "digest_mismatch"
     try:
         return _reader(kind, raw, set())(locator, expected)
-    except (ValueError, KeyError, BadZipFile, PyPdfError):
+    except (ValueError, KeyError, BadZipFile, PyPdfError, XMLSyntaxError):
         return "invalid"
 
 
@@ -105,7 +106,7 @@ def _report(kind, raw, declared_sha256, claims, *, extracting):
         if not 1 <= len(claims) <= 100:
             return invalid
         checks = [[loc, compare(loc, claim)] for loc, claim in claims]
-    except (ValueError, KeyError, BadZipFile, PyPdfError):
+    except (ValueError, KeyError, BadZipFile, PyPdfError, XMLSyntaxError):
         return invalid
     result = consolidate([kind, checks])
     if not result:
@@ -128,3 +129,56 @@ def _report(kind, raw, declared_sha256, claims, *, extracting):
     if extracting and result["status"] == "verified":
         result["fragments"] = claims
     return origin | result
+
+
+def verify_fragment(originals, record, locator, claim):
+    """Reopen the exact original from the trusted lab byte store, ignoring cached text."""
+    from lore_library.locate import accept_parsed
+
+    digest = record["sha256"]
+    raw = originals.get(digest)
+    if raw is None:
+        return False
+    if record["format"] == "md":
+        return accept_parsed(raw, declared_sha256=digest, locator=locator, claimed_text=claim)["verified"]
+    return check(record["format"], raw, digest, locator, claim) == "verified"
+
+
+def _markdown(raw, digest):
+    invalid = {"status": "invalid", "accepted": 0}
+    if not isinstance(raw, bytes) or not 0 < len(raw) <= 1048576:
+        return invalid
+    if hashlib.sha256(raw).hexdigest() != digest:
+        return {"status": "digest_mismatch", "accepted": 0}
+    try:
+        lines = raw.decode().splitlines()
+    except UnicodeDecodeError:
+        return invalid
+    fragments = [
+        [{"kind": "lines", "start_line": i, "end_line": i}, line]
+        for i, line in enumerate(lines, 1)
+        if line.strip()
+    ]
+    if not 1 <= len(fragments) <= 100:
+        return invalid
+    record = {
+        "format": "md",
+        "sha256": digest,
+        "status": "verified",
+        "accepted": len(fragments),
+        "fragments": fragments,
+    }
+    if not all(verify_fragment({digest: raw}, record, *f) for f in fragments):
+        return invalid
+    return record
+
+
+def import_batch(items, originals):
+    """Local synthetic files only. One ordered receipt per input, no network or model."""
+    receipts = []
+    for kind, raw, digest in items:
+        result = _markdown(raw, digest) if kind == "md" else extract(kind, raw, digest)
+        if result["status"] == "verified":
+            originals.setdefault(digest, raw)
+        receipts.append(result)
+    return receipts

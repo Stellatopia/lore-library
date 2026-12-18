@@ -113,12 +113,19 @@ class SourceStore:
         finally:
             os.close(directory)
 
-    def read(self, library_id, source_id):
+    def read_optional(self, library_id, source_id):
+        return self.read(library_id, source_id, optional=True)
+
+    def read(self, library_id, source_id, *, optional=False):
         """Exact stored bytes; anything but a regular file below real directories is refused."""
         directory = self._directory(library_id)
         try:
             try:
                 fd = os.open(str(source_id), FILE_FLAGS, dir_fd=directory)
+            except FileNotFoundError:
+                if optional:
+                    return None
+                raise Problem("source-integrity-failure") from None
             except OSError:
                 raise Problem("source-integrity-failure") from None
             try:

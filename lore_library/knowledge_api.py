@@ -203,7 +203,7 @@ def register(app, *, repository, knowledge, store):
         envelope requires an explicit save, original digest and verified statement list.
         The stored record remains unchanged.
         """
-        mode, data, count = await run_in_threadpool(submission.check, request.headers, data)
+        mode, data, count, origin = await run_in_threadpool(submission.check, request.headers, data)
         outcome = await run_in_threadpool(
             sources.intake,
             repository(),
@@ -212,6 +212,8 @@ def register(app, *, repository, knowledge, store):
             filename,
             data,
             provision=mode,
+            origin=origin,
+            verified_statements=count,
             save=True,
             declared_digest=request.headers.get("digest"),
         )
@@ -273,6 +275,14 @@ def register(app, *, repository, knowledge, store):
     async def remove_source(library_id: UUID, source_id: UUID, request: Request, knowledge: Service):
         state = await run_in_threadpool(knowledge.remove_source, library_id, source_id, if_match(request))
         return await run_in_threadpool(lifecycle_response, state, knowledge, library_id, source_id)
+
+    @app.get(
+        LIBRARIES + "/sources/{source_id}/provenance",
+        include_in_schema=False,
+        operation_id="readSourceProvenance",
+    )
+    async def read_provenance(library_id: UUID, source_id: UUID):
+        return await run_in_threadpool(sources.provenance, repository(), store(), library_id, source_id)
 
     @app.get(LIBRARIES + "/sources/{source_id}/content", operation_id="readSourceContent")
     async def read_source(library_id: UUID, source_id: UUID):
