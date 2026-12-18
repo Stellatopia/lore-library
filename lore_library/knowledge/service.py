@@ -340,9 +340,7 @@ class KnowledgeService:
         removed = (
             set()
             if stored
-            else self.withdrawn(
-                conn, library_id, {m[1] for row in rows for m in wiki.CITE.finditer(row[2])}
-            )
+            else self.withdrawn(conn, library_id, {m[1] for row in rows for m in wiki.CITE.finditer(row[2])})
         )
         items = []
         for name, title, content, digest, count, unverified, created in rows:
@@ -644,8 +642,11 @@ class KnowledgeService:
             raise Problem("invalid-input")
         with self.repo.transaction() as conn:
             row = next(
-                ((a["content"],) for a in self.articles(session.library_id, conn=conn)
-                 if a["filename"] == filename and not a["hidden"]),
+                (
+                    (a["content"],)
+                    for a in self.articles(session.library_id, conn=conn)
+                    if a["filename"] == filename and not a["hidden"]
+                ),
                 None,
             )
             revision, _, _ = knowledge_state(conn, session.library_id)
