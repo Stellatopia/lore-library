@@ -77,7 +77,6 @@ def test_a_unicode_line_separator_outside_quotes_is_part_of_the_field():
         (b"a,b\nc,d\n", [(1, 1), (2, 2)]),  # LF
         (b"a,b\nc,d", [(1, 1), (2, 2)]),  # no final line break
         (b"a,b\rc,d", [(1, 1), (1, 1)]),  # a lone CR, no final line break
-        (b"a,b\r\rc,d\r", [(1, 1), (1, 1), (1, 1)]),  # the empty record between is on the same line
         (b"a,b\r\nc,d\ne,f\rg,h\n", [(1, 1), (2, 2), (3, 3), (3, 3)]),  # mixed
         (b"a,b\rc,d\re,f\n", [(1, 1), (1, 1), (1, 1)]),  # three records on one stored line
         (b'a,"x\r\ny",b\nc,d\n', [(1, 2), (3, 3)]),  # a quoted CRLF inside a cell
@@ -122,6 +121,17 @@ def test_other_line_separators_split_nothing(separator):
         every_record(original)
 
 
+def test_a_lone_cr_on_its_own_line_is_an_empty_record_on_the_same_stored_line():
+    original = b"a,b\r\rc,d\r"
+    assert count_lines(original) == 1
+    assert cell(original, 1) == {"start_line": 1, "end_line": 1, "text": "a"}
+    with pytest.raises(NotLocated, match="^out_of_bounds$"):  # an empty record has no cell
+        cell(original, 2)
+    assert cell(original, 3) == {"start_line": 1, "end_line": 1, "text": "c"}
+    assert cell(original, 3, 2) == {"start_line": 1, "end_line": 1, "text": "d"}
+    assert every_record(original) == [(1, 1, "a"), (1, 1, "b"), (1, 1, "c"), (1, 1, "d")]
+
+
 def test_a_quoted_line_break_keeps_its_own_characters():
     original = b'a,"x\ry",b\nc,d\n'
     assert cell(original, 1, 2) == {
@@ -144,11 +154,12 @@ def test_the_last_line_break_does_not_start_a_line():
 @pytest.mark.parametrize(
     "original",
     [
-        b'a,b\nc,d\n,e,f"g\n',  # an unclosed quote after the record that was asked for
-        b'a,b\nc,"d\n',
+        b'a,b\nc,"d\n',  # an unclosed quote after the record that was asked for
         b'a,b\nc,"d',
+        b'a,b\nc,"d\n\n\n',
         b'a,b\n"c"d,x\n',  # a strict error after the asked record
-        b'a,b\r\nc,"x\ry",d\n',  # a lone CR inside quotes, unclosed
+        b'a,b\nc,"x\ry,d\n',  # opened again after a lone CR and never closed
+        b'a,b\rc,"d\n',
     ],
 )
 def test_an_error_at_the_end_still_refuses_the_whole_file(original):
@@ -162,10 +173,17 @@ def test_an_error_at_the_end_still_refuses_the_whole_file(original):
     ) == {"verified": False, "reason": "malformed"}
 
 
+def test_quotes_that_are_part_of_a_field_are_not_errors():
+    # These are fields, not damage, and each stays on its own stored line.
+    assert cell(b'a,b\nc,d\n,e,f"g\n', 3, 3) == {"start_line": 3, "end_line": 3, "text": 'f"g'}
+    assert cell(b'a,b\r\nc,"x\ry",d\n', 2, 2) == {"start_line": 2, "end_line": 2, "text": "x\ry"}
+
+
 def test_the_lines_reported_are_lines_of_the_served_original():
     original = b"item,amount\rRevenue,-1\rTax,-2\nOther,3\n"
-    stored = original.decode().split("\n")[:-1]
+    stored = original.decode().split("\n")[:-1]  # what the service counts: two lines
     assert count_lines(original) == len(stored) == 2
-    for record, line in [(2, 0), (3, 0), (4, 1)]:
-        found = verified(original, record, stored[line].split(",")[1])
-        assert found["start_line"] == found["end_line"] == line + 1
+    for record, text, field, line in [(2, "-1", 2, 1), (3, "-2", 2, 1), (4, "Other", 1, 2), (4, "3", 2, 2)]:
+        found = verified(original, record, text, field)
+        assert (found["start_line"], found["end_line"]) == (line, line)
+        assert text in stored[line - 1]

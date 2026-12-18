@@ -22,6 +22,7 @@ line break ends the last line; it does not start another one.
 
 import csv
 import hashlib
+import io
 import json
 import re
 from html.parser import HTMLParser
@@ -92,38 +93,53 @@ def locate_text(data, fragment):
 
 
 def locate_csv(data, record, field):
-    """The exact text of one CSV cell and the original lines it occupies (quotes may span lines).
+    """The exact text of one CSV cell and the stored lines it occupies.
 
-    The whole file is read first. An unclosed quote anywhere makes it damaged, whatever record was
-    asked for.
+    Stored lines are counted as the service counts them: by LF alone, a last LF adding none. The
+    file is read in one pass with the strict CSV reader, so an unclosed quote or another strict
+    error anywhere makes it damaged, whichever record was asked for.
+
+    The reader is fed the physical lines of ``io.StringIO(text, newline="")``. Those are cut at
+    CR, LF and CRLF only: not at the Unicode line separators, vertical tabs and form feeds that
+    ``str.splitlines`` also cuts at, which used to turn a character of a field into a line of its
+    own. A stored line number is then counted from the character offset, so a lone CR ends a
+    record but leaves it on the same stored line, and a line break inside quotes keeps its own
+    characters and its own line.
+
+    A record begins where the first physical line pulled for it begins, or, when the reader
+    pulls nothing new, where the record before it began.
     """
     text = _text(data)
     record, field = _index(record, "record"), _index(field, "field")
-    pulled = []
+    taken_lines = []  # (offset of its first character, the line) for each physical line the reader takes
 
-    def feed():
-        # Line ends are kept so that a quoted cell spanning lines keeps its own line break.
-        for line in text.splitlines(keepends=True):
-            pulled.append(line)
+    def physical_lines():
+        offset = 0
+        for line in io.StringIO(text, newline=""):
+            taken_lines.append((offset, line))
+            offset += len(line)
             yield line
 
-    rows, spans, consumed = [], [], 0
+    def stored(offset):
+        """The stored line holding the character at ``offset``: LFs are counted before it only."""
+        return text.count("\n", 0, offset) + 1
+
+    rows, spans, taken = [], [], 0
     try:
-        for row in csv.reader(feed(), strict=True):  # strict reports an unclosed quote at the end
-            start, consumed = consumed + 1, len(pulled)
+        for row in csv.reader(physical_lines(), strict=True):
+            first = taken_lines[taken if len(taken_lines) > taken else taken - 1]
+            last = taken_lines[-1]
+            spans.append((stored(first[0]), stored(last[0] + len(last[1]) - 1)))
             rows.append(row)
-            spans.append((start, consumed))
+            taken = len(taken_lines)
     except csv.Error:
         raise NotLocated("malformed") from None
     if record > len(rows):
         raise NotLocated("out_of_bounds")
     if field > len(rows[record - 1]):
         raise NotLocated("out_of_bounds")
-    return {
-        "start_line": spans[record - 1][0],
-        "end_line": spans[record - 1][1],
-        "text": rows[record - 1][field - 1],
-    }
+    start, end = spans[record - 1]
+    return {"start_line": start, "end_line": end, "text": rows[record - 1][field - 1]}
 
 
 def _blank(source, index):
