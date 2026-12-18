@@ -7,6 +7,7 @@ from dataclasses import asdict
 from uuid import UUID
 
 import psycopg
+from current_evidence import active, dated
 from publication import Authority, Federation, Proposal
 from venue_lookup import Locator, compare_served
 
@@ -15,6 +16,8 @@ def service(lib, records):
     dsn = json.loads((lib.opts.home.parent / "network.json").read_text())["dsn"]
 
     def revision(lid):
+        if lid not in records or not active(lib.read, lid, records[lid][1].reference()):
+            return 0
         data = lib.call(f"/v1/libraries/{lid}/wiki/lifecycle").json()
         # Changing the source collection also invalidates approval, even with no wiki edit.
         a, b = data["knowledge_revision"], data["corpus_revision"]
@@ -89,7 +92,7 @@ def network(lib, params):
             return {"revision": view.version, "members": view.members}
         case ["ask", question, *names]:
             selection = [lib.library(name) for name in names] if names else None
-            return asyncio.run(compare_served(s, question, lib.read, selection))
+            return asyncio.run(compare_served(s, question, dated(lib.read), selection))
         case _:
             raise ValueError(
                 "network propose LIB SID LINE | approve LIB DIGEST "

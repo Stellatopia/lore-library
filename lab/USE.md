@@ -52,3 +52,7 @@ lore network remove B
 ```
 
 This client binds one approved relationship per library to the exact source plus library revision. Changes can temporarily hide the affected library until reapproval. It does not silently widen scope. PostgreSQL holds the publication state. LightRAG rebuilds an ephemeral projection of the authorized verified lines with deterministic embeddings. QMD keyword ranks, path and source positions are reported together. Rebuilding trades speed for isolation. This is not continuous ingestion, a persistent graph or a multi-user access service. To verify, run the existing lab tests, the served split and venue tests with the dedicated test fixtures, and the commands above after restart.
+
+## Effective dates
+
+Current find, ask, and network reads consult live provenance before accepting each resolved fact. The business day is UTC+08. A declared start is inclusive. A declared end is exclusive. Unknown bounds are open. Publication and ingestion timestamps are not validity dates. Explicit `--as-of YYYY-MM-DD find LIB TERM` can read a historical or future document under that date. The current graph excludes out-of-period contributions, including across restart. Current network proposals also require active evidence. A rule question supplies its own date.

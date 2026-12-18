@@ -13,6 +13,7 @@ from pathlib import Path
 from uuid import UUID
 
 import httpx
+from current_evidence import dated
 from query import QueryError, fetch, query
 
 BASE = "/v1/libraries"
@@ -233,7 +234,12 @@ class Library:
                 if not needle:
                     raise ValueError("empty query")
                 lid = self.library(name)
-                return self.checked(lid, query(self.read, lid, term, lambda text: needle in text.casefold()))
+                return self.checked(
+                    lid,
+                    query(
+                        dated(self.read, self.opts.as_of), lid, term, lambda text: needle in text.casefold()
+                    ),
+                )
             case ["ask", name, term, question]:
                 from lore_answer import answer
 
@@ -274,7 +280,10 @@ def main():
         help="new, list, add, fetch, inspect, document, provenance, "
         "sources, find, ask, rule, network, edit, edits, index, withdraw",
     )
+    p.add_argument("--as-of", help="explicit day for find only (YYYY-MM-DD)")
     a = p.parse_args()
+    if a.as_of is not None and a.command[0] != "find":
+        raise ValueError("--as-of applies only to find")
     a.home.mkdir(mode=0o700, parents=True, exist_ok=True)
     if a.home.is_symlink() or a.home.stat().st_mode & 0o077:
         raise ValueError("private home required")

@@ -3,6 +3,7 @@
 import json
 import re
 
+from current_evidence import active, dated
 from query import query
 
 
@@ -24,6 +25,7 @@ def choose(lib, question, options, task):
 
 
 def answer(lib, lid, term, question):
+    read = dated(lib.read)
     start = lib.read(f"/v1/libraries/{lid}/wiki/lifecycle")
     candidates = []
     labels = {}
@@ -37,7 +39,7 @@ def answer(lib, lid, term, question):
         return False
 
     # Walk the same validated snippets and full-page fallback as the personal query.
-    query(lib.read, lid, term, collect)
+    query(read, lid, term, collect)
     empty = {"path": "insufficient", "reference": None, "answer": None}
     if any(len(values) > 1 for values in labels.values()):
         return empty | {"path": "conflict", "reason": "同一对象存在不同记录，请核实适用来源"}
@@ -59,8 +61,10 @@ def answer(lib, lid, term, question):
     identifiers = set(re.findall(r"(?<![A-Za-z0-9])[A-Z]+[0-9]+(?![A-Za-z0-9])", question))
     if not identifiers.issubset(set(re.findall(r"[A-Z]+[0-9]+", selected))):
         return empty | info
-    hit = query(lib.read, lid, term, lambda text: text == selected)
+    hit = query(read, lid, term, lambda text: text == selected)
     if not hit["reference"] or lib.resolve(lid, hit["reference"]) != selected:
+        return empty | info
+    if not active(lib.read, lid, hit["reference"]):
         return empty | info
     if start != lib.read(f"/v1/libraries/{lid}/wiki/lifecycle"):
         return empty | {"path": "changed"}
