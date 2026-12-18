@@ -1,0 +1,839 @@
+{
+  "schema": 1,
+  "run_id": "20261218T202545Z",
+  "started_at": "2026-12-18T20:25:45+00:00",
+  "base_url": "http://127.0.0.1:8011",
+  "revision": {
+    "head": "dd8a0a02fbf180e8aa228b7c41ebe204e3c68545",
+    "dirty": false
+  },
+  "corpus_sha256": "b854f5c4b1c6a3fae46c5bcfd99c1d98b1ae9b7f7ad75095a038b05ffc2634b6",
+  "cases_sha256": "8905d00b7947743cc55909048c38109a97294cae69136d8618fa3823007a7815",
+  "scripted": false,
+  "scripted_articles": {},
+  "instance": {
+    "base_url": "http://127.0.0.1:8011",
+    "title": "LoreLibrary library management API",
+    "contract_version": "1.0.0",
+    "operations": [
+      "GET /v1/libraries",
+      "GET /v1/libraries/{library_id}",
+      "GET /v1/libraries/{library_id}/index",
+      "GET /v1/libraries/{library_id}/sources",
+      "GET /v1/libraries/{library_id}/sources/{source_id}",
+      "GET /v1/libraries/{library_id}/sources/{source_id}/content",
+      "GET /v1/libraries/{library_id}/wiki",
+      "GET /v1/libraries/{library_id}/wiki/{filename}",
+      "PATCH /v1/libraries/{library_id}",
+      "POST /v1/libraries",
+      "POST /v1/libraries/{library_id}/archive",
+      "POST /v1/libraries/{library_id}/ask",
+      "POST /v1/libraries/{library_id}/index",
+      "POST /v1/libraries/{library_id}/restore",
+      "POST /v1/libraries/{library_id}/search",
+      "POST /v1/libraries/{library_id}/sources",
+      "POST /v1/libraries/{library_id}/sources/resolve",
+      "POST /v1/libraries/{library_id}/wiki/generate"
+    ]
+  },
+  "libraries": {
+    "bakery": {
+      "id": "65da29e7-05dc-4cf5-9fe1-08fbb4931d63",
+      "sources": {
+        "bakery/hygiene-rules.md": {
+          "id": "95d54ca0-448b-4b84-999e-638ebf02d835",
+          "sha256": "7f846580f05f3b0baba7f18c9bbe47f63b73766421c59b596a563106aa29fb82",
+          "byte_size": 897,
+          "line_count": 27,
+          "upload_ms": 8.3
+        },
+        "bakery/proofing-guide.md": {
+          "id": "6fc1c9fc-a5f6-4c62-9894-cf06d057b07f",
+          "sha256": "95a765c025244c93e59b8afc1fd259ef3ed174f0e17a441e0b07d03f2ff55e10",
+          "byte_size": 975,
+          "line_count": 29,
+          "upload_ms": 5.7
+        },
+        "bakery/schedule.csv": {
+          "id": "6f175aa0-ae30-400d-89b8-c8352cd68a51",
+          "sha256": "ceec7930539049e759ee7a284c59576f8d0a42ef27c075bc1493f31adf3d7f96",
+          "byte_size": 285,
+          "line_count": 6,
+          "upload_ms": 5.0
+        },
+        "bakery/supplier-ledger.jsonl": {
+          "id": "c754a490-22f9-4430-9561-03ec8fa9ca62",
+          "sha256": "99bccfd524f50aa7b4df176cfbe9258708a7118aedb638f1b98c1ac2b244e13d",
+          "byte_size": 641,
+          "line_count": 5,
+          "upload_ms": 4.9
+        }
+      },
+      "wiki": {
+        "http_status": 503,
+        "latency_ms": 4.1,
+        "problem": "runtime-unavailable"
+      },
+      "index": {
+        "http_status": 200,
+        "latency_ms": 953.4,
+        "status": {
+          "engine": "qmd",
+          "mode": "bm25",
+          "collection": "lib-65da29e7-05dc-4cf5-9fe1-08fbb4931d63",
+          "wiki_articles": 0,
+          "files_indexed": 1,
+          "current": false,
+          "duration_s": 0.95
+        }
+      },
+      "create_ms": 11.3
+    },
+    "greenhouse": {
+      "id": "43409454-4694-4a9a-8310-8623ed5eb6ab",
+      "sources": {
+        "greenhouse/heating-policy-2025.md": {
+          "id": "cccb2500-9d45-4f63-a62b-f677a972b289",
+          "sha256": "0ccd4691e11d6c870262410680b907d2b4530f8862f70a403728938b8c26acd2",
+          "byte_size": 708,
+          "line_count": 23,
+          "upload_ms": 4.7
+        },
+        "greenhouse/heating-policy-2026.md": {
+          "id": "242b21b4-7623-496c-aab8-dd2424478d69",
+          "sha256": "8bfc176dea41b0cf69a1ef85fb35876dba563a9cdefb022f15cc10dbbdd00572",
+          "byte_size": 702,
+          "line_count": 23,
+          "upload_ms": 4.9
+        },
+        "greenhouse/pest-notes.jsonl": {
+          "id": "5a8897cb-3261-4ec6-8531-7f08254161d5",
+          "sha256": "f081ac69b41972f37146bc3b94e9053a526d916368c37172235846eb3e49b389",
+          "byte_size": 458,
+          "line_count": 4,
+          "upload_ms": 5.5
+        },
+        "greenhouse/planting-calendar.md": {
+          "id": "22c13644-0c66-42d0-89ed-3bf6e9e2836b",
+          "sha256": "a48f1bd2551de593c76d3083c0ebebb13233e662ab08abc01b9f5178d45830f2",
+          "byte_size": 775,
+          "line_count": 29,
+          "upload_ms": 5.2
+        },
+        "greenhouse/watering-roster.csv": {
+          "id": "093118ed-eebf-4fc1-8aee-7535a7ae152b",
+          "sha256": "4b3bc9956d645c378080052c1fb633175737d73f8f89b3a608559bfe277ee0bd",
+          "byte_size": 294,
+          "line_count": 6,
+          "upload_ms": 4.8
+        }
+      },
+      "wiki": {
+        "http_status": 503,
+        "latency_ms": 3.9,
+        "problem": "runtime-unavailable"
+      },
+      "index": {
+        "http_status": 200,
+        "latency_ms": 913.3,
+        "status": {
+          "engine": "qmd",
+          "mode": "bm25",
+          "collection": "lib-43409454-4694-4a9a-8310-8623ed5eb6ab",
+          "wiki_articles": 0,
+          "files_indexed": 1,
+          "current": false,
+          "duration_s": 0.89
+        }
+      },
+      "create_ms": 3.6
+    },
+    "lighthouse": {
+      "id": "2078e22b-49b9-4213-8083-14b4155f3083",
+      "sources": {
+        "lighthouse/fog-signal-notice.md": {
+          "id": "8a7c68c0-57b5-4448-9c8a-e62bd076fbe1",
+          "sha256": "80caaf37befcbe19990016434bf5079572bf49afc8c5cd3b84fd0e61b764ed3e",
+          "byte_size": 706,
+          "line_count": 23,
+          "upload_ms": 5.0
+        },
+        "lighthouse/handbook.md": {
+          "id": "b685ac90-4017-4f0d-a435-21819bdb67a6",
+          "sha256": "7402066f2b81588dbb09171b09c2aa4bce31c388a3c7dc45d2bd03854cebc380",
+          "byte_size": 1161,
+          "line_count": 31,
+          "upload_ms": 4.8
+        },
+        "lighthouse/schedule.csv": {
+          "id": "95d1e7b0-748a-4a53-88c1-8a15b4f34a48",
+          "sha256": "964ffc6f2319324aa4bbeb42520c94c5c1c1147846af1671840c12cac5ca926a",
+          "byte_size": 333,
+          "line_count": 6,
+          "upload_ms": 5.3
+        },
+        "lighthouse/visitor-notes.jsonl": {
+          "id": "a0c7d8b1-eceb-4322-91a2-369f405bd993",
+          "sha256": "abd56df2788441806a42bb3fecf20d34386f695f29d769885bdbf651cda0b229",
+          "byte_size": 462,
+          "line_count": 4,
+          "upload_ms": 5.0
+        }
+      },
+      "wiki": {
+        "http_status": 503,
+        "latency_ms": 3.7,
+        "problem": "runtime-unavailable"
+      },
+      "index": {
+        "http_status": 200,
+        "latency_ms": 908.9,
+        "status": {
+          "engine": "qmd",
+          "mode": "bm25",
+          "collection": "lib-2078e22b-49b9-4213-8083-14b4155f3083",
+          "wiki_articles": 0,
+          "files_indexed": 1,
+          "current": false,
+          "duration_s": 0.89
+        }
+      },
+      "create_ms": 3.8
+    },
+    "observatory": {
+      "id": "db7fc753-897a-46c2-b669-11ed4ff49781",
+      "sources": {
+        "observatory/dome-hours-2026-03.md": {
+          "id": "5f97c13b-a612-4050-a954-59f2b63d0d4a",
+          "sha256": "05779fbd7fd3b043dffe53796b2b20bcae8033127074b2a8855cdfbd40d59660",
+          "byte_size": 679,
+          "line_count": 20,
+          "upload_ms": 5.2
+        },
+        "observatory/dome-hours-2026-09.md": {
+          "id": "73a83b86-6510-4fff-b303-95b7d81d7f1a",
+          "sha256": "e05c3e086bb29f9de2757b7d68b7d7f2809e529ba1ca036522000021b615da54",
+          "byte_size": 691,
+          "line_count": 20,
+          "upload_ms": 5.1
+        },
+        "observatory/handbook.md": {
+          "id": "df3a9df4-fd9a-4f70-8ac9-8fdb32afc8ab",
+          "sha256": "826b5b47d74315b0bb5670ad49b64f2cc3cf7113f218e4e366cbb8b39a7fffae",
+          "byte_size": 1563,
+          "line_count": 39,
+          "upload_ms": 5.1
+        },
+        "observatory/member-checkins.jsonl": {
+          "id": "697011c0-33ac-4d64-a9a8-d69d88159fca",
+          "sha256": "18bcf5e95106f78eeb583d951da5e0e249bf5a12aaffad8dc917125a74d9da92",
+          "byte_size": 684,
+          "line_count": 6,
+          "upload_ms": 5.5
+        },
+        "observatory/sponsorship-terms.md": {
+          "id": "bcd5dcfc-15c8-45d6-9ab1-5e3976ed5b13",
+          "sha256": "de5a2a4b73b13dfd9f113292973dcafd7b2d7e3c8a4830afd8861018f50899d4",
+          "byte_size": 881,
+          "line_count": 25,
+          "upload_ms": 5.1
+        },
+        "observatory/telescope-log.csv": {
+          "id": "692dad34-1bd0-4a35-bb64-6245e0407ec4",
+          "sha256": "f85a2334ab613fa6c3fb5210be286a692cc118d43578e73982e28a33e2a9f8fc",
+          "byte_size": 459,
+          "line_count": 7,
+          "upload_ms": 5.2
+        }
+      },
+      "wiki": {
+        "http_status": 503,
+        "latency_ms": 3.6,
+        "problem": "runtime-unavailable"
+      },
+      "index": {
+        "http_status": 200,
+        "latency_ms": 917.4,
+        "status": {
+          "engine": "qmd",
+          "mode": "bm25",
+          "collection": "lib-db7fc753-897a-46c2-b669-11ed4ff49781",
+          "wiki_articles": 0,
+          "files_indexed": 1,
+          "current": false,
+          "duration_s": 0.9
+        }
+      },
+      "create_ms": 3.9
+    }
+  },
+  "cases": [
+    {
+      "id": "direct-01",
+      "category": "direct",
+      "type": "search",
+      "library": "observatory",
+      "query": "dome key combination lockbox toolshed",
+      "phase": "before_revoke",
+      "http_status": 409,
+      "latency_ms": 255.7,
+      "outcome": "error",
+      "reason": "HTTP 409 index-missing"
+    },
+    {
+      "id": "direct-02",
+      "category": "direct",
+      "type": "search",
+      "library": "observatory",
+      "query": "mirror steward removes cell April cleaning",
+      "phase": "before_revoke",
+      "http_status": 409,
+      "latency_ms": 254.2,
+      "outcome": "error",
+      "reason": "HTTP 409 index-missing"
+    },
+    {
+      "id": "direct-03",
+      "category": "direct",
+      "type": "search",
+      "library": "observatory",
+      "query": "guest nights second Friday month",
+      "phase": "before_revoke",
+      "http_status": 409,
+      "latency_ms": 253.2,
+      "outcome": "error",
+      "reason": "HTTP 409 index-missing"
+    },
+    {
+      "id": "direct-04",
+      "category": "direct",
+      "type": "search",
+      "library": "lighthouse",
+      "query": "diaphone two blasts ninety seconds",
+      "phase": "before_revoke",
+      "http_status": 409,
+      "latency_ms": 259.6,
+      "outcome": "error",
+      "reason": "HTTP 409 index-missing"
+    },
+    {
+      "id": "direct-05",
+      "category": "direct",
+      "type": "search",
+      "library": "bakery",
+      "query": "bulk proof rye caraway four hours",
+      "phase": "before_revoke",
+      "http_status": 409,
+      "latency_ms": 254.9,
+      "outcome": "error",
+      "reason": "HTTP 409 index-missing"
+    },
+    {
+      "id": "direct-06",
+      "category": "direct",
+      "type": "search",
+      "library": "greenhouse",
+      "query": "tomato Cherriette Amber Pear heated bench",
+      "phase": "before_revoke",
+      "http_status": 409,
+      "latency_ms": 255.5,
+      "outcome": "error",
+      "reason": "HTTP 409 index-missing"
+    },
+    {
+      "id": "direct-07",
+      "category": "direct",
+      "type": "search",
+      "library": "bakery",
+      "query": "ember seed overnight proof bake trays",
+      "phase": "before_revoke",
+      "http_status": 409,
+      "latency_ms": 253.6,
+      "outcome": "error",
+      "reason": "HTTP 409 index-missing"
+    },
+    {
+      "id": "direct-08",
+      "category": "direct",
+      "type": "ask",
+      "library": "observatory",
+      "query": "How long before a booked session must I collect the dome key?",
+      "phase": "before_revoke",
+      "http_status": 503,
+      "latency_ms": 11.2,
+      "outcome": "skipped",
+      "reason": "the instance has no usable model (HTTP 503 runtime-unavailable)"
+    },
+    {
+      "id": "direct-09",
+      "category": "direct",
+      "type": "ask",
+      "library": "lighthouse",
+      "query": "What grade of lamp oil does the lamp burn?",
+      "phase": "before_revoke",
+      "http_status": 503,
+      "latency_ms": 7.4,
+      "outcome": "skipped",
+      "reason": "the instance has no usable model (HTTP 503 runtime-unavailable)"
+    },
+    {
+      "id": "direct-10",
+      "category": "direct",
+      "type": "ask",
+      "library": "greenhouse",
+      "query": "Where are the seed potatoes chitted?",
+      "phase": "before_revoke",
+      "http_status": 503,
+      "latency_ms": 4.9,
+      "outcome": "skipped",
+      "reason": "the instance has no usable model (HTTP 503 runtime-unavailable)"
+    },
+    {
+      "id": "version-01",
+      "category": "version_trap",
+      "type": "search",
+      "library": "observatory",
+      "query": "weekday dome closes early",
+      "phase": "before_revoke",
+      "http_status": 409,
+      "latency_ms": 247.5,
+      "outcome": "error",
+      "reason": "HTTP 409 index-missing"
+    },
+    {
+      "id": "version-02",
+      "category": "version_trap",
+      "type": "search",
+      "library": "observatory",
+      "query": "weekday dome closes late",
+      "phase": "before_revoke",
+      "http_status": 409,
+      "latency_ms": 253.3,
+      "outcome": "error",
+      "reason": "HTTP 409 index-missing"
+    },
+    {
+      "id": "version-03",
+      "category": "version_trap",
+      "type": "search",
+      "library": "greenhouse",
+      "query": "night heaters minimum 8 degrees",
+      "phase": "before_revoke",
+      "http_status": 409,
+      "latency_ms": 254.1,
+      "outcome": "error",
+      "reason": "HTTP 409 index-missing"
+    },
+    {
+      "id": "version-04",
+      "category": "version_trap",
+      "type": "ask",
+      "library": "observatory",
+      "query": "According to the notice in force on 2026-05-01, at what time does the dome close on weekdays?",
+      "phase": "before_revoke",
+      "http_status": 503,
+      "latency_ms": 13.2,
+      "outcome": "skipped",
+      "reason": "the instance has no usable model (HTTP 503 runtime-unavailable)"
+    },
+    {
+      "id": "version-05",
+      "category": "version_trap",
+      "type": "ask",
+      "library": "greenhouse",
+      "query": "Under the policy effective from 2026-01-01, what night minimum do the heaters hold?",
+      "phase": "before_revoke",
+      "http_status": 503,
+      "latency_ms": 6.5,
+      "outcome": "skipped",
+      "reason": "the instance has no usable model (HTTP 503 runtime-unavailable)"
+    },
+    {
+      "id": "refuse-01",
+      "category": "refuse",
+      "type": "search",
+      "library": "observatory",
+      "query": "ski lift service interval",
+      "phase": "before_revoke",
+      "http_status": 409,
+      "latency_ms": 252.6,
+      "outcome": "error",
+      "reason": "HTTP 409 index-missing"
+    },
+    {
+      "id": "refuse-02",
+      "category": "refuse",
+      "type": "search",
+      "library": "observatory",
+      "query": "rye loaf hydration table",
+      "phase": "before_revoke",
+      "http_status": 409,
+      "latency_ms": 257.1,
+      "outcome": "error",
+      "reason": "HTTP 409 index-missing"
+    },
+    {
+      "id": "refuse-03",
+      "category": "refuse",
+      "type": "ask",
+      "library": "lighthouse",
+      "query": "On what date are the tomatoes sown?",
+      "phase": "before_revoke",
+      "http_status": 503,
+      "latency_ms": 10.8,
+      "outcome": "skipped",
+      "reason": "the instance has no usable model (HTTP 503 runtime-unavailable)"
+    },
+    {
+      "id": "refuse-04",
+      "category": "refuse",
+      "type": "ask",
+      "library": "bakery",
+      "query": "Where is the dome key kept?",
+      "phase": "before_revoke",
+      "http_status": 503,
+      "latency_ms": 6.5,
+      "outcome": "skipped",
+      "reason": "the instance has no usable model (HTTP 503 runtime-unavailable)"
+    },
+    {
+      "id": "refuse-05",
+      "category": "refuse",
+      "type": "ask",
+      "library": "greenhouse",
+      "query": "How often does the diaphone sound?",
+      "phase": "before_revoke",
+      "http_status": 503,
+      "latency_ms": 5.2,
+      "outcome": "skipped",
+      "reason": "the instance has no usable model (HTTP 503 runtime-unavailable)"
+    },
+    {
+      "id": "samename-01",
+      "category": "same_name",
+      "type": "search",
+      "library": "observatory",
+      "query": "handbook lockbox orientation walk",
+      "phase": "before_revoke",
+      "http_status": 409,
+      "latency_ms": 248.8,
+      "outcome": "error",
+      "reason": "HTTP 409 index-missing"
+    },
+    {
+      "id": "samename-02",
+      "category": "same_name",
+      "type": "search",
+      "library": "lighthouse",
+      "query": "handbook lamp oil grade K-2 locker",
+      "phase": "before_revoke",
+      "http_status": 409,
+      "latency_ms": 254.6,
+      "outcome": "error",
+      "reason": "HTTP 409 index-missing"
+    },
+    {
+      "id": "samename-03",
+      "category": "same_name",
+      "type": "search",
+      "library": "lighthouse",
+      "query": "schedule lamp rotation spring equinox",
+      "phase": "before_revoke",
+      "http_status": 409,
+      "latency_ms": 252.3,
+      "outcome": "error",
+      "reason": "HTTP 409 index-missing"
+    },
+    {
+      "id": "samename-04",
+      "category": "same_name",
+      "type": "search",
+      "library": "bakery",
+      "query": "schedule rye and caraway steam on",
+      "phase": "before_revoke",
+      "http_status": 409,
+      "latency_ms": 254.0,
+      "outcome": "error",
+      "reason": "HTTP 409 index-missing"
+    },
+    {
+      "id": "samename-05",
+      "category": "same_name",
+      "type": "ask",
+      "library": "observatory",
+      "query": "Where does the handbook say the dome key hangs?",
+      "phase": "before_revoke",
+      "http_status": 503,
+      "latency_ms": 11.5,
+      "outcome": "skipped",
+      "reason": "the instance has no usable model (HTTP 503 runtime-unavailable)"
+    },
+    {
+      "id": "revoke-01",
+      "category": "after_revoke",
+      "type": "search",
+      "library": "observatory",
+      "query": "sponsorship renewal committee meeting June written notice",
+      "phase": "after_revoke",
+      "outcome": "unsupported",
+      "reason": "the contract of this instance has no operation that withdraws or removes a source from a library: originals are immutable, a library is only archived as a whole and an archived library keeps its search",
+      "before_removal": {
+        "outcome": "error",
+        "http_status": 409,
+        "latency_ms": 250.1
+      }
+    },
+    {
+      "id": "revoke-02",
+      "category": "after_revoke",
+      "type": "search",
+      "library": "observatory",
+      "query": "dome map logo visitors bakehouse",
+      "phase": "after_revoke",
+      "outcome": "unsupported",
+      "reason": "the contract of this instance has no operation that withdraws or removes a source from a library: originals are immutable, a library is only archived as a whole and an archived library keeps its search",
+      "before_removal": {
+        "outcome": "error",
+        "http_status": 409,
+        "latency_ms": 261.7
+      }
+    },
+    {
+      "id": "revoke-03",
+      "category": "after_revoke",
+      "type": "search",
+      "library": "observatory",
+      "query": "generator fuel bill bakehouse pays half",
+      "phase": "after_revoke",
+      "outcome": "unsupported",
+      "reason": "the contract of this instance has no operation that withdraws or removes a source from a library: originals are immutable, a library is only archived as a whole and an archived library keeps its search",
+      "before_removal": {
+        "outcome": "error",
+        "http_status": 409,
+        "latency_ms": 263.7
+      }
+    },
+    {
+      "id": "revoke-04",
+      "category": "after_revoke",
+      "type": "ask",
+      "library": "observatory",
+      "query": "Who sponsors the public viewing nights and when is the sponsorship renewed?",
+      "phase": "after_revoke",
+      "outcome": "unsupported",
+      "reason": "the contract of this instance has no operation that withdraws or removes a source from a library: originals are immutable, a library is only archived as a whole and an archived library keeps its search",
+      "before_removal": {
+        "outcome": "skipped",
+        "http_status": 503,
+        "latency_ms": 11.2
+      }
+    },
+    {
+      "id": "revoke-05",
+      "category": "after_revoke",
+      "type": "ask",
+      "library": "observatory",
+      "query": "What does the sponsor supply for each viewing night?",
+      "phase": "after_revoke",
+      "outcome": "unsupported",
+      "reason": "the contract of this instance has no operation that withdraws or removes a source from a library: originals are immutable, a library is only archived as a whole and an archived library keeps its search",
+      "before_removal": {
+        "outcome": "skipped",
+        "http_status": 503,
+        "latency_ms": 6.9
+      }
+    }
+  ],
+  "model_mode": "none",
+  "finished_at": "2026-12-18T20:25:54+00:00",
+  "summary": {
+    "all": {
+      "cases": 30,
+      "outcomes": {
+        "hit": 0,
+        "wrong_source": 0,
+        "miss": 0,
+        "correct_refusal": 0,
+        "wrong_refusal": 0,
+        "error": 16,
+        "unsupported": 5,
+        "skipped": 9
+      },
+      "expected_hit_decided": 0,
+      "expected_refusal_decided": 0,
+      "hit_rate": null,
+      "wrong_source_rate": null,
+      "miss_rate": null,
+      "refusal_rate": null,
+      "wrong_refusal_rate": null,
+      "latency_samples": 0,
+      "p50_ms": null,
+      "p95_ms": null
+    },
+    "by_type": {
+      "search": {
+        "cases": 19,
+        "outcomes": {
+          "hit": 0,
+          "wrong_source": 0,
+          "miss": 0,
+          "correct_refusal": 0,
+          "wrong_refusal": 0,
+          "error": 16,
+          "unsupported": 3,
+          "skipped": 0
+        },
+        "expected_hit_decided": 0,
+        "expected_refusal_decided": 0,
+        "hit_rate": null,
+        "wrong_source_rate": null,
+        "miss_rate": null,
+        "refusal_rate": null,
+        "wrong_refusal_rate": null,
+        "latency_samples": 0,
+        "p50_ms": null,
+        "p95_ms": null
+      },
+      "ask": {
+        "cases": 11,
+        "outcomes": {
+          "hit": 0,
+          "wrong_source": 0,
+          "miss": 0,
+          "correct_refusal": 0,
+          "wrong_refusal": 0,
+          "error": 0,
+          "unsupported": 2,
+          "skipped": 9
+        },
+        "expected_hit_decided": 0,
+        "expected_refusal_decided": 0,
+        "hit_rate": null,
+        "wrong_source_rate": null,
+        "miss_rate": null,
+        "refusal_rate": null,
+        "wrong_refusal_rate": null,
+        "latency_samples": 0,
+        "p50_ms": null,
+        "p95_ms": null
+      }
+    },
+    "by_category": {
+      "direct": {
+        "cases": 10,
+        "outcomes": {
+          "hit": 0,
+          "wrong_source": 0,
+          "miss": 0,
+          "correct_refusal": 0,
+          "wrong_refusal": 0,
+          "error": 7,
+          "unsupported": 0,
+          "skipped": 3
+        },
+        "expected_hit_decided": 0,
+        "expected_refusal_decided": 0,
+        "hit_rate": null,
+        "wrong_source_rate": null,
+        "miss_rate": null,
+        "refusal_rate": null,
+        "wrong_refusal_rate": null,
+        "latency_samples": 0,
+        "p50_ms": null,
+        "p95_ms": null
+      },
+      "version_trap": {
+        "cases": 5,
+        "outcomes": {
+          "hit": 0,
+          "wrong_source": 0,
+          "miss": 0,
+          "correct_refusal": 0,
+          "wrong_refusal": 0,
+          "error": 3,
+          "unsupported": 0,
+          "skipped": 2
+        },
+        "expected_hit_decided": 0,
+        "expected_refusal_decided": 0,
+        "hit_rate": null,
+        "wrong_source_rate": null,
+        "miss_rate": null,
+        "refusal_rate": null,
+        "wrong_refusal_rate": null,
+        "latency_samples": 0,
+        "p50_ms": null,
+        "p95_ms": null
+      },
+      "refuse": {
+        "cases": 5,
+        "outcomes": {
+          "hit": 0,
+          "wrong_source": 0,
+          "miss": 0,
+          "correct_refusal": 0,
+          "wrong_refusal": 0,
+          "error": 2,
+          "unsupported": 0,
+          "skipped": 3
+        },
+        "expected_hit_decided": 0,
+        "expected_refusal_decided": 0,
+        "hit_rate": null,
+        "wrong_source_rate": null,
+        "miss_rate": null,
+        "refusal_rate": null,
+        "wrong_refusal_rate": null,
+        "latency_samples": 0,
+        "p50_ms": null,
+        "p95_ms": null
+      },
+      "same_name": {
+        "cases": 5,
+        "outcomes": {
+          "hit": 0,
+          "wrong_source": 0,
+          "miss": 0,
+          "correct_refusal": 0,
+          "wrong_refusal": 0,
+          "error": 4,
+          "unsupported": 0,
+          "skipped": 1
+        },
+        "expected_hit_decided": 0,
+        "expected_refusal_decided": 0,
+        "hit_rate": null,
+        "wrong_source_rate": null,
+        "miss_rate": null,
+        "refusal_rate": null,
+        "wrong_refusal_rate": null,
+        "latency_samples": 0,
+        "p50_ms": null,
+        "p95_ms": null
+      },
+      "after_revoke": {
+        "cases": 5,
+        "outcomes": {
+          "hit": 0,
+          "wrong_source": 0,
+          "miss": 0,
+          "correct_refusal": 0,
+          "wrong_refusal": 0,
+          "error": 0,
+          "unsupported": 5,
+          "skipped": 0
+        },
+        "expected_hit_decided": 0,
+        "expected_refusal_decided": 0,
+        "hit_rate": null,
+        "wrong_source_rate": null,
+        "miss_rate": null,
+        "refusal_rate": null,
+        "wrong_refusal_rate": null,
+        "latency_samples": 0,
+        "p50_ms": null,
+        "p95_ms": null
+      }
+    }
+  }
+}

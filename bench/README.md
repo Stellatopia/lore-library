@@ -239,10 +239,24 @@ Observed with QMD 2.9.0 on macOS; the result files below hold the numbers.
   two refusal search cases pass because no Wiki line holds their terms. A query of function words
   alone (`and the of`) returned three `mapped` hits, each with verified references, at the BM25
   score 0.
+- The source UUIDs inside citations are indexed like any other word, so a query term can be met by
+  a UUID fragment: searching `8abc` returned exactly the article that cites the source
+  `…-4be1-8abc-…`. Every run uploads the corpus anew with new UUIDs, and a query with a bare number
+  can therefore change its outcome between runs: `version-03` ended `hit` in two runs and
+  `wrong_source` in a third, over a Wiki that differed only in those UUIDs.
 
 ## Recorded runs
 
-See `results/*.summary.md`; the JSON file of the same name holds every case with its response.
+Made on 2026-12-18 (UTC) on macOS against `main` `91c461e` with the bench at `dd8a0a0`, PostgreSQL
+16.16 in Docker and QMD 2.9.0. A stem names two files: `.json` holds every case with its response,
+`.summary.md` the tables.
+
+| Stem | Model | Outcomes of the 30 cases | What it shows |
+| --- | --- | --- | --- |
+| `20261218T202410Z` | scripted | 12 `hit`, 2 `wrong_source`, 2 `correct_refusal`, 5 `unsupported`, 9 `skipped` | Direct hits and same-name hits all pass; one version trap names both notices with the superseded one first; removal needs a contract operation |
+| `20261218T202545Z` | none | 16 `error`, 5 `unsupported`, 9 `skipped` | Without a model there is no Wiki: search answers `409 index-missing` and ask `503 runtime-unavailable` |
+
+Search took a median of 381 ms (p95 391 ms) in the scripted run.
 
 ## Limits
 
@@ -253,3 +267,6 @@ See `results/*.summary.md`; the JSON file of the same name holds every case with
   120 ms on this host whatever it did, so process start-up and not matching made up most of the
   375 ms per search.
 - The corpus is small and English. It exercises the categories of the issue, not scale.
+- A case whose query holds a bare number can end differently from run to run, because the UUIDs of
+  its citations are new in every run and are indexed like text (see above). Compare a change on the
+  whole table, not on one such case.
