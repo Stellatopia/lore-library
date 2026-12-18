@@ -14,7 +14,7 @@ from fastapi.responses import JSONResponse, PlainTextResponse
 from starlette.concurrency import run_in_threadpool
 from starlette.requests import ClientDisconnect
 
-from lore_library import sources
+from lore_library import sources, submission
 from lore_library.knowledge.service import KnowledgeService
 from lore_library.problems import Problem
 
@@ -64,17 +64,20 @@ Service = Annotated[KnowledgeService, Depends(service)]
 
 # -- LL-F18: raw sources ---------------------------------------------------
 async def upload_body(request: Request):
-    """Receive at most MAX_BYTES of the body within UPLOAD_DEADLINE seconds.
+    """Receive at most the media-specific limit of the body within UPLOAD_DEADLINE seconds.
 
     A longer or stalled body is rejected and its connection closed: the rest of the request is
     neither read nor buffered.
     """
     encoding = request.headers.get("content-encoding", "identity").strip().lower()
     media = request.headers.get("content-type", "").split(";", 1)[0].strip().lower()
-    if media != "application/octet-stream" or encoding not in ("", "identity"):
+    if media not in ("application/octet-stream", submission.MEDIA) or encoding not in ("", "identity"):
         raise Problem("unsupported-media-type")
+    limit = submission.ENVELOPE_LIMIT if media == submission.MEDIA else MAX_BYTES
     declared = request.headers.get("content-length")
-    if declared and (not declared.isdigit() or int(declared) > MAX_BYTES):
+    if declared and (
+        not declared.isascii() or not declared.isdigit() or len(declared) > 16 or int(declared) > limit
+    ):
         raise Problem("source-too-large", close=True)
     loop = asyncio.get_running_loop()
     deadline = loop.time() + UPLOAD_DEADLINE
@@ -85,7 +88,7 @@ async def upload_body(request: Request):
                 if loop.time() > deadline:
                     raise Problem("upload-timeout", close=True)
                 received += len(chunk)
-                if received > MAX_BYTES:
+                if received > limit:
                     raise Problem("source-too-large", close=True)
                 chunks.append(chunk)
     except (TimeoutError, ClientDisconnect):
@@ -111,14 +114,11 @@ def register(app, *, repository, knowledge, store):
     async def create_source(library_id: UUID, request: Request, data: Body, filename: Filename):
         """Upload an original, or submit one as an external Agent (LL #62).
 
-        ``Submission: agent`` marks an Agent's explicit request to save. Such a request carries
-        ``Digest: sha-256=<hex>`` of the bytes; a mismatch stores nothing. A retry of bytes the
-        library already holds returns the stored original. The way an original was provided and its
-        digest are reported in response headers: the stored record is a closed contract and has no
-        field for them.
+        Legacy agent submissions accept an optional digest. The opt-in agent-verified
+        envelope requires an explicit save, original digest and verified statement list.
+        The stored record remains unchanged.
         """
-        if request.headers.get("submission", "direct").strip().lower() not in sources.PROVISIONS:
-            raise Problem("invalid-input")
+        mode, data, count = await run_in_threadpool(submission.check, request.headers, data)
         outcome = await run_in_threadpool(
             sources.intake,
             repository(),
@@ -126,7 +126,7 @@ def register(app, *, repository, knowledge, store):
             library_id,
             filename,
             data,
-            provision=request.headers.get("submission", "direct").strip().lower(),
+            provision=mode,
             save=True,
             declared_digest=request.headers.get("digest"),
         )
@@ -137,6 +137,7 @@ def register(app, *, repository, knowledge, store):
             headers={
                 "Location": f"{LIBRARIES.format(library_id=library_id)}/sources/{record['id']}",
                 "Provision": outcome["provision"],
+                **({"Verified-Statements": str(count)} if count is not None else {}),
                 "Source-Digest": record["sha256"],
                 "Source-Reused": str(outcome["reused"]).lower(),
             },
