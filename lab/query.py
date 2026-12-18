@@ -9,9 +9,11 @@ from urllib.error import HTTPError, URLError
 from urllib.request import Request, urlopen
 from uuid import UUID
 
-from page import answer
+from evidence import rule_pair
+from page import answer, page_references
 from query_hits import solve as usable_hits
-from reliability import supports_fact
+from reliability import supports_fact, valid
+from rule_answer import decide
 
 # Exit codes. A failed request is never printed as a result.
 EXIT_OK, EXIT_INDEX, EXIT_UNAVAILABLE, EXIT_FAILED = 0, 2, 3, 4
@@ -217,6 +219,26 @@ def query(request, library, terms, supports, *, as_of=None, rule_case=None):
             )
         verified[identity(ref)] = resolved
         return resolved
+
+    if rule_case is not None:
+        # A rule and its exception may rank on different pages. Collect only
+        # references, never concatenate snippets or treat ranking as authority.
+        selected = [hits[index] for index in indices]
+        grouped = {"source_refs": [r for hit in selected for r in hit.get("source_refs", [])]}
+        pair = rule_pair(library, grouped, [], rule_case, as_of)
+        path = "snippet"
+        if pair is None:
+            path = "page"
+            filenames = dict.fromkeys(h["document"]["filename"] for h in selected)
+            extra = [ref for name in filenames for ref in page_references(library, name, read, meta)]
+            pair = rule_pair(library, grouped, extra, rule_case, as_of)
+        if pair is None or not all(valid(ref) for ref in pair):
+            return {"path": "insufficient", "reference": None}
+        decision = decide(library, *pair, resolve, supports, as_of=as_of, condition=rule_case["condition"])
+        ref = decision["reference"]
+        if ref is None:
+            return {"path": decision["status"], "reference": None}
+        return {"path": path, "reference": ref, "text": verified[identity(ref)]["text"]}
 
     for index in indices:
         hit = hits[index]

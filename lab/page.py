@@ -51,6 +51,26 @@ def answer(library_id, hit, read, meta, resolve, supports, *, as_of=None, rule_c
     if not wiki.FILENAME.fullmatch(filename):
         return insufficient()
 
+    page_refs = page_references(library_id, filename, read, meta)
+    ref = choose_ref(
+        library_id,
+        hit if rule_case is not None else {},
+        page_refs,
+        checked,
+        supports,
+        as_of=as_of,
+        rule_case=rule_case,
+    )
+    if ref is None:
+        return insufficient()
+    return {"path": "page", "reference": ref}
+
+
+def page_references(library_id, filename, read, meta):
+    """Read only a matched Wiki page and reconstruct citations from current source metadata."""
+    if not wiki.FILENAME.fullmatch(filename):
+        return []
+
     def check(source_id, start, end):
         info = meta.get(source_id)
         if info is None:
@@ -65,20 +85,8 @@ def answer(library_id, hit, read, meta, resolve, supports, *, as_of=None, rule_c
         }
 
     scanned = wiki.scan(read(library_id, filename), check)
-    page_refs = [
+    return [
         {k: v for k, v in r.items() if k not in ("wiki_line", "citation")}
         for r in scanned
         if "source_id" in r
     ]
-    ref = choose_ref(
-        library_id,
-        hit if rule_case is not None else {},
-        page_refs,
-        checked,
-        supports,
-        as_of=as_of,
-        rule_case=rule_case,
-    )
-    if ref is None:
-        return insufficient()
-    return {"path": "page", "reference": ref}
