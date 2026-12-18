@@ -1,0 +1,550 @@
+{
+  "snapshot_response": [
+    [
+      {
+        "status": 200,
+        "media": "text/html",
+        "encoding": "identity",
+        "length": 20,
+        "locations": [],
+        "hops": 0
+      },
+      "html"
+    ],
+    [
+      {
+        "status": 200,
+        "media": "application/pdf",
+        "encoding": "identity",
+        "length": null,
+        "locations": [],
+        "hops": 0
+      },
+      "pdf"
+    ],
+    [
+      {
+        "status": 302,
+        "media": "text/html",
+        "encoding": "identity",
+        "length": 20,
+        "locations": [
+          "/a"
+        ],
+        "hops": 0
+      },
+      "redirect"
+    ],
+    [
+      {
+        "status": 302,
+        "media": "text/html",
+        "encoding": "identity",
+        "length": 20,
+        "locations": [
+          "/a",
+          "/b"
+        ],
+        "hops": 0
+      },
+      null
+    ],
+    [
+      {
+        "status": 200,
+        "media": "text/plain",
+        "encoding": "",
+        "length": 1048576,
+        "locations": [],
+        "hops": 3
+      },
+      "txt"
+    ],
+    [
+      {
+        "status": 206,
+        "media": "text/html",
+        "encoding": "identity",
+        "length": 20,
+        "locations": [],
+        "hops": 0
+      },
+      null
+    ],
+    [
+      {
+        "status": 200,
+        "media": "text/html",
+        "encoding": "identity",
+        "length": 0,
+        "locations": [],
+        "hops": 0
+      },
+      null
+    ],
+    [
+      {
+        "status": 200,
+        "media": "text/html",
+        "encoding": "identity",
+        "length": true,
+        "locations": [],
+        "hops": 0
+      },
+      null
+    ],
+    [
+      {
+        "status": 200,
+        "media": "text/html",
+        "encoding": "identity",
+        "length": -1,
+        "locations": [],
+        "hops": 0
+      },
+      null
+    ],
+    [
+      {
+        "status": 200,
+        "media": "text/html",
+        "encoding": "identity",
+        "length": 1048577,
+        "locations": [],
+        "hops": 0
+      },
+      null
+    ],
+    [
+      {
+        "status": 200,
+        "media": "text/html",
+        "encoding": "identity",
+        "length": 20,
+        "locations": [],
+        "hops": true
+      },
+      null
+    ],
+    [
+      {
+        "status": 200,
+        "media": "text/html",
+        "encoding": "gzip",
+        "length": 20,
+        "locations": [],
+        "hops": 0
+      },
+      null
+    ],
+    [
+      {
+        "status": 200.0,
+        "media": "text/html",
+        "encoding": "identity",
+        "length": 20,
+        "locations": [],
+        "hops": 0
+      },
+      null
+    ],
+    [
+      {
+        "status": 200,
+        "media": "text/html",
+        "encoding": "identity",
+        "length": 20,
+        "locations": [
+          "/"
+        ],
+        "hops": 0
+      },
+      null
+    ],
+    [
+      {
+        "status": 200,
+        "media": "text/html",
+        "encoding": "identity",
+        "length": 20,
+        "locations": [],
+        "hops": 0,
+        "extra": true
+      },
+      null
+    ],
+    [
+      {
+        "status": 200,
+        "media": "application/json",
+        "encoding": "identity",
+        "length": 20,
+        "locations": [],
+        "hops": 0
+      },
+      null
+    ],
+    [
+      {
+        "status": 301,
+        "media": "text/html",
+        "encoding": "identity",
+        "length": 20,
+        "locations": [
+          "/a"
+        ],
+        "hops": 3
+      },
+      null
+    ],
+    [
+      null,
+      null
+    ],
+    [
+      {
+        "status": 307,
+        "media": "text/html",
+        "encoding": "identity",
+        "length": 20,
+        "locations": [
+          ""
+        ],
+        "hops": 0
+      },
+      null
+    ],
+    [
+      {
+        "status": 307,
+        "media": "text/html",
+        "encoding": "identity",
+        "length": 20,
+        "locations": [
+          "\u00e9"
+        ],
+        "hops": 0
+      },
+      null
+    ],
+    [
+      {
+        "status": 307,
+        "media": "text/html",
+        "encoding": "identity",
+        "length": 20,
+        "locations": [
+          "\\x"
+        ],
+        "hops": 0
+      },
+      null
+    ],
+    [
+      {
+        "status": 307,
+        "media": "text/html",
+        "encoding": "identity",
+        "length": 20,
+        "locations": [
+          "a b"
+        ],
+        "hops": 0
+      },
+      null
+    ],
+    [
+      {
+        "status": 307,
+        "media": "text/html",
+        "encoding": "identity",
+        "length": 20,
+        "locations": [
+          "a\n"
+        ],
+        "hops": 0
+      },
+      null
+    ],
+    [
+      {
+        "status": 307,
+        "media": "text/html",
+        "encoding": "identity",
+        "length": 20,
+        "locations": [
+          3
+        ],
+        "hops": 0
+      },
+      null
+    ],
+    [
+      {
+        "status": 301,
+        "media": "text/html",
+        "encoding": "identity",
+        "length": 20,
+        "locations": [
+          "../x"
+        ],
+        "hops": 0
+      },
+      "redirect"
+    ],
+    [
+      {
+        "status": 303,
+        "media": "text/html",
+        "encoding": "identity",
+        "length": 20,
+        "locations": [
+          "../x"
+        ],
+        "hops": 0
+      },
+      "redirect"
+    ],
+    [
+      {
+        "status": 307,
+        "media": "text/html",
+        "encoding": "identity",
+        "length": 20,
+        "locations": [
+          "../x"
+        ],
+        "hops": 0
+      },
+      "redirect"
+    ],
+    [
+      {
+        "status": 308,
+        "media": "text/html",
+        "encoding": "identity",
+        "length": 20,
+        "locations": [
+          "../x"
+        ],
+        "hops": 0
+      },
+      "redirect"
+    ]
+  ],
+  "snapshot_integrity": [
+    [
+      {
+        "kind": "html",
+        "size": 12,
+        "declared": 12,
+        "expected": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "observed": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "signature": false
+      },
+      {
+        "sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "byte_size": 12,
+        "extension": "html",
+        "pinned": true
+      }
+    ],
+    [
+      {
+        "kind": "pdf",
+        "size": 12,
+        "declared": null,
+        "expected": null,
+        "observed": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "signature": true
+      },
+      {
+        "sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "byte_size": 12,
+        "extension": "pdf",
+        "pinned": false
+      }
+    ],
+    [
+      {
+        "kind": "html",
+        "size": 0,
+        "declared": null,
+        "expected": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "observed": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "signature": false
+      },
+      null
+    ],
+    [
+      {
+        "kind": "html",
+        "size": 12,
+        "declared": 5,
+        "expected": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "observed": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "signature": false
+      },
+      null
+    ],
+    [
+      {
+        "kind": "html",
+        "size": 1048577,
+        "declared": null,
+        "expected": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "observed": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "signature": false
+      },
+      null
+    ],
+    [
+      {
+        "kind": "html",
+        "size": 12,
+        "declared": 12,
+        "expected": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+        "observed": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "signature": false
+      },
+      null
+    ],
+    [
+      {
+        "kind": "pdf",
+        "size": 12,
+        "declared": 12,
+        "expected": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "observed": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "signature": false
+      },
+      null
+    ],
+    [
+      {
+        "kind": "html",
+        "size": 12,
+        "declared": 12,
+        "expected": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "observed": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "signature": true
+      },
+      null
+    ],
+    [
+      {
+        "kind": "html",
+        "size": true,
+        "declared": 1,
+        "expected": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "observed": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "signature": false
+      },
+      null
+    ],
+    [
+      {
+        "kind": "html",
+        "size": 12,
+        "declared": 12,
+        "expected": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "observed": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "signature": 0
+      },
+      null
+    ],
+    [
+      {
+        "kind": "doc",
+        "size": 12,
+        "declared": 12,
+        "expected": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "observed": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "signature": false
+      },
+      null
+    ],
+    [
+      {
+        "kind": "html",
+        "size": 12,
+        "declared": 12,
+        "expected": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "observed": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "signature": false,
+        "extra": 1
+      },
+      null
+    ],
+    [
+      {
+        "kind": "html",
+        "size": 12,
+        "declared": 12.0,
+        "expected": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "observed": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "signature": false
+      },
+      null
+    ],
+    [
+      [],
+      null
+    ],
+    [
+      {
+        "kind": "html",
+        "size": 12,
+        "declared": 12,
+        "expected": null,
+        "observed": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+        "signature": false
+      },
+      null
+    ],
+    [
+      {
+        "kind": "html",
+        "size": 12,
+        "declared": 12,
+        "expected": null,
+        "observed": "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx",
+        "signature": false
+      },
+      null
+    ],
+    [
+      {
+        "kind": "html",
+        "size": 12,
+        "declared": 12,
+        "expected": null,
+        "observed": 3,
+        "signature": false
+      },
+      null
+    ],
+    [
+      {
+        "kind": "html",
+        "size": 12,
+        "declared": 12,
+        "expected": null,
+        "observed": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "signature": false
+      },
+      null
+    ],
+    [
+      {
+        "kind": "html",
+        "size": 12,
+        "declared": 12,
+        "expected": null,
+        "observed": null,
+        "signature": false
+      },
+      null
+    ]
+  ]
+}
