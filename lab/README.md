@@ -120,3 +120,33 @@ reopened from its saved list, and on a graph rebuilt for either membership. An e
 cannot be used where the access is gone. Either side of a relation is the only support of that
 side; losing it closes that relation and leaves the unrelated one. The graph path keeps no state
 between calls, so there is no warm cache across calls to test.
+
+## Approved network view
+
+Use the application service in publication.py for a persistent shared network.
+The earlier Scope remains the file-based single-writer experiment. Federation is
+constructed by a trusted host for one network and subject. Its callbacks supply
+current authority, complete live originals, and the durable revision of **all**
+publishable changes including wiki and relationship edits. The revision provider
+must return no revision when owner sharing is withdrawn or unverifiable.
+These are isolated test authorities. No identity or role is taken from query input.
+
+Initialize a dedicated schema once. Propose a library snapshot, review its digest
+and revision in the host, and approve it as a network admin or owner. An identical
+approval is idempotent. A subsequent membership removal invalidates the proposal.
+A changed source or revision is invisible until newly approved. Query through
+Federation.query to filter requested libraries and revalidate after graph access.
+A stale view can deny an otherwise valid request, so obtain a new view for each
+query. No personal source is stored in the network membership tables.
+
+For the live test set NETWORK_TEST_DSN to a disposable local PostgreSQL database
+named network_test on 127.0.0.1 with permission to create a schema. Install the
+project test and graph dependencies, then run from the checkout root
+
+```sh
+PYTHONPATH=.:lab:tests python -m pytest -q lab/test_publication.py
+```
+
+The test owns one random schema per case. The synthetic LightRAG store is separate
+and temporary. This does not implement index erasure, remote authentication or an
+approval UI. The service refuses access through the registered query path.
