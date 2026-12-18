@@ -79,8 +79,10 @@ class Federation:
             )
 
     def _digest(self, name):
+        return self._digest_for(name, self._live().get(name))
+
+    def _digest_for(self, name, originals):
         rev = self._revision(name)
-        originals = self._live().get(name)
         if not originals or type(rev) is not int or rev <= 0:
             return None
         rows = []
@@ -158,6 +160,18 @@ class Federation:
             name for _, name, digest in rows if name is not None and self._digest(name) == digest
         )
         return View(self, rows[0][0] if rows else 0, approved)
+
+    def approved_locator(self, scope, name):
+        if scope.network is not self or not scope.allows(name):
+            return None
+        entry = self._live().get(name)
+        if not isinstance(entry, tuple) or len(entry) != 2 or not scope.allows(name):
+            return None
+        with self._db() as db:
+            _, digest = self._entry(db, name)
+        if not digest or self._digest_for(name, entry) != digest or not scope.allows(name):
+            return None
+        return entry[1]
 
     async def query(self, question, graph, snapshot, requested=None):
         """Use the existing search, rechecking authority after async graph access."""

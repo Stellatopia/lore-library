@@ -150,3 +150,43 @@ PYTHONPATH=.:lab:tests python -m pytest -q lab/test_publication.py
 The test owns one random schema per case. The synthetic LightRAG store is separate
 and temporary. This does not implement index erasure, remote authentication or an
 approval UI. The service refuses access through the registered query path.
+
+## Comparing keyword hits with a verified two-edge graph
+
+The application entry point is `venue_lookup.compare_served`. The trusted host supplies
+the Federation, original HTTP reader and a Locator per approved member. The sample uses
+one approved relationship line per library and one explicit shared venue identifier.
+The two libraries and the nonmember use the same filename. The nonmember has a false
+park for the same identifier. No natural-language relation extraction is assumed.
+
+```text
+Aurora --venue [A / guide.md / line 3]--> Cedar --park [B / guide.md / line 3]--> Delta
+```
+
+| Scope | QMD query Aurora | LightRAG and source verification |
+|---|---|---|
+| A and B | A rank 1, B no hit | Delta and two separately resolved references |
+| A only | A rank 1 | No park or B reference |
+| B withdrawn | May retain A | Insufficient, no prior answer |
+| B unavailable | Partial | Service failure, no prior answer |
+
+The query runs both methods in one request. It reads each line over F22 and
+uses temporary LightRAG storage with the existing deterministic embedding.
+It resolves the evidence again after traversal and rejects changes in network
+version, permissions, ID, revision, line range, digest or text. The graph
+directory is discarded on exit. This rebuilds a bounded view on demand, with
+no persistent shared graph, remote model, original-file copy or incremental
+index synchronization. The host must bind credentials and approvals.
+
+In a disposable combined checkout including the source lifecycle service,
+set the existing PostgreSQL test and QMD variables and NETWORK_TEST_DSN as
+above. The test relies on the sibling service's withdrawal fixture.
+
+```sh
+cp lab/served_venue.py tests/test_served_venue.py
+PYTHONPATH=.:lab:tests python -B -m pytest -q -s tests/test_served_venue.py
+```
+
+The VENUE record includes the keyword ranks by visible library, ordered path,
+references, status and elapsed time. Tests also change a digest, simulate a
+source outage and remove and reapprove the second library during final resolution.
