@@ -105,7 +105,7 @@ def classify(status, body):
     return "request-failed"
 
 
-def query(request, library, terms, supports):
+def query(request, library, terms, supports, *, as_of=None, rule_case=None):
     """First verified reference that supports the question, in the engine's original order.
 
     ``request(path, data=None, text=False)`` must raise QueryError when a request fails.
@@ -116,6 +116,10 @@ def query(request, library, terms, supports):
         library = str(UUID(library))
     except (ValueError, AttributeError, TypeError):
         raise QueryError("request-failed") from None
+    if as_of is not None or rule_case is not None:
+        from membership import day
+
+        day(as_of)
     root = f"/v1/libraries/{library}"
     response = request(root + "/search", {"query": terms})
     indices = usable_hits(response)
@@ -184,18 +188,41 @@ def query(request, library, terms, supports):
 
     verified = {}
 
+    def identity(ref):
+        return tuple(ref[k] for k in ("source_id", "version", "start_line", "end_line", "content_sha256"))
+
     def resolve(ref):
         fields = ("source_id", "version", "start_line", "end_line", "content_sha256")
         resolved = request(root + "/sources/resolve", {"source_ref": {k: ref[k] for k in fields}})
 
-        verified[id(ref)] = resolved
+        if as_of is not None and isinstance(resolved, dict) and resolved.get("status") == "resolved":
+            sid = ref["source_id"]
+            if str(UUID(sid)) != sid:
+                raise QueryError("request-failed")
+            origin = request(root + f"/sources/{sid}/provenance")
+            if (
+                not isinstance(origin, dict)
+                or origin.get("source_id") != sid
+                or origin.get("sha256") != ref["content_sha256"]
+                or not {"valid_from", "valid_until", "published_at"} <= origin.keys()
+            ):
+                return None
+            # Publication, ingestion and the declared effective interval are distinct.
+            resolved = dict(
+                resolved,
+                published=origin["published_at"],
+                ingested=origin["ingested_at"][:10] if type(origin.get("ingested_at")) is str else None,
+                valid_from=origin["valid_from"],
+                valid_until=origin["valid_until"],
+            )
+        verified[identity(ref)] = resolved
         return resolved
 
     for index in indices:
         hit = hits[index]
-        result = answer(library, hit, read, meta, resolve, supports)
+        result = answer(library, hit, read, meta, resolve, supports, as_of=as_of, rule_case=rule_case)
         if result["reference"]:
-            text = verified[id(result["reference"])].get("text")
+            text = verified[identity(result["reference"])].get("text")
             return dict(result, text=text)
     return {"path": "insufficient", "reference": None}
 
