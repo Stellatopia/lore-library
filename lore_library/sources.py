@@ -9,6 +9,7 @@ citation credit.
 """
 
 import hashlib
+import json
 import re
 import unicodedata
 from datetime import UTC
@@ -172,7 +173,60 @@ def _locked_original(conn, library_id, sha256):
     return serialize(row)
 
 
-def intake(repo, store, library_id, filename, data, *, provision="direct", save=True, declared_digest=None):
+def _receipt(store, library_id, source_id, digest):
+    # Addressed only by committed UUIDs. No user-supplied filename or path.
+    data = store.read_optional(str(library_id), str(source_id) + ".origin")
+    if data is None:
+        return None
+    try:
+        record = json.loads(data)
+        if record["source_id"] != str(source_id) or record["sha256"] != digest:
+            raise ValueError
+        return record["claims"]
+    except (ValueError, KeyError, TypeError):
+        raise Problem("source-integrity-failure") from None
+
+
+def provenance(repo, store, library_id, source_id):
+    require_store(store)
+    with repo.transaction() as conn:
+        row = find_source(conn, library_id, source_id)
+        if row[STATUS] == REMOVED:
+            raise Problem("source-not-found")
+        claims = _receipt(store, library_id, source_id, row[6])
+        return {
+            "source_id": str(source_id),
+            "ingested_at": serialize(row)["created_at"],
+            "sha256": row[6],
+            **(claims or {"verification": "unknown", "published_at": None}),
+        }
+
+
+def _match_claim(conn, store, library_id, digest, claims):
+    require_library(conn, library_id, lock=True, active=True)
+    for row in conn.execute(
+        editions(" AND s.sha256 = %s ORDER BY s.created_at, s.id"), (library_id, digest)
+    ).fetchall():
+        if _receipt(store, library_id, row[0], digest) == claims:
+            if row[STATUS] != CURRENT:
+                raise Problem("inactive-original")
+            return serialize(row)
+    return None
+
+
+def intake(
+    repo,
+    store,
+    library_id,
+    filename,
+    data,
+    *,
+    provision="direct",
+    save=True,
+    declared_digest=None,
+    origin=None,
+    verified_statements=None,
+):
     """One intake for an owner's file and for an external Agent's submission (LL #62).
 
     ``provision`` is ``direct`` or ``agent``. Saving needs the caller's explicit request
@@ -190,7 +244,14 @@ def intake(repo, store, library_id, filename, data, *, provision="direct", save=
         return {"saved": False, "provision": provision, "source": None}
     if declared_digest is not None:
         check_digest(data, declared_digest)
-    source, reused = _store(repo, store, library_id, filename, data, deduplicate=provision == "agent")
+    claims = (
+        None
+        if origin is None
+        else {**origin, "provision": provision, "verified_statements": verified_statements}
+    )
+    source, reused = _store(
+        repo, store, library_id, filename, data, deduplicate=provision == "agent", claims=claims
+    )
     return {"saved": True, "provision": provision, "source": source, "reused": reused}
 
 
@@ -199,7 +260,7 @@ def create(repo, store, library_id, filename, data):
     return source
 
 
-def _store(repo, store, library_id, filename, data, *, deduplicate):
+def _store(repo, store, library_id, filename, data, *, deduplicate, claims=None):
     """Publish the file, then commit its metadata under the library's active-state lock.
 
     The file is durable before the commit. A failure known to precede the commit removes the file this
@@ -209,11 +270,15 @@ def _store(repo, store, library_id, filename, data, *, deduplicate):
     require_store(store)
     source_id = uuid4()
     digest = hashlib.sha256(data).hexdigest()
-    published = False
+    published = receipt_saved = False
     try:
         with repo.transaction(mutation=True) as conn:
             if deduplicate:
-                held = _locked_original(conn, library_id, digest)
+                held = (
+                    _locked_original(conn, library_id, digest)
+                    if claims is None
+                    else _match_claim(conn, store, library_id, digest, claims)
+                )
                 if held is not None:
                     return held, True
             require_library(conn, library_id, lock=True, active=True)
@@ -222,8 +287,14 @@ def _store(repo, store, library_id, filename, data, *, deduplicate):
             advance_corpus(conn, library_id)
             store.publish(str(library_id), str(source_id), data)
             published = True
+            if claims is not None:
+                record = {"source_id": str(source_id), "sha256": digest, "claims": claims}
+                store.publish(str(library_id), str(source_id) + ".origin", json.dumps(record).encode())
+                receipt_saved = True
     except BaseException as exc:
         uncertain = isinstance(exc, Problem) and exc.kind == "commit-outcome-unknown"
+        if receipt_saved and not uncertain:
+            store.discard(str(library_id), str(source_id) + ".origin")
         if published and not uncertain:
             store.discard(str(library_id), str(source_id))
         raise

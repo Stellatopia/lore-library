@@ -1060,7 +1060,18 @@ class KnowledgeService:
             "wiki_references": outcome["wiki_references"],
             "run_ok": run_ok,
         }
-        self._keep(library_id, PERSONAL_QUERY, {**result, "run": opencode.public(trace)})
+        # Report only server-controlled state. User text, answers, model fields and
+        # references have the lifetime of the request, including unsuccessful runs.
+        self._keep(
+            library_id,
+            PERSONAL_QUERY,
+            {
+                "schema_version": 1,
+                "mode": PERSONAL_QUERY,
+                "grounding_status": status,
+                "run_ok": bool(run_ok),
+            },
+        )
         return result
 
     def _query_context(self, library_id, question):
