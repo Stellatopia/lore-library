@@ -120,7 +120,8 @@ def _recorded_names(text):
 class Scope:
     """Library membership for one local writer.
 
-    Approved library names are fixed at creation. Membership starts empty and is saved in
+    Approvals restrict visibility and mutations, never the full list persisted to disk.
+    Membership starts empty and is saved in
     ``state`` when one is given. Two files are used:
 
     - ``state``: the saved list of names, replaced atomically.
@@ -146,7 +147,7 @@ class Scope:
         revoked = self._recorded()
         # A removal that is recorded but not yet written into the list.
         self._pending = frozenset(revoked & saved)
-        self._active = (saved - revoked) & self._approved
+        self._members = saved - revoked
         # Removals of this process that could not be written anywhere. They are refused here and
         # asking for them again tries to persist them; after a restart without that they are lost.
         self._unsaved = set()
@@ -156,7 +157,7 @@ class Scope:
     @property
     def pending_revocations(self) -> tuple[str, ...]:
         """Removals that are recorded and in force, whose list on disk is not rewritten yet."""
-        return tuple(sorted(self._pending))
+        return tuple(sorted(self._pending & self._approved))
 
     def _load(self) -> set[str]:
         if not (self.state and self.state.exists()):
@@ -178,7 +179,7 @@ class Scope:
     def _rewrite(self):
         """Write the list without the recorded removals, then drop the record. Best effort."""
         try:
-            _persist_list(self.state, self._active)
+            _persist_list(self.state, self._members)
         except OSError:
             return  # the record stays in force; the next opening tries again
         try:
@@ -194,7 +195,7 @@ class Scope:
         saved = self._load()
         revoked = self._recorded()
         self._pending = frozenset(revoked & saved)
-        self._active = (saved - revoked - self._unsaved) & self._approved
+        self._members = saved - revoked - self._unsaved
 
     def add(self, name: str) -> None:
         self._refresh()
@@ -203,7 +204,7 @@ class Scope:
         # The new state goes on disk first. A new member becomes queryable only afterwards, and
         # an earlier removal of this library is withdrawn from the record only once the list that
         # has it is saved: until then the removal stays in force.
-        updated = self._active | {name}
+        updated = self._members | {name}
         if self.state:
             _persist_list(self.state, updated)
         recorded = self._recorded()
@@ -216,16 +217,16 @@ class Scope:
                     f"membership list updated, but the recorded removal of {name} could not be "
                     "withdrawn; the library stays out after a restart until it is added again"
                 ) from failure
-        self._active = updated
+        self._members = updated
         self._unsaved.discard(name)  # a removal that was never written has nothing to withdraw
 
     def remove(self, name: str) -> None:
         self._refresh()
-        if name not in self._active:
+        if name not in self._approved or name not in self._members:
             if name in self._unsaved:
                 self._persist_removal(name)  # asked for again: try once more to put it on disk
             return  # already out: nothing to write and nothing to report
-        self._active.discard(name)  # refused from now on, whatever the storage does
+        self._members.discard(name)  # refused from now on, whatever the storage does
         if self.state is None:
             return  # nothing is persisted, so there is nothing to record
         self._persist_removal(name)
@@ -242,7 +243,7 @@ class Scope:
         if written:
             self._pending = self._pending | {name}  # on disk as an intent, waiting for the list
         try:
-            _persist_list(self.state, self._active)
+            _persist_list(self.state, self._members)
         except OSError as failure:
             if written:
                 raise OSError(
@@ -256,7 +257,7 @@ class Scope:
                 "the library is admitted again"
             ) from failure
         try:
-            _write_record(self._record, self._recorded() - self._active - {name})
+            _write_record(self._record, self._recorded() - self._members - {name})
         except OSError:
             pass
         self._unsaved.discard(name)
@@ -264,11 +265,11 @@ class Scope:
 
     def allows(self, name: str) -> bool:
         self._refresh()
-        return name in self._active
+        return name in self._approved and name in self._members
 
     def snapshot(self) -> tuple[str, ...]:
         self._refresh()
-        return tuple(sorted(self._active))
+        return tuple(sorted(self._members & self._approved))
 
 
 @dataclass(frozen=True)
