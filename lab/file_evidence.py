@@ -3,9 +3,12 @@
 No URL, user upload or production route. The parser process is not an untrusted-file sandbox.
 """
 
+import csv
 import hashlib
+import json
+import platform
 from importlib.metadata import version
-from io import BytesIO
+from io import BytesIO, StringIO
 from zipfile import BadZipFile
 
 from claim_set import solve as consolidate
@@ -48,6 +51,8 @@ def _reader(kind, raw, warnings, *, fragments=None):
         return lambda locator, expected: compare_pages([pages, expected]) if locator is None else "invalid"
     if kind == "docx":
         doc = Document(stream)
+        if getattr(doc.element, "body", None) is None:
+            raise ValueError("missing Word document body")
         paragraphs = [p.text for p in doc.paragraphs]
         tables = [[[c.text for c in row.cells] for row in t.rows] for t in doc.tables]
         if fragments is not None:
@@ -139,45 +144,81 @@ def verify_fragment(originals, record, locator, claim):
     raw = originals.get(digest)
     if raw is None:
         return False
-    if record["format"] == "md":
+    if record["format"] in _TEXT:
+        if not isinstance(locator, dict) or locator.get("kind") != _TEXT[record["format"]]:
+            return False
         return accept_parsed(raw, declared_sha256=digest, locator=locator, claimed_text=claim)["verified"]
     return check(record["format"], raw, digest, locator, claim) == "verified"
 
 
-def _markdown(raw, digest):
+_TEXT = {"md": "lines", "txt": "lines", "csv": "csv", "json": "json", "jsonl": "jsonl", "html": "html"}
+
+
+def _locations(kind, raw):
+    from lore_library.locate import html_fragments, lines
+
+    if kind in ("txt", "md"):
+        for n, line in enumerate(lines(raw), 1):
+            if line.strip():
+                yield {"kind": "lines", "start_line": n, "end_line": n}
+    elif kind == "csv":
+        for row, fields in enumerate(csv.reader(StringIO(raw.decode(), newline=""), strict=True), 1):
+            for col, value in enumerate(fields, 1):
+                if value.strip():
+                    yield {"kind": "csv", "record": row, "field": col}
+    elif kind == "html":
+        for span in html_fragments(raw):
+            if span["text"].strip():
+                yield {"kind": "html", "fragment": span["text"]}
+    else:
+        docs = lines(raw) if kind == "jsonl" else [raw.decode()]
+        for n, text in enumerate(docs, 1):
+            obj = json.loads(text)
+            if not isinstance(obj, dict) or not obj:
+                raise ValueError("expected a nonempty object")
+            for key in obj:
+                loc = {"kind": kind, "key": key}
+                if kind == "jsonl":
+                    loc["line"] = n
+                yield loc
+
+
+def _text_report(kind, raw, digest):
+    from lore_library.locate import locate
+
     invalid = {"status": "invalid", "accepted": 0}
     if not isinstance(raw, bytes) or not 0 < len(raw) <= 1048576:
         return invalid
     if hashlib.sha256(raw).hexdigest() != digest:
         return {"status": "digest_mismatch", "accepted": 0}
+    fragments = []
     try:
-        lines = raw.decode().splitlines()
-    except UnicodeDecodeError:
+        for loc in _locations(kind, raw):
+            if len(fragments) >= 100:
+                return invalid
+            # Resolve the original token, never a re-serialized number or parsed DOM.
+            fragments.append([loc, locate(raw, loc)["text"]])
+    except (ValueError, csv.Error, RecursionError):
         return invalid
-    fragments = [
-        [{"kind": "lines", "start_line": i, "end_line": i}, line]
-        for i, line in enumerate(lines, 1)
-        if line.strip()
-    ]
-    if not 1 <= len(fragments) <= 100:
+    if not fragments:
         return invalid
-    record = {
-        "format": "md",
+    return {
+        "format": kind,
         "sha256": digest,
         "status": "verified",
         "accepted": len(fragments),
         "fragments": fragments,
+        "tool": "python-stdlib",
+        "version": platform.python_version(),
+        "warnings": [],
     }
-    if not all(verify_fragment({digest: raw}, record, *f) for f in fragments):
-        return invalid
-    return record
 
 
 def import_batch(items, originals):
     """Local synthetic files only. One ordered receipt per input, no network or model."""
     receipts = []
     for kind, raw, digest in items:
-        result = _markdown(raw, digest) if kind == "md" else extract(kind, raw, digest)
+        result = _text_report(kind, raw, digest) if kind in _TEXT else extract(kind, raw, digest)
         if result["status"] == "verified":
             originals.setdefault(digest, raw)
         receipts.append(result)
