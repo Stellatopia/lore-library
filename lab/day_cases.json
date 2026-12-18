@@ -1,0 +1,309 @@
+{
+  "select_rule": [
+    [
+      {
+        "at": "2026-12-18",
+        "condition": true,
+        "general": {},
+        "exception": {},
+        "withdrawn": false
+      },
+      "B"
+    ],
+    [
+      {
+        "at": "2026-12-18",
+        "condition": false,
+        "general": {},
+        "exception": {},
+        "withdrawn": false
+      },
+      "A"
+    ],
+    [
+      {
+        "at": "2026-12-18",
+        "condition": null,
+        "general": {},
+        "exception": {},
+        "withdrawn": false
+      },
+      "clarify"
+    ],
+    [
+      {
+        "at": "2026-12-18",
+        "condition": true,
+        "general": {},
+        "exception": {
+          "from": "2027-01-01"
+        },
+        "withdrawn": false
+      },
+      "A"
+    ],
+    [
+      {
+        "at": "2026-12-18",
+        "condition": true,
+        "general": {},
+        "exception": {},
+        "withdrawn": true
+      },
+      "A"
+    ],
+    [
+      {
+        "at": "2026-02-29",
+        "condition": true,
+        "general": {},
+        "exception": {},
+        "withdrawn": false
+      },
+      "invalid"
+    ],
+    [
+      {
+        "at": "2026-12-18",
+        "condition": true,
+        "general": {
+          "until": "2026-12-18"
+        },
+        "exception": {},
+        "withdrawn": false
+      },
+      "none"
+    ],
+    [
+      {
+        "at": "2026-12-18",
+        "condition": true,
+        "general": {},
+        "exception": {
+          "until": "2026-12-18"
+        },
+        "withdrawn": false
+      },
+      "A"
+    ],
+    [
+      {
+        "at": "2026-12-18",
+        "condition": true,
+        "general": {},
+        "exception": {
+          "from": "2026-12-18",
+          "published": "2027-10-01",
+          "version": 7
+        },
+        "withdrawn": false
+      },
+      "B"
+    ],
+    [
+      {
+        "at": "2026-12-18",
+        "condition": true,
+        "general": {},
+        "exception": {
+          "from": "2026-12-18",
+          "until": "2026-12-18"
+        },
+        "withdrawn": false
+      },
+      "invalid"
+    ],
+    [
+      {
+        "at": "20261218",
+        "condition": true,
+        "general": {},
+        "exception": {},
+        "withdrawn": false
+      },
+      "invalid"
+    ],
+    [
+      {
+        "at": "2026-12-18",
+        "condition": null,
+        "general": {},
+        "exception": {
+          "until": "2026-12-18"
+        },
+        "withdrawn": false
+      },
+      "A"
+    ]
+  ],
+  "affected_items": [
+    [
+      [
+        {
+          "w": [
+            "s"
+          ],
+          "a": [
+            "w"
+          ],
+          "z": [
+            "t"
+          ]
+        },
+        [
+          "s"
+        ],
+        [
+          "a",
+          "w",
+          "z"
+        ]
+      ],
+      {
+        "review": [
+          "a",
+          "w"
+        ],
+        "keep": [
+          "z"
+        ]
+      }
+    ],
+    [
+      [
+        {
+          "w": [
+            "s",
+            "t"
+          ],
+          "a": [
+            "w"
+          ]
+        },
+        [
+          "s"
+        ],
+        [
+          "a"
+        ]
+      ],
+      {
+        "review": [
+          "a"
+        ],
+        "keep": []
+      }
+    ],
+    [
+      [
+        {
+          "w": [
+            "s"
+          ]
+        },
+        [],
+        [
+          "w"
+        ]
+      ],
+      {
+        "review": [],
+        "keep": [
+          "w"
+        ]
+      }
+    ],
+    [
+      [
+        {},
+        [
+          "s"
+        ],
+        []
+      ],
+      {
+        "review": [],
+        "keep": []
+      }
+    ],
+    [
+      [
+        {
+          "a": [
+            "b"
+          ],
+          "b": [
+            "a",
+            "s"
+          ]
+        },
+        [
+          "s"
+        ],
+        [
+          "b",
+          "a",
+          "b"
+        ]
+      ],
+      {
+        "review": [
+          "a",
+          "b"
+        ],
+        "keep": []
+      }
+    ],
+    [
+      [
+        {
+          "a": [
+            "b"
+          ],
+          "b": [
+            "a"
+          ]
+        },
+        [],
+        [
+          "a",
+          "b"
+        ]
+      ],
+      {
+        "review": [],
+        "keep": [
+          "a",
+          "b"
+        ]
+      }
+    ],
+    [
+      [
+        {
+          "w": [
+            "s"
+          ],
+          "z": [
+            "t"
+          ]
+        },
+        [
+          "w"
+        ],
+        [
+          "w",
+          "z"
+        ]
+      ],
+      {
+        "review": [
+          "w"
+        ],
+        "keep": [
+          "z"
+        ]
+      }
+    ]
+  ]
+}
