@@ -134,7 +134,7 @@ def test_an_article_is_read_into_all_its_parts():
 
     article = parse_article(text, DIR)
 
-    assert text == f"---\n{frontmatter.dump(article.frontmatter)}\n---\n{article.body}"
+    assert text == f"---\n{frontmatter.dump(article.frontmatter)}\n---\n\n{article.body}"
     assert article.dir == DIR
     assert article.frontmatter == {"title": TITLE, "category": "reference", "sources": [RAW]}
     assert article.citations == (
@@ -142,7 +142,9 @@ def test_an_article_is_read_into_all_its_parts():
         Citation("k2", RAW, 3, 4, f"{HOURS} 工作时间：上午九点到下午六点。"),
         Citation("k3", RAW, 6, 6, "加班时长的计算见"),
     )
-    assert article.markers == ((8, "k2"), (10, "k1"), (12, "k3"))
+    # Line numbers are those of the file: the front matter and the empty line after it take 6.
+    assert article.body_start_line == 7
+    assert article.markers == ((13, "k2"), (15, "k1"), (17, "k3"))
     assert article.see_also == ("overtime-rules",)
     assert article.sources_section == (RAW,)
 
@@ -215,7 +217,9 @@ summary: "全职员工的工作时间、请假和加班规定。"
     article = parse_article(text, DIR)
 
     assert article.citations == (Citation("k1", RAW, 3, 3, HOURS),)
-    assert article.markers == ((8, "k1"),)
+    # The front matter and the empty line after it take 12 lines: the body starts at line 13.
+    assert article.body_start_line == 13
+    assert article.markers == ((19, "k1"),)
     assert article.see_also == ("overtime-rules",)
     assert article.sources_section == (RAW,)
     assert verify_article(article, lambda path: source()).ok
@@ -309,7 +313,62 @@ def test_code_blocks_are_not_read():
     article = parse_article(text, DIR)
 
     assert article.citations == (citation(),)
-    assert article.markers == ((14, "k1"),)
+    assert article.markers == ((19, "k1"),)
+    assert verify_article(article, lambda path: source()).ok
+
+
+@pytest.mark.parametrize(
+    ("front", "body_start_line", "number"),
+    [
+        ("---\ntitle: 考勤制度\n---\n\n", 5, 5),
+        ("---\ntitle: 考勤制度\n---\n", 4, 4),
+        ("", 1, 1),
+        ("---\n---\n\n", 4, 4),
+    ],
+)
+def test_markers_are_on_the_lines_of_the_file_the_front_matter_counted(front, body_start_line, number):
+    # The line of a marker is the line an editor, Git or QMD gives: the file's own.
+    text = f'{front}{HOURS}[^k1]\n\n[^k1]: "{HOURS}" — [{TITLE}]({LINK}#L3)\n'
+    article = parse_article(text, DIR)
+
+    assert article.body_start_line == body_start_line
+    assert split_lines(article.body)[0] == text.split("\n")[body_start_line - 1]
+    assert article.markers == ((number, "k1"),)
+    assert article.citations == (citation(),)
+    # The line inside the body is that number minus body_start_line plus 1.
+    assert article.markers[0][0] - article.body_start_line + 1 == 1
+
+
+def test_inline_code_is_not_read():
+    text = article_text(
+        "脚注写成 `[^note1]`，``a ` [^k2]`` 也只是例子。\n\n"
+        f"{HOURS}[^k1]\n\n"
+        "没有闭合的 ` 不是代码，[^k3] 在它后面。",
+        [definition("k1", HOURS, "#L3"), definition("k3", "加班时长的计算见", "#L6")],
+    )
+    article = parse_article(text, DIR)
+
+    assert article.markers == ((13, "k1"), (15, "k3"))
+    assert verify_article(article, lambda path: source()).ok
+
+
+def test_white_space_at_the_end_of_a_line_does_not_stop_the_article_from_being_read():
+    clean = article_text(f"{HOURS}[^k1]", [definition("k1", HOURS, "#L3")])
+    hand_edited = (
+        clean.replace(f"{HOURS}[^k1]", f"{HOURS}[^k1]  ", 1)
+        .replace("#L3)\n", "#L3)  \n", 1)
+        .replace("## Sources\n", "## Sources  \n", 1)
+        .replace("— 说明\n", "— 说明\t\n", 1)
+    )
+    assert hand_edited != clean
+    article = parse_article(hand_edited, DIR)
+
+    assert article.citations == parse_article(clean, DIR).citations == (citation(),)
+    assert article.markers == parse_article(clean, DIR).markers
+    # The body itself is given as it is, the white space included.
+    assert split_lines(article.body)[4] == f"{HOURS}[^k1]  "
+    assert split_lines(article.body)[6] == definition("k1", HOURS, "#L3") + "  "
+    assert article.sources_section == (RAW,)
     assert verify_article(article, lambda path: source()).ok
 
 
@@ -388,7 +447,7 @@ def test_a_range_of_exactly_50_lines_and_a_quote_of_exactly_6_characters_pass():
     ],
 )
 def test_when_a_citation_breaks_more_than_one_rule_the_first_counts(cited, of, shown, code):
-    article = Article(DIR, {}, "", (cited,), ((1, cited.key),), (), (cited.path,))
+    article = Article(DIR, {}, "", (cited,), 1, ((1, cited.key),), (), (cited.path,))
 
     result = verify_article(article, lambda path: of, shown={RAW: shown} if shown else None)
 
@@ -421,6 +480,12 @@ def test_the_shown_lines_are_looked_up_by_the_path_of_each_source():
 @pytest.mark.parametrize("status", ["superseded", "expired"])
 def test_a_source_that_expired_or_was_replaced_is_checked_like_any_other(status):
     check = check_citation(citation(), source(status=status, line_offset=2))
+    # With pages, the check still tells where the lines are and on what page.
+    pages = RawSource(RAW, BODY, None, status, TITLE, line_offset=11, page_of_line=lambda line: 1 + line // 5)
+
+    with_pages = check_citation(citation(start=3, end=5), pages)
+
+    assert (with_pages.ok, with_pages.file_line_start, with_pages.page) == (True, 14, 1)
 
     assert (check.ok, check.code) == (True, None)
     assert (check.file_line_start, check.file_line_end, check.page) == (5, 5, None)
@@ -504,7 +569,7 @@ def test_citations_are_in_the_order_of_their_number_and_markers_in_the_order_of_
     article = parse_article(text, DIR)
 
     assert [citation.key for citation in article.citations] == ["k1", "k2", "k10"]
-    assert article.markers == ((6, "k10"), (8, "k2"), (10, "k1"))
+    assert article.markers == ((11, "k10"), (13, "k2"), (15, "k1"))
     assert [check.citation.key for check in verify_article(article, lambda path: source()).checks] == [
         "k1",
         "k2",
@@ -516,7 +581,7 @@ def test_a_footnote_that_the_body_names_twice_is_still_paired():
     text = article_text(f"{HOURS}[^k1]\n\n还是这句。[^k1]", [definition("k1", HOURS, "#L3")])
     article = parse_article(text, DIR)
 
-    assert article.markers == ((6, "k1"), (8, "k1"))
+    assert article.markers == ((11, "k1"), (13, "k1"))
     assert verify_article(article, lambda path: source()).ok
 
 

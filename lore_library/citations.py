@@ -125,11 +125,12 @@ class ArticleError:
 
 @dataclass(frozen=True)
 class Article:
-    dir: str  # wiki/references
-    frontmatter: dict[str, str | list[str]]  # as frontmatter.load gives it
+    dir: str  # topics/finance/references
+    frontmatter: dict[str, frontmatter.Value]  # as frontmatter.load gives it
     body: str  # everything after the front matter, as it is
     citations: tuple[Citation, ...]  # the definitions, by the number in the key
-    markers: tuple[tuple[int, str], ...]  # every [^k] of the body: (line of the body, key), as they come
+    body_start_line: int  # the line of the first line of the body in the file of the article
+    markers: tuple[tuple[int, str], ...]  # every [^k] of the body: (line of the file, key), as they come
     see_also: tuple[str, ...]  # the slugs under See Also, as they come
     sources_section: tuple[str, ...]  # the paths under ## Sources, relative to the library, as they come
 
@@ -207,22 +208,28 @@ def make_citation(
 def parse_article(text: str, article_dir: str) -> Article:
     """Everything this module reads in the file of an article.
 
-    Line numbers of ``markers`` count the lines of the body, which starts after the front matter,
-    from 1. Fenced code blocks (three backticks or three tildes) are left out: neither a marker nor
-    a definition in one is read.
+    Line numbers are those of the file of the article, the first line being 1 and the front matter
+    counted: the same numbers an editor, Git or QMD gives. The line of the body is that number
+    minus ``body_start_line`` plus 1. Fenced code blocks (three backticks or three tildes) and
+    inline code (between backticks) are left out: a marker in one is not read.
+
+    Before a line is read, the white space at its end is taken off, so that a hand edit does not
+    make the whole file unreadable.
 
     Raises ``CitationError`` when a footnote definition does not have the fixed form, when the body
     holds ``[^…]`` with a key that is not ``k`` and digits, or when a path does not lead below
     ``raw/``. Raises ``FrontmatterError`` when the front matter cannot be read.
     """
     head, body = frontmatter.split(text)
+    body_start_line = text.count("\n", 0, len(text) - len(body)) + 1
     citations: list[Citation] = []
     markers: list[tuple[int, str]] = []
     see_also: list[str] = []
     sources: list[str] = []
     fence: tuple[str, int] | None = None  # the character and the length of the fence that is open
     section = None
-    for number, line in enumerate(split_lines(body), start=1):
+    for number, line in enumerate(split_lines(body), start=body_start_line):
+        line = line.rstrip()
         inside = fence is not None
         fence = _fence(fence, line)
         if inside or fence is not None:
@@ -235,7 +242,7 @@ def parse_article(text: str, article_dir: str) -> Article:
         if definition:
             citations.append(_definition(line, _key(definition[1]), article_dir))
             continue
-        markers += [(number, _key(match[1])) for match in MARKER.finditer(line)]
+        markers += [(number, _key(match[1])) for match in MARKER.finditer(_outside_code(line))]
         if section == SEE_ALSO:
             see_also += [match[1].strip() for match in WIKILINK.finditer(line)]
         elif section == SOURCES:
@@ -246,6 +253,7 @@ def parse_article(text: str, article_dir: str) -> Article:
         frontmatter.load(head),
         body,
         tuple(citations),
+        body_start_line,
         tuple(markers),
         tuple(see_also),
         tuple(sources),
@@ -416,6 +424,29 @@ def _fence(fence: tuple[str, int] | None, line: str) -> tuple[str, int] | None:
     if marks and marks[1][0] == fence[0] and len(marks[1]) >= fence[1] and not marks[2].strip():
         return None
     return fence
+
+
+def _outside_code(line: str) -> str:
+    """``line`` without its inline code: what lies between a run of backticks and the next run of
+    just as many. A run that nothing closes is text, as it is in Markdown."""
+    kept: list[str] = []
+    opened: list[str] = []  # what lies since the run that is open
+    run = 0
+    for token in re.split(r"(`+)", line):
+        if token.startswith("`"):
+            if run == 0:
+                run = len(token)
+                opened = [token]
+            elif len(token) == run:
+                run = 0
+                opened = []
+            else:
+                opened.append(token)
+        elif run:
+            opened.append(token)
+        else:
+            kept.append(token)
+    return "".join(kept + opened)
 
 
 def _definition(line: str, key: str, article_dir: str) -> Citation:
