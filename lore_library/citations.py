@@ -80,6 +80,7 @@ class CitationError(ValueError):
     code = "invalid_citation"
 
     def __init__(self, detail: str, key: str | None = None):
+        self.detail = detail
         self.key = key
         super().__init__(f"{self.code}: {detail}")
 
@@ -200,7 +201,7 @@ def make_citation(
         raise CitationError("the lines of a citation are integers", key)
     if not isinstance(quote, str):
         raise CitationError("the quote of a citation is text", key)
-    return Citation(key, resolve_path(path, article_dir), start_line, end_line, clean_quote(quote))
+    return Citation(key, _path_of(path, article_dir, key), start_line, end_line, clean_quote(quote))
 
 
 def parse_article(text: str, article_dir: str) -> Article:
@@ -270,17 +271,16 @@ def render_definition(citation: Citation, title: str, article_dir: str) -> str:
 
 
 def check_citation(
-    citation: Citation, source: RawSource, *, shown: tuple[tuple[int, int], ...] | None = None
+    citation: Citation, source: RawSource | None, *, shown: tuple[tuple[int, int], ...] | None = None
 ) -> Check:
-    """Check one citation against its source: rules 1 and 3 to 7.
+    """Check one citation against its source, by the eight rules in order.
 
-    The file exists, since ``source`` is given; rule 2 is decided by ``verify_article``, which is
-    the one that looks for the file. When ``shown`` is not None, rule 8 is checked as well: the
-    cited lines must lie wholly inside one of its ranges.
+    ``source`` is None when the raw file is not there: that is rule 2. When ``shown`` is not None,
+    rule 8 is checked as well: the cited lines must lie wholly inside one of its ranges.
 
-    Raises ``CitationError`` when ``source`` is not the file the citation names.
+    Raises ``CitationError`` when ``source`` is a file other than the one the citation names.
     """
-    if source.path != citation.path:
+    if source is not None and source.path != citation.path:
         raise CitationError("the source is not the file the citation names", citation.key)
     failure = _failure(citation, source, shown)
     if failure is not None:
@@ -309,24 +309,26 @@ def verify_article(
     there: that is rule 2. ``shown`` gives, for each path relative to the library, the ranges of
     lines the model was shown in this run; a path it does not name counts as shown not at all.
     """
-    checks = tuple(_check(citation, load, shown) for citation in article.citations)
+    checks = tuple(
+        check_citation(
+            citation,
+            load(citation.path),
+            shown=shown.get(citation.path, ()) if shown is not None else None,
+        )
+        for citation in article.citations
+    )
     errors = (*_footnote_errors(article), *_sources_errors(article))
     return ArticleCheck(not errors and all(check.ok for check in checks), checks, errors)
 
 
-def _check(citation, load, shown) -> Check:
-    source = load(citation.path)
-    if source is None:
-        return Check(citation, False, "source_not_found", "the raw file does not exist in this library")
-    ranges = shown.get(citation.path, ()) if shown is not None else None
-    return check_citation(citation, source, shown=ranges)
-
-
-def _failure(citation: Citation, source: RawSource, shown) -> tuple[str, str] | None:
-    """The code and the detail of the first rule the citation fails, or None when it fails none."""
+def _failure(citation: Citation, source: RawSource | None, shown) -> tuple[str, str] | None:
+    """The code and the detail of the first rule the citation fails, or None when it fails none.
+    ``source`` is None when the raw file is not there."""
     start, end, quote = citation.start_line, citation.end_line, citation.quote
     if not (_is_integer(start) and _is_integer(end) and 1 <= start <= end):
         return "invalid_line_range", f"lines {start}-{end} are not a range of positive integers"
+    if source is None:
+        return "source_not_found", "the raw file does not exist in this library"
     lines = split_lines(source.body)
     if end > len(lines):
         return "line_range_out_of_bounds", f"lines {start}-{end} are not within the {len(lines)} lines"
@@ -354,9 +356,9 @@ def _footnote_errors(article: Article) -> list[ArticleError]:
     referenced = Counter(key for _, key in article.markers)
     defined = Counter(citation.key for citation in article.citations)
     errors = [
-        ArticleError("citation_key_mismatch", citation.key, _unpaired(citation.key, defined, referenced))
-        for citation in article.citations
-        if defined[citation.key] != 1 or not referenced[citation.key]
+        ArticleError("citation_key_mismatch", key, _unpaired(key, defined, referenced))
+        for key in dict.fromkeys(citation.key for citation in article.citations)  # each key once
+        if defined[key] != 1 or not referenced[key]
     ]
     errors += [
         ArticleError("citation_key_mismatch", key, f"footnote {key} is in the body and is not defined")
@@ -428,8 +430,20 @@ def _definition(line: str, key: str, article_dir: str) -> Citation:
     if not path or lines is None:
         raise CitationError("the link of a footnote definition does not name a line", key)
     return Citation(
-        key, resolve_path(path, article_dir), int(lines[1]), int(lines[2] or lines[1]), match["quote"]
+        key,
+        _path_of(path, article_dir, key),
+        int(lines[1]),
+        int(lines[2] or lines[1]),
+        match["quote"],
     )
+
+
+def _path_of(path: str, article_dir: str, key: str | None) -> str:
+    """``resolve_path`` for one citation, so that a path that is refused names the citation."""
+    try:
+        return resolve_path(path, article_dir)
+    except CitationError as error:
+        raise CitationError(error.detail, key) from None
 
 
 def _key(key: str) -> str:

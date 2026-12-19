@@ -12,14 +12,21 @@ import pytest
 from lore_library import frontmatter
 from lore_library.citations import (
     MAX_CITATION_LINES,
+    Article,
     Citation,
+    CitationError,
     RawSource,
     check_citation,
+    clean_quote,
     make_citation,
+    normalize,
     parse_article,
     render_definition,
+    resolve_path,
+    split_lines,
     verify_article,
 )
+from lore_library.frontmatter import FrontmatterError
 
 DIR = "wiki/references"
 RAW = "raw/articles/2026-12-20-attendance.md"
@@ -65,10 +72,14 @@ def citation(key="k1", start=3, end=3, quote=HOURS, **changes):
 
 def definition(key, quote, lines, path=RAW, title=TITLE):
     """The line that defines a citation, written by hand in the fixed form."""
-    relative = posixpath.relpath(path, DIR) + lines
-    if any(character in relative for character in " ()"):
-        relative = f"<{relative}>"
-    return f'[^{key}]: "{quote}" — [{title}]({relative})'
+    return f'[^{key}]: "{quote}" — [{title}]({target(path, lines)})'
+
+
+def target(path, fragment=""):
+    """The link to a file as the article writes it: from ``DIR``, and between ``<`` and ``>`` when
+    it holds a space or a parenthesis."""
+    relative = posixpath.relpath(path, DIR) + fragment
+    return f"<{relative}>" if any(character in relative for character in " ()") else relative
 
 
 def article_text(body="", definitions=(), sources=None, sources_section=None):
@@ -76,7 +87,7 @@ def article_text(body="", definitions=(), sources=None, sources_section=None):
     is what ## Sources links to; both name ``RAW`` unless given."""
     sources = [RAW] if sources is None else sources
     sources_section = sources if sources_section is None else sources_section
-    links = "\n".join(f"- [{TITLE}]({posixpath.relpath(path, DIR)}) — 说明" for path in sources_section)
+    links = "\n".join(f"- [{TITLE}]({target(path)}) — 说明" for path in sources_section)
     return "\n".join(
         (
             "---",
@@ -257,3 +268,443 @@ def test_a_source_that_is_not_there_is_not_found():
 
     assert (result.ok, codes(result)) == (False, ["source_not_found"])
     assert result.checks[0].citation == citation()
+
+
+# ---- the edges ------------------------------------------------------------------------
+
+OTHER = "raw/notes/2026-12-21-meeting.md"
+LINK = f"../../{RAW}"  # the link to RAW from the article, before the #L…
+
+
+def refused(call, *args, **kwargs):
+    """Call and give the CitationError it raises, after making sure it raises one."""
+    with pytest.raises(CitationError) as raised:
+        call(*args, **kwargs)
+    return raised.value
+
+
+def checked(text, **kwargs):
+    """The article of ``text`` verified, every cited file being ``BODY`` under its own path."""
+    return verify_article(parse_article(text, DIR), lambda path: replace(source(), path=path), **kwargs)
+
+
+def problems(text):
+    """The code and the key of every error of the article in ``text``, in order."""
+    return [(error.code, error.key) for error in checked(text).errors]
+
+
+def test_code_blocks_are_not_read():
+    text = article_text(
+        "```\n"
+        '[^k2]: "代码里的定义" — [标题](../../raw/articles/2026-12-20-attendance.md#L1)\n'
+        "[^k1] 在代码里的标记\n"
+        "```\n"
+        "~~~text\n"
+        '[^k3]: "也是代码，里面的 ``` 不结束它" — [标题](../../raw/articles/x.md#L1)\n'
+        "```\n"
+        "~~~\n"
+        f"{HOURS}[^k1]",
+        [definition("k1", HOURS, "#L3")],
+    )
+    article = parse_article(text, DIR)
+
+    assert article.citations == (citation(),)
+    assert article.markers == ((14, "k1"),)
+    assert verify_article(article, lambda path: source()).ok
+
+
+@pytest.mark.parametrize(
+    ("text", "expected"),
+    [
+        ("２０２４年１２月２０日", "2024年12月20日"),
+        ("每天 八小时\n　半天", "每天八小时半天"),
+        ("**八小时**_加班_`另`算~见~<规定>", "八小时加班另算见规定"),
+        ("“八小时”„七小时“", '"八小时""七小时"'),
+        ("‘请假’‚审批’", "'请假''审批'"),
+    ],
+)
+def test_normalize_takes_out_what_differs_between_a_quote_and_the_original(text, expected):
+    assert normalize(text) == expected
+
+
+@pytest.mark.parametrize(
+    "quote",
+    [
+        "他说“２０２４年起每日八小时”",
+        "2024 年起每日\n　八小时",
+        "提交，**部门负责人** `_审批_`。",
+        "上午九点到下午六点。 请假需提前一天",
+    ],
+)
+def test_a_quote_that_differs_in_what_normalize_takes_out_still_passes(quote):
+    original = source(body=BODY.replace("工作时间：上午", '他说"２０２４年起每日八小时"。工作时间：上午'))
+
+    assert check_citation(citation(start=3, end=5, quote=quote), original).ok
+
+
+def test_the_digits_of_a_quote_must_be_those_of_the_original():
+    original = source(body=BODY.replace("工作时间：上午", '他说"２０２４年起每日八小时"。工作时间：上午'))
+
+    check = check_citation(citation(quote="2023 年起每日八小时"), original)
+
+    assert (check.ok, check.code) == (False, "quote_not_found")
+
+
+def test_a_range_of_exactly_50_lines_and_a_quote_of_exactly_6_characters_pass():
+    long = _long_source()
+
+    assert check_citation(citation(start=1, end=MAX_CITATION_LINES, quote="第 1 行的规定说明文字"), long).ok
+    assert (
+        check_citation(
+            citation(start=2, end=MAX_CITATION_LINES + 2, quote="第 2 行的规定说明文字"), long
+        ).code
+        == "range_too_large"
+    )
+    assert check_citation(citation(quote="每个工作日工"), source()).ok
+    assert check_citation(citation(quote="每个工作日"), source()).code == "quote_too_short"
+
+
+@pytest.mark.parametrize(
+    ("cited", "of", "shown", "code"),
+    [
+        (citation(start=5, end=3), None, None, "invalid_line_range"),
+        (citation(end=9), None, None, "source_not_found"),
+        (citation(start=70, end=80), _long_source(), None, "line_range_out_of_bounds"),
+        (citation(start=1, end=51, quote="不在"), _long_source(), ((1, 51),), "range_too_large"),
+        (
+            citation(quote="七小时", start=3, end=4),
+            stored(body=BODY.replace("八", "七", 1)),
+            None,
+            "content_hash_mismatch",
+        ),
+        (citation(start=6, end=6, quote="计算见"), source(), ((6, 6),), "quote_too_short"),
+        (
+            citation(start=6, end=6, quote="兼职员工每个工作日工作四小时。"),
+            source(),
+            ((6, 6),),
+            "quote_not_found",
+        ),
+        (citation(start=6, end=6, quote="加班时长的计算见"), source(), ((1, 5),), "lines_not_shown"),
+    ],
+)
+def test_when_a_citation_breaks_more_than_one_rule_the_first_counts(cited, of, shown, code):
+    article = Article(DIR, {}, "", (cited,), ((1, cited.key),), (), (cited.path,))
+
+    result = verify_article(article, lambda path: of, shown={RAW: shown} if shown else None)
+
+    assert [(check.ok, check.code) for check in result.checks] == [(False, code)]
+
+
+def test_only_lines_that_lie_wholly_in_what_was_shown_pass():
+    across = citation(start=5, end=6, quote="部门负责人审批。加班时长的计算见")
+
+    assert check_citation(across, source(), shown=((1, 2), (4, 6))).ok
+    assert check_citation(across, source(), shown=None).ok
+    # A range that is only partly inside, or beside, what was shown fails all the same.
+    for shown in ((), ((1, 5),), ((6, 6),), ((1, 4), (6, 8))):
+        assert check_citation(across, source(), shown=shown).code == "lines_not_shown"
+
+
+def test_the_shown_lines_are_looked_up_by_the_path_of_each_source():
+    text = article_text(
+        f"{HOURS}[^k1]\n\n加班另算。[^k2]",
+        [definition("k1", HOURS, "#L3"), definition("k2", "加班时长的计算见", "#L6")],
+    )
+
+    result = verify_article(parse_article(text, DIR), lambda path: source(), shown={RAW: ((3, 3),)})
+    nothing = verify_article(parse_article(text, DIR), lambda path: source(), shown={OTHER: ((3, 6),)})
+
+    assert [(check.ok, check.code) for check in result.checks] == [(True, None), (False, "lines_not_shown")]
+    assert codes(nothing) == ["lines_not_shown", "lines_not_shown"]
+
+
+@pytest.mark.parametrize("status", ["superseded", "expired"])
+def test_a_source_that_expired_or_was_replaced_is_checked_like_any_other(status):
+    check = check_citation(citation(), source(status=status, line_offset=2))
+
+    assert (check.ok, check.code) == (True, None)
+    assert (check.file_line_start, check.file_line_end, check.page) == (5, 5, None)
+
+
+def test_a_marker_without_a_definition_and_a_definition_without_a_marker():
+    body = f"{HOURS}[^k1]\n\n请假要审批。[^k2]"
+    result = checked(article_text(body, [definition("k1", HOURS, "#L3")]))
+    twice = checked(
+        article_text(f"{HOURS}[^k1]", [definition("k1", HOURS, "#L3"), definition("k1", LEAVE, "#L5")])
+    )
+    unreferenced = checked(
+        article_text(f"{HOURS}[^k1]", [definition("k1", HOURS, "#L3"), definition("k2", LEAVE, "#L5")])
+    )
+
+    assert [(error.code, error.key, error.detail) for error in result.errors] == [
+        ("citation_key_mismatch", "k2", "footnote k2 is in the body and is not defined")
+    ]
+    assert [(error.code, error.key, error.detail) for error in twice.errors] == [
+        ("citation_key_mismatch", "k1", "footnote k1 is defined 2 times")
+    ]
+    assert [(error.code, error.key, error.detail) for error in unreferenced.errors] == [
+        ("citation_key_mismatch", "k2", "footnote k2 is defined and is not in the body")
+    ]
+    # Every citation that is defined holds; the article fails on its footnotes alone.
+    assert result.ok is False and all(check.ok for check in result.checks)
+
+
+def test_sources_must_name_the_cited_files_and_no_others():
+    extra = article_text(f"{HOURS}[^k1]", [definition("k1", HOURS, "#L3")], sources=[RAW, OTHER])
+    missing = article_text(
+        f"{HOURS}[^k1]\n\n加班另算。[^k2]",
+        [definition("k1", HOURS, "#L3"), definition("k2", "加班时长的计算见", "#L6", path=OTHER)],
+        sources=[RAW],
+    )
+
+    assert problems(extra) == [("sources_mismatch", None)]
+    assert checked(extra).errors[0].detail == f"only in sources: {OTHER}"
+    assert problems(missing) == [("sources_mismatch", None)]
+    assert checked(missing).errors[0].detail == f"only in the cited files: {OTHER}"
+
+
+def test_the_sources_section_must_name_the_same_files():
+    added = article_text(f"{HOURS}[^k1]", [definition("k1", HOURS, "#L3")], sources_section=[RAW, OTHER])
+    left_out = article_text(f"{HOURS}[^k1]", [definition("k1", HOURS, "#L3")], sources_section=[])
+
+    assert problems(added) == [("sources_section_mismatch", None)]
+    assert problems(left_out) == [("sources_section_mismatch", None)]
+
+
+def test_an_article_without_citations_fails():
+    empty = article_text("这篇没有引用。", [], sources=[], sources_section=[])
+    # What llm-wiki writes after --fix: the sources are filled in, but nothing is cited.
+    filled = article_text("这篇没有引用。", [])
+
+    assert problems(empty) == [("no_citations", None)]
+    assert problems(filled) == [("no_citations", None), ("sources_mismatch", None)]
+
+
+def test_sources_that_are_not_a_list_fail_both_checks():
+    article = parse_article(article_text(f"{HOURS}[^k1]", [definition("k1", HOURS, "#L3")]), DIR)
+    article = replace(article, frontmatter={**article.frontmatter, "sources": RAW})
+
+    result = verify_article(article, lambda path: source())
+
+    assert [(error.code, error.key) for error in result.errors] == [
+        ("sources_mismatch", None),
+        ("sources_section_mismatch", None),
+    ]
+
+
+def test_citations_are_in_the_order_of_their_number_and_markers_in_the_order_of_the_body():
+    text = article_text(
+        "一[^k10]\n\n二[^k2]\n\n三[^k1]",
+        [
+            definition("k10", LEAVE, "#L5"),
+            definition("k1", HOURS, "#L3"),
+            definition("k2", "工作时间：", "#L4"),
+        ],
+    )
+    article = parse_article(text, DIR)
+
+    assert [citation.key for citation in article.citations] == ["k1", "k2", "k10"]
+    assert article.markers == ((6, "k10"), (8, "k2"), (10, "k1"))
+    assert [check.citation.key for check in verify_article(article, lambda path: source()).checks] == [
+        "k1",
+        "k2",
+        "k10",
+    ]
+
+
+def test_a_footnote_that_the_body_names_twice_is_still_paired():
+    text = article_text(f"{HOURS}[^k1]\n\n还是这句。[^k1]", [definition("k1", HOURS, "#L3")])
+    article = parse_article(text, DIR)
+
+    assert article.markers == ((6, "k1"), (8, "k1"))
+    assert verify_article(article, lambda path: source()).ok
+
+
+def test_wikilinks_are_read_only_under_see_also():
+    text = article_text(
+        f"见 [[overtime-rules]]。{HOURS}[^k1]",
+        [definition("k1", HOURS, "#L3")],
+        sources_section=[OTHER, RAW],
+    )
+    article = parse_article(text, DIR)
+
+    assert article.see_also == ("overtime-rules",)
+    assert article.sources_section == (OTHER, RAW)
+
+
+@pytest.mark.parametrize("path", ["raw/notes/Meeting Notes.md", "raw/notes/Meeting (1).md"])
+def test_a_raw_file_whose_name_has_a_space_or_a_parenthesis_is_linked_between_angle_brackets(path):
+    made = make_citation("k1", path, 3, 3, HOURS, DIR)
+    line = render_definition(made, "会议记录", DIR)
+    article = parse_article(
+        article_text(f"{HOURS}[^k1]", [line], sources=[path], sources_section=[path]), DIR
+    )
+
+    assert line == f'[^k1]: "{HOURS}" — [会议记录](<{posixpath.relpath(path, DIR)}#L3>)'
+    assert article.citations == (made,)
+    assert (article.frontmatter["sources"], article.sources_section) == ([path], (path,))
+
+
+def test_brackets_in_the_title_do_not_end_the_name_of_the_link():
+    line = render_definition(citation(), "考勤[制度]规定", DIR)
+
+    assert line == f'[^k1]: "{HOURS}" — [考勤［制度］规定](../../raw/articles/2026-12-20-attendance.md#L3)'
+    assert parse_article(article_text(f"{HOURS}[^k1]", [line]), DIR).citations == (citation(),)
+
+
+def test_an_article_at_the_root_of_the_wiki_links_a_raw_file_by_its_path():
+    made = make_citation("k1", RAW, 3, 5, HOURS, "")
+    line = render_definition(made, TITLE, "")
+    text = article_text(f"{HOURS}[^k1]", [line]).replace("../../raw/", "raw/")
+
+    assert line == f'[^k1]: "{HOURS}" — [{TITLE}](raw/articles/2026-12-20-attendance.md#L3-L5)'
+    article = parse_article(text, "")
+    assert article.citations == (Citation("k1", RAW, 3, 5, HOURS),)
+    assert article.sources_section == (RAW,)
+
+
+def test_a_quote_that_would_not_read_back_is_not_rendered():
+    error = refused(render_definition, citation(quote='他说"你好"'), TITLE, DIR)
+
+    assert (error.code, error.key) == ("invalid_citation", "k1")
+    assert refused(render_definition, citation(quote="两行\n引文"), TITLE, DIR).key == "k1"
+    # What a model hands back is cleaned first, so it reaches render_definition written the safe way.
+    made = make_citation("k1", RAW, 3, 3, '  他说"你好"，\n  每天。 ', DIR)
+    assert made == citation(quote="他说”你好”， 每天。")
+    article = parse_article(article_text(f"{HOURS}[^k1]", [render_definition(made, TITLE, DIR)]), DIR)
+    assert article.citations == (made,)
+
+
+def test_whether_the_first_line_is_before_the_last_is_left_to_the_check():
+    made = make_citation("k1", RAW, 5, 3, HOURS, DIR)
+
+    assert made == citation(start=5, end=3)
+    assert check_citation(made, source()).code == "invalid_line_range"
+
+
+def test_a_source_that_is_another_file_than_the_citation_names_is_refused():
+    error = refused(check_citation, citation(), source(path=OTHER))
+
+    assert (error.code, error.key) == ("invalid_citation", "k1")
+
+
+@pytest.mark.parametrize(
+    ("changes", "key"),
+    [
+        ({"key": "note1"}, None),
+        ({"key": "k"}, None),
+        ({"key": "K1"}, None),
+        ({"key": 1}, None),
+        ({"path": "../../concepts/overtime-rules.md"}, "k1"),
+        ({"path": "raw/../notes/x.md"}, "k1"),
+        ({"start_line": "3"}, "k1"),
+        ({"end_line": 3.0}, "k1"),
+        ({"start_line": True}, "k1"),
+        ({"quote": [HOURS]}, "k1"),
+    ],
+)
+def test_make_citation_refuses_what_is_not_written_the_fixed_way(changes, key):
+    arguments = {
+        "key": "k1",
+        "path": "../../raw/articles/2026-12-20-attendance.md",
+        "start_line": 3,
+        "end_line": 3,
+        "quote": HOURS,
+        "article_dir": DIR,
+        **changes,
+    }
+
+    error = refused(make_citation, **arguments)
+
+    assert (error.code, error.key) == ("invalid_citation", key)
+
+
+@pytest.mark.parametrize(
+    ("body", "lines", "key"),
+    [
+        ("正文[^note1]。", [], None),
+        ("正文[^k]。", [], None),
+        ("", [f'[^k1]: "引文" — [标题]({LINK})'], "k1"),
+        ("", [f'[^k1]: "引文" - [标题]({LINK}#L3)'], "k1"),
+        ("", [f'[^k1]: "引文" — [标题]({LINK}#L3) 还有别的'], "k1"),
+        ("", [f"[^k1]: 引文 — [标题]({LINK}#L3)"], "k1"),
+        ("", [f'[^k1]: "引文" — [标题]({LINK}#第3行)'], "k1"),
+        ("", ['[^note1]: "引文" — [标题](' + LINK + "#L3)"], None),
+        ("", ['[^k1]: "引文" — [标题](../../concepts/other.md#L3)'], "k1"),
+    ],
+)
+def test_an_article_with_a_footnote_not_in_the_fixed_form_cannot_be_read(body, lines, key):
+    error = refused(parse_article, article_text(f"{HOURS}[^k1]\n\n{body}", lines), DIR)
+
+    assert (error.code, error.key) == ("invalid_citation", key)
+
+
+def test_a_link_under_sources_that_does_not_lead_below_raw_cannot_be_read():
+    text = article_text(
+        f"{HOURS}[^k1]",
+        [definition("k1", HOURS, "#L3")],
+        sources_section=["wiki/concepts/overtime-rules.md"],
+    )
+
+    error = refused(parse_article, text, DIR)
+
+    assert (error.code, error.key) == ("invalid_citation", None)
+
+
+def test_an_article_whose_front_matter_cannot_be_read_is_not_read():
+    text = article_text(f"{HOURS}[^k1]", [definition("k1", HOURS, "#L3")]).replace(
+        'category: "reference"', "category: {kind: reference}", 1
+    )
+
+    with pytest.raises(FrontmatterError):
+        parse_article(text, DIR)
+
+
+@pytest.mark.parametrize(
+    ("text", "lines"),
+    [("一\n二\n", ("一", "二")), ("一\n二", ("一", "二")), ("一\n\n", ("一", "")), ("", ("",))],
+)
+def test_lines_are_split_at_line_feeds_and_a_last_one_starts_no_line(text, lines):
+    assert split_lines(text) == lines
+
+
+def test_a_quote_is_put_on_one_line():
+    assert (
+        clean_quote('  全职员工\n  每个  工作日\t工作八小时。"引文"  ')
+        == "全职员工 每个 工作日 工作八小时。”引文”"
+    )
+
+
+@pytest.mark.parametrize(
+    ("path", "resolved"),
+    [
+        ("raw/articles/x.md", "raw/articles/x.md"),
+        ("../../raw/articles/x.md", "raw/articles/x.md"),
+        ("./../../raw/articles/x.md", "raw/articles/x.md"),
+        ("raw/articles/../notes/x.md", "raw/notes/x.md"),
+    ],
+)
+def test_a_path_is_resolved_to_the_library(path, resolved):
+    assert resolve_path(path, DIR) == resolved
+
+
+def test_a_path_that_starts_with_raw_needs_no_article_directory():
+    assert resolve_path("raw/notes/Meeting, Notes: 1.md", "") == "raw/notes/Meeting, Notes: 1.md"
+    assert resolve_path("raw/x.md", None) == "raw/x.md"
+
+
+@pytest.mark.parametrize(
+    ("path", "article_dir"),
+    [
+        ("../../concepts/x.md", DIR),
+        ("raw/../notes/x.md", DIR),
+        ("../../raw/x.md", "topics/finance/references"),
+        ("../../../raw/x.md", DIR),
+        ("/raw/x.md", DIR),
+        ("", DIR),
+    ],
+)
+def test_a_path_that_does_not_lead_below_raw_is_refused(path, article_dir):
+    error = refused(resolve_path, path, article_dir)
+
+    assert (error.code, error.key) == ("invalid_citation", None)
