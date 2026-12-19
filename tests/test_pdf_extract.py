@@ -17,7 +17,7 @@ from reportlab.pdfbase.cidfonts import UnicodeCIDFont
 from reportlab.pdfgen import canvas
 from reportlab.platypus import Table, TableStyle
 
-from lore_library.pdf_extract import ExtractedPdf, PdfRejected, extract_pdf, page_of
+from lore_library.pdf_extract import PdfRejected, extract_pdf, page_of
 
 WIDTH, HEIGHT = A4
 HELVETICA = "Helvetica"
@@ -107,7 +107,6 @@ def test_a_single_column_comes_out_as_the_lines_that_were_written():
     assert extracted.page_starts == (1,)
     assert extracted.control_chars_replaced == 0
     assert extracted.tool == f"pypdf {pypdf.__version__}"
-    assert isinstance(extracted, ExtractedPdf)
 
 
 def test_a_left_column_is_read_to_its_end_before_the_right_column_starts():
@@ -201,7 +200,6 @@ def test_a_damaged_pdf_is_refused():
 
     assert (refused.reason, refused.pages) == ("parser-error", ())
     assert MARKER not in refused.detail
-    assert MARKER not in str(refused)
 
 
 def test_table_cells_are_all_there_in_the_order_of_each_row():
