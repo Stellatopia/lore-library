@@ -1,21 +1,21 @@
-# Agent and contributor instructions
+# LoreLibrary 开发约定
 
-## Adopted standards
+个人知识库引擎，对外提供 CLI 和 HTTP 接口。文件加 Git 与可选的旧 PostgreSQL 存储并存。
 
-Read the [product documentation](docs/README.md), approved Issue, relevant Living Architecture and Living Specifications, and actual repository state.
+## 开始之前
 
-Apply the applicable independently reviewed [DomainBricks engineering standards](https://github.com/Stellatopia/domain-bricks/tree/e6884a300eb341927b5dd091c747fc61a1171a60/docs/standards) adopted through [LoreLibrary #41](https://github.com/Stellatopia/lore-library/pull/41). Preserve previously adopted applicable requirements unless explicitly superseded. Changes to the adopted baseline require applicable independent review and approval.
+读 [README](README.md)、[架构概览](docs/technical/architecture/overview.md)和指派的 Issue。发现 Issue 未覆盖的设计问题时记录现象并交回。
 
-DomainBricks is the authority for shared architecture, SDD, documentation, protected testing, review, security, agent execution and GitHub management requirements. Apply those requirements according to scope and risk, without duplicating or overriding them locally. Unreviewed skills and unrelated asset deliveries are not prerequisites.
+## 写代码
 
-## Product-specific decisions
+一个 Issue 对应一个分支，每个分支只有一个写入人。
+先跑通主路径，再验证边界。保留已有测试与断言。
+Python 3.12，使用 `uv sync --frozen` 安装锁定依赖。按[本地开发文档](docs/technical/local-development.md)运行 Ruff 和 pytest。
 
-- Use Python, FastAPI and PostgreSQL. Reuse the independently accepted [Python/PostgreSQL development environment](https://github.com/Stellatopia/domain-bricks/tree/d59ebb31ef111088f6230da5d27519679c8c1621/environments/python-postgresql) when applicable. Maintain a separate product dependency lock. Confirm actual consumer readiness and separate development/test, runtime and migration authority. Do not reprovision shared infrastructure or run destructive environment verification without authorization.
-- Maintain product architecture and specifications at the locations defined in [product documentation](docs/README.md).
-- Product-specific verification includes actual retrieval and source-reference resolution, resource authorization, stale or invalid references, separation of raw and derived material, evidence independence and revocation, and reproducible retrieval and grounding evaluation, where applicable.
+## 验证
 
-## Project-specific governance
+运行适用的格式检查、静态检查和测试，记录命令、结果、跳过项及原因。合并前确认 CI 的 `verify` 通过。缺少检查时在 PR 中说明。
 
-- Work within the approved repository, topic branch, execution scope, permissions, environment and tool/network/model budget. Apply the adopted stop and approval requirements. Writes to main, shared-history rewrites, unrelated repository changes and merge require separate authorization.
-- Engineering Issues use English and Simplified Chinese descriptions, one stable ID, one hierarchy and one Project status. Sensitive cross-visibility relationships use approved private mappings.
-- Use the Reviewer Bot for formal PR decisions under the adopted Review Standard, including mandatory independent pre-merge review and applicable CP6 independent acceptance. Merge requires authorized preflight of current revisions, Bot approval, blocking finding dispositions, CI and applicable independent acceptance; do not rely on native required-approval counts as a substitute.
+## 不要做
+
+不直写 `main`，不强推，不提交凭据，不改无关仓库。合并须由维护者明确授权，由实现者之外的人执行。
