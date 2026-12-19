@@ -402,6 +402,11 @@ def test_runtime_written_gitignore_symlink_refused(prepared_settings, session, s
         external.unlink()
 
 
+@pytest.mark.skipif(
+    sys.platform != "linux",
+    reason="the owned-group cleanup under test reads /proc (opencode._group_alive), which only Linux "
+    "provides: the cleanup is NOT TESTED on this platform; see docs/technical/local-development.md",
+)
 @pytest.mark.parametrize("inherit_stderr", [False, True], ids=["detached-pipe", "inherited-pipe"])
 def test_timeout_does_not_leave_owned_wrapper_child_running(
     prepared_settings, session, monkeypatch, inherit_stderr
