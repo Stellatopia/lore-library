@@ -3,15 +3,20 @@
 Environment:
   LORELIBRARY_TEST_DATABASE_URL        runtime login for the dedicated test database (required)
   LORELIBRARY_TEST_DATABASE_NAME       expected current_database() (default lore_library_test)
-  LORELIBRARY_TEST_ADMIN_URL           migration authority as a libpq conninfo over the local Unix
-                                       socket, e.g. ``host=/path/to/run port=5432 user=postgres``;
-                                       enables ``admin`` tests and, with the next variable, the
+  LORELIBRARY_TEST_ADMIN_URL           migration authority as a libpq conninfo or URL, e.g.
+                                       ``host=/path/to/run port=5432 user=postgres``; enables
+                                       ``admin`` tests and, with the next two variables, the
                                        cleanup of run-owned content rows
   LORELIBRARY_TEST_CLUSTER_ID          pg_control_system().system_identifier of the private lab
                                        cluster; proven equal for both logins before content cleanup
+  LORELIBRARY_TEST_ADMIN_TRANSPORT     ``socket`` (default) or ``tcp``; see ``admin_transport``
 
 Tests use synthetic records only and never reset the shared database. Known run-owned IDs
 are removed at session teardown. Unattributed new rows are reported, never deleted.
+
+Every service is reached over loopback and never through a proxy. macOS proxy settings are read by
+httpx and urllib for loopback addresses as well, so ``127.0.0.1`` and ``localhost`` are excluded from
+proxying before the first client exists. Exclusions already present in the environment are kept.
 """
 
 import json
@@ -52,6 +57,17 @@ UNAVAILABLE_TYPES = {
     "urn:lorelibrary:problem:commit-outcome-unknown",
 }
 COLUMNS = "id::text, name, description, status, revision, created_at, updated_at"
+
+for _name in ("NO_PROXY", "no_proxy"):
+    os.environ[_name] = ",".join(
+        dict.fromkeys(
+            [
+                *(entry.strip() for entry in os.environ.get(_name, "").split(",")),
+                "127.0.0.1",
+                "localhost",
+            ]
+        )
+    )
 
 
 def env(name, default=None):
@@ -331,20 +347,57 @@ def libraries(client, db):
     harness.cleanup()
 
 
-@pytest.fixture(scope="session")
-def admin_url():
-    """The migration authority as a libpq conninfo or URL; it must be the local-socket superuser."""
-    value = env("LORELIBRARY_TEST_ADMIN_URL")
-    if not value:
-        pytest.skip("LORELIBRARY_TEST_ADMIN_URL is not set")
+ADMIN_TRANSPORTS = ("socket", "tcp")
+
+
+def admin_transport():
+    """How the tests reach the migration authority: over the local Unix socket, or over loopback TCP.
+
+    The socket is the default, as in CI. ``LORELIBRARY_TEST_ADMIN_TRANSPORT=tcp`` is for a cluster that
+    runs in a container on macOS, where no host process can open the socket directory: the authority
+    must then be the loopback endpoint, still without a password. TCP is never selected implicitly:
+    the variable is absent for the default, and any other value is refused.
+    """
+    transport = env("LORELIBRARY_TEST_ADMIN_TRANSPORT", "socket")
+    assert transport in ADMIN_TRANSPORTS, (
+        f"LORELIBRARY_TEST_ADMIN_TRANSPORT must be one of {ADMIN_TRANSPORTS}: {transport!r}"
+    )
+    return transport
+
+
+def verified_admin_conninfo(value):
+    """The migration authority as libpq conninfo, refused unless it is the expected login and endpoint.
+
+    ``admin_url`` and the cleanup connection prove the same things; the cluster identity is proven
+    separately by the connection that writes (``verified_cleanup_connection``).
+    """
     parameters = conninfo_to_dict(value)
     host = parameters.get("host", "")
     assert parameters.get("user") == "postgres", "migration authority must be the postgres login"
-    assert host.startswith("/") and "," not in host and not parameters.get("hostaddr"), (
-        "migration authority must use the local Unix socket directory"
-    )
-    assert not parameters.get("password"), "socket authority must not carry a password"
+    if admin_transport() == "socket":
+        assert host.startswith("/") and "," not in host and not parameters.get("hostaddr"), (
+            "migration authority must use the local Unix socket directory"
+        )
+    else:
+        assert host == "127.0.0.1" and "," not in host and not parameters.get("hostaddr"), (
+            "migration authority must use the loopback TCP endpoint"
+        )
+    assert not parameters.get("password"), "migration authority must not carry a password"
     return make_conninfo(**parameters)
+
+
+def authority_is_local():
+    """Whether the migration authority connection has no server address: true only on the socket."""
+    return admin_transport() == "socket"
+
+
+@pytest.fixture(scope="session")
+def admin_url():
+    """The migration authority as a libpq conninfo; it must be the superuser on the expected endpoint."""
+    value = env("LORELIBRARY_TEST_ADMIN_URL")
+    if not value:
+        pytest.skip("LORELIBRARY_TEST_ADMIN_URL is not set")
+    return verified_admin_conninfo(value)
 
 
 @pytest.fixture(scope="session")
@@ -353,7 +406,7 @@ def admin(admin_url):
         assert conn.execute(
             "SELECT current_database(), current_user, inet_server_addr() IS NULL, rolsuper "
             "FROM pg_roles WHERE rolname = current_user"
-        ).fetchone() == ("postgres", "postgres", True, True), "Unexpected migration authority"
+        ).fetchone() == ("postgres", "postgres", authority_is_local(), True), "Unexpected migration authority"
         yield conn
 
 
@@ -361,7 +414,7 @@ def admin(admin_url):
 class Disposable:
     """A fresh database with its own least-privilege login, mirroring the F51 isolation contract.
 
-    Migration/admin access goes through the Unix socket; the runtime login uses TCP like F51.
+    Migration/admin access uses the authority endpoint of ``admin_url``; the runtime login uses TCP.
     """
 
     admin_url: str
@@ -596,7 +649,7 @@ def verified_cleanup_connection(run_dsn, db):
     """The migration authority on the runtime login's own database, proven before any write.
 
     Both logins must name the same database of the explicitly identified cluster: the authority is
-    a Unix-socket superuser (``admin_url``), the runtime login is the unprivileged test role, and
+    a superuser (``admin_url``), the runtime login is the unprivileged test role, and
     the test DSN must not be the ambient shell default. The runtime login's own DELETE is not a
     fallback; the authority must not be the runtime login itself.
     """
@@ -611,13 +664,7 @@ def verified_cleanup_connection(run_dsn, db):
         "(pg_control_system().system_identifier of the private lab cluster)"
     )
     runtime = cluster_identity(db)
-    parameters = conninfo_to_dict(value)
-    host = parameters.get("host", "")
-    assert parameters.get("user") == "postgres", "migration authority must be the postgres login"
-    assert host.startswith("/") and "," not in host and not parameters.get("hostaddr"), (
-        "migration authority must use the local Unix socket directory"
-    )
-    assert not parameters.get("password"), "socket authority must not carry a password"
+    parameters = conninfo_to_dict(verified_admin_conninfo(value))
     ambient = env("LORE_LIBRARY_DATABASE_URL")
     assert not ambient or make_conninfo(ambient) != make_conninfo(run_dsn), (
         "LORELIBRARY_TEST_DATABASE_URL is the ambient shell default, not an isolated test database"
@@ -627,7 +674,8 @@ def verified_cleanup_connection(run_dsn, db):
     try:
         authority = cluster_identity(conn)
         assert authority[0] == runtime[0], "Cleanup authority is not on the runtime login's database"
-        assert authority[1] == "postgres" and authority[3] is True and authority[4] is True, (
+        local = authority_is_local()
+        assert authority[1] == "postgres" and authority[3] is local and authority[4] is True, (
             "Unexpected cleanup authority"
         )
         assert authority[2] == runtime[2] == int(expected_cluster), (
@@ -945,6 +993,11 @@ def real_model_runtime():
     """
     if env("LORE_LIBRARY_TEST_LLM") != "1":
         pytest.skip("LORE_LIBRARY_TEST_LLM is not 1: no real OpenCode is launched")
+    if sys.platform != "linux":
+        pytest.skip(
+            "Real OpenCode run refused: refuse_unless_offline proves the loopback-only network "
+            "namespace through /sys/class/net, which only Linux provides"
+        )
     missing = [name for name in REAL_SETTINGS.values() if not env(name)]
     assert not missing, f"Real OpenCode run refused; explicit settings missing: {missing}"
     model = env(REAL_SETTINGS["model"])
