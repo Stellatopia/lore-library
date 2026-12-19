@@ -95,12 +95,26 @@ def repository_toplevel(directory):
     return os.path.realpath(result.stdout.decode().strip()) if result.returncode == 0 else None
 
 
+def git_directory(directory):
+    """The Git directory of the repository that contains ``directory``, or None outside any.
+
+    Unlike the top level, it is found below a working tree and inside a ``.git`` directory itself, where
+    Git names no top level.
+    """
+    result = _git(directory, ["rev-parse", "--absolute-git-dir"], check=False)
+    return result.stdout.decode().strip() if result.returncode == 0 else None
+
+
 def refuse_inside_repository(directory):
-    """A library is never created or opened inside the working tree of another repository."""
+    """A library is never created or opened inside another repository: neither in its working tree nor
+    in its Git directory (``.git``), where Git names no top level but still finds the repository."""
     parent = Path(directory)
     toplevel = repository_toplevel(parent)
     if toplevel is not None:
         raise LibraryError("library-inside-repository", f"{parent} is inside the repository {toplevel}")
+    found = git_directory(parent)
+    if found is not None:
+        raise LibraryError("library-inside-repository", f"{parent} is inside the Git directory {found}")
 
 
 class LibraryGit:
@@ -150,14 +164,21 @@ class LibraryGit:
 
     def log(self):
         """Every commit, newest first: (id, committer time as ISO 8601, subject)."""
-        lines = self.run("log", "--format=%H%x00%cI%x00%s").splitlines()
-        return [tuple(line.split("\0")) for line in lines]
+        # Split on the line feed alone: a name or a file name may hold U+2028 or another character
+        # that ``str.splitlines`` cuts at, and it is part of the subject.
+        lines = self.run("log", "--format=%H%x00%cI%x00%s").split("\n")
+        return [tuple(line.split("\0")) for line in lines if line]
 
     def content(self, revision, path):
         """Exact bytes of ``path`` as stored in ``revision``."""
         if not REVISION.fullmatch(revision):
             raise LibraryError("invalid-revision", revision)
         return self.command(["show", f"{revision}:{path}"]).stdout
+
+    def tracked(self, directory):
+        """Paths below ``directory`` as HEAD holds them, unquoted and without line splitting."""
+        listing = self.run("ls-tree", "-r", "-z", "--name-only", "HEAD", "--", directory)
+        return [path for path in listing.split("\0") if path]
 
     def files(self, revision, directory):
         """Paths below ``directory`` as stored in ``revision``."""

@@ -23,6 +23,14 @@ Every path below the library is opened one level at a time without following a s
 ``lore_library.source_store`` does. Listings skip ``.git`` and the dot directories of this module.
 Writes of one instance are serialized; writes from several processes are not coordinated. A write
 ended by a crash leaves its directories behind, and later writes are refused until they are removed.
+No read serves what such a write left without its commit either: the Wiki and ``library.json`` once
+the replacement began (``wiki/.previous``, ``.lore/library.json``), an original HEAD does not hold. What
+is committed stays readable (``history``, ``wiki_at``, ``log``).
+
+No level above the library is a symbolic link: every directory from the root of the file system down
+to the parent of the library is opened as a directory without following a link, before a library is
+created or opened and again before each write, because some steps of a write and the reading of an
+original name the library by its path.
 """
 
 import hashlib
@@ -53,7 +61,8 @@ RAW = "raw"
 WIKI = "wiki"
 STATE = ".lore"
 STAGING = ".staging"  # the next Wiki, complete before it replaces the current one
-PREVIOUS = ".previous"  # the withdrawn articles, kept until the commit exists
+PREVIOUS = ".previous"  # the withdrawn articles and their metadata, kept until the commit exists
+KEPT = f"{STATE}/{INFO}"  # the library.json of before a write, moved aside until its commit exists
 INFO_FIELDS = {"id", "name", "description", "status", "revision"}
 SOURCE_FIELDS = {"filename", "format", "version", "byte_size", "line_count", "sha256", "created_at"}
 ARTICLE_FIELDS = {"filename", "title", "citations", "unverified", "created_at", "sha256"}
@@ -168,6 +177,33 @@ def _component(name):
     return isinstance(name, str) and COMPONENT.fullmatch(name) is not None
 
 
+def refuse_through_link(path):
+    """Refuse ``path`` while one of the levels above it is a symbolic link.
+
+    Every directory from the root of the file system down to the parent of ``path`` is opened as a
+    directory without following a link. ``path`` itself is not touched. A level that is not there is
+    reported as missing, one that is not a directory as such.
+    """
+    absolute = Path(path).absolute()
+    parent = os.open(absolute.anchor, source_store.DIR_FLAGS)
+    try:
+        for name in absolute.parts[1:-1]:
+            try:
+                following = os.open(name, source_store.DIR_FLAGS, dir_fd=parent)
+            except OSError:
+                if _exists(parent, name) and stat.S_ISLNK(
+                    os.stat(name, dir_fd=parent, follow_symlinks=False).st_mode
+                ):
+                    raise LibraryError("symbolic-link", name) from None
+                if _exists(parent, name):
+                    raise LibraryError("not-a-directory", name) from None
+                raise LibraryError("path-missing", name) from None
+            os.close(parent)
+            parent = following
+    finally:
+        os.close(parent)
+
+
 # ---- the library ------------------------------------------------------------------
 
 
@@ -200,6 +236,7 @@ class DiskLibrary:
             raise LibraryError("invalid-library", "a name is required")
         if description is not None and not isinstance(description, str):
             raise LibraryError("invalid-library", "the description is text or absent")
+        refuse_through_link(path)
         refuse_inside_repository(path.absolute().parent)
         try:
             path.mkdir(mode=0o700)  # nothing is replaced: the directory must not exist
@@ -235,8 +272,9 @@ class DiskLibrary:
 
     @classmethod
     def open(cls, path, *, clock=None):
-        """The library at ``path``: a repository of its own, outside every other repository."""
+        """The library at ``path``: a repository of its own, outside every other repository and link."""
         path = Path(path)
+        refuse_through_link(path)
         refuse_inside_repository(path.absolute().parent)
         try:
             root = os.open(path, source_store.DIR_FLAGS)
@@ -281,7 +319,32 @@ class DiskLibrary:
     def info(self):
         """``library.json``: id, name, description, status and revision."""
         with self._lock:
+            self._refuse_leftover(STATE, INFO)  # the file in place may count a write that has no commit
             return self._info()
+
+    def _leftover(self, *names):
+        """Whether the entry ``names`` below the library exists; a directory of the library that is
+        gone counts as empty."""
+        try:
+            directory = _chain(os.dup(self._root), *names[:-1])
+        except LibraryError as error:
+            if error.reason == "path-missing":
+                return False
+            raise
+        try:
+            return _exists(directory, names[-1])
+        finally:
+            os.close(directory)
+
+    def _refuse_leftover(self, *names):
+        """No read serves what a write left without its commit: ``names`` marks such a write."""
+        if self._leftover(*names):
+            raise LibraryError("unfinished-write", f"{'/'.join(names)} exists from an earlier write")
+
+    def _committed(self, raw):
+        """Source ids whose record HEAD holds: an original below ``raw`` without one has no commit."""
+        held = self.git.tracked(RAW)
+        return {path.split("/")[1] for path in held if path.endswith(f"/{SOURCE}")}
 
     def _record(self, raw, source_id):
         directory = _directory(raw, source_id)
@@ -298,7 +361,12 @@ class DiskLibrary:
         with self._lock:
             raw = _chain(os.dup(self._root), RAW)
             try:
-                records = [(source_id, self._record(raw, source_id)) for source_id in _entries(raw)]
+                held = self._committed(raw)
+                records = []
+                for source_id in _entries(raw):
+                    if source_id not in held:
+                        raise LibraryError("unfinished-write", f"{RAW}/{source_id} has no commit")
+                    records.append((source_id, self._record(raw, source_id)))
             finally:
                 os.close(raw)
         return [record for _, record in sorted(records, key=lambda item: (item[1]["created_at"], item[0]))]
@@ -306,10 +374,14 @@ class DiskLibrary:
     def source(self, source_id):
         """The exact bytes of one original; refused when they no longer match size and digest."""
         with self._lock:
+            refuse_through_link(self.path)  # the bytes are read by path
             raw = _chain(os.dup(self._root), RAW)
             try:
-                known = _component(source_id) and _exists(raw, source_id)
-                record = self._record(raw, source_id) if known else None
+                record = None
+                if _component(source_id) and _exists(raw, source_id):
+                    if source_id not in self._committed(raw):
+                        raise LibraryError("unfinished-write", f"{RAW}/{source_id} has no commit")
+                    record = self._record(raw, source_id)
             finally:
                 os.close(raw)
             if record is None:
@@ -325,6 +397,7 @@ class DiskLibrary:
     def articles(self):
         """``_articles.json``: the metadata of every article of the current Wiki, by filename."""
         with self._lock:
+            self._refuse_leftover(WIKI, PREVIOUS)  # the next Wiki may be in place without its commit
             wiki = _chain(os.dup(self._root), WIKI)
             try:
                 stored = json.loads(_read(wiki, ARTICLES)) if _exists(wiki, ARTICLES) else []
@@ -345,6 +418,7 @@ class DiskLibrary:
     def article(self, filename):
         """The body of one article of the current Wiki."""
         with self._lock:
+            self._refuse_leftover(WIKI, PREVIOUS)  # the body may be the one of a Wiki without its commit
             wiki = _chain(os.dup(self._root), WIKI)
             try:
                 if not _component(filename) or not _exists(wiki, filename):
@@ -383,9 +457,10 @@ class DiskLibrary:
             lines = _read(self._root, LOG).decode("utf-8").splitlines()
         records = []
         for line in lines:
-            _, time, operation, commit, *rest = line.split(" ")
-            if line[:2] != "- " or rest or not re.fullmatch(r"[0-9a-f]{40}", commit):
-                raise LibraryError("not-a-log", LOG)
+            fields = line.split(" ")
+            if line[:2] != "- " or len(fields) != 4 or not re.fullmatch(r"[0-9a-f]{40}", fields[3]):
+                raise LibraryError("not-a-log", LOG)  # checked before anything is taken apart
+            _, time, operation, commit = fields
             records.append({"time": time, "operation": operation, "commit": commit})
         return records
 
@@ -395,6 +470,7 @@ class DiskLibrary:
     def _writing(self):
         """What a write needs: the lock of the instance, the proofs of the repository, a restore point."""
         with self._lock:
+            refuse_through_link(self.path)  # several steps of a write name the library by its path
             self.git.assert_toplevel()
             self._refuse_unfinished()
             index, restore = self.path / ".git" / "index", self.path / STATE / f"index.{secrets.token_hex(8)}"
@@ -421,7 +497,7 @@ class DiskLibrary:
             index.unlink(missing_ok=True)
 
     def _refuse_unfinished(self):
-        """A write ended by a crash leaves its directories behind; no later write continues on top."""
+        """A write ended by a crash leaves its files and directories behind; no later write builds on them."""
         wiki = _chain(os.dup(self._root), WIKI)
         try:
             unfinished = [f"{WIKI}/{name}" for name in (STAGING, PREVIOUS) if _exists(wiki, name)]
@@ -430,6 +506,8 @@ class DiskLibrary:
         state = _chain(os.dup(self._root), STATE)
         try:
             unfinished += [f"{STATE}/{name}" for name in os.listdir(state) if name.startswith("index.")]
+            if _exists(state, INFO):
+                unfinished.append(KEPT)
         finally:
             os.close(state)
         if unfinished:
@@ -451,9 +529,51 @@ class DiskLibrary:
             os.close(descriptor)
 
     def _commit(self, before, instant, paths, message):
-        """Count the write in ``library.json`` and commit it together with ``paths``."""
+        """Count the write in ``library.json`` and commit it together with ``paths``.
+
+        The ``library.json`` of before is moved aside into ``.lore``, not copied, and stays there until
+        the commit exists. Putting it back after a failure is a move as well, so a failed write is undone
+        without writing a byte: a disk that is full cannot stop it half way. While the copy is there,
+        ``library.json`` may count a write that has no commit.
+        """
+        state = _chain(os.dup(self._root), STATE)
+        try:
+            os.rename(INFO, INFO, src_dir_fd=self._root, dst_dir_fd=state)
+        finally:
+            os.close(state)
         _write(self._root, INFO, _encoded({**before, "revision": before["revision"] + 1}))
-        return self.git.commit(message, [INFO, *paths], instant)
+        try:
+            commit = self.git.commit(message, [INFO, *paths], instant)
+        except LibraryError as error:
+            if _uncertain(error):  # the commit may exist: the file in place belongs to it
+                self._drop_kept()
+            raise
+        self._drop_kept()
+        return commit
+
+    def _drop_kept(self):
+        """The commit exists (or may): the copy of before is of no use. One that cannot be removed stays
+        and goes on refusing ``info()`` and later writes."""
+        state = _chain(os.dup(self._root), STATE)
+        try:
+            with suppress(OSError):
+                os.unlink(INFO, dir_fd=state)
+        finally:
+            os.close(state)
+
+    def _restore_info(self):
+        """Put the ``library.json`` of before back: one move, nothing written.
+
+        Nothing was moved aside when there is no copy. A copy that cannot be moved back stays, and the
+        file in place is not served nor is a later write allowed on top of it.
+        """
+        state = _chain(os.dup(self._root), STATE)
+        try:
+            if _exists(state, INFO):
+                os.rename(INFO, INFO, src_dir_fd=state, dst_dir_fd=self._root)
+                os.fsync(self._root)
+        finally:
+            os.close(state)
 
     def ingest(self, filename, data, *, source_id=None):
         """Store one original and its record in one commit; return the record (``source.json``)."""
@@ -482,7 +602,7 @@ class DiskLibrary:
                     raise LibraryError("source-exists", source_id)  # an original is never replaced
             finally:
                 os.close(raw)
-            before, replaced = self._info(), False
+            before = self._info()
             try:
                 try:
                     source_store.SourceStore(self.path / RAW).publish(source_id, ORIGINAL, data)
@@ -493,13 +613,11 @@ class DiskLibrary:
                     _write(directory, SOURCE, _encoded(record))
                 finally:
                     os.close(directory)
-                replaced = True
                 commit = self._commit(before, instant, [f"{RAW}/{source_id}"], f"ingest: {filename}")
             except BaseException as error:
                 if not _uncertain(error):  # the commit may exist after all: its files stay
                     shutil.rmtree(self.path / RAW / source_id, ignore_errors=True)  # made by this write
-                    if replaced:
-                        _write(self._root, INFO, _encoded(before))
+                    self._restore_info()
                 raise
         self._append(instant, "ingest", commit)
         return record
@@ -524,11 +642,17 @@ class DiskLibrary:
         return metadata["articles"]
 
     def _replace_wiki(self, wiki, entries, instant, verify):
+        """Swap the Wiki in and commit it; undo the swap by moves alone when the commit is not made.
+
+        The earlier ``_articles.json`` leaves with the withdrawn articles into ``wiki/.previous`` and is
+        moved back, never written again. A step of the undoing that fails leaves ``.previous`` in place,
+        with whatever could not be moved back: the Wiki is then not served, and no later write goes on top.
+        """
         before = self._info()
-        earlier = _read(wiki, ARTICLES) if _exists(wiki, ARTICLES) else None
+        earlier = _exists(wiki, ARTICLES)
         staged, withdrawn, replaced = [], [], False
         staging = previous = None
-        commit, uncertain = None, False
+        commit, uncertain, recovered = None, False, True
         try:
             staging = _directory(wiki, STAGING, create=True)
             for entry in entries:
@@ -547,6 +671,8 @@ class DiskLibrary:
                 for entry in entries
             ]
             previous = _directory(wiki, PREVIOUS, create=True)
+            if earlier:
+                os.rename(ARTICLES, ARTICLES, src_dir_fd=wiki, dst_dir_fd=previous)
             for name in _entries(wiki):  # the current articles leave; anything else stays
                 if FILENAME.fullmatch(name):
                     if not stat.S_ISREG(os.stat(name, dir_fd=wiki, follow_symlinks=False).st_mode):
@@ -564,34 +690,47 @@ class DiskLibrary:
         except BaseException as error:
             uncertain = _uncertain(error)  # the commit may exist after all: nothing of it is undone
             if not uncertain:
-                for name in staged:  # the library returns to what it was, step by step
-                    with suppress(OSError):
-                        os.unlink(name, dir_fd=wiki)
+                for name in staged:  # the library returns to what it was, by moves and removals only
+                    recovered &= _removed(name, wiki)
                 for name in withdrawn:
-                    with suppress(OSError):
+                    try:
                         os.rename(name, name, src_dir_fd=previous, dst_dir_fd=wiki)
-                if replaced:
-                    if earlier is None:
-                        with suppress(OSError):
-                            os.unlink(ARTICLES, dir_fd=wiki)
-                    else:
-                        _write(wiki, ARTICLES, earlier)
-                    _write(self._root, INFO, _encoded(before))
+                    except OSError:
+                        recovered = False
+                if replaced and not earlier:
+                    recovered &= _removed(ARTICLES, wiki)
+                if earlier and previous is not None:  # replaces the new metadata when it was written
+                    try:
+                        os.rename(ARTICLES, ARTICLES, src_dir_fd=previous, dst_dir_fd=wiki)
+                    except OSError:
+                        recovered = False
+                self._restore_info()
             raise
         finally:
             if previous is not None:
                 os.close(previous)
-                # Once the commit exists the withdrawn articles are gone. After a failure the
-                # directory is empty, and what could not be moved back stays there for recovery.
+                # Once the commit exists the withdrawn articles are gone. After a failure the directory
+                # is removed only when everything moved back; otherwise it stays and the Wiki is not served.
                 if commit is not None or uncertain:
                     shutil.rmtree(self.path / WIKI / PREVIOUS, ignore_errors=True)
-                else:
+                elif recovered:
                     with suppress(OSError):
                         os.rmdir(PREVIOUS, dir_fd=wiki)
             if staging is not None:
                 os.close(staging)
                 shutil.rmtree(self.path / WIKI / STAGING, ignore_errors=True)  # empty after the moves
         return {"articles": articles, "commit": commit}
+
+
+def _removed(name, parent):
+    """Whether the entry ``name`` below ``parent`` is gone; a removal that fails is reported, not raised."""
+    try:
+        os.unlink(name, dir_fd=parent)
+    except FileNotFoundError:
+        return True
+    except OSError:
+        return False
+    return True
 
 
 def _articles(articles):

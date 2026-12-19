@@ -44,6 +44,26 @@ def test_a_library_inside_a_code_repository_is_refused_when_opened(tmp_path):
     assert refused.value.reason == "library-inside-repository"
 
 
+def test_a_library_is_not_created_inside_the_git_directory_of_a_code_repository(tmp_path):
+    """Below ``.git`` Git names no top level; the repository is still there."""
+    code = code_repository(tmp_path / "code")
+    with pytest.raises(LibraryError) as refused:
+        DiskLibrary.create(code / ".git" / "notes", name="Notes", clock=clock())
+    assert refused.value.reason == "library-inside-repository"
+    assert not (code / ".git" / "notes").exists()
+    assert git("status", "--porcelain", cwd=code) == ""
+
+
+def test_a_library_inside_the_git_directory_of_a_code_repository_is_refused_when_opened(tmp_path):
+    code = code_repository(tmp_path / "code")
+    DiskLibrary.create(tmp_path / "notes", name="Notes", clock=clock()).close()
+    shutil.move(str(tmp_path / "notes"), code / ".git" / "notes")
+    with pytest.raises(LibraryError) as refused:
+        DiskLibrary.open(code / ".git" / "notes")
+    assert refused.value.reason == "library-inside-repository"
+    assert git("rev-parse", "--show-toplevel", cwd=code).strip() == str(code.resolve())
+
+
 @pytest.mark.parametrize("present", ["nothing", "a library.json", "an empty .git"])
 def test_a_directory_that_is_not_a_library_is_refused(tmp_path, present):
     plain = tmp_path / "plain"

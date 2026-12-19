@@ -20,13 +20,13 @@ The single-user trust boundary is the local host/operator. Bind the development 
 
 The module keeps these rules, each covered by `tests/test_library_disk.py` or `tests/test_library_git.py`:
 
-- A library is never created or opened inside another repository, and the top level Git names for it is its own directory.
+- A library is never created or opened inside another repository, neither in its working tree nor below its Git directory, and the top level Git names for it is its own directory.
 - Git runs only through `library_git.py`: with `-C` and the library directory, without any `GIT_*` variable of the caller, without global or system configuration, hooks or signing, and with the committer `LoreLibrary <lore@localhost>`.
-- One successful write (`create`, `ingest`, `publish`) is one commit whose subject is `<operation>: <summary>`. A failed write restores the files, the index and `library.json`, and adds no commit. Objects that `git add` wrote for the failed write stay unreferenced in `.git/objects` until Git prunes them. When the commit may exist although the write failed (`commit-outcome-unknown`), nothing is undone.
+- One successful write (`create`, `ingest`, `publish`) is one commit whose subject is `<operation>: <summary>`. A failed write restores the files, the index and `library.json`, and adds no commit. The undoing writes nothing: the earlier `_articles.json` and `library.json` are moved aside and moved back, so a full disk cannot stop it half way. When a move back fails, what stayed is marked and not served. Objects that `git add` wrote for the failed write stay unreferenced in `.git/objects` until Git prunes them. When the commit may exist although the write failed (`commit-outcome-unknown`), nothing is undone.
 - `publish` replaces the whole Wiki: it writes the next one to `wiki/.staging`, hands that directory to the caller's verification, moves the files into place, writes `_articles.json` and commits.
 - `log.md` receives the line of a write once its commit exists, so the newest line is part of the next commit.
-- Every path below the library is opened one level at a time without following a symbolic link. Listings skip `.git` and the dot directories of the module.
-- Writes of one instance are serialized. Writes from several processes are not coordinated. A write ended by a crash leaves `wiki/.staging`, `wiki/.previous` or `.lore/index.*` behind, and later writes are refused until they are removed.
+- Every path below the library is opened one level at a time without following a symbolic link, and no level above the library may be a symbolic link. Listings skip `.git` and the dot directories of the module.
+- Writes of one instance are serialized. Writes from several processes are not coordinated. A write ended by a crash leaves `wiki/.staging`, `wiki/.previous`, `.lore/library.json` or `.lore/index.*` behind, and later writes are refused until they are removed. No read serves what such a write left without its commit: while `wiki/.previous` exists the Wiki and `library.json` are refused, while `.lore/library.json` exists `library.json` is refused, and an original below `raw/` that HEAD does not hold is refused (`unfinished-write`). What is committed stays readable through `history` and `wiki_at`.
 
 Not decided yet, tracked in the Issue: who configures the root of the library directories, how `revision` in `library.json` relates to the ETag of the API, and how very large originals are handled.
 

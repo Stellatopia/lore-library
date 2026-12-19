@@ -5,7 +5,12 @@ They cover the writes of the module, the state a failed write leaves behind, and
 """
 
 import json
+import os
 import shutil
+import subprocess
+import sys
+from itertools import count
+from pathlib import Path
 
 import pytest
 from library_tools import article, clock, git, sha256, state, tree
@@ -478,3 +483,343 @@ def test_a_symbolic_link_below_the_library_is_refused_and_not_followed(tmp_path,
         library = DiskLibrary.open(link, clock=clock())
         action(library)
     assert tree(outside) == before
+
+
+@pytest.mark.parametrize("below", [1, 2, 3])
+def test_a_link_at_any_level_above_the_library_is_refused(tmp_path, below):
+    """Not only the library itself: a link one, two or three levels above it, with real
+    directories in between."""
+    real = tmp_path / "real"
+    (real / "one" / "two").mkdir(parents=True)
+    link = tmp_path / "link"
+    link.symlink_to(real, target_is_directory=True)
+    above = ["one", "two"][: below - 1]
+    through, direct = link.joinpath(*above, "notes"), real.joinpath(*above, "notes")
+    with pytest.raises(LibraryError) as refused:
+        DiskLibrary.create(through, name="Notes", clock=clock())
+    assert refused.value.reason == "symbolic-link"
+    assert not direct.exists() and names(real / "one" / "two") == []
+    DiskLibrary.create(direct, name="Notes", clock=clock()).close()
+    before = tree(direct)
+    with pytest.raises(LibraryError) as refused:
+        DiskLibrary.open(through, clock=clock())
+    assert refused.value.reason == "symbolic-link"
+    assert tree(direct) == before
+
+
+def test_a_level_above_the_library_that_becomes_a_link_is_refused(tmp_path):
+    """The library was opened through real directories; one of them is replaced by a link afterwards."""
+    holder = tmp_path / "holder"
+    holder.mkdir()
+    library = DiskLibrary.create(holder / "notes", name="Notes", clock=clock())
+    try:
+        library.ingest("rules.md", ORIGINAL, source_id=FIRST)
+        moved = tmp_path / "moved"
+        holder.rename(moved)
+        holder.symlink_to(moved, target_is_directory=True)
+        before = state(moved / "notes")
+        for step in (
+            lambda: library.source(FIRST),
+            lambda: library.ingest("plan.csv", b"a,b\n1,2\n", source_id=SECOND),
+        ):
+            with pytest.raises(LibraryError) as refused:
+                step()
+            assert refused.value.reason == "symbolic-link"
+        assert state(moved / "notes") == before
+    finally:
+        library.close()
+
+
+# ---- a write ended by a hard exit ------------------------------------------------------
+
+
+HARD_EXIT = 93
+CRASHING_WRITE = """
+import os
+import sys
+from datetime import UTC, datetime
+
+from lore_library import library_disk
+from lore_library.library_disk import DiskLibrary
+
+path, where, step = sys.argv[1:4]
+library = DiskLibrary.open(path, clock=lambda: datetime(2026, 12, 19, 9, tzinfo=UTC))
+write, command = library_disk._write, library.git.command
+
+
+def crashing_write(parent, name, data):
+    if step == "before the record" and name == library_disk.SOURCE:
+        os._exit(93)
+    write(parent, name, data)
+
+
+def crashing_command(arguments, instant=None, check=True):
+    if arguments[0] == "commit":
+        if step == "before the commit":
+            os._exit(93)
+        command(arguments, instant, check)
+        os._exit(93)
+    return command(arguments, instant, check)
+
+
+def entry(filename, title, content, citations):
+    return {"filename": filename, "title": title, "content": content, "citations": citations, "unverified": 0}
+
+
+library_disk._write, library.git.command = crashing_write, crashing_command
+if where == "ingest":
+    library.ingest("plan.csv", b"a,b\\n1,2\\n", source_id="21111111-2222-4333-8444-555555555555")
+else:
+    library.publish(
+        [entry("01-rules.md", "Rules", "# Rules v2\\n", 3), entry("03-new.md", "New", "# New\\n", 0)]
+    )
+"""
+
+
+def hard_exit(path, where, step):
+    """Run one write in a process that ends at ``step``; return the exit status of that process."""
+    root = Path(library_disk.__file__).resolve().parent.parent
+    result = subprocess.run(
+        [sys.executable, "-c", CRASHING_WRITE, str(path), where, step],
+        cwd=path.parent,
+        env={**os.environ, "PYTHONPATH": str(root)},
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert result.returncode == HARD_EXIT, result.stderr
+    return result.returncode
+
+
+EARLIER_WIKI = {"01-rules.md": "# Rules v1\n", "02-old.md": "# Old\n"}
+SWAPPED = [  # staged for the commit when the process ends before it
+    "D  wiki/02-old.md",
+    "M  library.json",
+    "M  wiki/01-rules.md",
+    "M  wiki/_articles.json",
+    "A  wiki/03-new.md",
+]
+# The withdrawn articles in wiki/.previous; an empty directory such as wiki/.staging is not reported.
+WITHDRAWN = [f"?? wiki/.previous/{name}" for name in ("01-rules.md", "02-old.md", "_articles.json")]
+STORED = [f"A  raw/{SECOND}/original", f"A  raw/{SECOND}/source.json"]  # staged for the commit
+
+
+@pytest.mark.parametrize(
+    "where, step, changed, untracked, unserved",
+    [
+        ("publish", "before the commit", SWAPPED, WITHDRAWN, ["info", "articles", "article"]),
+        ("publish", "after the commit", [], WITHDRAWN, ["info", "articles", "article"]),  # not cleaned up
+        ("ingest", "before the record", [], [f"?? raw/{SECOND}/original"], ["sources"]),
+        ("ingest", "before the commit", ["M  library.json", *STORED], [], ["info", "sources"]),
+    ],
+)
+def test_no_read_serves_what_a_hard_exit_left_without_its_commit(
+    published, where, step, changed, untracked, unserved
+):
+    """The process ends where the write stands between its files and its commit (or just after it)."""
+    path = published.path
+    served = {
+        "info": published.info(),
+        "articles": published.articles(),
+        "article": published.article("01-rules.md"),
+        "sources": published.sources(),
+        "source": published.source(FIRST),
+    }
+    before = state(path)
+    assert hard_exit(path, where, step) == HARD_EXIT
+    after = state(path)
+    assert sorted(after["status"].splitlines()) == sorted([*changed, " M log.md", *untracked])
+    reopened = DiskLibrary.open(path, clock=clock())
+    try:
+        committed = step == "after the commit"
+        assert (after["head"] != before["head"]) is committed
+        assert after["commits"] == str(int(before["commits"]) + committed)
+        assert len(reopened.log()) == 3  # the line of the write that did not end is missing
+        reads = {
+            "info": (reopened.info, served["info"]),
+            "articles": (reopened.articles, served["articles"]),
+            "article": (lambda: reopened.article("01-rules.md"), served["article"]),
+            "sources": (reopened.sources, served["sources"]),
+            "source": (lambda: reopened.source(FIRST), served["source"]),
+        }
+        for name, (read, expected) in reads.items():
+            if name in unserved:
+                with pytest.raises(LibraryError, match="unfinished-write"):
+                    read()
+            else:
+                assert read() == expected  # what was committed before is still what a read returns
+        if where == "ingest":
+            with pytest.raises(LibraryError, match="unfinished-write"):
+                reopened.source(SECOND)  # the original of the write that did not end
+        else:
+            with pytest.raises(LibraryError, match="source-not-found"):
+                reopened.source(SECOND)
+        expected = {"01-rules.md": "# Rules v2\n", "03-new.md": "# New\n"} if committed else EARLIER_WIKI
+        assert reopened.wiki_at(after["head"])["articles"] == expected  # history names what HEAD holds
+        with pytest.raises(LibraryError, match="unfinished-write"):
+            reopened.ingest("plan.csv", b"a,b\n1,2\n", source_id=SECOND)
+    finally:
+        reopened.close()
+
+
+# ---- a write whose undoing fails ------------------------------------------------------
+
+
+def full_disk(original):
+    """Every write of article metadata and of ``library.json`` fails: the disk is full from the swap on."""
+
+    def write(parent, name, data):
+        if name in (library_disk.ARTICLES, library_disk.INFO):
+            raise OSError(28, "injected: no space left")
+        return original(parent, name, data)
+
+    return write
+
+
+def test_the_undoing_of_a_failed_publish_writes_nothing(published, monkeypatch):
+    library = published
+    before = state(library.path)
+    monkeypatch.setattr(library_disk, "_write", full_disk(library_disk._write))
+    with pytest.raises(LibraryError) as refused:
+        library.publish([article("01-rules.md", "# Rules v2\n"), article("03-new.md", "# New\n")])
+    assert refused.value.reason == "io-failure"
+    assert state(library.path) == before  # undone by moves and removals: nothing more could fail
+    assert library.article("01-rules.md") == "# Rules v1\n" and library.article("02-old.md") == "# Old\n"
+
+
+def fail_to_put_back(name, original):
+    """Let the second move of ``name`` fail: the first is a step of the write, the second its undoing."""
+    moves = count()
+
+    def rename(source, target, *arguments, **options):
+        if source == name == target and next(moves):
+            raise OSError(5, "injected: the move back fails")
+        return original(source, target, *arguments, **options)
+
+    return rename
+
+
+STAYS = {  # what stays in wiki/.previous once the undoing stops, and what the Wiki then holds
+    "an article": (["02-old.md"], [".previous", "01-rules.md", "_articles.json"]),
+    "the metadata": (["_articles.json"], [".previous", "01-rules.md", "02-old.md", "_articles.json"]),
+}
+MOVED_BACK = {"an article": "02-old.md", "the metadata": library_disk.ARTICLES}
+UNSERVED = {
+    "an article": ["articles", "article"],
+    "the metadata": ["articles", "article"],
+    "library.json": ["info"],
+}
+UNRESTORED = {  # what Git reports, beyond the line of log.md that is always uncommitted
+    "an article": [" D wiki/02-old.md", "?? wiki/.previous/02-old.md"],
+    "the metadata": [" M wiki/_articles.json", "?? wiki/.previous/_articles.json"],  # the new one stayed
+    "library.json": [" M library.json"],
+}
+
+
+@pytest.mark.parametrize("step", ["an article", "the metadata", "library.json"])
+def test_a_publish_whose_undoing_fails_leaves_the_part_it_did_not_restore_unserved(
+    published, monkeypatch, step
+):
+    """The commit fails, and while the swap is being undone one move back fails as well."""
+    library = published
+    path = library.path
+    served = {
+        "info": library.info(),
+        "articles": library.articles(),
+        "article": library.article("01-rules.md"),
+        "sources": library.sources(),
+    }
+    before = state(path)
+    monkeypatch.setattr(library.git, "command", fail_commit(library.git.command))
+    moved = MOVED_BACK.get(step, library_disk.INFO)
+    monkeypatch.setattr(os, "rename", fail_to_put_back(moved, os.rename))
+    with pytest.raises(LibraryError) as refused:
+        library.publish([article("01-rules.md", "# Rules v2\n"), article("03-new.md", "# New\n")])
+    assert refused.value.reason == {"library.json": "io-failure"}.get(step, "git-failed")
+    monkeypatch.undo()
+    after = state(path)
+    # No commit was made, the index is the one of before and the line of the write was not added.
+    for observed in ("head", "commits", "references", "index"):
+        assert after[observed] == before[observed]
+    assert sorted(after["status"].splitlines()) == sorted([*before["status"].splitlines(), *UNRESTORED[step]])
+    assert len(library.log()) == len(library.history()) == 3
+    assert library.sources() == served["sources"] and library.source(FIRST) == ORIGINAL
+    assert library.wiki_at(before["head"])["articles"] == EARLIER_WIKI
+    earlier = before["files"]["library.json"][2]
+    if step == "library.json":
+        assert wiki_names(library) == ["01-rules.md", "02-old.md", "_articles.json"]  # the Wiki was undone
+        assert names(path / ".lore") == ["library.json"]  # the file of before could not be put back
+        assert sha256((path / ".lore" / "library.json").read_bytes()) == earlier
+        assert sha256((path / "library.json").read_bytes()) != earlier  # it counts the write that failed
+        assert (
+            library.articles() == served["articles"] and library.article("01-rules.md") == served["article"]
+        )
+    else:
+        stays, holds = STAYS[step]
+        assert names(path / "wiki" / library_disk.PREVIOUS) == stays  # left there, with the earlier bytes
+        kept = path / "wiki" / library_disk.PREVIOUS / stays[0]
+        assert sha256(kept.read_bytes()) == before["files"][f"wiki/{stays[0]}"][2]
+        assert wiki_names(library) == holds
+        assert names(path / ".lore") == []
+        assert sha256((path / "library.json").read_bytes()) == earlier
+        assert library.info() == served["info"]
+    unserved_reads = {
+        "articles": library.articles,
+        "article": lambda: library.article("01-rules.md"),
+        "info": library.info,
+    }
+    for name in UNSERVED[step]:
+        with pytest.raises(LibraryError, match="unfinished-write"):
+            unserved_reads[name]()
+    with pytest.raises(LibraryError, match="unfinished-write"):
+        library.publish([article("01-rules.md", "# Rules v3\n")])
+
+
+def test_an_ingest_whose_library_json_cannot_be_put_back_is_not_served(published, monkeypatch):
+    library = published
+    path = library.path
+    before = state(path)
+    monkeypatch.setattr(library.git, "command", fail_commit(library.git.command))
+    monkeypatch.setattr(os, "rename", fail_to_put_back(library_disk.INFO, os.rename))
+    with pytest.raises(LibraryError) as refused:
+        library.ingest("plan.csv", b"a,b\n1,2\n", source_id=SECOND)
+    assert refused.value.reason == "io-failure"
+    monkeypatch.undo()
+    assert not (path / "raw" / SECOND).exists()  # the original of the failed write is gone
+    assert names(path / ".lore") == ["library.json"]
+    after = state(path)
+    for observed in ("head", "commits", "references", "index"):
+        assert after[observed] == before[observed]
+    with pytest.raises(LibraryError, match="unfinished-write"):
+        library.info()
+    assert [record["sha256"] for record in library.sources()] == [sha256(ORIGINAL)]
+    assert library.article("01-rules.md") == "# Rules v1\n"  # the Wiki was not touched
+    with pytest.raises(LibraryError, match="unfinished-write"):
+        library.ingest("plan.csv", b"a,b\n1,2\n", source_id=SECOND)
+
+
+# ---- the text of a write --------------------------------------------------------------
+
+
+def test_history_names_a_write_however_its_name_separates_lines(tmp_path):
+    """U+2028 and U+2029 end a line for ``str.splitlines``; in a name they are characters like any other."""
+    name = "Notes\u2028two\u2029lines"
+    spelled = DiskLibrary.create(tmp_path / "spelled", name=name, clock=clock())
+    try:
+        record = spelled.ingest("rules\u2028set.md", ORIGINAL, source_id=FIRST)
+        assert [(entry["operation"], entry["summary"]) for entry in spelled.history()] == [
+            ("ingest", "rules\u2028set.md"),
+            ("create", name),
+        ]
+        assert spelled.info()["name"] == name and record["filename"] == "rules\u2028set.md"
+        assert [entry["operation"] for entry in spelled.log()] == ["create", "ingest"]
+    finally:
+        spelled.close()
+
+
+@pytest.mark.parametrize("line", ["-", "- ", "- 2026-12-19T08:00:00Z", "- 2026-12-19T08:00:00Z create"])
+def test_a_line_of_the_log_that_is_too_short_is_not_a_log(library, line):
+    (library.path / "log.md").write_text(line, encoding="utf-8")
+    with pytest.raises(LibraryError) as refused:
+        library.log()
+    assert refused.value.reason == "not-a-log"
