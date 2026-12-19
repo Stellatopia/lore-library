@@ -13,7 +13,23 @@ from lore_library.frontmatter import FrontmatterError
 def test_split_separates_the_front_matter_from_the_body():
     text = '---\ntitle: "考勤制度"\ntags: ["hr"]\n---\n\n# 考勤制度\n\n正文。\n'
 
-    assert frontmatter.split(text) == ('title: "考勤制度"\ntags: ["hr"]', "\n# 考勤制度\n\n正文。\n")
+    # The empty line after the front matter separates it from the body: it is not the body's.
+    assert frontmatter.split(text) == ('title: "考勤制度"\ntags: ["hr"]', "# 考勤制度\n\n正文。\n")
+
+
+@pytest.mark.parametrize(
+    ("text", "expected"),
+    [
+        ("---\ntitle: 考勤制度\n---\n正文\n", ("title: 考勤制度", "正文\n")),
+        ("---\ntitle: 考勤制度\n---\n\n\n正文\n", ("title: 考勤制度", "\n正文\n")),
+        ("---\ntitle: 考勤制度\n---\n\n", ("title: 考勤制度", "")),
+        ("---\ntitle: 考勤制度\n---\n 正文\n", ("title: 考勤制度", " 正文\n")),
+        ("---\n\n---\n正文\n", ("", "正文\n")),
+    ],
+)
+def test_the_empty_line_after_the_front_matter_is_left_out_and_only_that_one(text, expected):
+    # Without it the body starts with the next line all the same.
+    assert frontmatter.split(text) == expected
 
 
 def test_load_reads_every_scalar_as_a_string_and_keeps_the_order():
@@ -138,10 +154,17 @@ def test_the_size_of_a_front_matter_is_measured_in_bytes():
 
 
 @pytest.mark.parametrize(
-    "text", ["", "- 考勤制度\n- 规定\n", "只是一段话\n", "title: 考勤制度\n- 规定\n", "a: [b\n"]
+    "text", ["- 考勤制度\n- 规定\n", "只是一段话\n", "title: 考勤制度\n- 规定\n", "a: [b\n"]
 )
 def test_a_front_matter_that_is_not_a_mapping_or_not_yaml_is_refused(text):
     assert refused(frontmatter.load, text)
+
+
+def test_no_front_matter_loads_as_no_field():
+    # What split gives for a file without front matter, and for one whose front matter is empty.
+    assert frontmatter.load("") == {}
+    assert frontmatter.load(frontmatter.split("# 考勤制度\n")[0]) == {}
+    assert frontmatter.load(frontmatter.split("---\n---\n正文\n")[0]) == {}
 
 
 @pytest.mark.parametrize(
@@ -203,18 +226,259 @@ def test_replace_adds_what_is_missing_at_the_end_and_gives_a_file_without_front_
     added = frontmatter.replace("# 考勤制度\n", {"title": "考勤制度"})
 
     assert replaced == '---\ntitle: "新标题"\ntags: ["hr"]\n---\n\n# 考勤制度\n'
-    assert added == '---\ntitle: "考勤制度"\n---\n# 考勤制度\n'
+    # The front matter goes first, then an empty line, then the body as it was.
+    assert added == '---\ntitle: "考勤制度"\n---\n\n# 考勤制度\n'
+    # A front matter that is there but empty gets the fields inside it.
+    empty = frontmatter.replace("---\n---\n正文\n", {"title": "考勤制度"})
+
+    assert empty == '---\ntitle: "考勤制度"\n---\n正文\n'
+
+
+def changed_lines(before, after):
+    """The numbers of the lines that differ between two texts, compared line by line as far as
+    both go, and whether they have as many lines."""
+    old, new = before.split("\n"), after.split("\n")
+
+    return (
+        [number for number, (a, b) in enumerate(zip(old, new, strict=False), start=1) if a != b],
+        len(old) == len(new),
+    )
 
 
 def test_replace_keeps_the_value_and_the_place_of_a_field_written_another_way():
-    # Written by hand or by llm-wiki, not by dump: the value is kept, the form is the fixed one.
+    # Written by hand or by llm-wiki, not by dump: its line is not touched, so it is in no diff.
     text = "---\ntitle: 考勤制度\ntags: [hr, attendance]\ncreated: 2026-12-20\n---\n\n正文\n"
 
     replaced = frontmatter.replace(text, {"created": "2026-12-21"})
 
-    assert (
-        replaced == '---\ntitle: "考勤制度"\ntags: ["hr", "attendance"]\ncreated: "2026-12-21"\n---\n\n正文\n'
+    assert replaced == ('---\ntitle: 考勤制度\ntags: [hr, attendance]\ncreated: "2026-12-21"\n---\n\n正文\n')
+    # Line by line, only the line that was named differs.
+    assert changed_lines(text, replaced) == ([4], True)
+
+
+HAND_WRITTEN = (
+    "---\ntitle: 考勤制度\ntags: [hr, attendance]\nupdated: 2026-12-20\nconfidence: 'high'\n---\n\n正文\n"
+)
+
+
+def test_to_change_a_field_touches_its_line_only():
+    # tags and confidence are written the way a hand writes them: they are not in the diff.
+    changed = frontmatter.replace(HAND_WRITTEN, {"updated": "2026-12-21"})
+
+    assert changed == (
+        "---\ntitle: 考勤制度\ntags: [hr, attendance]\n"
+        "updated: \"2026-12-21\"\nconfidence: 'high'\n---\n\n正文\n"
     )
+    assert changed_lines(HAND_WRITTEN, changed) == ([4], True)
+
+
+def test_to_take_away_a_field_touches_its_line_only():
+    taken_away = frontmatter.replace(HAND_WRITTEN, {"confidence": None})
+
+    assert taken_away == ("---\ntitle: 考勤制度\ntags: [hr, attendance]\nupdated: 2026-12-20\n---\n\n正文\n")
+    old, new = HAND_WRITTEN.split("\n"), taken_away.split("\n")
+    assert new == old[:4] + old[5:]
+
+
+def test_a_field_that_is_not_there_is_added_at_the_end():
+    added = frontmatter.replace(HAND_WRITTEN, {"sources": ["raw/articles/x.md"], "confidence": None})
+    read = frontmatter.load(frontmatter.split(added)[0])
+
+    assert added == (
+        "---\ntitle: 考勤制度\ntags: [hr, attendance]\nupdated: 2026-12-20\n"
+        'sources: ["raw/articles/x.md"]\n---\n\n正文\n'
+    )
+    assert list(read) == ["title", "tags", "updated", "sources"]
+    assert read["sources"] == ["raw/articles/x.md"]
+
+
+def test_a_field_written_over_several_lines_is_changed_as_a_whole_and_left_alone_otherwise():
+    # A list one item per line, and one whose bracket closes on the next line.
+    for list_lines in ("tags:\n  - hr\n  - attendance\n", "tags: [hr,\n  attendance]\n"):
+        text = f"---\ntitle: 考勤制度\n{list_lines}confidence: high\n---\n\n正文\n"
+
+        replaced = frontmatter.replace(text, {"confidence": "medium"})
+        retagged = frontmatter.replace(text, {"tags": ["hr"]})
+        retitled = frontmatter.replace(text, {"title": "新标题"})
+
+        assert replaced == f'---\ntitle: 考勤制度\n{list_lines}confidence: "medium"\n---\n\n正文\n'
+        assert retagged == '---\ntitle: 考勤制度\ntags: ["hr"]\nconfidence: high\n---\n\n正文\n'
+        assert retitled == f'---\ntitle: "新标题"\n{list_lines}confidence: high\n---\n\n正文\n'
+    # The same list when it is the last field of the front matter.
+    last = "---\ntitle: 考勤制度\ntags:\n  - hr\n  - attendance\n---\n\n正文\n"
+
+    assert frontmatter.replace(last, {"tags": None}) == "---\ntitle: 考勤制度\n---\n\n正文\n"
+    assert frontmatter.replace(last, {"title": "新标题"}) == (
+        '---\ntitle: "新标题"\ntags:\n  - hr\n  - attendance\n---\n\n正文\n'
+    )
+    assert frontmatter.replace(last, {"confidence": "high"}) == (
+        '---\ntitle: 考勤制度\ntags:\n  - hr\n  - attendance\nconfidence: "high"\n---\n\n正文\n'
+    )
+
+
+@pytest.mark.parametrize("after", ["\n\n", "\n"])
+def test_replace_leaves_the_empty_line_after_the_front_matter_as_it_is(after):
+    text = f"---\ntitle: 考勤制度\n---{after}# 考勤制度\n"
+
+    changed = frontmatter.replace(text, {"title": "新标题", "updated": "2026-12-21"})
+
+    assert changed == f'---\ntitle: "新标题"\nupdated: "2026-12-21"\n---{after}# 考勤制度\n'
+
+
+def test_a_front_matter_that_cannot_be_read_is_not_changed():
+    assert refused(frontmatter.replace, "---\ntitle: {a: b}\n---\n正文\n", {"updated": "2026-12-21"})
+
+
+def test_replace_takes_a_field_away_and_leaves_the_rest_and_the_body():
+    text = '---\ntitle: "考勤制度"\nlore_needs_recompile: "true"\nconfidence: "high"\n---\n\n# 考勤制度\n'
+
+    taken_away = frontmatter.replace(text, {"lore_needs_recompile": None})
+
+    assert taken_away == '---\ntitle: "考勤制度"\nconfidence: "high"\n---\n\n# 考勤制度\n'
+    assert frontmatter.split(taken_away)[1] == frontmatter.split(text)[1]
+    assert list(frontmatter.load(frontmatter.split(taken_away)[0])) == ["title", "confidence"]
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        '---\ntitle: "考勤制度"\n---\n\n正文\n',
+        "---\ntitle: 考勤制度\n---\n正文\n",
+        "---\n---\n正文\n",
+        "# 正文\n",
+        "",
+    ],
+)
+def test_a_field_to_take_away_that_is_not_there_changes_nothing(text):
+    assert frontmatter.replace(text, {"lore_needs_recompile": None}) == text
+    assert frontmatter.replace(text, {}) == text
+
+
+def test_a_key_written_twice_is_changed_in_its_last_line_and_taken_away_altogether():
+    # load reads the last of the two, so that is the one that is changed.
+    text = '---\ntitle: 旧\ntitle: "新"\nconfidence: "high"\n---\n\n正文\n'
+
+    changed = frontmatter.replace(text, {"title": "更新"})
+    taken_away = frontmatter.replace(text, {"title": None})
+
+    assert changed == '---\ntitle: 旧\ntitle: "更新"\nconfidence: "high"\n---\n\n正文\n'
+    assert frontmatter.load(frontmatter.split(changed)[0])["title"] == "更新"
+    assert taken_away == '---\nconfidence: "high"\n---\n\n正文\n'
+
+
+def test_lore_needs_recompile_is_read_as_a_string():
+    assert frontmatter.load("lore_needs_recompile: true\n") == {"lore_needs_recompile": "true"}
+    assert frontmatter.dump({"lore_needs_recompile": "true"}) == 'lore_needs_recompile: "true"'
+    assert refused(frontmatter.dump, {"lore_needs_recompile": True})
+
+
+# ---- lore_relations -------------------------------------------------------------------
+# The one field below which a value may be a dict: one relation, whose values are strings.
+
+
+RELATIONS_BLOCK = """lore_relations:
+  - subject: "微软"
+    subject_type: "organization"
+    verb: "reports"
+    object: "营业利润"
+    object_type: "metric"
+    value: "109433"
+    unit: "百万美元"
+    qualifier.报告期: "2024 财年"
+    evidence: "k5,k6"
+  - subject: "营业利润"
+    verb: "is"
+    object_type: "metric"
+"""
+RELATIONS = [
+    {
+        "subject": "微软",
+        "subject_type": "organization",
+        "verb": "reports",
+        "object": "营业利润",
+        "object_type": "metric",
+        "value": "109433",
+        "unit": "百万美元",
+        "qualifier.报告期": "2024 财年",
+        "evidence": "k5,k6",
+    },
+    {"subject": "营业利润", "verb": "is", "object_type": "metric"},
+]
+ONE_RELATION = RELATIONS_BLOCK.split('  - subject: "营业利润"')[0]  # the block with the first relation
+
+
+def test_lore_relations_is_read_as_relations_of_strings_and_written_back_the_same_way():
+    read = frontmatter.load(RELATIONS_BLOCK)
+
+    assert read == {"lore_relations": RELATIONS}
+    assert all(isinstance(text, str) for relation in read["lore_relations"] for text in relation.values())
+    assert frontmatter.dump(read) == RELATIONS_BLOCK.rstrip("\n")
+    assert frontmatter.dump({"lore_relations": RELATIONS[:1]}) + "\n" == ONE_RELATION
+    assert frontmatter.dump({"lore_relations": []}) == "lore_relations: []"
+    assert frontmatter.load("lore_relations: []\n") == {"lore_relations": []}
+
+
+def test_the_block_of_lore_relations_is_among_the_other_fields_the_same_way_to_both_readers():
+    text = f'title: "考勤制度"\n{RELATIONS_BLOCK}updated: "2026-12-20"\nconfidence: "high"\n'
+
+    read = frontmatter.load(text)
+
+    assert list(read) == ["title", "lore_relations", "updated", "confidence"]
+    assert frontmatter.dump(read) == text.rstrip("\n")
+    # llm-wiki reads the first line of each relation as an item of a list, and nothing of the
+    # other lines. It does not fail, and the fields around the block read as in any other file.
+    assert parse_frontmatter_block(text) == {
+        "title": "考勤制度",
+        "lore_relations": ['subject: "微软"', 'subject: "营业利润"'],
+        "updated": "2026-12-20",
+        "confidence": "high",
+    }
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "lore_relations: {subject: 微软}\n",
+        "lore_relations:\n  - subject: 微软\n  - 规定\n  - verb: reports\n",
+        "lore_relations:\n  - subject: 微软\n    object:\n      name: 营业利润\n",
+        "lore_relations:\n  - subject: [微软, 营业利润]\n",
+    ],
+)
+def test_under_lore_relations_a_dict_must_be_an_item_of_the_list_and_hold_strings_only(text):
+    assert refused(frontmatter.load, text)
+
+
+@pytest.mark.parametrize(
+    "value",
+    [
+        {"subject": "微软"},
+        [{"subject": "微软"}, "verb"],
+        [{"subject": "微软"}, {"verb": ["reports"]}],
+        [{"subject": 1}],
+        [{}],
+    ],
+)
+def test_dump_refuses_what_is_not_a_relation_of_strings_under_lore_relations(value):
+    assert refused(frontmatter.dump, {"lore_relations": value})
+
+
+def test_the_block_of_lore_relations_is_changed_and_taken_away_as_a_whole():
+    text = f'---\ntitle: "考勤制度"\n{RELATIONS_BLOCK}confidence: "high"\n---\n\n正文\n'
+    kept = frontmatter.replace(text, {"title": "新标题"})
+
+    changed = frontmatter.replace(text, {"lore_relations": RELATIONS[:1]})
+    added = frontmatter.replace('---\ntitle: "考勤制度"\n---\n\n正文\n', {"lore_relations": RELATIONS[:1]})
+    taken_away = frontmatter.replace(text, {"lore_relations": None})
+
+    assert kept == f'---\ntitle: "新标题"\n{RELATIONS_BLOCK}confidence: "high"\n---\n\n正文\n'
+    assert changed == f'---\ntitle: "考勤制度"\n{ONE_RELATION}confidence: "high"\n---\n\n正文\n'
+    assert frontmatter.load(frontmatter.split(changed)[0]) == {
+        "title": "考勤制度",
+        "lore_relations": RELATIONS[:1],
+        "confidence": "high",
+    }
+    assert added == f'---\ntitle: "考勤制度"\n{ONE_RELATION}---\n\n正文\n'
+    assert taken_away == '---\ntitle: "考勤制度"\nconfidence: "high"\n---\n\n正文\n'
 
 
 def test_a_key_written_twice_keeps_its_last_value():
