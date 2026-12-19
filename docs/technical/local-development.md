@@ -111,8 +111,8 @@ no sudo and changes no system, shell or npm configuration.
 | Tools | uv 0.14.0 is unpacked from its release archive after its published checksum is verified, into `$XDG_BIN_HOME` or `~/.local/bin`; put that directory on `PATH`. `@tobilu/qmd` 2.9.0 and `opencode-ai` 1.19.6 are installed globally with npm. npm runs no install script that its `allow-scripts` setting does not cover; the script neither changes that nor relies on the scripts, and checks each tool by running `--version`. |
 | Project environment | `uv sync --frozen --python 3.12`. |
 | Database | Container `lore-library-pg16` (`postgres:16`, volume `lore-library-pg16-data`) publishes `127.0.0.1:5433` only and trusts loopback connections, so no password authenticates anything. The script creates the logins and databases of the isolation contract that CI uses, verifies the contract and applies the migrations to `lore_library_dev` and `lore_library_test`. It never stops, removes or repairs anything: when another container or program already holds the port, it stops and names it. |
-| Model runtime | `runtime/` of the checkout, which Git ignores, receives the public model catalog at `opencode/cache/opencode/models.json` and the plugin SDK `@opencode-ai/plugin` of the pinned OpenCode version in `opencode/config/opencode/`. `opencode models` is not used: it does not write that catalog and adds a file to the configuration directory that the service refuses. |
-| Settings | `~/.config/stellatopia/env/lore-library-dev.env` and `lore-library-test.env`, without any key. An existing file is kept. |
+| Model runtime | `~/.local/share/stellatopia/runtime/` (or `$XDG_DATA_HOME/stellatopia/runtime/`), outside every repository and installed once for every checkout, receives the public model catalog at `opencode/cache/opencode/models.json` and the plugin SDK `@opencode-ai/plugin` of the pinned OpenCode version in `opencode/config/opencode/`. The script refuses a runtime directory inside a Git working tree. `opencode models` is not used: it does not write that catalog and adds a file to the configuration directory that the service refuses. |
+| Settings | `~/.config/stellatopia/env/lore-library-dev.env` and `lore-library-test.env`, without any key. An existing file is kept. The development settings name the shared runtime directory and, below it, `source-root` for the originals the service stores. |
 
 Run the tests with the generated settings:
 
@@ -133,9 +133,11 @@ uv run --env-file ~/.config/stellatopia/env/lore-library-dev.env python -c \
 uv run --env-file ~/.config/stellatopia/env/lore-library-dev.env python -m lore_library
 ```
 
-The runtime directory lies inside the checkout, so OpenCode finds a Git root above its working
-directory and takes the checkout for its project. The service disables project configuration for
-the model process; as stated above, that native flag is not an isolation boundary.
+The runtime directory is shared. The service writes its own OpenCode configuration, sessions, run
+traces and the QMD index into it, and it refuses a model run when that configuration no longer
+matches its settings. One service instance therefore uses the directory at a time. A second
+instance, for example one started from another checkout with another port, needs its own
+`LORE_LIBRARY_RUNTIME_DIR` with the same catalog and plugin SDK preinstalled.
 
 ## Verification
 

@@ -7,8 +7,9 @@ Every step first looks for what it would create, so a second run changes nothing
    environment.
 2. One PostgreSQL 16 container ``lore-library-pg16``, bound to ``127.0.0.1:5433``.
 3. The runtime logins and databases of the isolation contract that CI uses, and the migrations.
-4. The assets the product requires preinstalled in its runtime directory: the public OpenCode
-   model catalog and the plugin SDK of the pinned OpenCode version.
+4. The runtime directory ``~/.local/share/stellatopia/runtime``, outside every repository and
+   installed once for every checkout: the public OpenCode model catalog and the plugin SDK of the
+   pinned OpenCode version, which the product requires before any model run.
 5. Non-secret local settings under ``~/.config/stellatopia/env/``. An existing file is kept.
 
 The script uses no sudo and changes no system, shell or npm configuration. It removes no tool,
@@ -50,7 +51,11 @@ DATABASES = (*LOGINS, "ai_compose_kit_dev", "ai_compose_kit_test")
 CONNECTION_LIMIT = 5
 
 MODEL_CATALOG_URL = "https://models.dev/api.json"
-RUNTIME_DIR = ROOT / "runtime"
+# Outside every repository, installed once and shared by every checkout: the place of runtime state.
+RUNTIME_DIR = (
+    Path(os.environ.get("XDG_DATA_HOME") or Path.home() / ".local" / "share") / "stellatopia" / "runtime"
+)
+SOURCE_ROOT = RUNTIME_DIR / "source-root"  # the originals the development service stores
 CURL = ("curl", "--fail", "--location", "--silent", "--show-error", "--retry", "3")
 PSQL = (
     "psql",
@@ -185,6 +190,23 @@ def install_uv():
             (directory / name).chmod(0o755)
     if directory not in [Path(entry) for entry in os.environ.get("PATH", "").split(os.pathsep) if entry]:
         say(f"{directory} is not on PATH: add it, then run this script again")
+
+
+def refuse_inside_repository(path):
+    """The runtime directory belongs outside every Git working tree.
+
+    OpenCode takes the working tree above its own directory for its project; a runtime directory
+    inside a checkout would make that checkout the project of every model run.
+    """
+    existing = path
+    while not existing.exists():
+        existing = existing.parent
+    toplevel = run("git", "-C", existing, "rev-parse", "--show-toplevel", check=False)
+    if toplevel.returncode == 0:
+        fail(
+            f"{path} lies inside the Git working tree {toplevel.stdout.strip()}. "
+            "The runtime directory belongs outside every repository."
+        )
 
 
 def ensure_tools():
@@ -339,6 +361,8 @@ def ensure_cluster(container=CONTAINER):
                 container=container,
             )
             changed(f"database {database} in {container}")
+    for database in PRIVATE_DATABASES:  # they exist only to be refused: nothing may connect to them
+        psql(f"REVOKE ALL ON DATABASE {database} FROM PUBLIC", container=container)
     for login in LOGINS:  # each runtime login reaches its own database, named like the login
         psql(GRANTS.format(database=login, login=login), database=login, container=container)
     verify_cluster(container)
@@ -570,7 +594,7 @@ def settings_lines(cluster, qmd, opencode):
         "LORE_LIBRARY_HOST=127.0.0.1",
         "LORE_LIBRARY_PORT=8000",
         "LORE_LIBRARY_API_URL=http://127.0.0.1:8000",
-        f"LORE_LIBRARY_SOURCE_ROOT={RUNTIME_DIR / 'source-root'}",
+        f"LORE_LIBRARY_SOURCE_ROOT={SOURCE_ROOT}",
         f"LORE_LIBRARY_RUNTIME_DIR={RUNTIME_DIR}",
         f"LORE_LIBRARY_QMD_BIN={qmd}",
         f"LORE_LIBRARY_OPENCODE_BIN={opencode}",
@@ -667,20 +691,17 @@ def verify_connections():
 def setup():
     if platform.system() != "Darwin":
         fail(f"this script sets up macOS; found {platform.system()}. On Linux use the CI environment.")
-    if (
-        RUNTIME_DIR.resolve() != RUNTIME_DIR
-        or run("git", "-C", ROOT, "check-ignore", "--quiet", "runtime/dev-setup", check=False).returncode != 0
-    ):
-        fail(f"{RUNTIME_DIR} must be inside this checkout, below no symbolic link, and ignored by Git")
+    refuse_inside_repository(RUNTIME_DIR)
     say(f"repository {ROOT}")
     say(f"settings directory {ENV_DIR}")
+    say(f"runtime directory {RUNTIME_DIR}")
     ensure_tools()
     ensure_project()
     ensure_container()
     ensure_cluster()
     cluster = cluster_identifier()
     migrate()
-    (RUNTIME_DIR / "source-root").mkdir(parents=True, exist_ok=True)
+    SOURCE_ROOT.mkdir(parents=True, exist_ok=True)
     ensure_catalog()
     sys.path.insert(0, str(ROOT))
     from lore_library.knowledge import runtime
