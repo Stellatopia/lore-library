@@ -38,6 +38,9 @@ NATIVE_FLAGS = {"OPENCODE_DISABLE_PROJECT_CONFIG": "1", "OPENCODE_DISABLE_MODELS
 CONFIG_ENTRIES = frozenset({"opencode.json", "package.json", "package-lock.json", "node_modules"})
 RUNTIME_GITIGNORE = b"node_modules\npackage.json\npackage-lock.json\nbun.lock\n.gitignore"
 CLEANUP_WAIT = 10  # seconds given to an owned process group to disappear
+PROC_STAT = Path("/proc/self/stat")  # exists only on Linux; elsewhere the process table comes from ps
+PS_COMMAND = ("ps", "-axo", "pgid=,stat=")  # every process with its process group and state letter
+PS_TIMEOUT = 5  # seconds for one ps: a slow or missing ps must not hold the cleanup long
 
 USAGE = ("input", "output", "reasoning")
 CACHE_USAGE = {"read": "cache_read", "write": "cache_write"}  # reported by the runtime apart from usage
@@ -164,7 +167,19 @@ def _terminate_owned(proc):
 
 
 def _group_alive(group):
-    """Whether any member of the process group still runs (a reaped-pending zombie does not)."""
+    """Whether any member of the process group still runs (a reaped-pending zombie does not).
+
+    Linux answers from ``/proc``. A system without it (macOS) asks ``ps``. ``os.killpg`` cannot answer
+    there: a zombie still accepts a signal until its parent reaps it, and the group leader is such a
+    zombie until ``communicate`` below reaps it.
+    """
+    if PROC_STAT.exists():
+        return _group_alive_proc(group)
+    return _group_alive_ps(group)
+
+
+def _group_alive_proc(group):
+    """The answer from ``/proc``: every process with its process group and state."""
     for entry in Path("/proc").iterdir():
         if not entry.name.isdigit():
             continue
@@ -174,6 +189,34 @@ def _group_alive(group):
             continue
         fields = stat[stat.rfind(")") + 1 :].split()
         if len(fields) > 3 and fields[2] == group and fields[0] != "Z":
+            return True
+    return False
+
+
+def _group_alive_ps(group):
+    """The answer from ``ps`` on a system without ``/proc``.
+
+    A ``ps`` that is missing or fails leaves the question open: the group then counts as alive, so the
+    caller keeps waiting until its own deadline rather than reading a group as gone too early.
+    """
+    try:
+        listing = subprocess.run(
+            PS_COMMAND, capture_output=True, text=True, timeout=PS_TIMEOUT, check=True
+        ).stdout
+    except (OSError, subprocess.SubprocessError):
+        return True
+    return _running_in_ps(listing, group)
+
+
+def _running_in_ps(listing, group):
+    """Whether ``ps -axo pgid=,stat=`` output names a member of ``group`` that is not a zombie.
+
+    The state letter is ``Z`` for a zombie on Linux and macOS; what follows it (``+``, ``s``) are
+    modifiers. A line without a state counts as running.
+    """
+    for line in listing.splitlines():
+        fields = line.split()
+        if fields[:1] == [group] and (len(fields) < 2 or not fields[1].startswith("Z")):
             return True
     return False
 
