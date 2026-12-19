@@ -44,7 +44,8 @@ class PdfRejected(Exception):
 def extract_pdf(data: bytes) -> ExtractedPdf:
     """Extract every page, or raise PdfRejected: not-a-pdf, encrypted, no-text-layer, parser-error.
 
-    An encrypted file is refused by its flag alone: pypdf extracts one whose password is empty.
+    An encrypted file is refused by its flag alone: pypdf extracts one whose password is empty. A file
+    without a single page has no text layer either.
     """
     if not data.startswith(PDF_MAGIC):
         raise PdfRejected("not-a-pdf", detail="the file does not start with %PDF-")
@@ -52,6 +53,10 @@ def extract_pdf(data: bytes) -> ExtractedPdf:
         reader = pypdf.PdfReader(BytesIO(data))
         encrypted = reader.is_encrypted
         texts = None if encrypted else [page.extract_text() for page in reader.pages]
+    except pypdf.errors.DependencyError as exc:
+        # pypdf cannot open a file encrypted with AES unless ``cryptography`` is installed, and this
+        # project does not install it. It says so with DependencyError, which is not a PdfReadError.
+        raise PdfRejected("encrypted", detail="the file is encrypted") from exc
     except Exception as exc:
         # Whatever pypdf raises on these bytes, it cannot read the file. Its message may quote the
         # file, so only the class is kept.
@@ -84,6 +89,8 @@ def _clean(text: str) -> tuple[str, int]:
 
 
 def _assemble(texts: list[str]) -> ExtractedPdf:
+    if not texts:
+        raise PdfRejected("no-text-layer", detail="the file has no pages")
     pages = [_clean(text) for text in texts]
     textless = tuple(number for number, (text, _) in enumerate(pages, 1) if not text.strip())
     if textless:

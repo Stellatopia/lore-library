@@ -7,6 +7,7 @@ ever tried: the acceptance with a real annual report is the owner's first step.
 from io import BytesIO
 
 import pypdf
+import pypdf._encryption
 import pytest
 from PIL import Image
 from reportlab.lib import colors
@@ -39,15 +40,35 @@ def pdf(*pages, password=None):
     return encrypted(data, password) if password is not None else data
 
 
-def encrypted(data, password):
-    """The same pages, encrypted with ``password``, which may be empty."""
+def encrypted(data, password, algorithm=None):
+    """The same pages, encrypted with ``password``, which may be empty. ``algorithm`` is one pypdf
+    names ("RC4-128", "AES-256", …); None is its default, RC4-128."""
     writer = pypdf.PdfWriter()
     for page in pypdf.PdfReader(BytesIO(data)).pages:
         writer.add_page(page)
-    writer.encrypt(password)
+    writer.encrypt(password, algorithm=algorithm)
     buffer = BytesIO()
     writer.write(buffer)
     return buffer.getvalue()
+
+
+@pytest.fixture
+def aes_stand_in(monkeypatch):
+    """Stands in for the AES that pypdf lacks without ``cryptography``, which this project does not
+    install, while a sample is written. The sample then declares AES and keeps its bytes as they are:
+    it is for tests of what that declaration makes pypdf do, not of the cipher."""
+    encryption = pypdf._encryption
+
+    class PassThrough(encryption.CryptIdentity):
+        def __init__(self, key):
+            super().__init__()
+
+    def passes_bytes_through(key, *rest):  # the data is the last argument of every call
+        return rest[-1]
+
+    monkeypatch.setattr(encryption, "CryptAES", PassThrough)
+    for name in ("aes_cbc_encrypt", "aes_ecb_encrypt"):
+        monkeypatch.setattr(encryption, name, passes_bytes_through)
 
 
 def text(*columns):
@@ -167,6 +188,25 @@ def test_an_encrypted_pdf_is_refused_by_its_flag_even_with_an_empty_password(pas
 
     assert (refused.reason, refused.pages) == ("encrypted", ())
     assert MARKER not in refused.detail
+
+
+@pytest.mark.parametrize("password", ["", "a secret"])
+def test_an_aes_encrypted_pdf_is_refused_whether_or_not_aes_is_available(aes_stand_in, password):
+    # With cryptography installed pypdf opens the file and the flag refuses it. Without it pypdf
+    # cannot even check the password: it raises DependencyError, which is not a PdfReadError.
+    document = encrypted(pdf(text((72, HELVETICA, [MARKER]))), password, algorithm="AES-256")
+
+    refused = refusal_of(document)
+
+    assert (refused.reason, refused.pages) == ("encrypted", ())
+    assert MARKER not in refused.detail
+
+
+def test_a_pdf_without_a_single_page_is_refused_and_no_page_is_named():
+    refused = refusal_of(pdf())
+
+    assert (refused.reason, refused.pages) == ("no-text-layer", ())
+    assert "no pages" in refused.detail
 
 
 def test_a_blank_page_in_the_middle_is_refused_and_named():
