@@ -39,6 +39,7 @@ UV_ASSET = {("Darwin", "arm64"): "aarch64-apple-darwin", ("Darwin", "x86_64"): "
 QMD_PACKAGE, QMD_VERSION = "@tobilu/qmd", "2.9.0"
 OPENCODE_PACKAGE, OPENCODE_VERSION = "opencode-ai", "1.19.6"
 PYTHON_VERSION = "3.12"
+MINIMUM_PYTHON = (3, 9)  # of the python3 that runs this script; the product needs PYTHON_VERSION
 
 IMAGE = "postgres:16"
 CONTAINER = "lore-library-pg16"
@@ -535,6 +536,28 @@ def ensure_plugin_sdk(version):
     verify_sdk(config, version)
 
 
+def product_runtime_version():
+    """The OpenCode version that the product pins, read with the locked interpreter.
+
+    The product needs Python 3.12, while the ``python3`` that runs this script may be older, as on a
+    new Mac. The product module is imported by the project environment only, never by the
+    interpreter of this script.
+    """
+    version = run(
+        "uv",
+        "--directory",
+        ROOT,
+        "run",
+        "--frozen",
+        "python",
+        "-c",
+        "from lore_library.knowledge import runtime; print(runtime.RUNTIME_VERSION)",
+    ).stdout.strip()
+    if not re.fullmatch(r"\d+\.\d+\.\d+", version):
+        fail(f"the product did not report its pinned OpenCode version: {version!r}")
+    return version
+
+
 def verify_sdk(config, version):
     """The SDK rules of ``lore_library.knowledge.opencode.verify``; the service adds the other entries."""
     unexpected = sorted(
@@ -691,6 +714,11 @@ def verify_connections():
 def setup():
     if platform.system() != "Darwin":
         fail(f"this script sets up macOS; found {platform.system()}. On Linux use the CI environment.")
+    if sys.version_info < MINIMUM_PYTHON:
+        fail(
+            f"this script needs Python {'.'.join(map(str, MINIMUM_PYTHON))} or later; "
+            f"{sys.executable} is {platform.python_version()}. Nothing has been changed."
+        )
     refuse_inside_repository(RUNTIME_DIR)
     say(f"repository {ROOT}")
     say(f"settings directory {ENV_DIR}")
@@ -703,12 +731,10 @@ def setup():
     migrate()
     SOURCE_ROOT.mkdir(parents=True, exist_ok=True)
     ensure_catalog()
-    sys.path.insert(0, str(ROOT))
-    from lore_library.knowledge import runtime
-
-    if runtime.RUNTIME_VERSION != OPENCODE_VERSION:
-        fail(f"the product pins OpenCode {runtime.RUNTIME_VERSION}; this script installs {OPENCODE_VERSION}")
-    ensure_plugin_sdk(runtime.RUNTIME_VERSION)
+    pinned = product_runtime_version()
+    if pinned != OPENCODE_VERSION:
+        fail(f"the product pins OpenCode {pinned}; this script installs {OPENCODE_VERSION}")
+    ensure_plugin_sdk(pinned)
     lines = settings_lines(cluster, binary("qmd"), binary("opencode"))
     write_settings(DEV_ENV, lines["dev"], cluster)
     write_settings(TEST_ENV, lines["test"], cluster)

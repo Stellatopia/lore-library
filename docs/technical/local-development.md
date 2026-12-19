@@ -106,6 +106,10 @@ repeated: every step first looks for what it would create, and a second run chan
 It needs Docker Desktop running and `node`, `npm`, `git`, `curl` and `python3` on `PATH`. It uses
 no sudo and changes no system, shell or npm configuration.
 
+The `python3` on `PATH` runs the script itself and needs to be 3.9 or later; an older one is
+refused before anything is created. The product is not imported by that interpreter: it runs only
+under the locked environment, whose Python 3.12 uv supplies.
+
 | Step | What the script leaves behind |
 | --- | --- |
 | Tools | uv 0.14.0 is unpacked from its release archive after its published checksum is verified, into `$XDG_BIN_HOME` or `~/.local/bin`; put that directory on `PATH`. `@tobilu/qmd` 2.9.0 and `opencode-ai` 1.19.6 are installed globally with npm. npm runs no install script that its `allow-scripts` setting does not cover; the script neither changes that nor relies on the scripts, and checks each tool by running `--version`. |
