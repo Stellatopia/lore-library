@@ -14,6 +14,22 @@ Wiki generation uses original content through the source boundary. PostgreSQL st
 
 The single-user trust boundary is the local host/operator. Bind the development service to loopback; do not expose it across a network or trust domain. Logical library isolation is not multi-user authorization. The external identity and authorization adapter (LL-F36) is required before real multi-user or cross-trust-domain deployment. Do not accept caller-supplied identity, ownership, status, revision or server timestamps as writable metadata.
 
+## On-disk personal library (LL-L2a)
+
+`lore_library/library_disk.py` and `lore_library/library_git.py` hold a personal library as one directory that is one local Git repository: `library.json`; `raw/<source id>/original` with `source.json`; `wiki/<NN>-<slug>.md` with `_articles.json`; `log.md`; and `.lore/`, which Git ignores. The module is delivered with its tests only. The service does not use it yet: it is not connected to the HTTP API, to `sources` or to `Repository`, and the PostgreSQL implementation above remains the only one in use ([lore-library#124](https://github.com/Stellatopia/lore-library/issues/124)).
+
+The module keeps these rules, each covered by `tests/test_library_disk.py` or `tests/test_library_git.py`:
+
+- A library is never created or opened inside another repository, neither in its working tree nor below its Git directory, and the top level Git names for it is its own directory.
+- Git runs only through `library_git.py`: with `-C` and the library directory, without any `GIT_*` variable of the caller, without global or system configuration, hooks or signing, and with the committer `LoreLibrary <lore@localhost>`.
+- One successful write (`create`, `ingest`, `publish`) is one commit whose subject is `<operation>: <summary>`. A failed write restores the files, the index and `library.json`, and adds no commit. The undoing writes nothing: the earlier `_articles.json` and `library.json` are moved aside and moved back, so a full disk cannot stop it half way. When a move back fails, what stayed is marked and not served. Objects that `git add` wrote for the failed write stay unreferenced in `.git/objects` until Git prunes them. When the commit may exist although the write failed (`commit-outcome-unknown`), nothing is undone.
+- `publish` replaces the whole Wiki: it writes the next one to `wiki/.staging`, hands that directory to the caller's verification, moves the files into place, writes `_articles.json` and commits.
+- `log.md` receives the line of a write once its commit exists, so the newest line is part of the next commit.
+- Every path below the library is opened one level at a time without following a symbolic link, and no level above the library may be a symbolic link. Listings skip `.git` and the dot directories of the module.
+- Writes of one instance are serialized. Writes from several processes are not coordinated. A write ended by a crash leaves `wiki/.staging`, `wiki/.previous`, `.lore/library.json` or `.lore/index.*` behind, and later writes are refused until they are removed. No read serves what such a write left without its commit: while `wiki/.previous` exists the Wiki and `library.json` are refused, while `.lore/library.json` exists `library.json` is refused, and an original below `raw/` that HEAD does not hold is refused (`unfinished-write`). What is committed stays readable through `history` and `wiki_at`.
+
+Not decided yet, tracked in the Issue: who configures the root of the library directories, how `revision` in `library.json` relates to the ETag of the API, and how very large originals are handled.
+
 ## Implementation direction
 
 - Python 3.12, FastAPI and PostgreSQL 16; uv manages product dependencies and a reproducible application lock.
