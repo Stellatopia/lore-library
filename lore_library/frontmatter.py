@@ -71,7 +71,7 @@ def render(data, body=""):
     ``body`` is appended as it is: the bytes of an uploaded source are never changed here.
     """
     if not isinstance(data, dict):
-        raise FrontmatterError("the front matter is a mapping")
+        raise FrontmatterError("the front matter is not a mapping")
     yaml_text = yaml.dump(data, Dumper=_Dumper, sort_keys=False, allow_unicode=True, width=math.inf)
     header = f"{DELIMITER}\n{yaml_text}{DELIMITER}\n"
     _refuse_large(header)

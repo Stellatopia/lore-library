@@ -395,6 +395,32 @@ def test_a_citation_the_body_names_must_be_defined_and_the_reverse():
             verify_article(replace(whole, references=references), lambda path: None)
 
 
+@pytest.mark.parametrize(
+    "section",
+    [
+        "## Sources",  # [^k2] in the note of a source
+        "## See Also",  # [^k2] in a line of See Also
+    ],
+)
+def test_a_key_that_only_the_two_sections_name_does_not_make_the_citation_named(section):
+    """Only the body names a citation: a definition the body does not name is refused."""
+    text = written([cite(), cite(Q4, 4, 4, key="k2")], references=["k1"])
+    note = "工作时间的规定" if section == "## Sources" else "加班时长的计算"
+    text = text.replace(note, f"{note}[^k2]", 1)
+    before, _ = text.split("## See Also")
+    assert before.count("[^k2]") == before.count("[^k2]: ") == 1  # the body does not name k2
+    assert f"{note}[^k2]" in text  # the section does
+
+    with pytest.raises(CitationError, match=r"\[\^k2\] is defined and not named in the article"):
+        parse_article(text)
+
+
+def test_a_footnote_whose_key_is_not_k_and_a_number_is_refused_in_the_two_sections():
+    for note in ("工作时间的规定", "加班时长的计算"):
+        with pytest.raises(CitationError, match="the key is k and a number"):
+            parse_article(written([cite()]).replace(note, f"{note}[^1]", 1))
+
+
 def test_the_sources_of_the_front_matter_are_the_raw_files_cited():
     extra = parse_article(written([cite()], sources=[RAW, OTHER]))  # one entry too many
     missing = parse_article(written([cite()], sources=[OTHER]))  # one entry too few

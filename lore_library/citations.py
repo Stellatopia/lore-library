@@ -91,7 +91,7 @@ class SourceLink:
 class Article:
     frontmatter: dict
     body: str  # from the title to the first citation definition; [^k<n>] left in place
-    references: tuple[str, ...]  # the keys the body and the two sections name, in order
+    references: tuple[str, ...]  # the keys the body names, in order; not those of the two sections
     citations: tuple[Citation, ...]  # as defined, in the order of the file
     see_also: tuple[str, ...]  # the lines of ## See Also as written
     sources: tuple[SourceLink, ...]  # the lines of ## Sources
@@ -317,7 +317,9 @@ def parse_article(text):
     """The article in ``text``: its front matter, body, citations, See Also and Sources.
 
     The body runs from the title to the first citation definition, with the names of the citations
-    (``[^k1]``) in place. After the citations only ``## See Also`` and ``## Sources`` follow.
+    (``[^k1]``) in place. After the citations only ``## See Also`` and ``## Sources`` follow. Only the
+    body names a citation: a ``[^k1]`` in the two sections counts for nothing, and a definition the
+    body does not name is refused.
 
     ``CitationError`` when the text is not written this way: a front matter that cannot be read, a
     definition that is not one line in the form above, a footnote whose key is not ``k`` and a
@@ -337,7 +339,9 @@ def parse_article(text):
             citations.append(_definition(line))
             zone = CITATIONS
             continue
-        references.extend(_named(line))
+        keys = _named(line)
+        if zone is BODY:  # a key the two sections name is not a citation of the body
+            references.extend(keys)
         if line.startswith("#"):
             if line == "## See Also":
                 zone = SEE_ALSO

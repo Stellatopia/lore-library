@@ -82,7 +82,7 @@ def test_where_the_front_matter_stops_being_yaml_is_named():
 
 
 def test_a_front_matter_that_is_not_a_mapping_is_not_written():
-    with pytest.raises(FrontmatterError):
+    with pytest.raises(FrontmatterError, match="is not a mapping"):
         frontmatter.render(["not", "a", "mapping"])
 
 
