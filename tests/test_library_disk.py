@@ -665,11 +665,16 @@ def test_no_read_serves_what_a_hard_exit_left_without_its_commit(
 # ---- a write whose undoing fails ------------------------------------------------------
 
 
-def full_disk(original):
-    """Every write of article metadata and of ``library.json`` fails: the disk is full from the swap on."""
+def disk_fills_up(made, original):
+    """Let every write of article metadata and of ``library.json`` fail once ``made`` of them were made.
+
+    The write itself gets as far as it can; the disk is full before the commit and stays so while the
+    write is being undone.
+    """
+    writes = count()
 
     def write(parent, name, data):
-        if name in (library_disk.ARTICLES, library_disk.INFO):
+        if name in (library_disk.ARTICLES, library_disk.INFO) and next(writes) >= made:
             raise OSError(28, "injected: no space left")
         return original(parent, name, data)
 
@@ -677,14 +682,32 @@ def full_disk(original):
 
 
 def test_the_undoing_of_a_failed_publish_writes_nothing(published, monkeypatch):
+    """The new metadata and the new ``library.json`` were written; the disk is full when the commit fails."""
     library = published
     before = state(library.path)
-    monkeypatch.setattr(library_disk, "_write", full_disk(library_disk._write))
+    monkeypatch.setattr(library.git, "command", fail_commit(library.git.command))
+    monkeypatch.setattr(library_disk, "_write", disk_fills_up(2, library_disk._write))
     with pytest.raises(LibraryError) as refused:
         library.publish([article("01-rules.md", "# Rules v2\n"), article("03-new.md", "# New\n")])
-    assert refused.value.reason == "io-failure"
+    assert refused.value.reason == "git-failed"
     assert state(library.path) == before  # undone by moves and removals: nothing more could fail
+    assert names(library.path / ".lore") == []
     assert library.article("01-rules.md") == "# Rules v1\n" and library.article("02-old.md") == "# Old\n"
+
+
+def test_the_undoing_of_a_failed_ingest_writes_nothing(published, monkeypatch):
+    library = published
+    before = state(library.path)
+    monkeypatch.setattr(library.git, "command", fail_commit(library.git.command))
+    monkeypatch.setattr(library_disk, "_write", disk_fills_up(1, library_disk._write))
+    with pytest.raises(LibraryError) as refused:
+        library.ingest("plan.csv", b"a,b\n1,2\n", source_id=SECOND)
+    assert refused.value.reason == "git-failed"
+    assert state(library.path) == before
+    assert not (library.path / "raw" / SECOND).exists() and names(library.path / ".lore") == []
+    monkeypatch.undo()
+    library.ingest("plan.csv", b"a,b\n1,2\n", source_id=SECOND)  # the library still takes writes
+    assert library.source(SECOND) == b"a,b\n1,2\n"
 
 
 def fail_to_put_back(name, original):
