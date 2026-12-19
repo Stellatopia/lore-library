@@ -11,6 +11,11 @@ Environment:
                                        cluster; proven equal for both logins before content cleanup
   LORELIBRARY_TEST_ADMIN_TRANSPORT     ``socket`` (default) or ``tcp``; see ``admin_transport``
 
+When the environment names no LORELIBRARY_TEST_DATABASE_URL, ``run_dsn`` reads the settings that
+``scripts/dev-setup.sh`` generated on a Mac, ``~/.config/stellatopia/env/lore-library-test.env``, and
+applies every name of that file which the environment does not set. An environment that sets the
+variable never reads the file. Without the variable and without a usable file, the run still fails.
+
 Tests use synthetic records only and never reset the shared database. Known run-owned IDs
 are removed at session teardown. Unattributed new rows are reported, never deleted.
 
@@ -22,6 +27,7 @@ proxying before the first client exists. Exclusions already present in the envir
 import json
 import os
 import pathlib
+import re
 import secrets
 import shutil
 import socket
@@ -175,8 +181,54 @@ class Service:
         self.start()
 
 
+def local_test_settings():
+    """The settings file that ``scripts/dev-setup.sh`` generates on this Mac."""
+    config = pathlib.Path(os.environ.get("XDG_CONFIG_HOME") or pathlib.Path.home() / ".config")
+    return config / "stellatopia" / "env" / "lore-library-test.env"
+
+
+def read_settings(path):
+    """The ``NAME=value`` lines of a settings file, as under ``uv run --env-file``: blank lines and
+    comments are skipped, and a pair of quotes around a value is removed."""
+    settings = {}
+    for number, line in enumerate(path.read_text(encoding="utf-8").splitlines(), 1):
+        line = line.strip()
+        if not line or line.startswith("#"):
+            continue
+        name, separator, value = line.partition("=")
+        if not separator or not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", name):
+            pytest.fail(f"{path} line {number} is not NAME=value: {line!r}", pytrace=False)
+        if len(value) >= 2 and value[0] == value[-1] and value[0] in "'\"":
+            value = value[1:-1]
+        settings[name] = value
+    return settings
+
+
+def load_local_test_settings():
+    """Apply the settings that ``scripts/dev-setup.sh`` generated for this Mac.
+
+    As under ``uv run --env-file``, a variable that the environment already sets is never replaced.
+    A file that is missing or unusable is an environment error, like the unset variable.
+    """
+    path = local_test_settings()
+    if not path.is_file():
+        pytest.fail(
+            f"{path} does not exist: set LORELIBRARY_TEST_DATABASE_URL, or run scripts/dev-setup.sh on macOS",
+            pytrace=False,
+        )
+    try:
+        settings = read_settings(path)
+    except OSError as exc:
+        pytest.fail(f"{path} cannot be read: {exc}", pytrace=False)
+    for name, value in settings.items():
+        os.environ.setdefault(name, value)
+
+
 @pytest.fixture(scope="session")
 def run_dsn():
+    if not env("LORELIBRARY_TEST_DATABASE_URL"):
+        # The environment names no test database: the settings generated for this Mac may.
+        load_local_test_settings()
     value = env("LORELIBRARY_TEST_DATABASE_URL")
     if not value:
         # The runtime test database is required by every behavioral criterion: an unset value

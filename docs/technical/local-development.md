@@ -112,7 +112,7 @@ under the locked environment, whose Python 3.12 uv supplies.
 
 | Step | What the script leaves behind |
 | --- | --- |
-| Tools | uv 0.14.0 is unpacked from its release archive after its published checksum is verified, into `$XDG_BIN_HOME` or `~/.local/bin`; put that directory on `PATH`. `@tobilu/qmd` 2.9.0 and `opencode-ai` 1.19.6 are installed globally with npm. npm runs no install script that its `allow-scripts` setting does not cover; the script neither changes that nor relies on the scripts, and checks each tool by running `--version`. |
+| Tools | uv 0.14.0 is unpacked from its release archive after its published checksum is verified, into `$XDG_BIN_HOME` or `~/.local/bin`; only `uv` and `uvx` leave the archive. A new Mac has that directory neither on `PATH` nor in its shell configuration, so the script uses the uv it unpacked by its path for its own steps and finishes in one run. It then names the directory: add it to `PATH` before the commands below, or `uv` is not found in the shell. `@tobilu/qmd` 2.9.0 and `opencode-ai` 1.19.6 are installed globally with npm. npm runs no install script that its `allow-scripts` setting does not cover; the script neither changes that nor relies on the scripts, and checks each tool by running `--version`. |
 | Project environment | `uv sync --frozen --python 3.12`. |
 | Database | Container `lore-library-pg16` (`postgres:16`, volume `lore-library-pg16-data`) publishes `127.0.0.1:5433` only and trusts loopback connections, so no password authenticates anything. The script creates the logins and databases of the isolation contract that CI uses, verifies the contract and applies the migrations to `lore_library_dev` and `lore_library_test`. It never stops, removes or repairs anything: when another container or program already holds the port, it stops and names it. |
 | Model runtime | `~/.local/share/stellatopia/runtime/` (or `$XDG_DATA_HOME/stellatopia/runtime/`), outside every repository and installed once for every checkout, receives the public model catalog at `opencode/cache/opencode/models.json` and the plugin SDK `@opencode-ai/plugin` of the pinned OpenCode version in `opencode/config/opencode/`. The script refuses a runtime directory inside a Git working tree. `opencode models` is not used: it does not write that catalog and adds a file to the configuration directory that the service refuses. |
@@ -121,15 +121,21 @@ under the locked environment, whose Python 3.12 uv supplies.
 Run the tests with the generated settings:
 
 ```bash
-uv run --env-file ~/.config/stellatopia/env/lore-library-test.env pytest
+uv run pytest
 ```
 
-`--env-file` never replaces a `LORE_LIBRARY_*` or `LORELIBRARY_*` variable that is already set in
-the shell, so unset such variables first; otherwise the shell value silently wins.
+When `LORELIBRARY_TEST_DATABASE_URL` is not set, the shared fixtures read
+`~/.config/stellatopia/env/lore-library-test.env` themselves and apply each of its variables that the
+environment does not set. An environment that sets the variable never reads the file, as in CI, where
+the variables come from the environment. A variable already set in the shell wins over the file, so
+unset a stale `LORE_LIBRARY_*` or `LORELIBRARY_*` variable first; otherwise the shell value silently
+wins. Without the variable and without the file, `uv run pytest` fails as before: the test database
+is required.
 
 To run the service, fill in the three model settings at the end of `lore-library-dev.env`
 (`LORE_LIBRARY_MODEL`, `LORE_LIBRARY_LLM_BASE_URL`, `LORE_LIBRARY_TOKEN_COMMAND`), then prove the
-runtime directory with the product's own check, which reads no key and starts no model:
+runtime directory with the product's own check, which reads no key and starts no model. The service
+does not read the settings file, so these two commands pass it to uv:
 
 ```bash
 uv run --env-file ~/.config/stellatopia/env/lore-library-dev.env python -c \
@@ -148,7 +154,8 @@ instance, for example one started from another checkout with another port, needs
 Use the dedicated LoreLibrary test database, not the development database. Apply the
 product migrations with separate, authorized migration authority before running
 the shared runtime tests. Set `LORELIBRARY_TEST_DATABASE_URL` to the test runtime
-connection. For the required migration/failure tests, use the approved local Unix
+connection; on macOS the shared fixtures read it from the generated settings file when the
+variable is not set (see "macOS setup"). For the required migration/failure tests, use the approved local Unix
 socket migration authority in `LORELIBRARY_TEST_ADMIN_URL`; obtain applicable authority
 for disposable database/role operations. Do not reset shared stores. Tests that remove
 run-owned content also need `LORELIBRARY_TEST_CLUSTER_ID`, the `pg_control_system()`

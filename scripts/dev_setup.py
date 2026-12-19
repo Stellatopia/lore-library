@@ -15,6 +15,9 @@ Every step first looks for what it would create, so a second run changes nothing
 The script uses no sudo and changes no system, shell or npm configuration. It removes no tool,
 container, volume, database or role. It handles no credential: the container trusts every loopback
 connection, so the password in a generated URL is the throwaway placeholder that CI uses.
+
+A new Mac has neither uv nor its directory on ``PATH``. The script uses the uv it unpacked by its
+path for its own commands, so one run finishes; the shell is told to put the directory on ``PATH``.
 """
 
 import hashlib
@@ -35,6 +38,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 
 UV_VERSION = "0.14.0"
+UV_EXECUTABLES = ("uv", "uvx")  # the release archive also holds a README and two licence files
 UV_ASSET = {("Darwin", "arm64"): "aarch64-apple-darwin", ("Darwin", "x86_64"): "x86_64-apple-darwin"}
 QMD_PACKAGE, QMD_VERSION = "@tobilu/qmd", "2.9.0"
 OPENCODE_PACKAGE, OPENCODE_VERSION = "opencode-ai", "1.19.6"
@@ -77,6 +81,7 @@ TEST_ENV = ENV_DIR / "lore-library-test.env"
 CLUSTER_ID = "LORELIBRARY_TEST_CLUSTER_ID"
 
 CHANGES = []
+OFF_PATH = []  # tool directories this run uses by their path because PATH does not name them
 
 
 def say(message):
@@ -133,11 +138,23 @@ def version_of(command):
     return found.group(0) if found else None
 
 
-def ensure_tool(command, version, install, *, replaceable):
+def use_directory(directory):
+    """Put ``directory`` first on the PATH of the commands this script runs; the shell is not changed."""
+    entries = [str(directory), *(entry for entry in os.environ.get("PATH", "").split(os.pathsep) if entry)]
+    os.environ["PATH"] = os.pathsep.join(dict.fromkeys(entries))
+    if directory not in OFF_PATH:
+        OFF_PATH.append(directory)
+
+
+def ensure_tool(command, version, install, *, replaceable, unpacked_into=None):
     """Install ``command`` at ``version`` unless the one on PATH already reports that version.
 
     A different version of a package manager tool is replaced by the pinned one. Anything else that
     differs was installed by other means and is reported, because the script cannot pin it.
+
+    ``unpacked_into`` is the directory where ``install`` puts the command when it is not on PATH.
+    The copy there is then used by its path, so that this run goes on; a different version there is
+    reported like one on PATH and is never overwritten.
     """
     found = shutil.which(command)
     present = version_of(found) if found else None
@@ -149,14 +166,44 @@ def ensure_tool(command, version, install, *, replaceable):
             f"{command} {present} is installed at {found} and this repository pins {version}. "
             "Put the pinned version first on PATH and run again; nothing is replaced."
         )
+    unpacked = unpacked_into / command if unpacked_into is not None else None
+    if not found and unpacked is not None:
+        if unpacked.exists() and version_of(str(unpacked)) != version:
+            fail(
+                f"{command} at {unpacked} reports {version_of(str(unpacked)) or 'no version'} "
+                f"and this repository pins {version}. Nothing is replaced; remove it and run again."
+            )
+        if unpacked.is_file():
+            use_directory(unpacked_into)
+            say(f"{command} {version} is installed but not on PATH: used by its path, {unpacked}")
+            return
     install()
     found = shutil.which(command)
+    if not found and unpacked is not None and version_of(str(unpacked)) == version:
+        use_directory(unpacked_into)
+        found = shutil.which(command)
     if not found or version_of(found) != version:
         fail(
             f"{command} {version} was installed but is not usable on PATH (found {found}). "
             "Put its directory on PATH and run again."
         )
     changed(f"{command} {version} at {found}")
+
+
+def uv_directory():
+    """Where this script unpacks uv. A new Mac does not have this directory on PATH."""
+    return Path(os.environ.get("XDG_BIN_HOME") or Path.home() / ".local" / "bin")
+
+
+def unpack_uv(archive, directory):
+    """Only the executables of the verified archive, each exactly once, executable and regular."""
+    with tarfile.open(archive) as tar:
+        for name in UV_EXECUTABLES:
+            members = [item for item in tar.getmembers() if item.isfile() and Path(item.name).name == name]
+            if len(members) != 1:
+                fail(f"the uv {UV_VERSION} archive holds {len(members)} files named {name}, not one")
+            (directory / name).write_bytes(tar.extractfile(members[0]).read())
+            (directory / name).chmod(0o755)
 
 
 def install_uv():
@@ -167,7 +214,7 @@ def install_uv():
             f"this script installs uv {UV_VERSION} on macOS only; "
             f"found {platform.system()} {platform.machine()}"
         )
-    directory = Path(os.environ.get("XDG_BIN_HOME") or Path.home() / ".local" / "bin")
+    directory = uv_directory()
     release = f"https://github.com/astral-sh/uv/releases/download/{UV_VERSION}/uv-{asset}.tar.gz"
     say(f"installing uv {UV_VERSION} into {directory}")
     directory.mkdir(parents=True, exist_ok=True)
@@ -180,17 +227,7 @@ def install_uv():
         expected = checksum.read_text(encoding="utf-8").split()[0]
         if hashlib.sha256(archive.read_bytes()).hexdigest() != expected:
             fail(f"uv {UV_VERSION}: the downloaded archive does not match its published checksum")
-        with tarfile.open(archive) as tar:
-            for member in tar.getmembers():
-                if member.isfile():
-                    (directory / Path(member.name).name).write_bytes(tar.extractfile(member).read())
-    if not (directory / "uv").is_file():
-        fail(f"the uv {UV_VERSION} archive holds no uv executable")
-    for name in ("uv", "uvx"):
-        if (directory / name).is_file():
-            (directory / name).chmod(0o755)
-    if directory not in [Path(entry) for entry in os.environ.get("PATH", "").split(os.pathsep) if entry]:
-        say(f"{directory} is not on PATH: add it, then run this script again")
+        unpack_uv(archive, directory)
 
 
 def refuse_inside_repository(path):
@@ -214,7 +251,7 @@ def ensure_tools():
     for command in ("docker", "node", "npm", "git", "curl"):
         if not shutil.which(command):
             fail(f"{command} is required on PATH before the environment can be set up")
-    ensure_tool("uv", UV_VERSION, install_uv, replaceable=False)
+    ensure_tool("uv", UV_VERSION, install_uv, replaceable=False, unpacked_into=uv_directory())
     ensure_tool(
         "qmd",
         QMD_VERSION,
@@ -331,6 +368,14 @@ GRANT USAGE ON SCHEMA public TO {login};
 ALTER DEFAULT PRIVILEGES IN SCHEMA public GRANT SELECT, INSERT, UPDATE, DELETE ON TABLES TO {login};
 ALTER ROLE {login} SET search_path = public;
 """  # both names are two of the fixed identifiers above, never input
+CREATE_ROLE = (
+    "CREATE ROLE {login} LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION NOBYPASSRLS "
+    "CONNECTION LIMIT {limit} PASSWORD '{password}'"
+)
+CREATE_DATABASE = (
+    "CREATE DATABASE {database} OWNER postgres ENCODING 'UTF8' TEMPLATE template0 "
+    "LC_COLLATE 'C.UTF-8' LC_CTYPE 'C.UTF-8'"
+)
 PRIVATE_DATABASES = DATABASES[len(LOGINS) :]
 
 
@@ -349,18 +394,13 @@ def ensure_cluster(container=CONTAINER):
     for login in LOGINS:
         if not psql(f"SELECT 1 FROM pg_roles WHERE rolname = '{login}'", container=container):
             psql(
-                f"CREATE ROLE {login} LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION NOBYPASSRLS "
-                f"CONNECTION LIMIT {CONNECTION_LIMIT} PASSWORD '{PLACEHOLDER}'",
+                CREATE_ROLE.format(login=login, limit=CONNECTION_LIMIT, password=PLACEHOLDER),
                 container=container,
             )
             changed(f"login {login} in {container}")
     for database in DATABASES:
         if not psql(f"SELECT 1 FROM pg_database WHERE datname = '{database}'", container=container):
-            psql(
-                f"CREATE DATABASE {database} OWNER postgres ENCODING 'UTF8' TEMPLATE template0 "
-                "LC_COLLATE 'C.UTF-8' LC_CTYPE 'C.UTF-8'",
-                container=container,
-            )
+            psql(CREATE_DATABASE.format(database=database), container=container)
             changed(f"database {database} in {container}")
     for database in PRIVATE_DATABASES:  # they exist only to be refused: nothing may connect to them
         psql(f"REVOKE ALL ON DATABASE {database} FROM PUBLIC", container=container)
@@ -744,8 +784,12 @@ def setup():
         + ("This run created: " + "; ".join(CHANGES) if CHANGES else "This run changed nothing.")
     )
     print(f"Next, from {ROOT}:", flush=True)
+    if OFF_PATH:
+        directory = OFF_PATH[0]
+        print(f"  # {directory} is not on PATH: add it to PATH in this shell before the next commands;")
+        print("  # a new terminal picks it up once the shell configuration names it.", flush=True)
     print("  uv run ruff check . && uv run ruff format --check .", flush=True)
-    print(f"  uv run --env-file {TEST_ENV} pytest", flush=True)
+    print("  uv run pytest", flush=True)
     print(
         f"  uv run --env-file {DEV_ENV} python -m lore_library    (after the model settings are filled in)",
         flush=True,
