@@ -8,6 +8,7 @@
 
 ## 写代码
 
+工程规范见 [DomainBricks 的工程规范](https://github.com/Stellatopia/domain-bricks/blob/main/docs/standards/README.md)，按任务只读相关的条目。
 一个 Issue 对应一个分支，每个分支只有一个写入人。
 先跑通主路径，再验证边界。保留已有测试与断言。
 Python 3.12，使用 `uv sync --frozen` 安装锁定依赖。按[本地开发文档](docs/technical/local-development.md)运行 Ruff 和 pytest。
