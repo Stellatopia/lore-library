@@ -1,6 +1,6 @@
 # LoreLibrary 开发约定
 
-个人知识库引擎，对外提供 CLI 和 HTTP 接口。文件加 Git 与可选的旧 PostgreSQL 存储并存。
+个人知识库引擎。目前对外只有 HTTP 接口，存储用 PostgreSQL。目标是库以文件为准、每个库一个 Git 仓库，旧的 PostgreSQL 实现保留为可选，见 #124、#125。
 
 ## 开始之前
 
