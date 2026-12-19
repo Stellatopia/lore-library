@@ -122,7 +122,7 @@ def body_sha256(lines):
 
 # ---- one citation -------------------------------------------------------------------
 
-KEY = re.compile(r"k[1-9][0-9]*")
+KEY = re.compile(r"k[0-9]+")
 REFERENCE = re.compile(r"\[\^([^\]\s]+)\]")
 DEFINITION_START = re.compile(r"\[\^[^\]]+\]: ")  # the start of a definition, well written or not
 DEFINITION = re.compile(r'\[\^(?P<key>[^\]]+)\]: "(?P<quote>.*)" — \[(?P<title>[^\]]*)\]\((?P<link>[^()]*)\)')
