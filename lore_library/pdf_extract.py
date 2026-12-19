@@ -19,6 +19,10 @@ import pypdf
 PDF_MAGIC = b"%PDF-"
 TOOL = f"pypdf {version('pypdf')}"
 LISTED_PAGES = 20  # page numbers named in the detail of a rejection; ``pages`` always has them all
+# What pypdf 6.21.4 says when it has to decrypt AES without ``cryptography``, which this project does
+# not install (``pypdf/_crypt_providers/_fallback.py``). It is the only sentence that means the file is
+# encrypted: its other DependencyErrors are about brotli and jbig2dec, for files that are not.
+AES_WITHOUT_CRYPTOGRAPHY = "cryptography>=3.1 is required for AES algorithm"
 
 
 @dataclass(frozen=True)
@@ -44,19 +48,26 @@ class PdfRejected(Exception):
 def extract_pdf(data: bytes) -> ExtractedPdf:
     """Extract every page, or raise PdfRejected: not-a-pdf, encrypted, no-text-layer, parser-error.
 
-    An encrypted file is refused by its flag alone: pypdf extracts one whose password is empty.
+    An encrypted file is refused by its flag alone: pypdf extracts one whose password is empty. A file
+    without a single page has no text layer either.
     """
     if not data.startswith(PDF_MAGIC):
         raise PdfRejected("not-a-pdf", detail="the file does not start with %PDF-")
+    encrypted = False
     try:
         reader = pypdf.PdfReader(BytesIO(data))
         encrypted = reader.is_encrypted
         texts = None if encrypted else [page.extract_text() for page in reader.pages]
     except Exception as exc:
-        # Whatever pypdf raises on these bytes, it cannot read the file. Its message may quote the
-        # file, so only the class is kept.
-        unreadable = type(exc).__name__
-        raise PdfRejected("parser-error", detail=f"pypdf could not read the file ({unreadable})") from exc
+        if isinstance(exc, pypdf.errors.DependencyError) and str(exc) == AES_WITHOUT_CRYPTOGRAPHY:
+            # An AES-256 file makes pypdf say this while PdfReader() is being built, before there is a
+            # flag to read. Its other DependencyErrors mean a missing package, not an encrypted file.
+            encrypted = True
+        else:
+            # Whatever pypdf raises on these bytes, it cannot read the file. Its message may quote the
+            # file, so only the class is kept.
+            unreadable = type(exc).__name__
+            raise PdfRejected("parser-error", detail=f"pypdf could not read the file ({unreadable})") from exc
     if encrypted:
         raise PdfRejected("encrypted", detail="the file is encrypted")
     return _assemble([text or "" for text in texts])
@@ -84,6 +95,8 @@ def _clean(text: str) -> tuple[str, int]:
 
 
 def _assemble(texts: list[str]) -> ExtractedPdf:
+    if not texts:
+        raise PdfRejected("no-text-layer", detail="the file has no pages")
     pages = [_clean(text) for text in texts]
     textless = tuple(number for number, (text, _) in enumerate(pages, 1) if not text.strip())
     if textless:

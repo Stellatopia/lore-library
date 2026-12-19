@@ -7,8 +7,11 @@ ever tried: the acceptance with a real annual report is the owner's first step.
 from io import BytesIO
 
 import pypdf
+import pypdf._crypt_providers._fallback
+import pypdf._encryption
 import pytest
 from PIL import Image
+from pypdf.generic import DecodedStreamObject, NameObject
 from reportlab.lib import colors
 from reportlab.lib.pagesizes import A4
 from reportlab.lib.utils import ImageReader
@@ -17,7 +20,7 @@ from reportlab.pdfbase.cidfonts import UnicodeCIDFont
 from reportlab.pdfgen import canvas
 from reportlab.platypus import Table, TableStyle
 
-from lore_library.pdf_extract import PdfRejected, extract_pdf, page_of
+from lore_library.pdf_extract import AES_WITHOUT_CRYPTOGRAPHY, PdfRejected, extract_pdf, page_of
 
 WIDTH, HEIGHT = A4
 HELVETICA = "Helvetica"
@@ -39,12 +42,50 @@ def pdf(*pages, password=None):
     return encrypted(data, password) if password is not None else data
 
 
-def encrypted(data, password):
-    """The same pages, encrypted with ``password``, which may be empty."""
+def encrypted(data, password, algorithm=None):
+    """The same pages, encrypted with ``password``, which may be empty. ``algorithm`` is one pypdf
+    names ("RC4-128", "AES-256", …); None is its default, RC4-128."""
     writer = pypdf.PdfWriter()
     for page in pypdf.PdfReader(BytesIO(data)).pages:
         writer.add_page(page)
-    writer.encrypt(password)
+    writer.encrypt(password, algorithm=algorithm)
+    buffer = BytesIO()
+    writer.write(buffer)
+    return buffer.getvalue()
+
+
+@pytest.fixture
+def aes_stand_in(monkeypatch):
+    """Stands in for the AES that pypdf lacks without ``cryptography``, which this project does not
+    install, while a sample is written. The sample then declares AES and keeps its bytes as they are:
+    it is for tests of what that declaration makes pypdf do, not of the cipher."""
+    encryption = pypdf._encryption
+
+    class PassThrough(encryption.CryptIdentity):
+        def __init__(self, key):
+            super().__init__()
+
+    def passes_bytes_through(key, *rest):  # the data is the last argument of every call
+        return rest[-1]
+
+    monkeypatch.setattr(encryption, "CryptAES", PassThrough)
+    for name in ("aes_cbc_encrypt", "aes_ecb_encrypt"):
+        monkeypatch.setattr(encryption, name, passes_bytes_through)
+
+
+def with_brotli_page(data):
+    """The same pages, then the first one again, its content stream replaced by one that says it is
+    compressed with Brotli. Reading it takes ``brotli``, which this project does not install: pypdf
+    raises DependencyError, the class it also raises for AES without ``cryptography``, for a file
+    that is not encrypted."""
+    writer = pypdf.PdfWriter()
+    pages = pypdf.PdfReader(BytesIO(data)).pages
+    for page in pages:
+        writer.add_page(page)
+    stream = DecodedStreamObject()
+    stream.set_data(b"BT ET")
+    stream[NameObject("/Filter")] = NameObject("/BrotliDecode")
+    writer.add_page(pages[0]).replace_contents(stream)
     buffer = BytesIO()
     writer.write(buffer)
     return buffer.getvalue()
@@ -167,6 +208,45 @@ def test_an_encrypted_pdf_is_refused_by_its_flag_even_with_an_empty_password(pas
 
     assert (refused.reason, refused.pages) == ("encrypted", ())
     assert MARKER not in refused.detail
+
+
+@pytest.mark.parametrize("password", ["", "a secret"])
+def test_an_aes_encrypted_pdf_is_refused_whether_or_not_aes_is_available(aes_stand_in, password):
+    # With cryptography installed pypdf opens the file and the flag refuses it. Without it pypdf
+    # cannot even check the password: it raises DependencyError, which is not a PdfReadError.
+    document = encrypted(pdf(text((72, HELVETICA, [MARKER]))), password, algorithm="AES-256")
+
+    refused = refusal_of(document)
+
+    assert (refused.reason, refused.pages) == ("encrypted", ())
+    assert MARKER not in refused.detail
+
+
+def test_a_missing_package_other_than_cryptography_is_a_parser_error_not_encryption():
+    document = with_brotli_page(pdf(text((72, HELVETICA, [MARKER]))))
+    with pytest.raises(pypdf.errors.DependencyError):  # so brotli is missing here, as in uv.lock
+        pypdf.PdfReader(BytesIO(document)).pages[1].extract_text()
+
+    refused = refusal_of(document)
+
+    assert (refused.reason, refused.pages) == ("parser-error", ())
+    assert MARKER not in refused.detail
+
+
+def test_pypdf_still_says_what_the_module_takes_for_an_encrypted_file():
+    # The module tells that one DependencyError from the others by this sentence. pypdf is held below
+    # 6.22; if its wording moves, this fails before an AES file starts being called a parser error.
+    with pytest.raises(pypdf.errors.DependencyError) as raised:
+        pypdf._crypt_providers._fallback.aes_cbc_decrypt(b"", b"", b"")  # what it does without cryptography
+
+    assert str(raised.value) == AES_WITHOUT_CRYPTOGRAPHY
+
+
+def test_a_pdf_without_a_single_page_is_refused_and_no_page_is_named():
+    refused = refusal_of(pdf())
+
+    assert (refused.reason, refused.pages) == ("no-text-layer", ())
+    assert "no pages" in refused.detail
 
 
 def test_a_blank_page_in_the_middle_is_refused_and_named():
