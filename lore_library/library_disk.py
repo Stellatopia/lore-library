@@ -17,7 +17,7 @@ Layout below the library directory:
     output/_index.md        nothing is written to output/ in the first phase
     inbox/.processed/       nothing is written to inbox/ in the first phase
     lore/                   the files of LoreLibrary itself: originals of PDF uploads, their position maps
-    .obsidian/              three settings files; what they say is provisional (LL-L2c-1)
+    .obsidian/              three settings files, as the init of llm-wiki makes them
     .gitignore              ignores .lore/ and all but the three settings files
     .lore/                  the state of a write that is under way; never committed
 
@@ -111,11 +111,35 @@ RAW_NAME = 60  # characters of the whole name of a raw file
 SUMMARY = 200  # characters of the summary of a source
 UPLOAD_TYPES = {"md": "articles", "pdf": "papers", "csv": "data", "jsonl": "data"}
 
-# PROVISIONAL (LL-L2c-1): the three settings below stand in for the files `llm-wiki init` writes
-# below .obsidian/. At d60674f the script of llm-wiki has no init and writes nothing there, and the
-# documents read (wiki-structure.md, SKILL.md, AGENTS.md) say only that the settings are "minimal":
-# no text of them was found to copy. Nothing but their presence depends on them.
-OBSIDIAN = {"app.json": b"{}\n", "appearance.json": b"{}\n", "graph.json": b"{}\n"}
+# The three settings that the init of llm-wiki makes below .obsidian/ (d60674f,
+# claude-plugin/commands/wiki.md, lines 47 to 78), as they are given there. The command of
+# llm-wiki writes none of them: the agent that follows the instructions of init does.
+OBSIDIAN = {
+    "app.json": (
+        b"{\n"
+        b'  "showFrontmatter": true,\n'
+        b'  "alwaysUpdateLinks": true,\n'
+        b'  "newLinkFormat": "relative",\n'
+        b'  "useMarkdownLinks": false\n'
+        b"}\n"
+    ),
+    "appearance.json": b'{\n  "accentColor": ""\n}\n',
+    "graph.json": (
+        b"{\n"
+        b'  "collapse-filter": false,\n'
+        b'  "search": "",\n'
+        b'  "showTags": true,\n'
+        b'  "showAttachments": false,\n'
+        b'  "showOrphans": true,\n'
+        b'  "collapse-color-groups": false,\n'
+        b'  "collapse-display": false,\n'
+        b'  "showArrow": true,\n'
+        b'  "textFadeMultiplier": 0,\n'
+        b'  "nodeSizeMultiplier": 1,\n'
+        b'  "lineSizeMultiplier": 1\n'
+        b"}\n"
+    ),
+}
 END_OF_SCHEMA = """## LoreLibrary Relations
 
 LoreLibrary writes the relations of an article into the `lore_relations` field of its front matter.
@@ -572,8 +596,8 @@ class DiskLibrary:
                     os.close(_chain(os.dup(root), *directory.split("/"), create=True))
             finally:
                 os.close(root)
-            # The message of the commit and the line of log.md say the same.
-            message = write_message("init", "Wiki initialized", str(uuid4()))
+            # The commit names the library; the line of log.md says that the wiki was initialized.
+            message = write_message("init", name, str(uuid4()))
             if git.commit_all(message, _instant(git.clock)) is None:
                 raise LibraryError("library-not-created", "nothing was committed")
         except BaseException:
@@ -644,8 +668,12 @@ class DiskLibrary:
             self._counted = head
         return self._revision
 
-    def sources(self):
-        """Every raw file below ``raw/``, by the day it was stored and then by name.
+    def sources(self, *, unreadable=None):
+        """Every raw file below ``raw/`` that can be read, by the day it was stored and then by name.
+
+        A raw file whose front matter cannot be read is left out: the others are listed all the same.
+        Its path is appended to ``unreadable``, a list the caller passes for them. Read on its own,
+        that file raises ``invalid-source-file``.
 
         A file without ``lore_`` fields, as llm-wiki stores one, is read the same way: its id and its
         digest are the digest of its body, and it counts as current.
@@ -660,7 +688,15 @@ class DiskLibrary:
                         names = _documents(directory)
                     finally:
                         os.close(directory)
-                    records += [self._raw_record(f"{RAW}/{kind}/{name}") for name in names]
+                    for name in names:
+                        path = f"{RAW}/{kind}/{name}"
+                        try:
+                            records.append(self._raw_record(path))
+                        except LibraryError as error:
+                            if error.reason != "invalid-source-file":
+                                raise
+                            if unreadable is not None:
+                                unreadable.append(path)
             finally:
                 os.close(raw)
         return sorted(records, key=lambda record: (record["ingested"], record["path"]))
@@ -726,10 +762,36 @@ class DiskLibrary:
         )
 
     def _path_of(self, source_id):
-        found = [record["path"] for record in self.sources() if record["source_id"] == source_id]
+        unreadable = []
+        found = [
+            record["path"]
+            for record in self.sources(unreadable=unreadable)
+            if record["source_id"] == source_id
+        ]
+        if not found:
+            # The file may be there and not readable: that is a file that cannot be used, not one that
+            # does not exist.
+            for path in unreadable:
+                if source_id in self._ids_of(path):
+                    raise LibraryError("invalid-source-file", path) from None
         if not found:
             raise LibraryError("source-not-found", str(source_id))
         return found[0]
+
+    def _ids_of(self, path):
+        """The ids the raw file at ``path`` may be known by although its front matter cannot be read:
+        the digest its front matter names in the line of ``lore_sha256``, and the digest of its body,
+        which is the id of a file that names none. A file that is not text names none."""
+        data = _load(self._root, path)
+        try:
+            head, body = frontmatter.split(data.decode("utf-8"))
+        except (AttributeError, UnicodeDecodeError, FrontmatterError):
+            return set()
+        named = re.search(r"^lore_sha256: (.*)$", head, re.MULTILINE)
+        ids = {_digest(body.encode("utf-8"))}
+        if named:
+            ids.add(named[1].strip().strip("\"'"))
+        return ids
 
     def articles(self):
         """Every article below ``wiki/concepts``, ``topics`` and ``references``, by path."""
@@ -982,13 +1044,16 @@ class DiskLibrary:
         """Commit what was changed in the library by anyone else; return the new revision.
 
         Nothing of theirs is taken back, whatever fails: a file is left as it is, or replaced whole.
-        A raw file whose body was changed gets the digest and the line count of its body.
+        A raw file whose body was changed gets the digest and the line count of its body. The
+        identity of the library is read first: a ``config.md`` that names no library stops ``sync``
+        before anything is touched, as it does with ``apply``.
         """
         with self._lock:
             return self._sync()
 
     def _sync(self):
         self._prerequisites()
+        self._config()  # nothing below .lore/ is written and no file is changed before this holds
         changed = self._status()
         if not changed:
             return self.revision()
@@ -1042,6 +1107,11 @@ class DiskLibrary:
         checkout``. Whether the commit was asked for is seen on its way to Git, not assumed from
         where a failure was caught. Of a commit that was asked for and failed, ``_recover``
         decides; one it finds in the history counts as made.
+
+        This is the one place where the attribute ``command`` of another object is replaced for a
+        while: ``watching`` stands in for ``LibraryGit.command`` and is called the way Git calls it,
+        so its signature has to stay the same as that of ``LibraryGit.command`` and change with it.
+        Tests let a write fail through the same place.
         """
         sent, replaced = [], "command" in vars(self.git)
         command = self.git.command

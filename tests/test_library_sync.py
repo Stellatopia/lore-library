@@ -9,7 +9,7 @@ import shutil
 
 import pytest
 from library_files import DAY, changed_in, hand, manifest_of, names, stored, tracked
-from library_tools import clock, code_repository, git, sha256
+from library_tools import clock, code_repository, git, sha256, tree
 
 from lore_library import library_disk
 from lore_library.library_disk import DiskLibrary
@@ -310,6 +310,35 @@ def test_a_failed_add_in_sync_is_an_ordinary_failure(library, monkeypatch):
         library.path / "wiki/topics/new.md"
     ).exists()
     assert (library.path / "log.md").read_bytes() == log and names(library.path / ".lore") == []
+    assert library.sync() == 4 and git("status", "--porcelain", cwd=library.path) == ""
+
+
+@pytest.mark.parametrize("how", ["that cannot be read", "without a wiki_id"])
+def test_a_config_md_that_names_no_library_stops_sync_before_anything_is_touched(library, how):
+    """The identity is read first, as it is before ``apply``. Were it read only when the index of the
+    library is written, the digests renewed before that would stay, and the changed ``wiki_id`` of a
+    ``config.md`` that can be read would be committed."""
+    raw, _ = filled(library)
+    hand(library, raw, (library.path / raw).read_bytes() + b"third line\n")  # its digest sync renews
+    hand(library, "wiki/topics/new.md", b"new article\n")
+    identity = (library.path / "config.md").read_bytes()
+    broken = {
+        "that cannot be read": identity.replace(b"---\n\n# Wiki", b"tags:\n  a: b\n---\n\n# Wiki"),
+        "without a wiki_id": identity.replace(b"wiki_id: ", b"identity: "),
+    }[how]
+    hand(library, "config.md", broken)
+    before = tree(library.path)
+    with pytest.raises(LibraryError) as refused:
+        library.sync()
+    assert refused.value.reason == "not-a-library"
+    assert tree(library.path) == before  # every file as it was, log.md and the digest of the raw file too
+    assert git("status", "--porcelain", cwd=library.path).splitlines() == [
+        " M config.md",
+        f" M {raw}",
+        "?? wiki/topics/new.md",
+    ]  # what Kover changed by hand, and nothing else
+    hand(library, "config.md", identity)  # put right, the library syncs as usual
+    assert library.revision() == 3  # the refused sync was no write
     assert library.sync() == 4 and git("status", "--porcelain", cwd=library.path) == ""
 
 

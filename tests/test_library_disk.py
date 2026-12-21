@@ -7,10 +7,11 @@ the refusals of links and of other repositories in ``test_library_guards.py``, t
 ``test_library_index.py``.
 """
 
+import json
 from datetime import datetime
 
 import pytest
-from library_files import DAY, changed_in, loose, manifest_of, names, objects, stored, tracked
+from library_files import DAY, changed_in, hand, loose, manifest_of, names, objects, stored, tracked
 from library_tools import clock, git, sha256, state
 
 from lore_library import citations, frontmatter, library_disk
@@ -35,6 +36,36 @@ FILES = sorted(  # every file a new library holds
         *[f"wiki/{kind}/_index.md" for kind in WIKI_DIRECTORIES],
     ]
 )
+SETTINGS_OF_LLM_WIKI = {
+    # What the init of llm-wiki tells its agent to write below .obsidian/ (d60674f,
+    # claude-plugin/commands/wiki.md, lines 47 to 78)
+    ".obsidian/app.json": """{
+  "showFrontmatter": true,
+  "alwaysUpdateLinks": true,
+  "newLinkFormat": "relative",
+  "useMarkdownLinks": false
+}
+""",
+    ".obsidian/appearance.json": """{
+  "accentColor": ""
+}
+""",
+    ".obsidian/graph.json": """{
+  "collapse-filter": false,
+  "search": "",
+  "showTags": true,
+  "showAttachments": false,
+  "showOrphans": true,
+  "collapse-color-groups": false,
+  "collapse-display": false,
+  "showArrow": true,
+  "textFadeMultiplier": 0,
+  "nodeSizeMultiplier": 1,
+  "lineSizeMultiplier": 1
+}
+""",
+}
+
 EMPTY_DIRECTORIES = [
     "inbox/.processed",
     "lore",
@@ -121,12 +152,12 @@ def test_create_lays_out_the_library_and_makes_one_commit(library):
             "commit": git("rev-parse", "HEAD", cwd=path).strip(),
             "time": "2026-12-19T08:00:00Z",
             "operation": "init",
-            "summary": "Wiki initialized",
+            "summary": "notes",
         }
     ]
     assert git("log", "-1", "--format=%B", cwd=path).startswith(
-        "init: Wiki initialized\n\nLoreLibrary-Write: "
-    )  # the line of log.md and the commit say the same
+        "init: notes\n\nLoreLibrary-Write: "
+    )  # the commit names the library; the line of log.md says that the wiki was initialized
     assert (path / "log.md").read_text(encoding="utf-8") == (
         "# Wiki Activity Log\n\n## [2026-12-20] init | Wiki initialized\n"
     )
@@ -145,6 +176,14 @@ def test_create_lays_out_the_library_and_makes_one_commit(library):
         ]
     finally:
         reopened.close()
+
+
+def test_the_settings_of_obsidian_are_what_llm_wiki_init_writes(library):
+    for setting, text in SETTINGS_OF_LLM_WIKI.items():
+        assert (library.path / setting).read_bytes() == text.encode(), setting
+    assert sorted(SETTINGS_OF_LLM_WIKI) == SETTINGS
+    for text in SETTINGS_OF_LLM_WIKI.values():
+        json.loads(text)  # each is a settings file Obsidian reads
 
 
 def test_the_schema_says_how_relations_are_written(library):
@@ -459,17 +498,45 @@ def test_a_raw_file_without_lore_fields_is_read_and_left_alone(library):
     assert git("status", "--porcelain", cwd=library.path) == ""
 
 
-def test_a_raw_file_that_cannot_be_read_is_refused(library):
-    path = "raw/articles/2026-12-20-broken.md"
-    library.apply({path: b"---\ntags:\n  a: b\n---\n\nbody\n"}, "ingest", path)
+BROKEN = b"extra:\n  a: b\n"  # a field whose value is a mapping: frontmatter.load reads none of the file
+
+
+@pytest.mark.parametrize("stored_by", ["LoreLibrary", "llm-wiki"])
+def test_a_raw_file_that_cannot_be_read_costs_only_its_own_place_in_the_list(library, stored_by):
+    """Of two raw files, the one whose front matter cannot be read is left out of the list, and its
+    path is handed back; read on its own it is refused, by the id it was stored with. The other is
+    listed and read as usual."""
+    good = stored(library, "rules.md", FIRST)
+    grown = b""
+    if stored_by == "LoreLibrary":  # its id is the lore_sha256 of its front matter, read from the line
+        broken, identity = stored(library, "other.md", b"other\n"), sha256(b"other\n")
+        grown = b"one more line\n"  # the body grows: its digest is no longer the id of the file
+    else:  # a file stored the way llm-wiki stores one: its id is the digest of its body
+        broken = "raw/articles/2026-12-20-plain.md"
+        library.apply({broken: plain(broken)[1]}, "ingest", broken)
+        identity = sha256(b"plain body\nmore\n")
+    whole = (library.path / broken).read_bytes()
+    opening, rest = whole.split(b"\n---\n\n", 1)  # what the file says about itself, and its body
+    hand(library, broken, opening + b"\n" + BROKEN + b"---\n\n" + rest + grown)
+    unreadable = []
+    records = library.sources(unreadable=unreadable)
+    assert [record["path"] for record in records] == [good]
+    assert records[0]["source_id"] == sha256(FIRST) and records[0]["line_count"] == 2
+    assert unreadable == [broken]
+    assert library.sources() == records  # without a list to hand the path back: the same records
     for read in (
-        library.sources,
-        lambda: library.raw_source(path),
-        lambda: library.source(sha256(b"body\n")),
+        lambda: library.raw_source(broken),
+        lambda: library.source(identity),
+        lambda: library.lines(identity, 1, 1),
     ):
         with pytest.raises(LibraryError) as refused:
             read()
-        assert refused.value.reason == "invalid-source-file"
+        assert str(refused.value) == f"invalid-source-file: {broken}"
+    assert library.source(sha256(FIRST)) == FIRST and library.lines(sha256(FIRST), 2, 2) == ["second line"]
+    with pytest.raises(LibraryError) as absent:  # an id that no file has is still a file that is not there
+        library.source(sha256(b"nowhere\n"))
+    assert absent.value.reason == "source-not-found"
+    assert (library.path / broken).read_bytes().startswith(opening + b"\n" + BROKEN)  # only read
 
 
 def test_a_source_that_is_not_there_is_not_found(library):
