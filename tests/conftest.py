@@ -227,12 +227,26 @@ def load_local_test_settings():
         os.environ.setdefault(name, value)
 
 
+def test_setting(name, *, file_required):
+    """The value of the test variable ``name``: from the environment, else from the generated settings.
+
+    The environment wins, and then the file is not read. Only when the environment does not set
+    ``name`` is the file applied, as ``load_local_test_settings`` does. Whether the file has to be
+    there is the one difference between the two callers, hence ``file_required``: the test database
+    is required, so a missing file is an environment error; the migration authority is optional, so
+    without the file None is returned and the file is not read at all.
+    """
+    value = env(name)
+    if not value:
+        if file_required or local_test_settings().is_file():
+            load_local_test_settings()
+        value = env(name)
+    return value
+
+
 @pytest.fixture(scope="session")
 def run_dsn():
-    if not env("LORELIBRARY_TEST_DATABASE_URL"):
-        # The environment names no test database: the settings generated for this Mac may.
-        load_local_test_settings()
-    value = env("LORELIBRARY_TEST_DATABASE_URL")
+    value = test_setting("LORELIBRARY_TEST_DATABASE_URL", file_required=True)
     if not value:
         # The runtime test database is required by every behavioral criterion: an unset value
         # is an environment error, not a result, so the run must not exit 0 with everything skipped.
@@ -449,13 +463,8 @@ def authority_is_local():
 @pytest.fixture(scope="session")
 def admin_url():
     """The migration authority as a libpq conninfo; it must be the superuser on the expected endpoint."""
-    value = env("LORELIBRARY_TEST_ADMIN_URL")
-    if not value and local_test_settings().is_file():
-        # The environment names no authority, and no ``run_dsn`` has loaded the settings generated
-        # for this Mac yet: they may name it, so a selection that needs only the authority does not
-        # skip. The authority is optional, so without the file those tests skip as before.
-        load_local_test_settings()
-        value = env("LORELIBRARY_TEST_ADMIN_URL")
+    # The authority is optional: without the generated settings file those tests skip as before.
+    value = test_setting("LORELIBRARY_TEST_ADMIN_URL", file_required=False)
     if not value:
         pytest.skip("LORELIBRARY_TEST_ADMIN_URL is not set")
     return verified_admin_conninfo(value)

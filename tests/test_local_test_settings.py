@@ -135,6 +135,15 @@ def test_without_the_generated_settings_the_admin_address_is_still_skipped(setti
     assert all(conftest.env(name) is None for name in NAMES)
 
 
+def test_a_missing_file_is_required_only_for_the_test_database(settings):
+    # One function serves both fixtures; whether the file has to be there is the one difference.
+    with pytest.raises(pytest.fail.Exception, match="does not exist"):
+        conftest.test_setting(URL, file_required=True)
+
+    assert conftest.test_setting(ADMIN, file_required=False) is None
+    assert all(conftest.env(name) is None for name in NAMES)
+
+
 def test_settings_file_lines(tmp_path):
     path = write(tmp_path / "settings.env", "A=1\n")
     assert conftest.read_settings(path) == {"A": "1"}

@@ -698,7 +698,13 @@ def settings_lines(cluster, qmd, opencode):
 
 
 def write_settings(path, lines, cluster):
-    """Write a settings file once. An existing one is kept, but it must name the live cluster."""
+    """Write a settings file once. An existing one is kept, but it must name the live cluster.
+
+    A link there is refused like in ``unpack_uv``: through a link, even to nothing, the file would
+    be written to its target.
+    """
+    if path.is_symlink():
+        fail(f"{path} is a symbolic link and nothing is written through it; remove it and run again")
     if path.exists():
         recorded = [
             line.split("=", 1)[1]
@@ -764,6 +770,16 @@ def verify_connections():
     )
 
 
+def ensure_source_root():
+    """The directory of the originals that the development service stores, below the runtime one.
+
+    It is listed with what the run created; it is left alone when it is there.
+    """
+    if not SOURCE_ROOT.exists():
+        SOURCE_ROOT.mkdir(parents=True, exist_ok=True)
+        changed(f"directory {SOURCE_ROOT}")
+
+
 def setup():
     if platform.system() != "Darwin":
         fail(f"this script sets up macOS; found {platform.system()}. On Linux use the CI environment.")
@@ -782,7 +798,7 @@ def setup():
     ensure_cluster()
     cluster = cluster_identifier()
     migrate()
-    SOURCE_ROOT.mkdir(parents=True, exist_ok=True)
+    ensure_source_root()
     ensure_catalog()
     pinned = product_runtime_version()
     if pinned != OPENCODE_VERSION:

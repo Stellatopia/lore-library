@@ -414,6 +414,30 @@ def test_existing_settings_of_another_cluster_are_kept_and_reported(tmp_path, ca
     assert dev_setup.CHANGES == []
 
 
+def test_a_link_where_the_settings_go_is_refused_and_never_followed(tmp_path, capsys):
+    path = tmp_path / "settings.env"
+    target = tmp_path / "elsewhere" / "settings.env"
+    path.symlink_to(target)
+
+    with pytest.raises(SystemExit):
+        dev_setup.write_settings(path, ["A=1"], "748")
+    was_stopped(capsys, str(path), "symbolic link")
+
+    assert path.is_symlink() and not target.exists() and not dev_setup.CHANGES
+
+
+def test_the_source_root_is_created_once_and_listed(tmp_path, monkeypatch):
+    root = tmp_path / "runtime" / "source-root"
+    monkeypatch.setattr(dev_setup, "SOURCE_ROOT", root)
+
+    dev_setup.ensure_source_root()
+
+    assert root.is_dir() and dev_setup.CHANGES == [f"directory {root}"]
+    dev_setup.CHANGES.clear()
+    dev_setup.ensure_source_root()
+    assert dev_setup.CHANGES == []
+
+
 # ---- the isolation contract of CI --------------------------------------------------
 
 
