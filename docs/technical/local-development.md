@@ -130,7 +130,10 @@ environment does not set. An environment that sets the variable never reads the 
 the variables come from the environment. A variable already set in the shell wins over the file, so
 unset a stale `LORE_LIBRARY_*` or `LORELIBRARY_*` variable first; otherwise the shell value silently
 wins. Without the variable and without the file, `uv run pytest` fails as before: the test database
-is required.
+is required. `admin_url` reads the same file when `LORELIBRARY_TEST_ADMIN_URL` is not set and the
+file is there, so a selection that needs only the migration authority, such as
+`uv run pytest tests/test_t09_migration.py`, runs instead of skipping every test. Without the file
+those tests are skipped as before.
 
 To run the service, fill in the three model settings at the end of `lore-library-dev.env`
 (`LORE_LIBRARY_MODEL`, `LORE_LIBRARY_LLM_BASE_URL`, `LORE_LIBRARY_TOKEN_COMMAND`), then prove the

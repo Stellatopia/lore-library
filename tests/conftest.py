@@ -15,6 +15,9 @@ When the environment names no LORELIBRARY_TEST_DATABASE_URL, ``run_dsn`` reads t
 ``scripts/dev-setup.sh`` generated on a Mac, ``~/.config/stellatopia/env/lore-library-test.env``, and
 applies every name of that file which the environment does not set. An environment that sets the
 variable never reads the file. Without the variable and without a usable file, the run still fails.
+``admin_url`` reads that file the same way when the environment names no LORELIBRARY_TEST_ADMIN_URL
+and the file is there, so a selection that needs only the migration authority does not skip;
+without the file, the tests that need the authority are skipped as before.
 
 Tests use synthetic records only and never reset the shared database. Known run-owned IDs
 are removed at session teardown. Unattributed new rows are reported, never deleted.
@@ -447,6 +450,12 @@ def authority_is_local():
 def admin_url():
     """The migration authority as a libpq conninfo; it must be the superuser on the expected endpoint."""
     value = env("LORELIBRARY_TEST_ADMIN_URL")
+    if not value and local_test_settings().is_file():
+        # The environment names no authority, and no ``run_dsn`` has loaded the settings generated
+        # for this Mac yet: they may name it, so a selection that needs only the authority does not
+        # skip. The authority is optional, so without the file those tests skip as before.
+        load_local_test_settings()
+        value = env("LORELIBRARY_TEST_ADMIN_URL")
     if not value:
         pytest.skip("LORELIBRARY_TEST_ADMIN_URL is not set")
     return verified_admin_conninfo(value)

@@ -1,9 +1,10 @@
-"""Where ``run_dsn`` finds the test database when the environment names none.
+"""Where ``run_dsn`` and ``admin_url`` find their settings when the environment names none.
 
 ``scripts/dev-setup.sh`` leaves the test settings in a file of the configuration directory. The
-session fixture reads that file only when ``LORELIBRARY_TEST_DATABASE_URL`` is unset, applies what
-the environment does not set, and still fails the run when neither names the database. These cases
-need no database: the fixture function is called directly under a configuration directory of its own.
+session fixtures read that file only when their own variable is unset, apply what the environment
+does not set, and keep their outcome when neither names the variable: the run fails for the test
+database, and the tests of the migration authority are skipped. These cases need no database: the
+fixture function is called directly under a configuration directory of its own.
 """
 
 import pytest
@@ -11,11 +12,14 @@ import pytest
 import conftest
 
 URL = "LORELIBRARY_TEST_DATABASE_URL"
+ADMIN = "LORELIBRARY_TEST_ADMIN_URL"
+TRANSPORT = "LORELIBRARY_TEST_ADMIN_TRANSPORT"
 OTHER = "postgresql://other@127.0.0.1:5434/other"
+OTHER_ADMIN = "postgresql://postgres@127.0.0.1:5434/postgres"
 NAMES = (
     URL,
-    "LORELIBRARY_TEST_ADMIN_URL",
-    "LORELIBRARY_TEST_ADMIN_TRANSPORT",
+    ADMIN,
+    TRANSPORT,
     "LORELIBRARY_TEST_CLUSTER_ID",
     "LORE_LIBRARY_TEST_QMD_BIN",
 )
@@ -91,6 +95,44 @@ def test_without_a_usable_database_setting_the_run_fails(settings, text, reason)
         conftest.run_dsn.__wrapped__()
 
     assert conftest.env(URL) is None
+
+
+def test_an_unset_admin_address_is_read_from_the_generated_settings(settings):
+    # Nothing has loaded the file for this run: only the migration authority is asked for.
+    write(settings)
+
+    address = conftest.admin_url.__wrapped__()
+
+    assert conftest.conninfo_to_dict(address) == {
+        "host": "127.0.0.1",
+        "port": "5433",
+        "user": "postgres",
+        "dbname": "postgres",
+    }
+    assert {name: conftest.env(name) for name in NAMES} == GENERATED
+
+
+def test_a_set_admin_address_never_reads_the_file(settings, monkeypatch):
+    # This line ends the run if the file is read.
+    write(settings, "LORELIBRARY_TEST_DATABASE_URL postgresql://wrong\n")
+    monkeypatch.setenv(ADMIN, OTHER_ADMIN)
+    monkeypatch.setenv(TRANSPORT, "tcp")
+
+    assert conftest.conninfo_to_dict(conftest.admin_url.__wrapped__()) == {
+        "host": "127.0.0.1",
+        "port": "5434",
+        "user": "postgres",
+        "dbname": "postgres",
+    }
+
+    assert all(conftest.env(name) is None for name in NAMES if name not in (ADMIN, TRANSPORT))
+
+
+def test_without_the_generated_settings_the_admin_address_is_still_skipped(settings):
+    with pytest.raises(pytest.skip.Exception, match="LORELIBRARY_TEST_ADMIN_URL is not set"):
+        conftest.admin_url.__wrapped__()
+
+    assert all(conftest.env(name) is None for name in NAMES)
 
 
 def test_settings_file_lines(tmp_path):

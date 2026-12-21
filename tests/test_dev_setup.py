@@ -121,6 +121,20 @@ def test_an_unrunnable_file_off_path_is_reported_and_never_replaced(nowhere, tmp
     assert (unpacked / "uv").read_text(encoding="utf-8") == "not an executable"
 
 
+def test_a_dangling_link_off_path_is_reported_and_never_followed(nowhere, tmp_path, capsys):
+    unpacked = tmp_path / "bin"
+    unpacked.mkdir()
+    target = tmp_path / "elsewhere" / "uv"
+    (unpacked / "uv").symlink_to(target)
+
+    with pytest.raises(SystemExit):
+        dev_setup.ensure_tool("uv", "0.14.0", never_called, replaceable=False, unpacked_into=unpacked)
+    was_stopped(capsys, "Nothing is replaced")
+
+    assert (unpacked / "uv").is_symlink() and not target.exists() and not dev_setup.CHANGES
+    assert os.environ["PATH"] == str(nowhere)
+
+
 def test_another_version_on_path_is_reported_and_never_replaced(nowhere, capsys):
     fake_tool(nowhere / "uv", "0.9.0")
 
@@ -195,6 +209,22 @@ def test_an_archive_without_exactly_one_of_each_executable_is_refused(tmp_path, 
     was_stopped(capsys, "not one")
 
     assert "uvx" not in [item.name for item in unpacked.iterdir()]  # no complete pair is left behind
+
+
+def test_a_link_where_an_executable_goes_is_refused_before_anything_is_written(tmp_path, capsys):
+    unpacked = tmp_path / "bin"
+    unpacked.mkdir()
+    target = tmp_path / "elsewhere" / "uvx"
+    (unpacked / "uvx").symlink_to(target)
+
+    with pytest.raises(SystemExit):
+        dev_setup.unpack_uv(
+            archive_of(tmp_path, ["uv", "uvx", "README.md", "LICENSE-APACHE", "LICENSE-MIT"]), unpacked
+        )
+    was_stopped(capsys, "symbolic link")
+
+    assert (unpacked / "uvx").is_symlink() and not target.exists()
+    assert [item.name for item in unpacked.iterdir()] == ["uvx"]  # uv was not written either
 
 
 # ---- model runtime assets --------------------------------------------------------

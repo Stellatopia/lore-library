@@ -168,7 +168,8 @@ def ensure_tool(command, version, install, *, replaceable, unpacked_into=None):
         )
     unpacked = unpacked_into / command if unpacked_into is not None else None
     if not found and unpacked is not None:
-        if unpacked.exists() and version_of(str(unpacked)) != version:
+        # A link there, even to nothing, is not an absent file: a new copy would be written to its target.
+        if (unpacked.exists() or unpacked.is_symlink()) and version_of(str(unpacked)) != version:
             fail(
                 f"{command} at {unpacked} reports {version_of(str(unpacked)) or 'no version'} "
                 f"and this repository pins {version}. Nothing is replaced; remove it and run again."
@@ -196,14 +197,26 @@ def uv_directory():
 
 
 def unpack_uv(archive, directory):
-    """Only the executables of the verified archive, each exactly once, executable and regular."""
+    """Only the executables of the verified archive, each exactly once, executable and regular.
+
+    Each is checked, and each place it goes is seen to be no link, before anything is written: the
+    bytes written through a link would reach its target, wherever that is.
+    """
     with tarfile.open(archive) as tar:
+        executables = []
         for name in UV_EXECUTABLES:
             members = [item for item in tar.getmembers() if item.isfile() and Path(item.name).name == name]
             if len(members) != 1:
                 fail(f"the uv {UV_VERSION} archive holds {len(members)} files named {name}, not one")
-            (directory / name).write_bytes(tar.extractfile(members[0]).read())
-            (directory / name).chmod(0o755)
+            target = directory / name
+            if target.is_symlink():
+                fail(
+                    f"{target} is a symbolic link and nothing is written through it; remove it and run again"
+                )
+            executables.append((target, members[0]))
+        for target, member in executables:
+            target.write_bytes(tar.extractfile(member).read())
+            target.chmod(0o755)
 
 
 def install_uv():
