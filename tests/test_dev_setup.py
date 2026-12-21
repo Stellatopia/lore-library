@@ -284,9 +284,58 @@ def sdk(tmp_path):
 @pytest.mark.parametrize("extra", ["opencode.json", ".gitignore"])
 def test_the_plugin_sdk_of_the_pinned_version_is_admitted(sdk, extra):
     config = sdk()
-    (config / extra).write_text("{}", encoding="utf-8")
+    content = dev_setup.RUNTIME_GITIGNORE if extra == ".gitignore" else b"{}"
+    (config / extra).write_bytes(content)
 
     dev_setup.verify_sdk(config, "1.19.6")
+
+
+def test_the_sdk_rules_of_the_script_are_those_of_the_product():
+    from lore_library.knowledge import opencode
+
+    assert dev_setup.RUNTIME_GITIGNORE == opencode.RUNTIME_GITIGNORE
+    assert dev_setup.CONFIG_ENTRIES == opencode.CONFIG_ENTRIES
+
+
+@pytest.mark.parametrize("content", [b"", b"node_modules\n", dev_setup.RUNTIME_GITIGNORE + b"dist\n"])
+def test_a_runtime_gitignore_of_another_content_is_refused(sdk, content, capsys):
+    config = sdk()
+    (config / ".gitignore").write_bytes(content)
+
+    with pytest.raises(SystemExit):
+        dev_setup.verify_sdk(config, "1.19.6")
+    was_stopped(capsys, ".gitignore holds unexpected content")
+
+
+def test_a_directory_where_the_runtime_gitignore_goes_is_refused(sdk, capsys):
+    config = sdk()
+    (config / ".gitignore").mkdir()
+
+    with pytest.raises(SystemExit):
+        dev_setup.verify_sdk(config, "1.19.6")
+    was_stopped(capsys, ".gitignore is not a regular file")
+
+
+def test_a_link_where_the_runtime_gitignore_goes_is_refused(tmp_path, sdk):
+    config = sdk()
+    elsewhere = tmp_path / "elsewhere"
+    elsewhere.mkdir()
+    (config / ".gitignore").symlink_to(elsewhere / "absent")
+
+    with pytest.raises(SystemExit):
+        dev_setup.verify_sdk(config, "1.19.6")
+    assert not (elsewhere / "absent").exists()
+
+
+@pytest.mark.parametrize("name", ["package.json", "package-lock.json"])
+@pytest.mark.parametrize("content", ["", "not json", "[]", "null"])
+def test_a_sdk_manifest_that_is_no_json_object_is_refused(sdk, name, content, capsys):
+    config = sdk()
+    (config / name).write_text(content, encoding="utf-8")
+
+    with pytest.raises(SystemExit):
+        dev_setup.verify_sdk(config, "1.19.6")
+    was_stopped(capsys, f"{name} in {config} is not a JSON object")
 
 
 def test_a_link_inside_the_plugin_sdk_directory_is_admitted(sdk):

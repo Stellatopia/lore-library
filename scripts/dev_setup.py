@@ -505,6 +505,12 @@ def migrate():
 
 # ---- model runtime assets -------------------------------------------------------
 
+# What the runtime writes into the .gitignore of its configuration directory, and the entries the
+# product admits beside it: RUNTIME_GITIGNORE and CONFIG_ENTRIES of lore_library.knowledge.opencode.
+# Copied because the python3 that runs this script never imports the product; a test holds them equal.
+RUNTIME_GITIGNORE = b"node_modules\npackage.json\npackage-lock.json\nbun.lock\n.gitignore"
+CONFIG_ENTRIES = frozenset({"opencode.json", "package.json", "package-lock.json", "node_modules"})
+
 
 def valid_catalog(path):
     """The rule of ``lore_library.knowledge.opencode.verify`` for the preinstalled model catalog."""
@@ -616,11 +622,16 @@ def verify_sdk(config, version):
     unexpected = sorted(
         item.name
         for item in config.iterdir()
-        if item.name
-        not in {"opencode.json", ".gitignore", "package.json", "package-lock.json", "node_modules"}
+        if item.name not in CONFIG_ENTRIES and item.name != ".gitignore"
     )
     if unexpected:
         fail(f"npm left unexpected entries in {config}: {unexpected}. Remove them and run again.")
+    written = config / ".gitignore"
+    if written.is_symlink() or written.exists():
+        if written.is_symlink() or not written.is_file():
+            fail(f"the runtime-written .gitignore is not a regular file: {written}")
+        if written.read_bytes() != RUNTIME_GITIGNORE:
+            fail(f"the runtime-written .gitignore holds unexpected content: {written}")
     sdk = config / "node_modules"
     plugin = sdk / "@opencode-ai" / "plugin"
     if sdk.is_symlink() or not sdk.is_dir():
@@ -634,6 +645,13 @@ def verify_sdk(config, version):
     missing = [str(path.relative_to(config)) for path in files if path.is_symlink() or not path.is_file()]
     if missing:
         fail(f"the plugin SDK in {config} is incomplete; not a regular file: {missing}")
+    for path in (config / "package.json", config / "package-lock.json"):
+        try:
+            manifest = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            manifest = None
+        if not isinstance(manifest, dict):
+            fail(f"the plugin SDK {path.name} in {config} is not a JSON object")
     metadata = json.loads((plugin / "package.json").read_text(encoding="utf-8"))
     if metadata.get("name") != "@opencode-ai/plugin" or metadata.get("version") != version:
         fail(
