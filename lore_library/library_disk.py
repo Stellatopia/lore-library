@@ -17,7 +17,7 @@ Layout below the library directory:
     output/_index.md        nothing is written to output/ in the first phase
     inbox/.processed/       nothing is written to inbox/ in the first phase
     lore/                   the files of LoreLibrary itself: originals of PDF uploads, their position maps
-    .obsidian/              three settings files, as llm-wiki writes them
+    .obsidian/              three settings files; what they say is provisional (LL-L2c-1)
     .gitignore              ignores .lore/ and all but the three settings files
     .lore/                  the state of a write that is under way; never committed
 
@@ -106,24 +106,16 @@ LOG_PREVIOUS = re.compile(r"; previous ([0-9a-f]{40})$")
 LIBRARY_NAME = re.compile(r"[a-z][a-z0-9-]{0,39}")
 WIKI_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:-]{7,127}")  # as llm-wiki checks it
 OBJECT = re.compile(r"[0-9a-f]{38}")  # a loose object below its directory of two digits
+TEMPORARY = re.compile(r"\.[0-9a-f]{16}\.part")  # what ``_write`` writes a file to before it is moved
 RAW_NAME = 60  # characters of the whole name of a raw file
 SUMMARY = 200  # characters of the summary of a source
 UPLOAD_TYPES = {"md": "articles", "pdf": "papers", "csv": "data", "jsonl": "data"}
 
-# PROVISIONAL (LL-L2c-1): the three texts below stand in for texts of llm-wiki d60674f that this
-# module must copy unchanged: the files `llm-wiki init` writes below .obsidian/ and the starting
-# schema (`default_schema_text`). They were not at hand when this was written. Nothing but their
-# presence depends on them.
+# PROVISIONAL (LL-L2c-1): the three settings below stand in for the files `llm-wiki init` writes
+# below .obsidian/. At d60674f the script of llm-wiki has no init and writes nothing there, and the
+# documents read (wiki-structure.md, SKILL.md, AGENTS.md) say only that the settings are "minimal":
+# no text of them was found to copy. Nothing but their presence depends on them.
 OBSIDIAN = {"app.json": b"{}\n", "appearance.json": b"{}\n", "graph.json": b"{}\n"}
-SCHEMA_TEMPLATE = """---
-created: "{created}"
----
-
-# {name}
-
-PROVISIONAL: this is not yet the starting schema of llm-wiki. It stands in for the template of
-llm-wiki (`default_schema_text`) until that text is copied here unchanged.
-"""
 END_OF_SCHEMA = """## LoreLibrary Relations
 
 LoreLibrary writes the relations of an article into the `lore_relations` field of its front matter.
@@ -273,7 +265,6 @@ def _raw_name(ingested, title, data, taken):
     """``<date>-<slug>.md``: the slug from the file name, else from the digest of the upload. A name
     that is taken gets ``-2``, ``-3``; the whole name keeps within ``RAW_NAME`` characters."""
     slug = re.sub(r"[^a-z0-9]+", "-", title.lower()).strip("-") or f"source-{_digest(data)[:10]}"
-    room = RAW_NAME - len(f"{ingested}-.md")
     room = RAW_NAME - len(f"{ingested}-.md")  # what is left for the slug
     taken = set(taken)
     if f"{ingested}-{slug[:room]}.md" not in taken:
@@ -306,6 +297,14 @@ def _exists(parent, name):
     try:
         os.stat(name, dir_fd=parent, follow_symlinks=False)
         return True
+    except FileNotFoundError:
+        return False
+
+
+def _is_directory(parent, name):
+    """Whether ``name`` below ``parent`` is a directory, a link not followed."""
+    try:
+        return stat.S_ISDIR(os.stat(name, dir_fd=parent, follow_symlinks=False).st_mode)
     except FileNotFoundError:
         return False
 
@@ -478,6 +477,17 @@ def _acceptable(path):
     return (len(parts) > 1 and parts[0] in AREAS) or path in ROOT_FILES
 
 
+def _names_the_library(data):
+    """Whether ``config.md`` holding ``data`` still names the library: its front matter can be read
+    and holds a well-formed ``wiki_id``. A library whose ``config.md`` says less cannot be opened,
+    not even to undo a write that was cut short."""
+    try:
+        head, _ = frontmatter.split(data.decode("utf-8"))
+        return WIKI_ID.fullmatch(frontmatter.load(head).get("wiki_id", "")) is not None
+    except (AttributeError, UnicodeDecodeError, FrontmatterError):
+        return False
+
+
 def _checked(changes):
     """``changes`` as ``apply`` takes them: a mapping from a path below the library to bytes, or to
     None to delete the file. Anything else is a mistake of the caller, not of the library."""
@@ -488,19 +498,21 @@ def _checked(changes):
             raise ValueError(f"apply does not take {path!r}")
         if data is not None and not isinstance(data, bytes):
             raise ValueError(f"{path}: the content is bytes, or None to delete the file")
+        if path == CONFIG and not _names_the_library(data):
+            raise ValueError(f"{path}: the identity of the library is kept, so it can be opened again")
     return dict(changes)
 
 
 def _indexes(paths):
-    """The indexes a write of ``paths`` makes outdated: the index of the directory of each file
-    below ``raw/`` and ``wiki/``, the index above them, and the index of the library."""
+    """The indexes a write of ``paths`` makes outdated: the index of every directory on the way to
+    one of the files (llm-wiki wants one below ``raw/`` at every depth), the index above them, and
+    the index of the library."""
     found = {INDEX}
     for path in paths:
         parts = path.split("/")
         if parts[0] in (RAW, WIKI):
             found.add(f"{parts[0]}/{INDEX}")
-            if len(parts) > 2:
-                found.add("/".join([*parts[:-1], INDEX]))
+            found.update("/".join([*parts[:level], INDEX]) for level in range(2, len(parts)))
     return sorted(found)
 
 
@@ -560,7 +572,8 @@ class DiskLibrary:
                     os.close(_chain(os.dup(root), *directory.split("/"), create=True))
             finally:
                 os.close(root)
-            message = f"init: {name}\n\n{TRAILER}{uuid4()}"
+            # The message of the commit and the line of log.md say the same.
+            message = write_message("init", "Wiki initialized", str(uuid4()))
             if git.commit_all(message, _instant(git.clock)) is None:
                 raise LibraryError("library-not-created", "nothing was committed")
         except BaseException:
@@ -950,7 +963,12 @@ class DiskLibrary:
     def _generate(self, changed, entry):
         """Add the line of the write to ``log.md`` and write the indexes the write makes outdated."""
         self._append_log(entry)
-        for path in _indexes([*changed, LOG]):
+        self._write_indexes(changed)
+
+    def _write_indexes(self, changed):
+        """Write the indexes a write of ``changed`` makes outdated, a directory below the others
+        first: the index of a directory below ``raw/`` links the indexes of the directories in it."""
+        for path in reversed(_indexes([*changed, LOG])):
             _store(self._root, path, self._index_bytes(path))
 
     def _append_log(self, entry):
@@ -982,8 +1000,8 @@ class DiskLibrary:
             )
             raise LibraryError("nested-repository", detail)
         write_id = str(uuid4())
-        counted = sum(not _generated(path) for path in changed)
-        summary = f"{counted} files changed outside LoreLibrary"
+        theirs = [path for path in changed if not _generated(path)]
+        summary = f"{len(theirs)} files changed outside LoreLibrary"
         entry = log_entry(today(), "sync", summary, self.git.head())
         data = _load(self._root, LOG)
         manifest = {
@@ -996,23 +1014,58 @@ class DiskLibrary:
             self._write_manifest(manifest)
             self._refresh(changed)
             self._append_log(entry)
-            if not [path for path in self._status() if not _generated(path)]:
+            if theirs and not [path for path in self._status() if not _generated(path)]:
                 # Kover took every change back after the library saw them: there is nothing to commit.
+                # A change of log.md or of an index alone is not one: it is committed like any other.
                 self._drop_entry(manifest)
                 self._clear()
                 return self.revision()
-            commit = self.git.commit_all(write_message("sync", summary, write_id), _instant(self.clock))
         except OSError as error:
-            self._recover(commit_sent=False, error=error)  # the command was never sent
+            self._recover(commit_sent=False, error=error)
             raise LibraryError("io-failure", error.strerror or str(error)) from None
         except BaseException as error:
-            commit = self._recover(commit_sent=True, error=error)
-            if commit is None:
-                raise error from None
+            self._recover(commit_sent=False, error=error)  # Git was asked for nothing yet
+            raise
+        commit = self._commit_all(write_message("sync", summary, write_id))
         if commit is None:  # nothing was left to commit: the line of log.md goes again
             self._drop_entry(manifest)
         self._clear()
         return self.revision()
+
+    def _commit_all(self, message):
+        """Commit everything through ``commit_all`` of Git, ending the write as its outcome demands;
+        return the commit, or None when there was nothing to commit.
+
+        The add comes first and is no commit: when it fails, the failure is an ordinary one, the
+        line of ``log.md`` goes again and the library goes on. The add stays where it is, right
+        before the commit: staged, a change of Kover's could no longer be taken back with ``git
+        checkout``. Whether the commit was asked for is seen on its way to Git, not assumed from
+        where a failure was caught. Of a commit that was asked for and failed, ``_recover``
+        decides; one it finds in the history counts as made.
+        """
+        sent, replaced = [], "command" in vars(self.git)
+        command = self.git.command
+
+        def watching(arguments, instant=None, check=True):
+            if arguments[0] == "commit":
+                sent.append(True)
+            return command(arguments, instant, check)
+
+        try:
+            self.git.command = watching
+            commit = self.git.commit_all(message, _instant(self.clock))
+        except OSError:
+            raise
+        except BaseException as error:
+            commit = self._recover(commit_sent=bool(sent), error=error)
+            if commit is None:
+                raise
+        finally:
+            if replaced:
+                self.git.command = command
+            else:
+                del self.git.command
+        return commit
 
     def _refresh(self, changed):
         """Bring up to date what the changed files make outdated: the body digest and the line count
@@ -1020,8 +1073,7 @@ class DiskLibrary:
         for path in changed:
             if path.startswith(f"{RAW}/") and path.endswith(".md") and not _generated(path):
                 self._renew_raw(path)
-        for path in _indexes([*changed, LOG]):
-            _store(self._root, path, self._index_bytes(path))
+        self._write_indexes(changed)
 
     def _renew_raw(self, path):
         """Write the digest and the line count of the body as it is now, and nothing else. A file
@@ -1048,13 +1100,42 @@ class DiskLibrary:
         if path == INDEX:
             return self._library_index(day).encode("utf-8")
         if path == f"{RAW}/{INDEX}":
-            total = sum(len(self._rows(f"{RAW}/{name}")) for name in RAW_TYPES)
+            total = sum(self._sources(f"{RAW}/{name}") for name in RAW_TYPES)
             return library_index.pointer_index("Raw Sources Index", RAW_TYPES, day, total).encode("utf-8")
         if path == f"{WIKI}/{INDEX}":
             return library_index.pointer_index("Wiki Articles", WIKI_DIRECTORIES, day).encode("utf-8")
-        # The directory an index belongs to is named twice at the end of its path.
-        directory = path.rsplit("/", 2)[1]
-        return library_index.directory_index(directory, self._rows(path.rsplit("/", 1)[0]), day).encode()
+        directory = path.rsplit("/", 1)[0]
+        files = self._rows(directory)
+        if path.startswith(f"{RAW}/"):
+            files += self._indexes_below(directory)  # as llm-wiki writes the index of a raw directory
+        name = directory.rsplit("/", 1)[-1]
+        return library_index.directory_index(name, files, day).encode()
+
+    def _sources(self, directory):
+        """How many raw documents are below ``directory``, at any depth, the indexes left out: the
+        number llm-wiki counts for the index of ``raw/``."""
+        holder = _chain(os.dup(self._root), *directory.split("/"))
+        try:
+            names = _entries(holder)
+            total = sum(name.endswith(".md") and name != INDEX for name in names)
+            for name in names:
+                if _is_directory(holder, name):
+                    total += self._sources(f"{directory}/{name}")
+            return total
+        finally:
+            os.close(holder)
+
+    def _indexes_below(self, directory):
+        """One row for each directory in ``directory`` that has an index of its own."""
+        holder = _chain(os.dup(self._root), *directory.split("/"))
+        try:
+            return [
+                (f"{name}/{INDEX}", None)
+                for name in _entries(holder)
+                if _is_directory(holder, name) and _exists(holder, f"{name}/{INDEX}")
+            ]
+        finally:
+            os.close(holder)
 
     def _library_index(self, day):
         """The index of the library: its title and description, how much each category holds, and
@@ -1136,6 +1217,7 @@ class DiskLibrary:
             if manifest is None:
                 _empty(state)  # the manifest is written last: the library was not touched
                 return None
+            self._drop_temporaries()
             try:
                 made = self._commit_of(manifest["id"])
             except LibraryError:
@@ -1164,6 +1246,10 @@ class DiskLibrary:
         ]
         if changed:
             detail = f"changed after the write stopped: {', '.join(changed)}"
+            raise LibraryError("recovery-failed", detail) from error
+        gone = [path for path in manifest["backup"] if _load(state, f"{PREVIOUS}/{path}") is None]
+        if gone:  # .lore/ was touched after the write stopped: nothing is put back on a guess
+            detail = f"the copies of {', '.join(gone)} are gone from {STATE}/{PREVIOUS}/"
             raise LibraryError("recovery-failed", detail) from error
         for path in manifest["backup"]:
             _store(self._root, path, _load(state, f"{PREVIOUS}/{path}"))
@@ -1202,8 +1288,105 @@ class DiskLibrary:
             return  # the line was never added, or is gone already
         _store(self._root, LOG, data[:start] + data[start:].replace(entry, b"", 1))
 
+    def _drop_temporaries(self):
+        """Take away what a write that stopped while replacing a file left in the library: the
+        temporary file a replacement is written to first. Left there, the next sync would commit it
+        as a file of Kover's."""
+        for current, directories, files in os.walk(self.path):
+            directories[:] = [name for name in directories if not name.startswith(".")]
+            for name in files:
+                if TEMPORARY.fullmatch(name):
+                    os.unlink(os.path.join(current, name))
+
 
 # ---- the files of a new library --------------------------------------------------------------
+
+
+def _starting_schema(title, day):
+    """The starting ``schema.md`` of llm-wiki: the lines of ``default_schema_text`` of its script at
+    d60674f, in their order and byte for byte, for a topic made on ``day`` whose title is ``title``.
+
+    llm-wiki takes the title from ``config.md`` when the file is there, else from the name of the
+    directory; here it is always the latter, spelled as llm-wiki spells it. A line longer than the
+    page is written as two literals.
+    """
+    quoted = '"' + title.replace("\\", "\\\\").replace('"', '\\"') + ' Topic Guide"'
+    return "\n".join(
+        [
+            "---",
+            f"title: {quoted}",
+            "schema_state: advisory",
+            f"created: {day}",
+            f"updated: {day}",
+            "summary: "
+            '"Human-owned topic guide for local vocabulary, relationships, source boundaries, '
+            'and conventions."',
+            "---",
+            "",
+            f"# {title} Topic Guide",
+            "",
+            "> This is not a database schema and it does not make existing wiki content invalid.",
+            "> It is a human-owned guide for local vocabulary, relationships, source boundaries, "
+            "and conventions.",
+            "> The librarian may propose improvements, but agents should not rewrite this file "
+            "without explicit approval.",
+            "",
+            "## State",
+            "",
+            "- `schema_state`: `advisory`",
+            "- `advisory` means suggestions only.",
+            "- Keep this advisory until the librarian's topic-guide suggestions are consistently low-noise.",
+            "- `strict` is an advanced, explicit opt-in; it still never permits automatic content rewrites.",
+            "",
+            "## Entity Types",
+            "",
+            "| Type | Meaning |",
+            "|------|---------|",
+            "| `concept` | Bounded idea or mechanism compiled under `wiki/concepts/`. |",
+            "| `topic` | Broad theme or playbook compiled under `wiki/topics/`. |",
+            "| `reference` | Curated list, map, standard, or lookup page under `wiki/references/`. |",
+            "| `source` | Raw evidence under `raw/`; factual claims should trace back here. |",
+            "| `artifact` | Generated output, project file, inventory record, or dataset manifest. |",
+            "",
+            "## Relationship Verbs",
+            "",
+            "- `cites`: article or output cites a raw source.",
+            "- `supports`: source or article supports a claim, plan, or decision.",
+            "- `contradicts`: source or article conflicts with another claim.",
+            "- `supersedes`: newer article/output replaces an older one.",
+            "- `depends-on`: artifact or workflow relies on another artifact.",
+            "- `implements`: code, output, or project implements a plan.",
+            "- `relates-to`: weak relationship used when a stronger verb is not yet justified.",
+            "",
+            "## Source Conventions",
+            "",
+            "- Keep raw sources immutable under `raw/`.",
+            "- Compile durable synthesis under `wiki/` with explicit `sources:` frontmatter.",
+            "- Keep generated deliverables under `output/`.",
+            "- Use inventory for durable tracking state, not factual evidence.",
+            "- Use dataset manifests for large, mutable, binary, remote, or query-oriented data.",
+            "",
+            "## Compile Guidance",
+            "",
+            "<!-- Record only topic-specific rules that improve article planning. -->",
+            "<!-- Examples: one article per mechanism; keep X separate from Y; refer Z claims to "
+            "another topic. -->",
+            "- Shape article cardinality, boundaries, and scope here when this topic needs rules "
+            "beyond the global defaults.",
+            "- This guidance does not redefine global categories or frontmatter and does not exempt "
+            "raw sources from C6 coverage.",
+            "- In advisory mode, compilation explains deliberate deviations; in strict mode, it "
+            "requests confirmation before writing them.",
+            "",
+            "## Adoption Notes",
+            "",
+            "- Existing articles do not need immediate rewrites to adopt this guide.",
+            "- Librarian topic-guide scans should propose changes in `output/schema-proposal-*.md`.",
+            "- Promote only the small conventions that fit this topic; delete unused starter rows.",
+            "- Prefer staying advisory unless the human explicitly wants stricter convention warnings.",
+            "",
+        ]
+    )
 
 
 def _starting_files(name, title, description, scope):
@@ -1224,7 +1407,7 @@ def _starting_files(name, title, description, scope):
             "- `lore/` 目录和文件头里以 `lore_` 开头的字段由 LoreLibrary 维护，不要手改。\n"
             "- `_index.md` 由 LoreLibrary 生成，改了会被下一次写入覆盖。\n",
         ),
-        SCHEMA: f"{SCHEMA_TEMPLATE.format(created=day, name=name)}\n{END_OF_SCHEMA}".encode(),
+        SCHEMA: f"{_starting_schema(name.replace('-', ' ').title(), day)}\n{END_OF_SCHEMA}".encode(),
         README: README_TEXT.format(name=name).encode("utf-8"),
         LOG: f"{LOG_TITLE}\n{log_entry(day, 'init', 'Wiki initialized')}".encode(),
         INDEX: library_index.library_index(

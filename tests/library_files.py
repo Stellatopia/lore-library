@@ -17,11 +17,6 @@ from lore_library.library_disk import MANIFEST, STATE, raw_file
 DAY = date(2026, 12, 20)  # the day every date of the tests names
 
 
-def fixed_today():
-    """What ``library_disk.today`` is replaced with: always the same day."""
-    return DAY
-
-
 def names(directory):
     return sorted(path.name for path in directory.iterdir())
 

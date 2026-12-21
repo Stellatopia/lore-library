@@ -160,6 +160,7 @@ def test_sync_takes_a_path_as_it_is_spelled(library):
             "raw/notes/_index.md",
             "raw/notes/考勤.md",
             "raw/notes/my note (v2).md",
+            "raw/notes/nested/_index.md",  # llm-wiki wants an index at every depth below raw/
             "raw/notes/report [v3].md",
             "raw/notes/report v.md",
             "raw/notes/nested/deep/_index.md",
@@ -255,6 +256,61 @@ def test_nothing_left_to_commit_is_no_write(library, monkeypatch, when):
     assert library.sync() == 1 and (library.path / "log.md").read_bytes() == log
     assert names(library.path / ".lore") == [] and git("status", "--porcelain", cwd=library.path) == ""
     assert len(library.history()) == 1
+
+
+@pytest.mark.parametrize("changed", ["log.md", "raw/articles/_index.md"])
+def test_a_change_of_log_md_or_of_an_index_alone_is_committed(library, changed):
+    """Only a file the library writes itself was changed by hand. That is not a change taken back:
+    it is committed like any other, or it would stay uncommitted and refuse every ``apply``."""
+    first = library.history()[0]["commit"]
+    if changed == "log.md":
+        with open(library.path / changed, "ab") as handle:
+            handle.write(b"\n## [2026-12-20] note | written by hand\n")
+        theirs = [
+            {"date": "2026-12-20", "operation": "note", "description": "written by hand", "previous": None}
+        ]
+    else:
+        hand(library, changed, b"a line added by hand at the end\n")
+        theirs = []
+    assert library.sync() == 2  # one commit
+    assert git("status", "--porcelain", cwd=library.path) == "" and names(library.path / ".lore") == []
+    assert library.log() == [
+        {"date": "2026-12-20", "operation": "init", "description": "Wiki initialized", "previous": None},
+        *theirs,
+        {
+            "date": "2026-12-20",
+            "operation": "sync",
+            "description": "0 files changed outside LoreLibrary",
+            "previous": first,
+        },
+    ]
+    assert library.apply({"raw/notes/x.md": b"x\n"}, "ingest", "x")[0] == 3  # the library still takes writes
+
+
+def test_a_failed_add_in_sync_is_an_ordinary_failure(library, monkeypatch):
+    """No commit was asked for: Git is not asked whether it was made, and the library stays usable."""
+    raw, _ = filled(library)
+    hand(library, raw, (library.path / raw).read_bytes() + b"third line\n")
+    hand(library, "wiki/topics/new.md", b"new article\n")
+    log = (library.path / "log.md").read_bytes()
+    original, asked = library.git.command, []
+
+    def failing(arguments, instant=None, check=True):  # add fails; log would fail as well
+        asked.append(arguments[0])
+        if arguments[0] in ("add", "log"):
+            raise LibraryError("git-failed", "injected failure")
+        return original(arguments, instant, check)
+
+    monkeypatch.setattr(library.git, "command", failing)
+    with pytest.raises(LibraryError) as refused:
+        library.sync()
+    assert refused.value.reason == "git-failed" and "commit" not in asked
+    monkeypatch.undo()
+    assert (library.path / raw).read_bytes().endswith(b"third line\n") and (
+        library.path / "wiki/topics/new.md"
+    ).exists()
+    assert (library.path / "log.md").read_bytes() == log and names(library.path / ".lore") == []
+    assert library.sync() == 4 and git("status", "--porcelain", cwd=library.path) == ""
 
 
 def test_what_obsidian_writes_on_its_own_is_not_committed_and_does_not_stop_apply(library):

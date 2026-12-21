@@ -9,11 +9,9 @@ spot.
 import base64
 import json
 import os
-import random
 import subprocess
 import sys
 import time
-from contextlib import suppress
 from pathlib import Path
 
 import pytest
@@ -21,7 +19,7 @@ from library_files import DAY, loose, manifest_of, names, stored, tracked
 from library_tools import clock, git, sha256, state
 
 from lore_library import library_disk
-from lore_library.library_disk import DiskLibrary
+from lore_library.library_disk import PREVIOUS, DiskLibrary
 from lore_library.library_git import LibraryError
 
 HARD_EXIT = 93
@@ -203,6 +201,41 @@ def test_a_head_that_is_not_the_one_of_the_manifest_is_reported_and_lore_stays(l
     assert sorted(str(entry.relative_to(path)) for entry in (path / ".lore").rglob("*")) == left
 
 
+def test_a_copy_that_is_gone_from_previous_stops_the_undoing_before_anything_is_put_back(library, cut_short):
+    """``.lore/`` was touched after the write stopped: nothing is put back on a guess."""
+    path = library.path
+    (path / ".lore" / PREVIOUS / RULES).unlink()
+    with pytest.raises(LibraryError) as refused:
+        DiskLibrary.open(path, clock=clock())
+    assert refused.value.reason == "recovery-failed" and RULES in str(refused.value)
+    assert manifest_of(library) is not None  # .lore/ stays as it is
+    # Still as the crash left it: the file the copy of which is gone, and those of the other changes.
+    assert (
+        (path / RULES).read_bytes() == b"changed\n" and (path / NOTE).exists() and not (path / PLAN).exists()
+    )
+
+
+def test_what_a_stopped_write_left_on_the_way_to_a_file_is_taken_away(library, cut_short):
+    """A file is replaced through a temporary file in its own directory. One the stopping left
+    behind would be committed by the next sync as a file of Kover's."""
+    path = library.path
+    left = path / "raw/articles/.fedcba9876543210.part"
+    kept = [  # near the name, but not one of the library's temporary files
+        path / "raw/articles/notes.part",
+        path / "raw/articles/.0123456789abcdef.md",
+        path / "lore/by-kover.part",
+    ]
+    for file in (left, *kept):
+        file.write_bytes(b"half\n")
+    reopened = DiskLibrary.open(path, clock=clock())
+    try:
+        assert names(path / ".lore") == []
+    finally:
+        reopened.close()
+    assert not left.exists()  # taken away; the files of Kover's near it are as they were
+    assert [file.read_bytes() for file in kept] == [b"half\n"] * 3 and all(file.exists() for file in kept)
+
+
 # ---- a commit that may exist ------------------------------------------------------------
 
 
@@ -303,64 +336,91 @@ def test_a_commit_whose_id_cannot_be_read_counts_as_made(library, written, monke
 # ---- lock files a killed Git process leaves behind ----------------------------------------
 
 LOCKS = [".git/index.lock", ".git/HEAD.lock", ".git/refs/heads/main.lock"]
-TRIES = 120  # a commit killed on the spot, started again and again
+TRIES = 20  # a Git process killed while it holds a lock, started again if it left none behind
+OWN = [  # the committer of a Git command the test starts itself
+    "-c",
+    "user.name=Library Test",
+    "-c",
+    "user.email=t@example.invalid",
+    "-c",
+    "commit.gpgsign=false",
+]
+STAGED = "wiki/topics/staged.md"
+HOOKS = {  # a hook of the test's own: at the moment it runs, Git holds the lock; say so, then wait
+    "pre-commit": """\
+#!/bin/sh
+# pre-commit: a commit of named paths holds the index while this hook runs.
+: > "{marker}"
+exec sleep {seconds}
+""",
+    "reference-transaction": """\
+#!/bin/sh
+# reference-transaction: once the references are locked, say so and hold them until the process
+# is killed on the spot.
+[ "$1" = prepared ] || exit 0
+: > "{marker}"
+exec sleep {seconds}
+""",
+}
+HOLDING = {  # the Git command that holds the lock file while the hook waits
+    ".git/index.lock": (
+        ["commit", "--quiet", "--message", "cut short", "--", STAGED],
+        "pre-commit",
+    ),
+    ".git/HEAD.lock": (["symbolic-ref", "HEAD", "refs/heads/cut-short"], "reference-transaction"),
+    ".git/refs/heads/main.lock": (
+        ["commit", "--quiet", "--message", "cut short"],
+        "reference-transaction",
+    ),
+}
 
 
-def killed(library):
-    """Start ``git commit`` of the test's own and kill it on the spot, again and again, until it
-    leaves a lock file behind; return the lock files left behind, or [] if none was.
+def killed_holding(library, lock):
+    """Start a Git command of the test's own that holds ``lock`` and kill it on the spot while
+    it does; return the lock files left behind, or [] if none was.
 
-    A commit is killed anywhere in its first moments. One that was made after all is taken back, so
-    that the next try has the same work to do.
+    The hook of ``HOLDING[lock]`` writes a marker once Git holds the lock, and waits. The process
+    is killed as soon as the marker is there, before anything is written: ``HEAD`` does not move.
+    ``git commit -- <path>`` holds the index while its ``pre-commit`` hook runs. ``git commit``
+    holds the lock of the branch, and ``git symbolic-ref HEAD`` the lock of ``HEAD``, when the
+    ``reference-transaction`` hook runs at ``prepared``.
     """
-    base = git("rev-parse", "HEAD", cwd=library.path).strip()
+    path = library.path
+    base = git("rev-parse", "HEAD", cwd=path).strip()
+    arguments, name = HOLDING[lock]
+    hooks = path.parent / "hooks" / name
+    hooks.mkdir(parents=True, exist_ok=True)
+    marker = hooks / "locked"
+    hook = hooks / name
+    hook.write_text(HOOKS[name].format(marker=marker, seconds=3), encoding="utf-8")
+    hook.chmod(0o755)
+    command = ["git", "-C", str(path), "-c", f"core.hooksPath={hooks}", *OWN, *arguments]
     for _ in range(TRIES):
-        process = subprocess.Popen(
-            [
-                "git",
-                "-C",
-                str(library.path),
-                "-c",
-                "user.name=Library Test",
-                "-c",
-                "user.email=t@example.invalid",
-                "-c",
-                "commit.gpgsign=false",
-                "commit",
-                "--quiet",
-                "--message",
-                "cut short",
-            ],
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-        )
-        time.sleep(random.uniform(0, 0.03))
+        marker.unlink(missing_ok=True)
+        process = subprocess.Popen(command, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        deadline = time.monotonic() + 60
+        while not marker.exists() and process.poll() is None and time.monotonic() < deadline:
+            time.sleep(0.01)
+        left = [name for name in LOCKS if (path / name).exists()]
         process.kill()
         process.wait()
-        left = [lock for lock in LOCKS if (library.path / lock).exists()]
-        if left:
-            if git("rev-parse", "HEAD", cwd=library.path).strip() != base:
-                with suppress(AssertionError):  # a lock on HEAD itself is still there
-                    git("reset", "--soft", "--quiet", base, cwd=library.path)
+        if lock in left:
             return left
-        if git("rev-parse", "HEAD", cwd=library.path).strip() != base:
-            git("reset", "--soft", "--quiet", base, cwd=library.path)  # staged again
+        if git("rev-parse", "HEAD", cwd=path).strip() != base:  # the command ended after all
+            git("reset", "--soft", "--quiet", base, cwd=path)
     return []
 
 
 @pytest.mark.parametrize("lock", LOCKS)
 def test_the_lock_of_a_killed_git_process_is_taken_away_when_the_library_is_opened(library, lock):
-    (library.path / "wiki/topics/staged.md").write_bytes(b"staged\n")
+    (library.path / STAGED).write_bytes(b"staged\n")
     git("add", "--all", cwd=library.path)
-    if lock not in killed(library):
-        # Only index.lock was ever left behind by a killed commit (Git 2.54, on a Mac): the other
-        # two are held for too short a time. The file is put there by hand for this lock.
-        (library.path / lock).parent.mkdir(parents=True, exist_ok=True)
-        (library.path / lock).write_bytes(b"")
+    assert lock in killed_holding(library, lock)  # left behind by a Git process killed on the spot
     library.close()
     reopened = DiskLibrary.open(library.path, clock=clock())
     try:
         assert not (library.path / lock).exists()
+        assert git("branch", "--show-current", cwd=library.path).strip() == "main"
         assert reopened.sync() == 2  # the staged change: the write goes through
         assert reopened.apply({"raw/notes/x.md": b"x\n"}, "ingest", "x")[0] == 3
         assert git("status", "--porcelain", cwd=library.path) == ""

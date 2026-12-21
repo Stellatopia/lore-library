@@ -121,10 +121,12 @@ def test_create_lays_out_the_library_and_makes_one_commit(library):
             "commit": git("rev-parse", "HEAD", cwd=path).strip(),
             "time": "2026-12-19T08:00:00Z",
             "operation": "init",
-            "summary": "notes",
+            "summary": "Wiki initialized",
         }
     ]
-    assert git("log", "-1", "--format=%B", cwd=path).startswith("init: notes\n\nLoreLibrary-Write: ")
+    assert git("log", "-1", "--format=%B", cwd=path).startswith(
+        "init: Wiki initialized\n\nLoreLibrary-Write: "
+    )  # the line of log.md and the commit say the same
     assert (path / "log.md").read_text(encoding="utf-8") == (
         "# Wiki Activity Log\n\n## [2026-12-20] init | Wiki initialized\n"
     )
@@ -147,21 +149,101 @@ def test_create_lays_out_the_library_and_makes_one_commit(library):
 
 def test_the_schema_says_how_relations_are_written(library):
     schema = (library.path / "schema.md").read_text(encoding="utf-8")
-    assert schema.startswith('---\ncreated: "2026-12-20"\n---\n\n# notes\n')
+    assert schema.startswith('---\ntitle: "Notes Topic Guide"\nschema_state: advisory\n')  # named after
+    assert "# Notes Topic Guide\n" in schema  # the directory, not the title Kover gave: 考勤制度
     assert "## LoreLibrary Relations" in schema
     for word in ("organization", "person", "policy", "contradicts", "supersedes"):
         assert f"`{word}`:" in schema
 
 
-SCHEMA_OF_LLM_WIKI = None  # PROVISIONAL (LL-L2c-1): ``default_schema_text`` of llm-wiki d60674f for a
-# library made on 2026-12-20 and named ``notes``, to be copied here unchanged from that script.
+def test_the_title_of_the_starting_schema_is_the_name_of_the_directory_as_llm_wiki_spells_it(tmp_path):
+    library = DiskLibrary.create(tmp_path / "old-rules", name="old-rules", title="旧制度", clock=clock())
+    try:
+        schema = (library.path / "schema.md").read_text(encoding="utf-8")
+        assert 'title: "Old Rules Topic Guide"\n' in schema and "\n# Old Rules Topic Guide\n" in schema
+    finally:
+        library.close()
 
 
-@pytest.mark.xfail(
-    SCHEMA_OF_LLM_WIKI is None,
-    strict=True,
-    reason="the starting schema of llm-wiki d60674f is not copied here yet",
+# ``default_schema_text`` of llm-wiki d60674f for a topic named ``notes`` made on 2026-12-20,
+# copied from ``scripts/llm-wiki`` of that commit. A line longer than the page is two literals.
+SCHEMA_OF_LLM_WIKI = "\n".join(
+    [
+        "---",
+        'title: "Notes Topic Guide"',
+        "schema_state: advisory",
+        "created: 2026-12-20",
+        "updated: 2026-12-20",
+        "summary: "
+        '"Human-owned topic guide for local vocabulary, relationships, source boundaries, and conventions."',
+        "---",
+        "",
+        "# Notes Topic Guide",
+        "",
+        "> This is not a database schema and it does not make existing wiki content invalid.",
+        "> It is a human-owned guide for local vocabulary, relationships, source boundaries, "
+        "and conventions.",
+        "> The librarian may propose improvements, but agents should not rewrite this file "
+        "without explicit approval.",
+        "",
+        "## State",
+        "",
+        "- `schema_state`: `advisory`",
+        "- `advisory` means suggestions only.",
+        "- Keep this advisory until the librarian's topic-guide suggestions are consistently low-noise.",
+        "- `strict` is an advanced, explicit opt-in; it still never permits automatic content rewrites.",
+        "",
+        "## Entity Types",
+        "",
+        "| Type | Meaning |",
+        "|------|---------|",
+        "| `concept` | Bounded idea or mechanism compiled under `wiki/concepts/`. |",
+        "| `topic` | Broad theme or playbook compiled under `wiki/topics/`. |",
+        "| `reference` | Curated list, map, standard, or lookup page under `wiki/references/`. |",
+        "| `source` | Raw evidence under `raw/`; factual claims should trace back here. |",
+        "| `artifact` | Generated output, project file, inventory record, or dataset manifest. |",
+        "",
+        "## Relationship Verbs",
+        "",
+        "- `cites`: article or output cites a raw source.",
+        "- `supports`: source or article supports a claim, plan, or decision.",
+        "- `contradicts`: source or article conflicts with another claim.",
+        "- `supersedes`: newer article/output replaces an older one.",
+        "- `depends-on`: artifact or workflow relies on another artifact.",
+        "- `implements`: code, output, or project implements a plan.",
+        "- `relates-to`: weak relationship used when a stronger verb is not yet justified.",
+        "",
+        "## Source Conventions",
+        "",
+        "- Keep raw sources immutable under `raw/`.",
+        "- Compile durable synthesis under `wiki/` with explicit `sources:` frontmatter.",
+        "- Keep generated deliverables under `output/`.",
+        "- Use inventory for durable tracking state, not factual evidence.",
+        "- Use dataset manifests for large, mutable, binary, remote, or query-oriented data.",
+        "",
+        "## Compile Guidance",
+        "",
+        "<!-- Record only topic-specific rules that improve article planning. -->",
+        "<!-- Examples: one article per mechanism; keep X separate from Y; refer Z claims to "
+        "another topic. -->",
+        "- Shape article cardinality, boundaries, and scope here when this topic needs rules "
+        "beyond the global defaults.",
+        "- This guidance does not redefine global categories or frontmatter and does not exempt "
+        "raw sources from C6 coverage.",
+        "- In advisory mode, compilation explains deliberate deviations; in strict mode, it "
+        "requests confirmation before writing them.",
+        "",
+        "## Adoption Notes",
+        "",
+        "- Existing articles do not need immediate rewrites to adopt this guide.",
+        "- Librarian topic-guide scans should propose changes in `output/schema-proposal-*.md`.",
+        "- Promote only the small conventions that fit this topic; delete unused starter rows.",
+        "- Prefer staying advisory unless the human explicitly wants stricter convention warnings.",
+        "",
+    ]
 )
+
+
 def test_the_starting_schema_is_the_template_of_llm_wiki(library):
     schema = (library.path / "schema.md").read_text(encoding="utf-8")
     template, section = schema.split("## LoreLibrary Relations", 1)
@@ -549,6 +631,28 @@ def test_apply_takes_a_file_below_an_area_or_one_of_the_three_files_of_the_root(
     with pytest.raises(ValueError):  # nothing to delete
         library.apply({"raw/notes/none.md": None}, "config", "x")
     assert state(library.path) == before
+
+
+@pytest.mark.parametrize("how", ["deleted", "without a wiki_id", "that cannot be read"])
+def test_apply_never_leaves_a_config_md_that_keeps_the_library_from_being_opened(library, how):
+    """The identity is read before a write that did not end is undone: a ``config.md`` that names no
+    library would make the undoing, and every later write, impossible."""
+    identity = (library.path / "config.md").read_bytes()
+    written = {
+        "deleted": None,
+        "without a wiki_id": identity.replace(b"wiki_id: ", b"identity: "),
+        "that cannot be read": identity.replace(b"---\n\n# Wiki", b"tags:\n  a: b\n---\n\n# Wiki"),
+    }[how]
+    before = state(library.path)
+    with pytest.raises(ValueError) as refused:
+        library.apply({"config.md": written, "raw/notes/x.md": b"x\n"}, "config", "x")
+    assert "config.md" in str(refused.value)
+    assert state(library.path) == before and names(library.path / ".lore") == []
+    renamed = frontmatter.replace(identity.decode("utf-8"), {"title": "休假制度"}).encode("utf-8")
+    assert (
+        library.apply({"config.md": renamed}, "config", "updated config")[0] == 2
+    )  # title and description stay
+    assert library.config()["title"] == "休假制度"
 
 
 def test_a_work_tree_with_changes_refuses_apply_and_is_left_as_it_is(library):
