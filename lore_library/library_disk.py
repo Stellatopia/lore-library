@@ -1108,13 +1108,13 @@ class DiskLibrary:
         return _directory(os.dup(self._root), STATE, create=True)
 
     def _clear(self):
-        """Take everything below ``.lore/`` away, the manifest last: while it is there a write is
-        still under way."""
+        """Take everything below ``.lore/`` away, the manifest first: once it is gone no write is
+        under way, whatever else is still there. A second call finds nothing and does nothing."""
         state = self._state()
         try:
-            _empty(state, keep=MANIFEST)
-            os.unlink(MANIFEST, dir_fd=state)
-            os.fsync(state)
+            if _exists(state, MANIFEST):
+                os.unlink(MANIFEST, dir_fd=state)
+            _empty(state)
         finally:
             os.close(state)
 
