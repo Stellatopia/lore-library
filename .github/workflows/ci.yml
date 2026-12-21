@@ -25,7 +25,19 @@ jobs:
       - name: Start PostgreSQL
         run: |
           su postgres -c "/usr/local/bin/docker-entrypoint.sh postgres" > /tmp/postgres.log 2>&1 &
-          for _ in $(seq 1 60); do su postgres -c "pg_isready -h /var/run/postgresql" && break; sleep 1; done
+          # The entrypoint's temporary init server listens only on the Unix socket, so a
+          # socket-based check can pass while that server is shutting down. TCP probes reach
+          # only the real server, which listens on 127.0.0.1:5432.
+          ready=0
+          for _ in $(seq 1 60); do
+            if su postgres -c "pg_isready -h 127.0.0.1 -p 5432"; then ready=1; break; fi
+            sleep 1
+          done
+          if [ "$ready" -ne 1 ]; then
+            echo "::error::PostgreSQL 没有在 60 秒内就绪"
+            tail -n 50 /tmp/postgres.log
+            exit 1
+          fi
           su postgres -c "psql -h /var/run/postgresql -v ON_ERROR_STOP=1" <<'SQL'
           REVOKE ALL ON DATABASE postgres FROM PUBLIC;
           REVOKE ALL ON DATABASE template1 FROM PUBLIC;
