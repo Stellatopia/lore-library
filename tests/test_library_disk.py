@@ -8,6 +8,7 @@ the refusals of links and of other repositories in ``test_library_guards.py``, t
 """
 
 import json
+import os
 from datetime import datetime
 
 import pytest
@@ -758,3 +759,69 @@ def test_a_failed_apply_leaves_the_library_as_it_was_and_no_object_behind(
     assert names(library.path / ".lore") == []
     monkeypatch.undo()
     assert library.apply({first: b"changed\n"}, "ingest", "x")[0] == 4  # the library still takes writes
+
+
+# ---- what stays open after a read or a write ---------------------------------------------
+
+
+def opened():
+    """How many descriptors this process holds open."""
+    return len(os.listdir("/dev/fd"))
+
+
+needs_proc_descriptors = pytest.mark.skipif(not os.path.isdir("/dev/fd"), reason="no /dev/fd here")
+
+
+@needs_proc_descriptors
+def test_a_file_below_a_directory_that_is_not_there_leaves_no_descriptor_open(library):
+    """A path whose directory is not there is an ordinary outcome (the file is not there), and the
+    way to it starts from a copy of the descriptor of the library. CI stopped with ``Too many open
+    files`` while every copy of that kind stayed open."""
+    before = opened()
+    for _ in range(50):
+        assert library_disk._load(library._root, ".lore/none/file.md") is None
+        library_disk._remove(library._root, ".lore/none/file.md")
+        assert library_disk._load(library._root, "raw/articles/none/deeper/file.md") is None
+        for reading in (library._sources, library._indexes_below):
+            with pytest.raises(LibraryError) as missing:
+                reading("raw/none/deeper" if reading is library._sources else "raw/none")
+            assert missing.value.reason == "path-missing"
+    assert opened() == before
+
+
+@needs_proc_descriptors
+def test_an_apply_that_is_refused_for_a_file_that_is_not_there_leaves_no_descriptor_open(library):
+    """``apply`` looks for every file it is asked to delete; one below a directory that is not
+    there costs a lookup on the way, and the refusal must not cost a descriptor as well."""
+    before = opened()
+    for _ in range(20):
+        with pytest.raises(ValueError) as refused:
+            library.apply({"raw/articles/none/deeper/file.md": None}, "remove-source", "x")
+        assert "nothing to delete" in str(refused.value)
+        assert names(library.path / ".lore") == []
+    assert library.revision() == 1 and opened() == before
+
+
+@needs_proc_descriptors
+def test_a_clone_is_opened_read_synced_and_written_to_without_leaving_anything_open(tmp_path, monkeypatch):
+    """A clone has no ``.lore/`` and no ``lore/``: Git keeps no empty directory. Opening, reading
+    and writing it is what a service does over and over in one process."""
+    monkeypatch.setattr(library_disk, "today", lambda: DAY)
+    origin = DiskLibrary.create(tmp_path / "origin", name="origin", clock=clock())
+    stored(origin, "rules.md", FIRST)
+    origin.close()
+    clone = tmp_path / "clone"
+    git("clone", "--quiet", str(tmp_path / "origin"), str(clone), cwd=tmp_path)
+    assert not (clone / ".lore").exists() and not (clone / "lore").exists()
+    before = opened()
+    for _ in range(20):
+        deeper = clone / "raw/notes/nested/deeper"
+        deeper.mkdir(parents=True, exist_ok=True)
+        (deeper / "by-hand.md").write_bytes(b"deeper\n")  # a directory llm-wiki wants an index in
+        with DiskLibrary.open(clone, clock=clock()) as library:
+            library.sources(), library.articles(), library.config(), library.log(), library.history()
+            library.sync()
+            with pytest.raises(ValueError):
+                library.apply({"raw/articles/none/deeper/file.md": None}, "remove-source", "x")
+            library.sources()
+    assert opened() == before

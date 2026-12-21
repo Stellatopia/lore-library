@@ -334,7 +334,11 @@ def _is_directory(parent, name):
 
 
 def _directory(parent, name, *, create=False):
-    """Descriptor of the directory ``name`` below ``parent``; a link or anything else is refused."""
+    """Descriptor of the directory ``name`` below ``parent``, a link or anything else is refused.
+
+    ``parent`` is left as it is, open: whoever holds it closes it. Passing ``os.dup`` of a
+    descriptor here leaves that copy open for good.
+    """
     if create:
         try:
             os.mkdir(name, 0o700, dir_fd=parent)
@@ -349,9 +353,18 @@ def _directory(parent, name, *, create=False):
 
 
 def _chain(parent, *names, create=False):
-    """Like ``_directory`` for several levels; ``parent`` is consumed."""
+    """Like ``_directory`` for several levels; ``parent`` is consumed.
+
+    A level that cannot be opened closes the level above it before the error goes on: the callers
+    pass ``os.dup`` of a descriptor they keep, and a path whose directory is not there is an
+    ordinary outcome (a file that is not there is None), so one left open is leaked many times.
+    """
     for name in names:
-        following = _directory(parent, name, create=create)
+        try:
+            following = _directory(parent, name, create=create)
+        except BaseException:
+            os.close(parent)
+            raise
         os.close(parent)
         parent = following
     return parent
@@ -949,7 +962,7 @@ class DiskLibrary:
     def _record(self, write_id, operation, head, changes):
         """Write down what the library looks like before the write, then the manifest: the manifest
         is the last file written, so while it is not there nothing of the library was touched."""
-        state = _directory(os.dup(self._root), STATE, create=True)
+        state = _directory(self._root, STATE, create=True)
         try:
             before = _loose_objects(self.path / ".git")
             _write(state, OBJECTS, "".join(f"{name}\n" for name in sorted(before)).encode())
@@ -977,7 +990,7 @@ class DiskLibrary:
             os.close(state)
 
     def _write_manifest(self, manifest):
-        state = _directory(os.dup(self._root), STATE, create=True)
+        state = _directory(self._root, STATE, create=True)
         try:
             _write(state, MANIFEST, (json.dumps(manifest) + "\n").encode("utf-8"))
         finally:
@@ -986,7 +999,7 @@ class DiskLibrary:
     def _stage(self, changes):
         """Hold the new content below ``.lore/staging`` and read it back: only what reads the same
         is swapped in."""
-        state = _directory(os.dup(self._root), STATE)
+        state = _directory(self._root, STATE)
         try:
             for path, data in changes.items():
                 if data is not None:
@@ -998,7 +1011,7 @@ class DiskLibrary:
 
     def _swap(self, changes):
         """Move the staged files into the library, one rename each; delete what is to go."""
-        state = _directory(os.dup(self._root), STATE)
+        state = _directory(self._root, STATE)
         try:
             for path, data in changes.items():
                 if data is None:
@@ -1256,7 +1269,7 @@ class DiskLibrary:
 
     def _state(self):
         """Descriptor of ``.lore/``, made when the library does not have it."""
-        return _directory(os.dup(self._root), STATE, create=True)
+        return _directory(self._root, STATE, create=True)
 
     def _clear(self):
         """Take everything below ``.lore/`` away, the manifest first: once it is gone no write is
