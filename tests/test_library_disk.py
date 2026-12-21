@@ -153,6 +153,21 @@ def test_the_schema_says_how_relations_are_written(library):
         assert f"`{word}`:" in schema
 
 
+SCHEMA_OF_LLM_WIKI = None  # PROVISIONAL (LL-L2c-1): ``default_schema_text`` of llm-wiki d60674f for a
+# library made on 2026-12-20 and named ``notes``, to be copied here unchanged from that script.
+
+
+@pytest.mark.xfail(
+    SCHEMA_OF_LLM_WIKI is None,
+    strict=True,
+    reason="the starting schema of llm-wiki d60674f is not copied here yet",
+)
+def test_the_starting_schema_is_the_template_of_llm_wiki(library):
+    schema = (library.path / "schema.md").read_text(encoding="utf-8")
+    template, section = schema.split("## LoreLibrary Relations", 1)
+    assert template.rstrip("\n") == SCHEMA_OF_LLM_WIKI.rstrip("\n") and section
+
+
 def test_the_name_of_a_library(tmp_path):
     for name in ("Notes", "notes_", "笔记", "hub", ".notes", "-notes", "a" * 41, ""):
         with pytest.raises(LibraryError) as refused:

@@ -74,13 +74,11 @@ def library_index(title, description, categories, sources, articles, last_compil
         "- [References](wiki/references/_index.md)",
         "- [Outputs](output/_index.md)",
     ]
-    held = ["## Categories", ""]
+    held = ["## Categories"] if not categories else ["## Categories", ""]
     for area, directory, count in categories:
         held.append(f"- [{directory.capitalize()}]({area}/{directory}/_index.md) — {count}")
-    changes = ["## Recent Changes"]
-    changes += [
-        f"- {date}: {operation} | {description}" for date, operation, description in recent[:MAX_RECENT]
-    ]
+    changes = ["## Recent Changes", ""]
+    changes += [f"- {day}: {operation} | {text}" for day, operation, text in recent[:MAX_RECENT]]
     sections = [
         [f"# {title} Index"],
         [f"> {description}"],
