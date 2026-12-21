@@ -8,6 +8,7 @@ This is the only module that runs Git, and every command obeys the same rules:
   ``GIT_WORK_TREE`` nor ``GIT_INDEX_FILE``, nor anything else that could redirect a command.
 - Nothing of the machine's Git configuration is read. Global and system configuration are disabled,
   no hook is executed, commits are not signed and the committer is fixed.
+- A path is taken literally: ``[``, ``*`` and ``?`` in a file name never stand for other files.
 """
 
 import os
@@ -67,8 +68,12 @@ def _environment(instant):
 
 
 def _git(directory, arguments, instant=None, check=True):
-    """``git -C <directory> -c ... <arguments>`` under the rules of this module; returns the process."""
-    command = ["git", "-C", str(directory)]
+    """``git -C <directory> --literal-pathspecs -c ... <arguments>`` under the rules of this module.
+
+    Every path is taken literally, whatever is configured: ``[``, ``*`` and ``?`` in a file name
+    never stand for other files.
+    """
+    command = ["git", "-C", str(directory), "--literal-pathspecs"]
     for name, value in COMMAND_CONFIG.items():
         command += ["-c", f"{name}={value}"]
     command += [str(argument) for argument in arguments]
@@ -152,6 +157,25 @@ class LibraryGit:
         pathspecs = [str(path) for path in paths]
         self.run("add", "--all", "--", *pathspecs)
         self.command(["commit", "--quiet", "--message", message, "--", *pathspecs], instant)
+        return self._commit_id(message)
+
+    def commit_all(self, message, instant):
+        """Commit every change of the work tree and of the index at ``instant``; return the commit id,
+        or None when there was nothing to commit.
+
+        No path is named, so nothing can fail on a path that was deleted after it was staged, and
+        whatever someone staged by hand is committed as well.
+        """
+        self.run("add", "--all")
+        result = self.command(["commit", "--quiet", "--message", message], instant, check=False)
+        if result.returncode != 0:
+            if b"nothing to commit" in result.stdout + result.stderr:
+                return None
+            detail = result.stderr.decode(errors="replace").strip()
+            raise LibraryError("git-failed", f"git commit: {detail}")
+        return self._commit_id(message)
+
+    def _commit_id(self, message):
         try:
             return self.head()
         except LibraryError:
