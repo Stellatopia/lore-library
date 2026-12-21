@@ -313,18 +313,24 @@ def test_a_failed_add_in_sync_is_an_ordinary_failure(library, monkeypatch):
     assert library.sync() == 4 and git("status", "--porcelain", cwd=library.path) == ""
 
 
-@pytest.mark.parametrize("how", ["that cannot be read", "without a wiki_id"])
-def test_a_config_md_that_names_no_library_stops_sync_before_anything_is_touched(library, how):
+@pytest.mark.parametrize(
+    "how", ["that cannot be read", "without a wiki_id", "with the wiki_id of another library"]
+)
+def test_a_config_md_that_names_another_library_or_none_stops_sync_before_anything_is_touched(library, how):
     """The identity is read first, as it is before ``apply``. Were it read only when the index of the
-    library is written, the digests renewed before that would stay, and the changed ``wiki_id`` of a
-    ``config.md`` that can be read would be committed."""
+    library is written, the digests renewed before that would stay, and a ``config.md`` that can be
+    read but names no library, or another one, would be committed."""
     raw, _ = filled(library)
     hand(library, raw, (library.path / raw).read_bytes() + b"third line\n")  # its digest sync renews
     hand(library, "wiki/topics/new.md", b"new article\n")
     identity = (library.path / "config.md").read_bytes()
+    another = "3f2504e0-4f89-41d3-9a0c-0305e82c3301"  # a well-formed wiki_id, that of no library
     broken = {
         "that cannot be read": identity.replace(b"---\n\n# Wiki", b"tags:\n  a: b\n---\n\n# Wiki"),
         "without a wiki_id": identity.replace(b"wiki_id: ", b"identity: "),
+        "with the wiki_id of another library": identity.replace(
+            library.config()["wiki_id"].encode(), another.encode()
+        ),
     }[how]
     hand(library, "config.md", broken)
     before = tree(library.path)

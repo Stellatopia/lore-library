@@ -12,6 +12,18 @@ import re
 MAX_RECENT = 10
 TABLE = ("| File | Summary | Tags | Updated |", "|------|---------|------|---------|")
 EMPTY = ("", "", "")
+OUTPUT_TABLE = ("| Output | Type | Date |", "|--------|------|------|")
+
+
+def output_index():
+    """The index of ``output/``, as llm-wiki renders it for a directory that holds no artifact: its
+    heading and the table of outputs, without a row.
+
+    Nothing is written below ``output/`` in the first phase, so the index has no row to list and is
+    written once, when the library is made. Its text is the one of llm-wiki, line for line: the
+    second line says nothing about LoreLibrary.
+    """
+    return "\n".join(["# Output Artifacts", "", "## Outputs", "", *OUTPUT_TABLE]) + "\n"
 
 
 def directory_index(directory, files, updated):

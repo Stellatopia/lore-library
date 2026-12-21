@@ -95,18 +95,20 @@ def test_a_library_with_a_stored_source_passes_the_checker_of_llm_wiki(tmp_path,
     assert nothing_to_fix(report)
 
 
-def test_the_starting_schema_is_what_llm_wiki_writes(tmp_path, monkeypatch):
-    """``default_schema_text`` of llm-wiki for a topic named like the library, on the day of the
-    tests, byte for byte. The directory it is asked about holds no ``config.md``: then llm-wiki
-    names the topic after the directory, as the library does."""
-    library = library_at(tmp_path, monkeypatch)
+@pytest.mark.parametrize("title", ["Notes", "考勤制度"])
+def test_the_starting_schema_is_what_llm_wiki_writes(tmp_path, monkeypatch, title):
+    """``default_schema_text`` of llm-wiki for the library's own directory, on the day of the tests,
+    byte for byte. The library writes ``config.md`` before ``schema.md``, and llm-wiki names the
+    topic after the title of ``config.md`` when the file is there: once with the title Kover gave,
+    unlike the name of the directory, once with the name itself, spelled as llm-wiki spells it."""
+    monkeypatch.setattr(library_disk, "today", lambda: DAY)
+    library = DiskLibrary.create(tmp_path / "notes", name="notes", title=title, clock=clock())
     try:
         schema = (library.path / "schema.md").read_text(encoding="utf-8")
+        template = schema.split("## LoreLibrary Relations", 1)[0]
     finally:
         library.close()
-    template = schema.split("## LoreLibrary Relations", 1)[0]
-    named = tmp_path / "elsewhere" / library.path.name
-    assert checker(monkeypatch).default_schema_text(named) + "\n" == template
+    assert checker(monkeypatch).default_schema_text(library.path) + "\n" == template
 
 
 RENDERERS = {  # what llm-wiki regenerates the index of a directory with, by the contract of the directory
@@ -114,12 +116,14 @@ RENDERERS = {  # what llm-wiki regenerates the index of a directory with, by the
     "wiki-root": "render_category_pointer_index",
     "raw-files": "render_direct_file_index",
     "direct-files": "render_direct_file_index",
+    "output": "render_output_index",
 }
+SAME = ("raw-root", "wiki-root", "output")  # written as llm-wiki writes them, the second line too
 
 
 def test_the_indexes_are_what_llm_wiki_writes_but_for_the_second_line(tmp_path, monkeypatch):
-    """The index of a directory differs in the second line only; the indexes of ``raw/`` and
-    ``wiki/`` are the same text."""
+    """The index of a directory differs in the second line only; the indexes of ``raw/``, ``wiki/``
+    and ``output/`` are the same text."""
     library = library_at(tmp_path, monkeypatch)
     try:
         stored(library, "rules.md", FIRST)
@@ -144,7 +148,7 @@ def test_the_indexes_are_what_llm_wiki_writes_but_for_the_second_line(tmp_path, 
         written = {}
         for directory in sorted(path for path in root.rglob("*") if path.is_dir()):
             relative = directory.relative_to(root)
-            if relative.parts[0] in ("raw", "wiki"):
+            if relative.parts[0] in ("raw", "wiki", "output"):
                 contract = wiki.index_contract(root, directory)
                 written[relative.as_posix()] = (
                     contract,
@@ -153,6 +157,7 @@ def test_the_indexes_are_what_llm_wiki_writes_but_for_the_second_line(tmp_path, 
     finally:
         library.close()
     assert sorted(written) == [
+        "output",
         "raw",
         "raw/articles",
         "raw/articles/news",
@@ -169,7 +174,7 @@ def test_the_indexes_are_what_llm_wiki_writes_but_for_the_second_line(tmp_path, 
     ]  # every directory has its index
     for directory, (contract, text) in written.items():
         ours = (root / directory / "_index.md").read_text(encoding="utf-8")
-        if contract in ("raw-root", "wiki-root"):
+        if contract in SAME:
             assert ours == text, directory
         else:
             lines = text.split("\n")

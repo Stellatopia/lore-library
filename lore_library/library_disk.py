@@ -514,20 +514,25 @@ def _acceptable(path):
     return (len(parts) > 1 and parts[0] in AREAS) or path in ROOT_FILES
 
 
-def _names_the_library(data):
-    """Whether ``config.md`` holding ``data`` still names the library: its front matter can be read
-    and holds a well-formed ``wiki_id``. A library whose ``config.md`` says less cannot be opened,
-    not even to undo a write that was cut short."""
+def _named(data):
+    """The front matter of a ``config.md`` holding ``data``. One that cannot be read, or that names no
+    well-formed ``wiki_id``, raises ``not-a-library`` and says which of the two it is: a library
+    whose ``config.md`` says less cannot be opened, not even to undo a write that was cut short."""
     try:
         head, _ = frontmatter.split(data.decode("utf-8"))
-        return WIKI_ID.fullmatch(frontmatter.load(head).get("wiki_id", "")) is not None
+        fields = frontmatter.load(head)
     except (AttributeError, UnicodeDecodeError, FrontmatterError):
-        return False
+        raise LibraryError("not-a-library", f"{CONFIG} cannot be read") from None
+    if not WIKI_ID.fullmatch(fields.get("wiki_id", "")):
+        raise LibraryError("not-a-library", f"{CONFIG}: wiki_id is missing or malformed")
+    return fields
 
 
 def _checked(changes):
     """``changes`` as ``apply`` takes them: a mapping from a path below the library to bytes, or to
-    None to delete the file. Anything else is a mistake of the caller, not of the library."""
+    None to delete the file. Anything else is a mistake of the caller, not of the library. Whether a
+    ``config.md`` among them still names this library is asked of ``_identity_kept``, once the
+    library is locked."""
     if not isinstance(changes, Mapping):
         raise ValueError("changes maps a path below the library to bytes, or to None")
     for path, data in changes.items():
@@ -535,8 +540,6 @@ def _checked(changes):
             raise ValueError(f"apply does not take {path!r}")
         if data is not None and not isinstance(data, bytes):
             raise ValueError(f"{path}: the content is bytes, or None to delete the file")
-        if path == CONFIG and not _names_the_library(data):
-            raise ValueError(f"{path}: the identity of the library is kept, so it can be opened again")
     return dict(changes)
 
 
@@ -565,6 +568,7 @@ class DiskLibrary:
         self.git = git
         self.clock = clock
         self._lock = threading.RLock()
+        self._wiki_id = None  # the identity the library was opened for; no write may change it
         self._counted = None  # the HEAD whose commits were counted last, and their number
         self._revision = 0
 
@@ -638,7 +642,9 @@ class DiskLibrary:
             git = LibraryGit(path, clock)
             git.assert_toplevel()
             library = cls(path, root, git, clock or utc_now)
-            library.config()  # the identity of the library must be readable before anything else
+            # The identity of the library must be readable before anything else; it is kept before
+            # the write that did not end is undone.
+            library._wiki_id = library.config()["wiki_id"]
         except OSError as exc:
             os.close(root)
             raise LibraryError("not-a-library-repository", f".git: {exc.strerror}") from None
@@ -660,15 +666,24 @@ class DiskLibrary:
             return self._config()
 
     def _config(self):
-        data = _load(self._root, CONFIG)
-        try:
-            head, _ = frontmatter.split(data.decode("utf-8"))
-            fields = frontmatter.load(head)
-        except (AttributeError, UnicodeDecodeError, FrontmatterError):
-            raise LibraryError("not-a-library", f"{CONFIG} cannot be read") from None
-        if not WIKI_ID.fullmatch(fields.get("wiki_id", "")):
-            raise LibraryError("not-a-library", f"{CONFIG}: wiki_id is missing or malformed")
-        return fields
+        return _named(_load(self._root, CONFIG))
+
+    def _identity_kept(self, changes=()):
+        """What a write needs before anything is touched: ``config.md``, as it will be once the write
+        is done, still names the library this object was opened for. A ``config.md`` that cannot be
+        read, that names no library or that names another one stops the write with
+        ``not-a-library``, whatever else the write was asked for."""
+        if CONFIG in changes:
+            if changes[CONFIG] is None:
+                raise LibraryError("not-a-library", f"{CONFIG} cannot be deleted: the library would not open")
+            fields = _named(changes[CONFIG])
+        else:
+            fields = self._config()
+        if fields["wiki_id"] != self._wiki_id:
+            raise LibraryError(
+                "not-a-library",
+                f"{CONFIG} names library {fields['wiki_id']}, not this one: {self._wiki_id}",
+            )
 
     def revision(self):
         """The number of commits of the library, the first one counted as 1.
@@ -909,7 +924,8 @@ class DiskLibrary:
         ``changes`` maps a path below the library to the bytes of the file, or to None to delete
         it. ``operation`` and ``summary`` name the write in ``log.md`` and in the commit. The work
         tree has to be clean: ``sync`` first. A path this method does not take raises ``ValueError``
-        before anything is touched.
+        before anything is touched. So does nothing of ``config.md``: one that is deleted, that
+        cannot be read, that names no library or that names another one raises ``not-a-library``.
         """
         changes = _checked(changes)
         if not isinstance(operation, str) or not re.fullmatch(r"[a-z-]+", operation):
@@ -921,6 +937,7 @@ class DiskLibrary:
 
     def _apply(self, changes, operation, summary):
         self._prerequisites()
+        self._identity_kept(changes)  # as in sync: nothing is changed before this holds
         if self._status():
             raise LibraryError("dirty-tree", "the work tree has uncommitted changes: sync first")
         missing = [path for path, data in changes.items() if data is None and _load(self._root, path) is None]
@@ -1058,15 +1075,16 @@ class DiskLibrary:
 
         Nothing of theirs is taken back, whatever fails: a file is left as it is, or replaced whole.
         A raw file whose body was changed gets the digest and the line count of its body. The
-        identity of the library is read first: a ``config.md`` that names no library stops ``sync``
-        before anything is touched, as it does with ``apply``.
+        identity of the library is read first: a ``config.md`` that names no library, or another
+        one, stops ``sync`` before anything is touched, as it does with ``apply``. Nothing of
+        ``config.md`` is written here, so the file as it is now is the file the write would leave.
         """
         with self._lock:
             return self._sync()
 
     def _sync(self):
         self._prerequisites()
-        self._config()  # nothing below .lore/ is written and no file is changed before this holds
+        self._identity_kept()  # nothing below .lore/ is written and no file is changed before this holds
         changed = self._status()
         if not changed:
             return self.revision()
@@ -1389,9 +1407,10 @@ def _starting_schema(title, day):
     """The starting ``schema.md`` of llm-wiki: the lines of ``default_schema_text`` of its script at
     d60674f, in their order and byte for byte, for a topic made on ``day`` whose title is ``title``.
 
-    llm-wiki takes the title from ``config.md`` when the file is there, else from the name of the
-    directory; here it is always the latter, spelled as llm-wiki spells it. A line longer than the
-    page is written as two literals.
+    llm-wiki takes that title as its ``topic_title`` does: the ``title`` of ``config.md`` when the file
+    is there, else the name of the directory. The library always writes ``config.md`` first, so the
+    title is the one Kover gave, as it is spelled there. A line longer than the page is written as
+    two literals.
     """
     quoted = '"' + title.replace("\\", "\\\\").replace('"', '\\"') + ' Topic Guide"'
     return "\n".join(
@@ -1474,7 +1493,8 @@ def _starting_schema(title, day):
 
 def _starting_files(name, title, description, scope):
     """Every file a new library holds, by path below its directory: the indexes are those of a
-    library that holds nothing yet."""
+    library that holds nothing yet. The title of ``config.md`` is the one the library is known by:
+    ``schema.md`` names the topic after it, as llm-wiki does."""
     day = today()
     sources = [("raw", kind) for kind in RAW_TYPES] + [("wiki", category) for category in WIKI_DIRECTORIES]
     files = {
@@ -1490,7 +1510,7 @@ def _starting_files(name, title, description, scope):
             "- `lore/` 目录和文件头里以 `lore_` 开头的字段由 LoreLibrary 维护，不要手改。\n"
             "- `_index.md` 由 LoreLibrary 生成，改了会被下一次写入覆盖。\n",
         ),
-        SCHEMA: f"{_starting_schema(name.replace('-', ' ').title(), day)}\n{END_OF_SCHEMA}".encode(),
+        SCHEMA: f"{_starting_schema(title, day)}\n{END_OF_SCHEMA}".encode(),
         README: README_TEXT.format(name=name).encode("utf-8"),
         LOG: f"{LOG_TITLE}\n{log_entry(day, 'init', 'Wiki initialized')}".encode(),
         INDEX: library_index.library_index(
@@ -1501,7 +1521,7 @@ def _starting_files(name, title, description, scope):
         files[f"{area}/{INDEX}"] = library_index.pointer_index(
             heading, [kind for held, kind in sources if held == area], day, total
         ).encode("utf-8")
-    files[f"{OUTPUT}/{INDEX}"] = library_index.directory_index("output", [], day).encode("utf-8")
+    files[f"{OUTPUT}/{INDEX}"] = library_index.output_index().encode("utf-8")
     for area, kind in sources:
         files[f"{area}/{kind}/{INDEX}"] = library_index.directory_index(kind, [], day).encode("utf-8")
     files.update({f".obsidian/{setting}": data for setting, data in OBSIDIAN.items()})

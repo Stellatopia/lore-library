@@ -9,6 +9,7 @@ the refusals of links and of other repositories in ``test_library_guards.py``, t
 
 import json
 import os
+import shutil
 from datetime import datetime
 
 import pytest
@@ -189,20 +190,27 @@ def test_the_settings_of_obsidian_are_what_llm_wiki_init_writes(library):
 
 def test_the_schema_says_how_relations_are_written(library):
     schema = (library.path / "schema.md").read_text(encoding="utf-8")
-    assert schema.startswith('---\ntitle: "Notes Topic Guide"\nschema_state: advisory\n')  # named after
-    assert "# Notes Topic Guide\n" in schema  # the directory, not the title Kover gave: 考勤制度
+    assert schema.startswith('---\ntitle: "考勤制度 Topic Guide"\nschema_state: advisory\n')  # the title
+    assert "# 考勤制度 Topic Guide\n" in schema  # of config.md, where llm-wiki takes the name of a topic
     assert "## LoreLibrary Relations" in schema
     for word in ("organization", "person", "policy", "contradicts", "supersedes"):
         assert f"`{word}`:" in schema
 
 
-def test_the_title_of_the_starting_schema_is_the_name_of_the_directory_as_llm_wiki_spells_it(tmp_path):
-    library = DiskLibrary.create(tmp_path / "old-rules", name="old-rules", title="旧制度", clock=clock())
-    try:
-        schema = (library.path / "schema.md").read_text(encoding="utf-8")
-        assert 'title: "Old Rules Topic Guide"\n' in schema and "\n# Old Rules Topic Guide\n" in schema
-    finally:
-        library.close()
+def test_the_starting_schema_takes_the_title_from_config_md_as_llm_wiki_takes_it(tmp_path, monkeypatch):
+    """``topic_title`` of llm-wiki: the title of ``config.md`` when the file is there, as it is
+    spelled; the name of the directory, hyphens turned to spaces and capitalized, only when the
+    title is that name."""
+    monkeypatch.setattr(library_disk, "today", lambda: DAY)
+    for title, guide in (("旧制度", "旧制度 Topic Guide"), ("Old Rules", "Old Rules Topic Guide")):
+        library = DiskLibrary.create(tmp_path / "old-rules", name="old-rules", title=title, clock=clock())
+        try:
+            schema = (library.path / "schema.md").read_text(encoding="utf-8")
+            assert f'title: "{guide}"\n' in schema and f"\n# {guide}\n" in schema
+            assert library.config()["title"] == title  # the title is written as Kover gave it
+        finally:
+            library.close()
+        shutil.rmtree(library.path)
 
 
 # ``default_schema_text`` of llm-wiki d60674f for a topic named ``notes`` made on 2026-12-20,
@@ -284,10 +292,36 @@ SCHEMA_OF_LLM_WIKI = "\n".join(
 )
 
 
-def test_the_starting_schema_is_the_template_of_llm_wiki(library):
-    schema = (library.path / "schema.md").read_text(encoding="utf-8")
+def template_of(title):
+    """``default_schema_text`` of llm-wiki for a topic whose title is ``title``, made on 2026-12-20."""
+    return SCHEMA_OF_LLM_WIKI.replace("Notes Topic Guide", f"{title} Topic Guide")
+
+
+def test_the_starting_schema_is_the_template_of_llm_wiki(tmp_path, monkeypatch):
+    """A library whose title is its name, spelled as llm-wiki spells the name of a directory."""
+    monkeypatch.setattr(library_disk, "today", lambda: DAY)
+    library = DiskLibrary.create(tmp_path / "notes", name="notes", title="Notes", clock=clock())
+    try:
+        schema = (library.path / "schema.md").read_text(encoding="utf-8")
+    finally:
+        library.close()
     template, section = schema.split("## LoreLibrary Relations", 1)
     assert template.rstrip("\n") == SCHEMA_OF_LLM_WIKI.rstrip("\n") and section
+
+
+def test_the_starting_schema_names_the_topic_after_a_title_of_its_own(library):
+    """The title Kover gave is not the name of the directory: the template follows the title, both
+    where it names the topic."""
+    schema = (library.path / "schema.md").read_text(encoding="utf-8")
+    template, section = schema.split("## LoreLibrary Relations", 1)
+    assert template.rstrip("\n") == template_of("考勤制度").rstrip("\n") and section
+
+
+def test_the_index_of_output_is_what_llm_wiki_renders_for_a_library_without_artifacts(library):
+    """Written once, when the library is made: nothing is written below ``output/`` in this phase."""
+    assert (library.path / "output/_index.md").read_bytes() == (
+        b"# Output Artifacts\n\n## Outputs\n\n| Output | Type | Date |\n|--------|------|------|\n"
+    )
 
 
 def test_the_name_of_a_library(tmp_path):
@@ -701,26 +735,46 @@ def test_apply_takes_a_file_below_an_area_or_one_of_the_three_files_of_the_root(
     assert state(library.path) == before
 
 
-@pytest.mark.parametrize("how", ["deleted", "without a wiki_id", "that cannot be read"])
-def test_apply_never_leaves_a_config_md_that_keeps_the_library_from_being_opened(library, how):
+ANOTHER = "3f2504e0-4f89-41d3-9a0c-0305e82c3301"  # a well-formed wiki_id, that of no library of the tests
+
+
+@pytest.mark.parametrize(
+    "how",
+    [
+        "deleted",
+        "without a wiki_id",
+        "that cannot be read",
+        "with the wiki_id of another library",  # well-formed, and still not this library
+    ],
+)
+def test_apply_never_leaves_a_config_md_that_names_another_library_or_none(library, how):
     """The identity is read before a write that did not end is undone: a ``config.md`` that names no
-    library would make the undoing, and every later write, impossible."""
+    library would make the undoing, and every later write, impossible. One that names another
+    library is refused as well: the object was opened for one ``wiki_id``."""
     identity = (library.path / "config.md").read_bytes()
+    mine = library.config()["wiki_id"].encode()
     written = {
         "deleted": None,
         "without a wiki_id": identity.replace(b"wiki_id: ", b"identity: "),
         "that cannot be read": identity.replace(b"---\n\n# Wiki", b"tags:\n  a: b\n---\n\n# Wiki"),
+        "with the wiki_id of another library": identity.replace(mine, ANOTHER.encode()),
     }[how]
     before = state(library.path)
-    with pytest.raises(ValueError) as refused:
+    with pytest.raises(LibraryError) as refused:
         library.apply({"config.md": written, "raw/notes/x.md": b"x\n"}, "config", "x")
-    assert "config.md" in str(refused.value)
+    assert refused.value.reason == "not-a-library" and "config.md" in str(refused.value)
+    assert {
+        "deleted": "cannot be deleted",
+        "without a wiki_id": "wiki_id is missing or malformed",
+        "that cannot be read": "cannot be read",
+        "with the wiki_id of another library": f"names library {ANOTHER}, not this one",
+    }[how] in str(refused.value)  # which of the refusals it is
     assert state(library.path) == before and names(library.path / ".lore") == []
     renamed = frontmatter.replace(identity.decode("utf-8"), {"title": "休假制度"}).encode("utf-8")
     assert (
         library.apply({"config.md": renamed}, "config", "updated config")[0] == 2
-    )  # title and description stay
-    assert library.config()["title"] == "休假制度"
+    )  # title and description stay; so does the wiki_id
+    assert library.config()["title"] == "休假制度" and library.config()["wiki_id"].encode() == mine
 
 
 def test_a_work_tree_with_changes_refuses_apply_and_is_left_as_it_is(library):
