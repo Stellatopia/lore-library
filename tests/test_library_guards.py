@@ -60,8 +60,14 @@ def test_a_symbolic_link_below_the_library_is_refused_and_not_followed(tmp_path,
         link.unlink()
     link.symlink_to(target, target_is_directory=target.is_dir())
     before = tree(outside)
-    with pytest.raises(LibraryError):
-        read(DiskLibrary.open(library.path, clock=clock()))
+    opened = None
+    try:
+        with pytest.raises(LibraryError):
+            opened = DiskLibrary.open(library.path, clock=clock())
+            read(opened)
+    finally:
+        if opened is not None:  # the library was opened, only the reading was refused: close it
+            opened.close()
     assert tree(outside) == before
 
 
