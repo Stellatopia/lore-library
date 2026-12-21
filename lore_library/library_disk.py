@@ -1,36 +1,47 @@
-"""A personal library on disk: one directory that is one local Git repository (LL-L2a).
+"""A personal library on disk (LL-L2a, LL-L2c-1): one directory laid out the way llm-wiki lays out a
+wiki, and one local Git repository.
 
 Layout below the library directory:
 
-    library.json            id, name, description, status, revision
-    raw/<source id>/
-        original            the bytes as uploaded; never changed
-        source.json         filename, format, version, byte_size, line_count, sha256, created_at
-    wiki/<NN>-<slug>.md     article bodies
-    wiki/_articles.json     per article: filename, title, citations, unverified, created_at, sha256
-    log.md                  one line per successful write: time, operation, commit
-    .gitignore              ignores .lore/
-    .lore/                  state of a write that is under way; never committed
+    _index.md               the index of the library: statistics, navigation, categories, last writes
+    README.md               a few lines for whoever opens the directory
+    config.md               title, description, created, wiki_id: the identity of the library
+    schema.md               the vocabulary of the library; written once, when the library is created
+    log.md                  one entry per write, in the format of llm-wiki
+    raw/<type>/<date>-<slug>.md
+                            a source: front matter, an empty line, the body
+    raw/_index.md, raw/<type>/_index.md
+    wiki/<category>/<slug>.md
+                            an article: front matter, an empty line, the body
+    wiki/_index.md, wiki/<category>/_index.md
+    output/_index.md        nothing is written to output/ in the first phase
+    inbox/.processed/       nothing is written to inbox/ in the first phase
+    lore/                   the files of LoreLibrary itself: originals of PDF uploads, their position maps
+    .obsidian/              three settings files, as llm-wiki writes them
+    .gitignore              ignores .lore/ and all but the three settings files
+    .lore/                  the state of a write that is under way; never committed
 
-A successful write is one commit: ``create``, ``ingest`` or ``publish``. A write that fails leaves
-the files, the index and the history as they were; the objects Git stored for it stay unreferenced
-in ``.git/objects`` until Git prunes them. When the commit of a failed write may exist after all,
-nothing is undone. The line of ``log.md`` is appended once its commit exists, so the newest line is
-part of the next commit. Originals and articles carry no front matter: a line number is the line
-number of the file itself.
+The line number of a raw file or of an article counts from the first line of its body: the front
+matter and the empty line after it are not part of it.
+
+Every write that is committed goes through one of two methods. ``apply(changes, operation,
+summary)`` writes what the library itself produced: it needs a clean work tree, holds the new
+content below ``.lore/staging`` until it is checked, swaps it in and commits the named paths once.
+``sync()`` commits what Kover or another agent left uncommitted, and of their files changes only
+what no longer holds: the body digest and the line count of a raw file whose body was changed, and
+the indexes. A failed ``apply`` leaves the files, the index, the history and the objects as they
+were. A failed ``sync`` leaves every file as it found them. When the commit of a write may exist
+after all, nothing is undone. The line of ``log.md`` is written before the commit and is part of it.
+
+A write that ends by a crash is undone, or completed, the next time the library is opened: by what
+``.lore/manifest.json`` says about it. ``.lore/`` holds something only while a write is under way.
 
 Every path below the library is opened one level at a time without following a symbolic link, as
-``lore_library.source_store`` does. Listings skip ``.git`` and the dot directories of this module.
-Writes of one instance are serialized; writes from several processes are not coordinated. A write
-ended by a crash leaves its directories behind, and later writes are refused until they are removed.
-No read serves what such a write left without its commit either: the Wiki and ``library.json`` once
-the replacement began (``wiki/.previous``, ``.lore/library.json``), an original HEAD does not hold. What
-is committed stays readable (``history``, ``wiki_at``, ``log``).
-
-No level above the library is a symbolic link: every directory from the root of the file system down
-to the parent of the library is opened as a directory without following a link, before a library is
-created or opened and again before each write, because some steps of a write and the reading of an
-original name the library by its path.
+``lore_library.source_store`` does. Writes of one instance are serialized; writes from several
+processes are not coordinated. No level above the library is a symbolic link: every directory from
+the root of the file system down to the parent of the library is opened as a directory without
+following a link, before a library is created or opened and again before each write, because some
+steps of a write and the reading of a file name the library by its path.
 """
 
 import hashlib
@@ -41,38 +52,118 @@ import secrets
 import shutil
 import stat
 import threading
-from contextlib import contextmanager, suppress
+from collections.abc import Mapping
+from contextlib import suppress
 from datetime import UTC
 from pathlib import Path
 from uuid import uuid4
 
-from lore_library import source_store
-from lore_library.knowledge.wiki import FILENAME, UUID
+from lore_library import frontmatter, library_index, source_store
+from lore_library.citations import RawSource, split_lines
+from lore_library.clock import today
+from lore_library.frontmatter import FrontmatterError
 from lore_library.library_git import LibraryError, LibraryGit, refuse_inside_repository, utc_now
-from lore_library.sources import FORMATS, count_lines
+from lore_library.sources import count_lines
 
-INFO = "library.json"
-SOURCE = "source.json"
-ORIGINAL = "original"
-ARTICLES = "_articles.json"
+INDEX = "_index.md"
 LOG = "log.md"
-GITIGNORE = b".lore/\n"
+CONFIG = "config.md"
+SCHEMA = "schema.md"
+README = "README.md"
+STATE = ".lore"
+MANIFEST = "manifest.json"
+OBJECTS = "objects.txt"
+INDEX_BACKUP = "index.backup"
+STAGING = "staging"
+PREVIOUS = "previous"
 RAW = "raw"
 WIKI = "wiki"
-STATE = ".lore"
-STAGING = ".staging"  # the next Wiki, complete before it replaces the current one
-PREVIOUS = ".previous"  # the withdrawn articles and their metadata, kept until the commit exists
-KEPT = f"{STATE}/{INFO}"  # the library.json of before a write, moved aside until its commit exists
-INFO_FIELDS = {"id", "name", "description", "status", "revision"}
-SOURCE_FIELDS = {"filename", "format", "version", "byte_size", "line_count", "sha256", "created_at"}
-ARTICLE_FIELDS = {"filename", "title", "citations", "unverified", "created_at", "sha256"}
-ARTICLE_INPUT = ("filename", "title", "content", "citations", "unverified")
-STATUSES = ("active", "archived")
-COMPONENT = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*")
+LORE = "lore"
+OUTPUT = "output"
+AREAS = (RAW, WIKI, LORE, OUTPUT)
+ROOT_FILES = (CONFIG, SCHEMA, README)
+RAW_TYPES = ("articles", "papers", "repos", "notes", "data")
+UPLOAD_FORMATS = {".md": "md", ".pdf": "pdf", ".csv": "csv", ".jsonl": "jsonl"}
+WIKI_DIRECTORIES = ("concepts", "topics", "references", "theses")  # theses/ is left to Kover
+ARTICLE_CATEGORIES = WIKI_DIRECTORIES[:3]
+GITIGNORE = (
+    b"\n".join(
+        [
+            b".lore/",
+            b".DS_Store",
+            b".obsidian/*",
+            b"!.obsidian/app.json",
+            b"!.obsidian/appearance.json",
+            b"!.obsidian/graph.json",
+        ]
+    )
+    + b"\n"
+)
+TRAILER = "LoreLibrary-Write: "
+LOG_TITLE = "# Wiki Activity Log"
+LOG_ENTRY = re.compile(r"^## \[(\d{4}-\d{2}-\d{2})\] ([a-z-]+) \| (.*)$")
+LOG_PREVIOUS = re.compile(r"; previous ([0-9a-f]{40})$")
+LIBRARY_NAME = re.compile(r"[a-z][a-z0-9-]{0,39}")
+WIKI_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:-]{7,127}")  # as llm-wiki checks it
+OBJECT = re.compile(r"[0-9a-f]{38}")  # a loose object below its directory of two digits
+RAW_NAME = 60  # characters of the whole name of a raw file
+SUMMARY = 200  # characters of the summary of a source
+UPLOAD_TYPES = {"md": "articles", "pdf": "papers", "csv": "data", "jsonl": "data"}
 
+# PROVISIONAL (LL-L2c-1): the three texts below stand in for texts of llm-wiki d60674f that this
+# module must copy unchanged: the files `llm-wiki init` writes below .obsidian/ and the starting
+# schema (`default_schema_text`). They were not at hand when this was written. Nothing but their
+# presence depends on them.
+OBSIDIAN = {"app.json": b"{}\n", "appearance.json": b"{}\n", "graph.json": b"{}\n"}
+SCHEMA_TEMPLATE = """---
+created: "{created}"
+---
 
-def _encoded(value):
-    return (json.dumps(value, indent=2, ensure_ascii=False) + "\n").encode("utf-8")
+# {name}
+
+PROVISIONAL: this is not yet the starting schema of llm-wiki. It stands in for the template of
+llm-wiki (`default_schema_text`) until that text is copied here unchanged.
+"""
+END_OF_SCHEMA = """## LoreLibrary Relations
+
+LoreLibrary writes the relations of an article into the `lore_relations` field of its front matter.
+The types and verbs below are the ones it uses most; add to them here as the library needs.
+
+### Entity types
+
+- `organization`: a company, a department or any other body that acts as one.
+- `person`: a human being.
+- `product`: something an organization offers or builds.
+- `policy`: a rule, a regulation or a practice that says what is to be done.
+- `document`: a text of its own, such as a contract or a report.
+- `metric`: a quantity that is measured and reported.
+- `event`: something that happened at a point in time.
+- `place`: a location.
+
+### Relation verbs
+
+- `part-of`: the first entity belongs to the second.
+- `applies-to`: a policy governs the second entity.
+- `governs`: a rule or a body decides over the second entity.
+- `reports`: an organization publishes a document or a metric.
+- `located-in`: an entity is at a place.
+- `held-in`: an event takes place at a point in time.
+- `produces`: an organization makes a product.
+- `contradicts`: two statements cannot both hold.
+- `supersedes`: the first entity replaces the second.
+- `relates-to`: none of the others fits.
+"""
+README_TEXT = """# {name}
+
+This library is managed by LoreLibrary.
+
+- `lore/` holds the files of LoreLibrary itself, `.lore/` the state of a write that is under way.
+  Leave both alone.
+- To check the library run `llm-wiki lint --fail-on critical`. The two extra warnings come from
+  these two directories.
+- Do not edit `_index.md` or fields whose name starts with `lore_`: the library writes them, and
+  the next write replaces what was changed.
+"""
 
 
 def _instant(clock):
@@ -80,18 +171,132 @@ def _instant(clock):
     return clock().astimezone(UTC).replace(microsecond=0)
 
 
-def _time(instant):
-    """The time as the files name it: UTC in ISO 8601 with ``Z``, the text Git reports for the commit."""
-    return instant.isoformat().replace("+00:00", "Z")
+def _digest(data):
+    return hashlib.sha256(data).hexdigest()
 
 
-def _count(value):
-    return type(value) is int and value >= 0
+# ---- the text of log.md and of a commit ----------------------------------------------------
 
 
-def _uncertain(error):
-    """Whether the commit of a write may exist although the write failed: then nothing is undone."""
-    return isinstance(error, LibraryError) and error.reason == "commit-outcome-unknown"
+def log_entry(date, operation, description, previous=None):
+    """One entry of ``log.md`` as it is appended: an empty line, then the entry. ``previous`` is the
+    commit the write started from; the first write of a library has none."""
+    entry = f"## [{date}] {operation} | {description}"
+    if previous is not None:
+        entry += f"; previous {previous}"
+    return f"\n{entry}\n"
+
+
+def read_log(text):
+    """Every entry of ``log.md`` in the order written: ``date``, ``operation``, ``description``
+    without the commit it ends with, and that commit as ``previous`` (None when the entry names
+    none). Any other line is left out, whoever wrote it and whatever it says."""
+    records = []
+    for line in text.split("\n"):
+        found = LOG_ENTRY.fullmatch(line)
+        if found:
+            date, operation, description = found.groups()
+            previous = LOG_PREVIOUS.search(description)
+            records.append(
+                {
+                    "date": date,
+                    "operation": operation,
+                    "description": description[: previous.start()] if previous else description,
+                    "previous": previous[1] if previous else None,
+                }
+            )
+    return records
+
+
+def write_message(operation, summary, write_id):
+    """The message of the commit of one write; ``write_id`` is the id in the manifest of the write."""
+    return f"{operation}: {summary}\n\n{TRAILER}{write_id}"
+
+
+def _generated(path):
+    """Whether ``path`` is a file the library writes on its own at every write."""
+    return path == LOG or path.rsplit("/", 1)[-1] == INDEX
+
+
+# ---- a raw file -----------------------------------------------------------------------------
+
+
+def raw_file(filename, data, *, ingested, kind=None, body=None, taken=(), more=None):
+    """The raw file of one upload: where it goes below ``raw/``, and its bytes.
+
+    ``data`` is the upload as it was. A text upload (md, csv, jsonl) is the body as it is, byte for
+    byte; for a PDF the body is the text that was extracted and ``data`` its original bytes.
+    ``ingested`` is the day of the upload, ``taken`` the names the directory holds already, ``more``
+    fields only a PDF has. ``kind`` is the directory below ``raw/``; by default it follows the
+    format of the upload. Nothing is written here.
+    """
+    if not isinstance(filename, str) or not isinstance(data, bytes):
+        raise ValueError("a file name and bytes are required")
+    suffix = "." + filename.rsplit(".", 1)[1].lower() if "." in filename else ""
+    if suffix not in UPLOAD_FORMATS:
+        raise ValueError(f"a .md, .pdf, .csv or .jsonl file is required: {filename!r}")
+    if body is None:
+        body = data
+    elif not isinstance(body, bytes):
+        raise ValueError("the body of the file is bytes")
+    if kind is None:
+        kind = UPLOAD_TYPES[suffix[1:]]
+    elif kind not in RAW_TYPES:
+        raise ValueError(f"the type of a source is one of {', '.join(RAW_TYPES)}: {kind!r}")
+    title = filename.rsplit(".", 1)[0]
+    fields = {
+        "title": title,
+        "source": f"upload:{filename}",
+        "type": kind,
+        "ingested": str(ingested),
+        "tags": ["upload"],
+        "summary": _summary(body, title),
+        "lore_filename": filename,
+        "lore_format": suffix[1:],
+        "lore_sha256": _digest(data),
+        "lore_body_sha256": _digest(body),
+        "lore_line_count": count_lines(body),
+        "lore_status": "current",
+    }
+    fields.update(more or {})
+    return f"{RAW}/{kind}/{_raw_name(ingested, title, data, taken)}", _file(fields, body)
+
+
+def _file(fields, body):
+    """A file of the library as it is stored: front matter, an empty line, the body."""
+    if isinstance(body, str):
+        body = body.encode("utf-8")
+    return b"---\n" + frontmatter.dump(fields).encode("utf-8") + b"\n---\n\n" + body
+
+
+def _raw_name(ingested, title, data, taken):
+    """``<date>-<slug>.md``: the slug from the file name, else from the digest of the upload. A name
+    that is taken gets ``-2``, ``-3``; the whole name keeps within ``RAW_NAME`` characters."""
+    slug = re.sub(r"[^a-z0-9]+", "-", title.lower()).strip("-") or f"source-{_digest(data)[:10]}"
+    room = RAW_NAME - len(f"{ingested}-.md")
+    room = RAW_NAME - len(f"{ingested}-.md")  # what is left for the slug
+    taken = set(taken)
+    if f"{ingested}-{slug[:room]}.md" not in taken:
+        return f"{ingested}-{slug[:room]}.md"
+    number = 2
+    while f"{ingested}-{slug[: room - len(str(number)) - 1]}-{number}.md" in taken:
+        number += 1  # the slug gives way to the number, never the date
+    return f"{ingested}-{slug[: room - len(str(number)) - 1]}-{number}.md"
+
+
+def _summary(body, title):
+    """The first line of the body that says something, cut at ``SUMMARY`` characters: the front
+    matter of the upload and its headings are passed over. ``title`` when nothing is left."""
+    lines = body.decode("utf-8", errors="replace").split("\n")
+    skipping = lines[:1] == ["---"]  # the front matter of the upload runs to its closing line
+    for line in lines[1:] if skipping else lines:
+        if skipping:
+            skipping = line != "---"
+            continue
+        stripped = line.strip()
+        if stripped and not stripped.startswith("#"):
+            return stripped[:SUMMARY]
+    return title
 
 
 # ---- paths: one level at a time, never through a link --------------------------------
@@ -172,9 +377,65 @@ def _entries(parent):
     return names
 
 
-def _component(name):
-    """One fixed name below a directory of the library: one component, never ``.`` or ``..``."""
-    return isinstance(name, str) and COMPONENT.fullmatch(name) is not None
+def _documents(parent):
+    """The ``.md`` files below ``parent``, by name, without the index of the directory."""
+    return [name for name in _entries(parent) if name.endswith(".md") and name != INDEX]
+
+
+def _holder(root, path, *, create=False):
+    """Descriptor of the directory that holds ``path``, a path below ``root``; ``root`` is consumed."""
+    return _chain(root, *path.split("/")[:-1], create=create)
+
+
+def _load(root, path):
+    """Bytes of the file at ``path`` below ``root``, or None when there is none."""
+    try:
+        holder = _holder(os.dup(root), path)
+    except LibraryError as error:
+        if error.reason == "path-missing":
+            return None
+        raise
+    name = path.rsplit("/", 1)[-1]
+    try:
+        return _read(holder, name) if _exists(holder, name) else None
+    finally:
+        os.close(holder)
+
+
+def _store(root, path, data):
+    """Make the file at ``path`` below ``root`` hold ``data``; the directories on the way are made."""
+    holder = _holder(os.dup(root), path, create=True)
+    try:
+        _write(holder, path.rsplit("/", 1)[-1], data)
+    finally:
+        os.close(holder)
+
+
+def _remove(root, path):
+    """Take the file at ``path`` below ``root`` away; one that is not there is left alone."""
+    try:
+        holder = _holder(os.dup(root), path)
+    except LibraryError as error:
+        if error.reason == "path-missing":
+            return
+        raise
+    try:
+        os.unlink(path.rsplit("/", 1)[-1], dir_fd=holder)
+        os.fsync(holder)
+    except FileNotFoundError:
+        pass
+    finally:
+        os.close(holder)
+
+
+def _loose_objects(git_directory):
+    """Names of the loose objects of the repository: the two digits of the directory, then 38."""
+    found = set()
+    objects = git_directory / "objects"
+    for shard in objects.iterdir() if objects.is_dir() else ():
+        if re.fullmatch(r"[0-9a-f]{2}", shard.name) and shard.is_dir():
+            found.update(shard.name + name for name in os.listdir(shard) if OBJECT.fullmatch(name))
+    return found
 
 
 def refuse_through_link(path):
@@ -204,6 +465,45 @@ def refuse_through_link(path):
         os.close(parent)
 
 
+def _acceptable(path):
+    """Whether ``apply`` takes ``path``: a file below one of the four areas or one of the three files
+    of the root, and never one the library writes itself or one below ``.lore/``."""
+    if not isinstance(path, str) or "\\" in path:
+        return False
+    parts = path.split("/")
+    if any(part in ("", ".", "..") for part in parts):
+        return False
+    if _generated(path) or parts[0] == STATE:
+        return False
+    return (len(parts) > 1 and parts[0] in AREAS) or path in ROOT_FILES
+
+
+def _checked(changes):
+    """``changes`` as ``apply`` takes them: a mapping from a path below the library to bytes, or to
+    None to delete the file. Anything else is a mistake of the caller, not of the library."""
+    if not isinstance(changes, Mapping):
+        raise ValueError("changes maps a path below the library to bytes, or to None")
+    for path, data in changes.items():
+        if not _acceptable(path):
+            raise ValueError(f"apply does not take {path!r}")
+        if data is not None and not isinstance(data, bytes):
+            raise ValueError(f"{path}: the content is bytes, or None to delete the file")
+    return dict(changes)
+
+
+def _indexes(paths):
+    """The indexes a write of ``paths`` makes outdated: the index of the directory of each file
+    below ``raw/`` and ``wiki/``, the index above them, and the index of the library."""
+    found = {INDEX}
+    for path in paths:
+        parts = path.split("/")
+        if parts[0] in (RAW, WIKI):
+            found.add(f"{parts[0]}/{INDEX}")
+            if len(parts) > 2:
+                found.add("/".join([*parts[:-1], INDEX]))
+    return sorted(found)
+
+
 # ---- the library ------------------------------------------------------------------
 
 
@@ -216,6 +516,8 @@ class DiskLibrary:
         self.git = git
         self.clock = clock
         self._lock = threading.RLock()
+        self._counted = None  # the HEAD whose commits were counted last, and their number
+        self._revision = 0
 
     def __enter__(self):
         return self
@@ -229,13 +531,16 @@ class DiskLibrary:
             self._root = None
 
     @classmethod
-    def create(cls, path, *, name, description=None, clock=None):
-        """A new library at ``path``: its directory, its repository, ``library.json`` and one commit."""
+    def create(cls, path, *, name, title=None, description=None, scope=None, clock=None):
+        """A new library at ``path``: its directory, its repository, every file of the layout and one
+        commit. ``name`` is also the name of the directory, in lower-case letters, digits and
+        hyphens; the title shown to people is ``title``, by default the same."""
+        if not isinstance(name, str) or LIBRARY_NAME.fullmatch(name) is None or name == "hub":
+            raise LibraryError("invalid-library", "a name is lower-case letters, digits and hyphens")
+        for label, value in (("title", title), ("description", description), ("scope", scope)):
+            if value is not None and not isinstance(value, str):
+                raise LibraryError("invalid-library", f"the {label} is text or absent")
         path = Path(path)
-        if not isinstance(name, str) or not name.strip():
-            raise LibraryError("invalid-library", "a name is required")
-        if description is not None and not isinstance(description, str):
-            raise LibraryError("invalid-library", "the description is text or absent")
         refuse_through_link(path)
         refuse_inside_repository(path.absolute().parent)
         try:
@@ -243,36 +548,32 @@ class DiskLibrary:
         except OSError as exc:
             raise LibraryError("library-not-created", f"{path}: {exc.strerror}") from None
         git = LibraryGit(path, clock)
-        instant = _instant(git.clock)
-        info = {
-            "id": str(uuid4()),
-            "name": name,
-            "description": description,
-            "status": "active",
-            "revision": 1,
-        }
         try:
             git.init()
+            for setting, value in (("maintenance.auto", "false"), ("gc.auto", "0")):
+                git.run("config", setting, value)
             root = os.open(path, source_store.DIR_FLAGS)
             try:
-                _write(root, INFO, _encoded(info))
-                _write(root, ".gitignore", GITIGNORE)
-                _write(root, LOG, b"")
-                for directory in (RAW, WIKI, STATE):
-                    os.close(_directory(root, directory, create=True))
+                for relative, data in _starting_files(name, title or name, description, scope).items():
+                    _store(root, relative, data)
+                for directory in ("inbox/.processed", LORE, STATE):
+                    os.close(_chain(os.dup(root), *directory.split("/"), create=True))
             finally:
                 os.close(root)
-            commit = git.commit(f"create: {name}", [INFO, ".gitignore", LOG], instant)
+            message = f"init: {name}\n\n{TRAILER}{uuid4()}"
+            if git.commit_all(message, _instant(git.clock)) is None:
+                raise LibraryError("library-not-created", "nothing was committed")
         except BaseException:
             shutil.rmtree(path, ignore_errors=True)  # created by this call, and nothing else
             raise
-        library = cls.open(path, clock=clock)
-        library._append(instant, "create", commit)
-        return library
+        return cls.open(path, clock=clock)
 
     @classmethod
     def open(cls, path, *, clock=None):
-        """The library at ``path``: a repository of its own, outside every other repository and link."""
+        """The library at ``path``: a repository of its own, outside every other repository and link.
+
+        A write that did not end is completed or undone before anything is read or written.
+        """
         path = Path(path)
         refuse_through_link(path)
         refuse_inside_repository(path.absolute().parent)
@@ -287,145 +588,184 @@ class DiskLibrary:
             git = LibraryGit(path, clock)
             git.assert_toplevel()
             library = cls(path, root, git, clock or utc_now)
-            library._info()
+            library.config()  # the identity of the library must be readable before anything else
         except OSError as exc:
             os.close(root)
             raise LibraryError("not-a-library-repository", f".git: {exc.strerror}") from None
         except BaseException:
             os.close(root)
             raise
+        try:
+            library._recover(commit_sent=True)  # nobody knows how the last write ended
+        except BaseException:
+            library.close()
+            raise
         return library
 
     # -- reads -------------------------------------------------------------------------
 
-    def _info(self):
-        info = json.loads(_read(self._root, INFO))
-        valid = (
-            isinstance(info, dict)
-            and set(info) == INFO_FIELDS
-            and isinstance(info["id"], str)
-            and re.fullmatch(UUID, info["id"])
-            and isinstance(info["name"], str)
-            and bool(info["name"].strip())
-            and (info["description"] is None or isinstance(info["description"], str))
-            and info["status"] in STATUSES
-            and type(info["revision"]) is int
-            and info["revision"] >= 1
-        )
-        if not valid:
-            raise LibraryError("not-a-library", INFO)
-        return info
-
-    def info(self):
-        """``library.json``: id, name, description, status and revision."""
+    def config(self):
+        """The front matter of ``config.md``: title, description, created, wiki_id, whatever was added."""
         with self._lock:
-            self._refuse_leftover(STATE, INFO)  # the file in place may count a write that has no commit
-            return self._info()
+            return self._config()
 
-    def _leftover(self, *names):
-        """Whether the entry ``names`` below the library exists; a directory of the library that is
-        gone counts as empty."""
+    def _config(self):
+        data = _load(self._root, CONFIG)
         try:
-            directory = _chain(os.dup(self._root), *names[:-1])
-        except LibraryError as error:
-            if error.reason == "path-missing":
-                return False
-            raise
-        try:
-            return _exists(directory, names[-1])
-        finally:
-            os.close(directory)
+            head, _ = frontmatter.split(data.decode("utf-8"))
+            fields = frontmatter.load(head)
+        except (AttributeError, UnicodeDecodeError, FrontmatterError):
+            raise LibraryError("not-a-library", f"{CONFIG} cannot be read") from None
+        if not WIKI_ID.fullmatch(fields.get("wiki_id", "")):
+            raise LibraryError("not-a-library", f"{CONFIG}: wiki_id is missing or malformed")
+        return fields
 
-    def _refuse_leftover(self, *names):
-        """No read serves what a write left without its commit: ``names`` marks such a write."""
-        if self._leftover(*names):
-            raise LibraryError("unfinished-write", f"{'/'.join(names)} exists from an earlier write")
+    def revision(self):
+        """The number of commits of the library, the first one counted as 1.
 
-    def _committed(self, raw):
-        """Source ids whose record HEAD holds: an original below ``raw`` without one has no commit."""
-        held = self.git.tracked(RAW)
-        return {path.split("/")[1] for path in held if path.endswith(f"/{SOURCE}")}
-
-    def _record(self, raw, source_id):
-        directory = _directory(raw, source_id)
-        try:
-            record = json.loads(_read(directory, SOURCE))
-        finally:
-            os.close(directory)
-        if not isinstance(record, dict) or set(record) != SOURCE_FIELDS:
-            raise LibraryError("not-a-source", f"{RAW}/{source_id}/{SOURCE}")
-        return record
+        Counted once per HEAD: Kover's own commits move HEAD and are counted the same way.
+        """
+        head = self.git.head()
+        if head != self._counted:
+            self._revision = int(self.git.run("rev-list", "--count", "HEAD"))
+            self._counted = head
+        return self._revision
 
     def sources(self):
-        """The record of every original, oldest first."""
+        """Every raw file below ``raw/``, by the day it was stored and then by name.
+
+        A file without ``lore_`` fields, as llm-wiki stores one, is read the same way: its id and its
+        digest are the digest of its body, and it counts as current.
+        """
         with self._lock:
             raw = _chain(os.dup(self._root), RAW)
             try:
-                held = self._committed(raw)
                 records = []
-                for source_id in _entries(raw):
-                    if source_id not in held:
-                        raise LibraryError("unfinished-write", f"{RAW}/{source_id} has no commit")
-                    records.append((source_id, self._record(raw, source_id)))
+                for kind in RAW_TYPES:
+                    directory = _directory(raw, kind)
+                    try:
+                        names = _documents(directory)
+                    finally:
+                        os.close(directory)
+                    records += [self._raw_record(f"{RAW}/{kind}/{name}") for name in names]
             finally:
                 os.close(raw)
-        return [record for _, record in sorted(records, key=lambda item: (item[1]["created_at"], item[0]))]
+        return sorted(records, key=lambda record: (record["ingested"], record["path"]))
+
+    def _read_raw(self, path):
+        """The front matter and the body of the raw file at ``path``, and by how many lines the file
+        is ahead of its body."""
+        data = _load(self._root, path)
+        if data is None:
+            raise LibraryError("source-not-found", path)
+        try:
+            text = data.decode("utf-8")
+            head, body = frontmatter.split(text)
+            return frontmatter.load(head), body, text.count("\n", 0, len(text) - len(body))
+        except (UnicodeDecodeError, FrontmatterError):
+            raise LibraryError("invalid-source-file", path) from None
+
+    def _raw_record(self, path):
+        fields, body, line_offset = self._read_raw(path)
+        digest = _digest(body.encode("utf-8"))
+        return {
+            "path": path,
+            "source_id": fields.get("lore_sha256", digest),
+            "title": fields.get("title", path.rsplit("/", 1)[-1].removesuffix(".md")),
+            "type": path.split("/")[1],
+            "filename": fields.get("lore_filename"),
+            "format": fields.get("lore_format"),
+            "ingested": fields.get("ingested", ""),
+            "status": fields.get("lore_status", "current"),
+            "line_count": count_lines(body.encode("utf-8")),
+            "content_sha256": digest,  # the body as it is on disk
+            "stored_sha256": fields.get("lore_body_sha256"),  # the body as it was stored; None if unknown
+            "line_offset": line_offset,  # the line in an editor is the line of the body plus this
+            "frontmatter": fields,
+        }
 
     def source(self, source_id):
-        """The exact bytes of one original; refused when they no longer match size and digest."""
+        """The body of the raw file whose id is ``source_id``, as bytes."""
         with self._lock:
-            refuse_through_link(self.path)  # the bytes are read by path
-            raw = _chain(os.dup(self._root), RAW)
-            try:
-                record = None
-                if _component(source_id) and _exists(raw, source_id):
-                    if source_id not in self._committed(raw):
-                        raise LibraryError("unfinished-write", f"{RAW}/{source_id} has no commit")
-                    record = self._record(raw, source_id)
-            finally:
-                os.close(raw)
-            if record is None:
-                raise LibraryError("source-not-found", str(source_id))
-            try:
-                data = source_store.SourceStore(self.path / RAW).read(source_id, ORIGINAL)
-            except source_store.Problem:
-                raise LibraryError("source-unavailable", source_id) from None
-            if len(data) != record["byte_size"] or hashlib.sha256(data).hexdigest() != record["sha256"]:
-                raise LibraryError("source-integrity-failure", source_id)  # no changed bytes leave
-            return data
+            return self._read_raw(self._path_of(source_id))[1].encode("utf-8")
+
+    def lines(self, source_id, first, last):
+        """Lines ``first`` to ``last`` of the body of a raw file, counted from its first line."""
+        with self._lock:
+            _, body, _ = self._read_raw(self._path_of(source_id))
+            if not 1 <= first <= last:
+                raise ValueError("lines are counted from 1, the first not after the last")
+            return list(split_lines(body)[first - 1 : last])
+
+    def raw_source(self, path):
+        """A raw file as ``citations`` checks it. A file that recorded no digest of its body is
+        checked without rule 5."""
+        with self._lock:
+            fields, body, line_offset = self._read_raw(path)
+        recorded = fields.get("lore_body_sha256")
+        return RawSource(
+            path,
+            body,
+            recorded if isinstance(recorded, str) else None,
+            fields.get("lore_status", "current"),
+            fields.get("title", ""),
+            line_offset,
+        )
+
+    def _path_of(self, source_id):
+        found = [record["path"] for record in self.sources() if record["source_id"] == source_id]
+        if not found:
+            raise LibraryError("source-not-found", str(source_id))
+        return found[0]
 
     def articles(self):
-        """``_articles.json``: the metadata of every article of the current Wiki, by filename."""
+        """Every article below ``wiki/concepts``, ``topics`` and ``references``, by path."""
         with self._lock:
-            self._refuse_leftover(WIKI, PREVIOUS)  # the next Wiki may be in place without its commit
             wiki = _chain(os.dup(self._root), WIKI)
             try:
-                stored = json.loads(_read(wiki, ARTICLES)) if _exists(wiki, ARTICLES) else []
+                articles = []
+                for category in ARTICLE_CATEGORIES:
+                    directory = _directory(wiki, category)
+                    try:
+                        names = _documents(directory)
+                    finally:
+                        os.close(directory)
+                    articles += [self._article_record(f"{WIKI}/{category}/{name}") for name in names]
             finally:
                 os.close(wiki)
-        valid = isinstance(stored, list) and all(
-            isinstance(article, dict)
-            and set(article) == ARTICLE_FIELDS
-            and isinstance(article["filename"], str)
-            and FILENAME.fullmatch(article["filename"])
-            and all(_count(article[key]) for key in ("citations", "unverified"))
-            for article in stored
-        )
-        if not valid:
-            raise LibraryError("not-a-wiki", f"{WIKI}/{ARTICLES}")
-        return stored
+        return sorted(articles, key=lambda article: article["path"])
 
-    def article(self, filename):
-        """The body of one article of the current Wiki."""
+    def _article(self, path):
+        """The front matter, the body and the line of the first line of the body of an article."""
+        if not _acceptable(path) or path.split("/")[0] != WIKI:
+            raise LibraryError("article-not-found", str(path))
+        data = _load(self._root, path)
+        if data is None:
+            raise LibraryError("article-not-found", str(path))
+        try:
+            text = data.decode("utf-8")
+            head, body = frontmatter.split(text)
+            return frontmatter.load(head), body, text.count("\n", 0, len(text) - len(body)) + 1
+        except (UnicodeDecodeError, FrontmatterError):
+            raise LibraryError("invalid-article-file", path) from None
+
+    def _article_record(self, path):
+        fields, body, body_start_line = self._article(path)
+        category, name = path.split("/")[1:3]
+        return {
+            "path": path,
+            "slug": name.removesuffix(".md"),
+            "category": category,
+            "title": fields.get("title", name.removesuffix(".md")),
+            "frontmatter": fields,
+            "body_sha256": _digest(body.encode("utf-8")),
+            "body_start_line": body_start_line,
+        }
+
+    def article(self, path):
+        """The body of one article, by its path below the library, as ``wiki/topics/<slug>.md``."""
         with self._lock:
-            self._refuse_leftover(WIKI, PREVIOUS)  # the body may be the one of a Wiki without its commit
-            wiki = _chain(os.dup(self._root), WIKI)
-            try:
-                if not _component(filename) or not _exists(wiki, filename):
-                    raise LibraryError("article-not-found", str(filename))
-                return _read(wiki, filename).decode("utf-8")
-            finally:
-                os.close(wiki)
+            return self._article(path)[1]
 
     def history(self):
         """Every commit, newest first: its id, time, operation and summary."""
@@ -436,322 +776,479 @@ class DiskLibrary:
                 for operation, _, summary in [subject.partition(": ")]
             ]
 
-    def wiki_at(self, revision):
-        """The Wiki as stored in ``revision``: article bodies by filename and the metadata of that time."""
-        with self._lock:
-            stored = self.git.files(revision, WIKI)
-            names = [path.removeprefix(f"{WIKI}/") for path in stored]
-            bodies = {
-                name: self.git.content(revision, path).decode("utf-8")
-                for path, name in zip(stored, names, strict=True)
-                if FILENAME.fullmatch(name)
-            }
-            metadata = b"[]"
-            if ARTICLES in names:
-                metadata = self.git.content(revision, f"{WIKI}/{ARTICLES}")
-        return {"articles": bodies, "metadata": json.loads(metadata)}
-
     def log(self):
-        """``log.md``, one record per line: time, operation and commit of every successful write."""
+        """Every entry of ``log.md``, oldest first, as ``read_log`` gives them."""
         with self._lock:
-            lines = _read(self._root, LOG).decode("utf-8").splitlines()
-        records = []
-        for line in lines:
-            fields = line.split(" ")
-            if line[:2] != "- " or len(fields) != 4 or not re.fullmatch(r"[0-9a-f]{40}", fields[3]):
-                raise LibraryError("not-a-log", LOG)  # checked before anything is taken apart
-            _, time, operation, commit = fields
-            records.append({"time": time, "operation": operation, "commit": commit})
-        return records
+            data = _load(self._root, LOG)
+        return read_log(data.decode("utf-8")) if data is not None else []
 
-    # -- writes ------------------------------------------------------------------------
+    # -- what a write needs --------------------------------------------------------------
 
-    @contextmanager
-    def _writing(self):
-        """What a write needs: the lock of the instance, the proofs of the repository, a restore point."""
+    def _prerequisites(self):
+        """What a write needs before anything is touched: the path is still made of directories, and
+        the repository has this directory as its top level."""
+        refuse_through_link(self.path)  # several steps of a write name the library by its path
+        self.git.assert_toplevel()
+
+    def _status(self):
+        """The paths with uncommitted changes, as Git lists them: staged or not, an untracked
+        directory file by file, a rename as a file gone and a file added, a nested repository as one
+        entry that ends with a slash."""
+        listing = self.git.run("status", "--porcelain", "-z", "--no-renames", "-uall")
+        return [entry[3:] for entry in listing.split("\0") if entry]
+
+    def _commit_of(self, write_id):
+        """The commit that carries ``write_id``, or None when there is none. A failure is Git's, not
+        an answer, and is passed on."""
+        found = self.git.run("log", "--fixed-strings", f"--grep={TRAILER}{write_id}", "--format=%H").split()
+        return found[0] if found else None
+
+    def _drop_locks(self):
+        """Take away the lock files a Git process killed on the spot leaves behind; no Git process
+        of the library is running while a write is recovered."""
+        branch = self.git.run("branch", "--show-current").strip()
+        locks = [self.path / ".git" / "index.lock", self.path / ".git" / "HEAD.lock"]
+        if branch:
+            locks.append(self.path / ".git" / "refs" / "heads" / f"{branch}.lock")
+        for lock in locks:
+            lock.unlink(missing_ok=True)
+
+    # -- apply ----------------------------------------------------------------------------
+
+    def apply(self, changes, operation, summary):
+        """Write ``changes`` in one commit and return ``(revision, commit)``.
+
+        ``changes`` maps a path below the library to the bytes of the file, or to None to delete
+        it. ``operation`` and ``summary`` name the write in ``log.md`` and in the commit. The work
+        tree has to be clean: ``sync`` first. A path this method does not take raises ``ValueError``
+        before anything is touched.
+        """
+        changes = _checked(changes)
+        if not isinstance(operation, str) or not re.fullmatch(r"[a-z-]+", operation):
+            raise ValueError("an operation is lower-case letters and hyphens")
+        if not isinstance(summary, str) or not summary.strip() or "\n" in summary:
+            raise ValueError("a summary is one sentence on one line")
         with self._lock:
-            refuse_through_link(self.path)  # several steps of a write name the library by its path
-            self.git.assert_toplevel()
-            self._refuse_unfinished()
-            index, restore = self.path / ".git" / "index", self.path / STATE / f"index.{secrets.token_hex(8)}"
-            if index.exists():
-                shutil.copyfile(index, restore)
-            try:
-                yield
-            except OSError as error:
-                self._restore_index(index, restore)
-                raise LibraryError("io-failure", error.strerror or str(error)) from None
-            except BaseException as error:
-                if not _uncertain(error):  # the index belongs to the commit that may exist
-                    self._restore_index(index, restore)
-                raise
-            finally:
-                restore.unlink(missing_ok=True)
+            return self._apply(changes, operation, summary)
 
-    @staticmethod
-    def _restore_index(index, restore):
-        """The index is a file of this repository alone: its earlier bytes restore it exactly."""
-        if restore.exists():
-            shutil.copyfile(restore, index)
-        else:
-            index.unlink(missing_ok=True)
-
-    def _refuse_unfinished(self):
-        """A write ended by a crash leaves its files and directories behind; no later write builds on them."""
-        wiki = _chain(os.dup(self._root), WIKI)
+    def _apply(self, changes, operation, summary):
+        self._prerequisites()
+        if self._status():
+            raise LibraryError("dirty-tree", "the work tree has uncommitted changes: sync first")
+        missing = [path for path, data in changes.items() if data is None and _load(self._root, path) is None]
+        if missing:
+            raise ValueError(f"nothing to delete at {', '.join(missing)}")
+        write_id, head = str(uuid4()), self.git.head()
+        entry = log_entry(today(), operation, summary, head)
+        message = write_message(operation, summary, write_id)
         try:
-            unfinished = [f"{WIKI}/{name}" for name in (STAGING, PREVIOUS) if _exists(wiki, name)]
-        finally:
-            os.close(wiki)
-        state = _chain(os.dup(self._root), STATE)
-        try:
-            unfinished += [f"{STATE}/{name}" for name in os.listdir(state) if name.startswith("index.")]
-            if _exists(state, INFO):
-                unfinished.append(KEPT)
-        finally:
-            os.close(state)
-        if unfinished:
-            raise LibraryError("unfinished-write", f"{', '.join(unfinished)} exist(s) from an earlier write")
-
-    def _append(self, instant, operation, commit):
-        """Add the line of one successful write to ``log.md``."""
-        line = f"- {_time(instant)} {operation} {commit}\n".encode()
-        descriptor = os.open(
-            LOG,
-            os.O_WRONLY | os.O_APPEND | os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC,
-            0o600,
-            dir_fd=self._root,
-        )
-        try:
-            os.write(descriptor, line)
-            os.fsync(descriptor)
-        finally:
-            os.close(descriptor)
-
-    def _commit(self, before, instant, paths, message):
-        """Count the write in ``library.json`` and commit it together with ``paths``.
-
-        The ``library.json`` of before is moved aside into ``.lore``, not copied, and stays there until
-        the commit exists. Putting it back after a failure is a move as well, so a failed write is undone
-        without writing a byte: a disk that is full cannot stop it half way. While the copy is there,
-        ``library.json`` may count a write that has no commit.
-        """
-        state = _chain(os.dup(self._root), STATE)
-        try:
-            os.rename(INFO, INFO, src_dir_fd=self._root, dst_dir_fd=state)
-        finally:
-            os.close(state)
-        _write(self._root, INFO, _encoded({**before, "revision": before["revision"] + 1}))
-        try:
-            commit = self.git.commit(message, [INFO, *paths], instant)
-        except LibraryError as error:
-            if _uncertain(error):  # the commit may exist: the file in place belongs to it
-                self._drop_kept()
-            raise
-        self._drop_kept()
-        return commit
-
-    def _drop_kept(self):
-        """The commit exists (or may): the copy of before is of no use. One that cannot be removed stays
-        and goes on refusing ``info()`` and later writes."""
-        state = _chain(os.dup(self._root), STATE)
-        try:
-            with suppress(OSError):
-                os.unlink(INFO, dir_fd=state)
-        finally:
-            os.close(state)
-
-    def _restore_info(self):
-        """Put the ``library.json`` of before back: one move, nothing written.
-
-        Nothing was moved aside when there is no copy. A copy that cannot be moved back stays, and the
-        file in place is not served nor is a later write allowed on top of it.
-        """
-        state = _chain(os.dup(self._root), STATE)
-        try:
-            if _exists(state, INFO):
-                os.rename(INFO, INFO, src_dir_fd=state, dst_dir_fd=self._root)
-                os.fsync(self._root)
-        finally:
-            os.close(state)
-
-    def ingest(self, filename, data, *, source_id=None):
-        """Store one original and its record in one commit; return the record (``source.json``)."""
-        source_id = str(uuid4()) if source_id is None else str(source_id)
-        suffix = "."
-        if isinstance(filename, str) and "." in filename:
-            suffix = "." + filename.rsplit(".", 1)[1].lower()
-        if not _component(source_id):
-            raise LibraryError("invalid-source-id", source_id)
-        if not isinstance(data, bytes) or suffix not in FORMATS:
-            raise LibraryError("invalid-source", f"a .md, .csv or .jsonl file is required: {filename!r}")
-        instant = _instant(self.clock)
-        record = {
-            "filename": filename,
-            "format": FORMATS[suffix],
-            "version": 1,
-            "byte_size": len(data),
-            "line_count": count_lines(data),
-            "sha256": hashlib.sha256(data).hexdigest(),
-            "created_at": _time(instant),
-        }
-        with self._writing():
-            raw = _chain(os.dup(self._root), RAW)
-            try:
-                if _exists(raw, source_id):
-                    raise LibraryError("source-exists", source_id)  # an original is never replaced
-            finally:
-                os.close(raw)
-            before = self._info()
-            try:
-                try:
-                    source_store.SourceStore(self.path / RAW).publish(source_id, ORIGINAL, data)
-                except source_store.Problem:
-                    raise LibraryError("source-not-stored", source_id) from None
-                directory = _chain(os.dup(self._root), RAW, source_id)
-                try:
-                    _write(directory, SOURCE, _encoded(record))
-                finally:
-                    os.close(directory)
-                commit = self._commit(before, instant, [f"{RAW}/{source_id}"], f"ingest: {filename}")
-            except BaseException as error:
-                if not _uncertain(error):  # the commit may exist after all: its files stay
-                    shutil.rmtree(self.path / RAW / source_id, ignore_errors=True)  # made by this write
-                    self._restore_info()
-                raise
-        self._append(instant, "ingest", commit)
-        return record
-
-    def publish(self, articles, verify=None):
-        """Replace the whole Wiki with ``articles`` in one commit; return the new ``_articles.json``.
-
-        ``articles`` holds one mapping per article: ``filename``, ``title``, ``content``, ``citations``
-        and ``unverified``. The bodies are written to ``wiki/.staging`` first. ``verify`` then receives
-        that directory and rejects the publication by raising. Only afterwards are the staged files
-        moved into place, ``_articles.json`` written and the commit made.
-        """
-        entries = _articles(articles)
-        instant = _instant(self.clock)
-        with self._writing():
-            wiki = _chain(os.dup(self._root), WIKI)
-            try:
-                metadata = self._replace_wiki(wiki, entries, instant, verify)
-            finally:
-                os.close(wiki)
-        self._append(instant, "publish", metadata.pop("commit"))
-        return metadata["articles"]
-
-    def _replace_wiki(self, wiki, entries, instant, verify):
-        """Swap the Wiki in and commit it; undo the swap by moves alone when the commit is not made.
-
-        The earlier ``_articles.json`` leaves with the withdrawn articles into ``wiki/.previous`` and is
-        moved back, never written again. A step of the undoing that fails leaves ``.previous`` in place,
-        with whatever could not be moved back: the Wiki is then not served, and no later write goes on top.
-        """
-        before = self._info()
-        earlier = _exists(wiki, ARTICLES)
-        staged, withdrawn, replaced = [], [], False
-        staging = previous = None
-        commit, uncertain, recovered = None, False, True
-        try:
-            staging = _directory(wiki, STAGING, create=True)
-            for entry in entries:
-                _write(staging, entry["filename"], entry["content"].encode("utf-8"))
-            if verify is not None:
-                verify(self.path / WIKI / STAGING)
-            articles = [
-                {
-                    "filename": entry["filename"],
-                    "title": entry["title"],
-                    "citations": entry["citations"],
-                    "unverified": entry["unverified"],
-                    "created_at": _time(instant),
-                    "sha256": hashlib.sha256(entry["content"].encode("utf-8")).hexdigest(),
-                }
-                for entry in entries
-            ]
-            previous = _directory(wiki, PREVIOUS, create=True)
-            if earlier:
-                os.rename(ARTICLES, ARTICLES, src_dir_fd=wiki, dst_dir_fd=previous)
-            for name in _entries(wiki):  # the current articles leave; anything else stays
-                if FILENAME.fullmatch(name):
-                    if not stat.S_ISREG(os.stat(name, dir_fd=wiki, follow_symlinks=False).st_mode):
-                        raise LibraryError("not-a-regular-file", f"{WIKI}/{name}")
-                    os.rename(name, name, src_dir_fd=wiki, dst_dir_fd=previous)
-                    withdrawn.append(name)
-            for entry in entries:
-                os.rename(entry["filename"], entry["filename"], src_dir_fd=staging, dst_dir_fd=wiki)
-                staged.append(entry["filename"])
-            os.fsync(wiki)
-            _write(wiki, ARTICLES, _encoded(articles))
-            replaced = True
-            paths = sorted({f"{WIKI}/{name}" for name in (*withdrawn, *staged, ARTICLES)})
-            commit = self._commit(before, instant, paths, f"publish: {len(entries)} article(s)")
+            manifest = self._record(write_id, operation, head, changes)
+            self._stage(changes)
+            self._swap(changes)
+            self._generate(changes, entry)
+        except OSError as error:
+            failure = LibraryError("io-failure", error.strerror or str(error))
+            self._recover(commit_sent=False, error=failure)
+            raise failure from None
         except BaseException as error:
-            uncertain = _uncertain(error)  # the commit may exist after all: nothing of it is undone
-            if not uncertain:
-                for name in staged:  # the library returns to what it was, by moves and removals only
-                    recovered &= _removed(name, wiki)
-                for name in withdrawn:
-                    try:
-                        os.rename(name, name, src_dir_fd=previous, dst_dir_fd=wiki)
-                    except OSError:
-                        recovered = False
-                if replaced and not earlier:
-                    recovered &= _removed(ARTICLES, wiki)
-                if earlier and previous is not None:  # replaces the new metadata when it was written
-                    try:
-                        os.rename(ARTICLES, ARTICLES, src_dir_fd=previous, dst_dir_fd=wiki)
-                    except OSError:
-                        recovered = False
-                self._restore_info()
+            self._recover(commit_sent=False, error=error)
             raise
+        try:
+            self.git.run("add", "--all", "--", *manifest["new"])
+        except LibraryError as error:  # no commit was asked for: an ordinary failure
+            self._recover(commit_sent=False, error=error)
+            raise
+        try:
+            self.git.command(
+                ["commit", "--quiet", "--message", message, "--", *manifest["new"]], _instant(self.clock)
+            )
+            commit = self.git.head()
+        except LibraryError as error:
+            # The commit was asked for; whether it was made is what the history says, not the error.
+            commit = self._recover(commit_sent=True, error=error)
+            if commit is None:
+                raise error from None
+        self._clear()
+        return self.revision(), commit
+
+    def _record(self, write_id, operation, head, changes):
+        """Write down what the library looks like before the write, then the manifest: the manifest
+        is the last file written, so while it is not there nothing of the library was touched."""
+        state = _directory(os.dup(self._root), STATE, create=True)
+        try:
+            before = _loose_objects(self.path / ".git")
+            _write(state, OBJECTS, "".join(f"{name}\n" for name in sorted(before)).encode())
+            index = _load(self._root, ".git/index")
+            if index is not None:
+                _write(state, INDEX_BACKUP, index)
+            new = sorted({*changes, LOG, *_indexes([*changes, LOG])})
+            backup = []
+            for path in new:
+                existing = _load(self._root, path)
+                if existing is not None:
+                    _store(state, f"{PREVIOUS}/{path}", existing)
+                    backup.append(path)
+            manifest = {
+                "id": write_id,
+                "operation": operation,
+                "head": head,
+                "new": new,
+                "backup": backup,
+                "staged": {path: _digest(data) for path, data in changes.items() if data is not None},
+            }
+            self._write_manifest(manifest)
+            return manifest
         finally:
-            if previous is not None:
-                os.close(previous)
-                # Once the commit exists the withdrawn articles are gone. After a failure the directory
-                # is removed only when everything moved back; otherwise it stays and the Wiki is not served.
-                if commit is not None or uncertain:
-                    shutil.rmtree(self.path / WIKI / PREVIOUS, ignore_errors=True)
-                elif recovered:
-                    with suppress(OSError):
-                        os.rmdir(PREVIOUS, dir_fd=wiki)
-            if staging is not None:
-                os.close(staging)
-                shutil.rmtree(self.path / WIKI / STAGING, ignore_errors=True)  # empty after the moves
-        return {"articles": articles, "commit": commit}
+            os.close(state)
 
+    def _write_manifest(self, manifest):
+        state = _directory(os.dup(self._root), STATE, create=True)
+        try:
+            _write(state, MANIFEST, (json.dumps(manifest) + "\n").encode("utf-8"))
+        finally:
+            os.close(state)
 
-def _removed(name, parent):
-    """Whether the entry ``name`` below ``parent`` is gone; a removal that fails is reported, not raised."""
-    try:
-        os.unlink(name, dir_fd=parent)
-    except FileNotFoundError:
-        return True
-    except OSError:
-        return False
-    return True
+    def _stage(self, changes):
+        """Hold the new content below ``.lore/staging`` and read it back: only what reads the same
+        is swapped in."""
+        state = _directory(os.dup(self._root), STATE)
+        try:
+            for path, data in changes.items():
+                if data is not None:
+                    _store(state, f"{STAGING}/{path}", data)
+                    if _load(state, f"{STAGING}/{path}") != data:
+                        raise LibraryError("io-failure", f"{path} does not read back as it was written")
+        finally:
+            os.close(state)
 
+    def _swap(self, changes):
+        """Move the staged files into the library, one rename each; delete what is to go."""
+        state = _directory(os.dup(self._root), STATE)
+        try:
+            for path, data in changes.items():
+                if data is None:
+                    _remove(self._root, path)
+                else:
+                    self._move(f"{STAGING}/{path}", path, state)
+        finally:
+            os.close(state)
 
-def _articles(articles):
-    """The articles of one publication, complete and in file order."""
-    entries, seen = [], set()
-    for article in articles:
-        valid = (
-            isinstance(article, dict)
-            and set(ARTICLE_INPUT) <= set(article)
-            and isinstance(article["filename"], str)
-            and FILENAME.fullmatch(article["filename"])
-            and article["filename"] not in seen
-            and isinstance(article["title"], str)
-            and bool(article["title"].strip())
-            and isinstance(article["content"], str)
-            and _count(article["citations"])
-            and _count(article["unverified"])
+    def _move(self, staged, path, state):
+        """Rename ``.lore/staging/<path>`` to ``<path>`` in the library."""
+        name = path.rsplit("/", 1)[-1]
+        source = _holder(os.dup(state), staged)
+        try:
+            target = _holder(os.dup(self._root), path, create=True)
+            try:
+                os.rename(name, name, src_dir_fd=source, dst_dir_fd=target)
+                os.fsync(target)
+            finally:
+                os.close(target)
+        finally:
+            os.close(source)
+
+    def _generate(self, changed, entry):
+        """Add the line of the write to ``log.md`` and write the indexes the write makes outdated."""
+        self._append_log(entry)
+        for path in _indexes([*changed, LOG]):
+            _store(self._root, path, self._index_bytes(path))
+
+    def _append_log(self, entry):
+        data = _load(self._root, LOG)
+        text = data.decode("utf-8") if data is not None else f"{LOG_TITLE}\n"
+        _store(self._root, LOG, (text + entry).encode("utf-8"))
+
+    # -- sync ------------------------------------------------------------------------------
+
+    def sync(self):
+        """Commit what was changed in the library by anyone else; return the new revision.
+
+        Nothing of theirs is taken back, whatever fails: a file is left as it is, or replaced whole.
+        A raw file whose body was changed gets the digest and the line count of its body.
+        """
+        with self._lock:
+            return self._sync()
+
+    def _sync(self):
+        self._prerequisites()
+        changed = self._status()
+        if not changed:
+            return self.revision()
+        nested = [path for path in changed if path.endswith("/")]
+        if nested:
+            detail = (
+                f"{', '.join(nested)}: a Git repository is nested in this library. "
+                "Move it out, or remove the .git inside it"
+            )
+            raise LibraryError("nested-repository", detail)
+        write_id = str(uuid4())
+        counted = sum(not _generated(path) for path in changed)
+        summary = f"{counted} files changed outside LoreLibrary"
+        entry = log_entry(today(), "sync", summary, self.git.head())
+        data = _load(self._root, LOG)
+        manifest = {
+            "id": write_id,
+            "operation": "sync",
+            "log_bytes": len(data) if data is not None else 0,
+            "log_line": entry,
+        }
+        try:
+            self._write_manifest(manifest)
+            self._refresh(changed)
+            self._append_log(entry)
+            if not [path for path in self._status() if not _generated(path)]:
+                # Kover took every change back after the library saw them: there is nothing to commit.
+                self._drop_entry(manifest)
+                self._clear()
+                return self.revision()
+            commit = self.git.commit_all(write_message("sync", summary, write_id), _instant(self.clock))
+        except OSError as error:
+            self._recover(commit_sent=False, error=error)  # the command was never sent
+            raise LibraryError("io-failure", error.strerror or str(error)) from None
+        except BaseException as error:
+            commit = self._recover(commit_sent=True, error=error)
+            if commit is None:
+                raise error from None
+        if commit is None:  # nothing was left to commit: the line of log.md goes again
+            self._drop_entry(manifest)
+        self._clear()
+        return self.revision()
+
+    def _refresh(self, changed):
+        """Bring up to date what the changed files make outdated: the body digest and the line count
+        of a raw file whose body was changed, and the indexes. Each file is replaced whole or not."""
+        for path in changed:
+            if path.startswith(f"{RAW}/") and path.endswith(".md") and not _generated(path):
+                self._renew_raw(path)
+        for path in _indexes([*changed, LOG]):
+            _store(self._root, path, self._index_bytes(path))
+
+    def _renew_raw(self, path):
+        """Write the digest and the line count of the body as it is now, and nothing else. A file
+        that recorded no digest is left alone."""
+        data = _load(self._root, path)
+        try:
+            text = data.decode("utf-8")
+            head, body = frontmatter.split(text)
+            fields = frontmatter.load(head)
+        except (AttributeError, UnicodeDecodeError, FrontmatterError):
+            return
+        digest, count = _digest(body.encode("utf-8")), str(count_lines(body.encode("utf-8")))
+        if isinstance(fields.get("lore_body_sha256"), str) and (
+            fields["lore_body_sha256"] != digest or fields.get("lore_line_count") != count
+        ):
+            renewed = frontmatter.replace(text, {"lore_body_sha256": digest, "lore_line_count": int(count)})
+            _store(self._root, path, renewed.encode("utf-8"))
+
+    # -- the bytes of an index -------------------------------------------------------------
+
+    def _index_bytes(self, path):
+        """What the index at ``path`` says about the library as it is now."""
+        day = today()
+        if path == INDEX:
+            return self._library_index(day).encode("utf-8")
+        if path == f"{RAW}/{INDEX}":
+            total = sum(len(self._rows(f"{RAW}/{name}")) for name in RAW_TYPES)
+            return library_index.pointer_index("Raw Sources Index", RAW_TYPES, day, total).encode("utf-8")
+        if path == f"{WIKI}/{INDEX}":
+            return library_index.pointer_index("Wiki Articles", WIKI_DIRECTORIES, day).encode("utf-8")
+        # The directory an index belongs to is named twice at the end of its path.
+        directory = path.rsplit("/", 2)[1]
+        return library_index.directory_index(directory, self._rows(path.rsplit("/", 1)[0]), day).encode()
+
+    def _library_index(self, day):
+        """The index of the library: its title and description, how much each category holds, and
+        the last writes from ``log.md``."""
+        config, entries = self._config(), self.log()
+        counts = [
+            (area, name, len(self._rows(f"{area}/{name}")))
+            for area, names in ((RAW, RAW_TYPES), (WIKI, WIKI_DIRECTORIES))
+            for name in names
+        ]
+        compiled = [entry["date"] for entry in entries if entry["operation"] == "compile"]
+        return library_index.library_index(
+            config.get("title", ""),
+            config.get("description", ""),
+            [count for count in counts if count[2]],
+            sum(count for area, _, count in counts if area == RAW),
+            sum(count for area, _, count in counts if area == WIKI),
+            compiled[-1] if compiled else None,
+            [(entry["date"], entry["operation"], entry["description"]) for entry in reversed(entries)],
+            day,
         )
-        if not valid:
-            found = article.get("filename") if isinstance(article, dict) else article
-            raise LibraryError("invalid-article", repr(found))
-        seen.add(article["filename"])
-        entries.append({key: article[key] for key in ARTICLE_INPUT})
-    return sorted(entries, key=lambda entry: entry["filename"])
+
+    def _rows(self, directory):
+        """What the index of ``directory`` lists: every ``.md`` file but the index itself, by name,
+        with its front matter or with None when that cannot be read."""
+        try:
+            holder = _chain(os.dup(self._root), *directory.split("/"))
+        except LibraryError as error:
+            if error.reason == "path-missing":
+                return []  # a category directory of a clone that holds nothing yet
+            raise
+        try:
+            names = [name for name in _entries(holder) if name.endswith(".md") and name != INDEX]
+        finally:
+            os.close(holder)
+        return [(name, self._fields(f"{directory}/{name}")) for name in names]
+
+    def _fields(self, path):
+        """The front matter of a file, or None when it cannot be read."""
+        data = _load(self._root, path)
+        try:
+            head, _ = frontmatter.split(data.decode("utf-8"))
+            return frontmatter.load(head)
+        except (AttributeError, UnicodeDecodeError, FrontmatterError):
+            return None
+
+    # -- what is left below .lore/ ----------------------------------------------------------
+
+    def _state(self):
+        """Descriptor of ``.lore/``, made when the library does not have it."""
+        return _directory(os.dup(self._root), STATE, create=True)
+
+    def _clear(self):
+        """Take everything below ``.lore/`` away, the manifest last: while it is there a write is
+        still under way."""
+        state = self._state()
+        try:
+            _empty(state, keep=MANIFEST)
+            os.unlink(MANIFEST, dir_fd=state)
+            os.fsync(state)
+        finally:
+            os.close(state)
+
+    # -- recovery ---------------------------------------------------------------------------
+
+    def _recover(self, *, commit_sent, error=None):
+        """End the write that did not finish, the one ``.lore/manifest.json`` describes, and return
+        its commit when it was made after all, else None.
+
+        Nothing is undone before the history is asked whether the commit exists. When Git cannot
+        answer and a commit may have been asked for, ``commit-outcome-unknown`` is raised and
+        ``.lore/`` stays as it is until the library is opened again. ``error`` is the failure that
+        led here, if any; a recovery that cannot be completed is reported from it.
+        """
+        self._drop_locks()
+        state = self._state()
+        try:
+            manifest = json.loads(_read(state, MANIFEST)) if _exists(state, MANIFEST) else None
+            if manifest is None:
+                _empty(state)  # the manifest is written last: the library was not touched
+                return None
+            try:
+                made = self._commit_of(manifest["id"])
+            except LibraryError:
+                if not commit_sent:  # this write was watched: no commit was asked for
+                    made = None
+                else:
+                    raise LibraryError("commit-outcome-unknown", manifest["id"]) from error
+            if made is None:
+                if manifest["operation"] == "sync":
+                    self._drop_entry(manifest)  # nothing of anyone else is taken back
+                else:
+                    self._roll_back(state, manifest, error)
+            self._clear()
+            return made
+        finally:
+            os.close(state)
+
+    def _roll_back(self, state, manifest, error):
+        """Put the library back as it was before ``apply``: the files, the index of Git and the
+        objects the write added. A file of the write that someone changed after it stopped is not
+        overwritten: the recovery fails and ``.lore/`` stays as it is."""
+        changed = [
+            path
+            for path in manifest["new"]
+            if not _generated(path) and not self._as_left(path, state, manifest)
+        ]
+        if changed:
+            detail = f"changed after the write stopped: {', '.join(changed)}"
+            raise LibraryError("recovery-failed", detail) from error
+        for path in manifest["backup"]:
+            _store(self._root, path, _load(state, f"{PREVIOUS}/{path}"))
+        for path in manifest["new"]:
+            if path not in manifest["backup"]:
+                _remove(self._root, path)
+        index = _load(state, INDEX_BACKUP)
+        git = self.path / ".git"
+        if index is None:
+            (git / "index").unlink(missing_ok=True)
+        else:
+            (git / "index").write_bytes(index)
+        before = set(_load(state, OBJECTS).decode("utf-8").split())
+        objects = git / "objects"
+        for name in _loose_objects(git) - before:
+            (objects / name[:2] / name[2:]).unlink(missing_ok=True)
+        if self.git.head() != manifest["head"] or not _loose_objects(git) <= before:
+            detail = "HEAD or the objects of the repository are not those the write started from"
+            raise LibraryError("recovery-failed", detail) from error
+
+    def _as_left(self, path, state, manifest):
+        """Whether the file at ``path`` is as the unfinished write left it: gone, as it was before
+        the write, or as the write meant it to be."""
+        current = _load(self._root, path)
+        if current is None:
+            return True
+        intended = manifest["staged"].get(path)
+        return current == _load(state, f"{PREVIOUS}/{path}") or _digest(current) == intended
+
+    def _drop_entry(self, manifest):
+        """Take the line a failed ``sync`` added to ``log.md`` away again; lines anyone added after
+        it stay."""
+        data = _load(self._root, LOG)
+        entry, start = manifest["log_line"].encode("utf-8"), manifest["log_bytes"]
+        if data is None or entry not in data[start:]:
+            return  # the line was never added, or is gone already
+        _store(self._root, LOG, data[:start] + data[start:].replace(entry, b"", 1))
+
+
+# ---- the files of a new library --------------------------------------------------------------
+
+
+def _starting_files(name, title, description, scope):
+    """Every file a new library holds, by path below its directory: the indexes are those of a
+    library that holds nothing yet."""
+    day = today()
+    sources = [("raw", kind) for kind in RAW_TYPES] + [("wiki", category) for category in WIKI_DIRECTORIES]
+    files = {
+        ".gitignore": GITIGNORE,
+        CONFIG: _file(
+            {
+                "title": title,
+                "description": description or "",
+                "created": str(day),
+                "wiki_id": str(uuid4()),
+            },
+            f"# Wiki Configuration\n\n## Scope\n\n{scope or '待 Kover 补充。'}\n\n## Conventions\n\n"
+            "- `lore/` 目录和文件头里以 `lore_` 开头的字段由 LoreLibrary 维护，不要手改。\n"
+            "- `_index.md` 由 LoreLibrary 生成，改了会被下一次写入覆盖。\n",
+        ),
+        SCHEMA: f"{SCHEMA_TEMPLATE.format(created=day, name=name)}\n{END_OF_SCHEMA}".encode(),
+        README: README_TEXT.format(name=name).encode("utf-8"),
+        LOG: f"{LOG_TITLE}\n{log_entry(day, 'init', 'Wiki initialized')}".encode(),
+        INDEX: library_index.library_index(
+            title, description or "", [], 0, 0, None, [(str(day), "init", "Wiki initialized")], day
+        ).encode("utf-8"),
+    }
+    for area, heading, total in ((RAW, "Raw Sources Index", 0), (WIKI, "Wiki Articles", None)):
+        files[f"{area}/{INDEX}"] = library_index.pointer_index(
+            heading, [kind for held, kind in sources if held == area], day, total
+        ).encode("utf-8")
+    files[f"{OUTPUT}/{INDEX}"] = library_index.directory_index("output", [], day).encode("utf-8")
+    for area, kind in sources:
+        files[f"{area}/{kind}/{INDEX}"] = library_index.directory_index(kind, [], day).encode("utf-8")
+    files.update({f".obsidian/{setting}": data for setting, data in OBSIDIAN.items()})
+    return files
+
+
+def _empty(state, keep=None):
+    """Take everything below the directory ``state`` away but ``keep``."""
+    for name in os.listdir(state):
+        if name == keep:
+            continue
+        if stat.S_ISDIR(os.stat(name, dir_fd=state, follow_symlinks=False).st_mode):
+            shutil.rmtree(name, dir_fd=state)
+        else:
+            os.unlink(name, dir_fd=state)
+    os.fsync(state)
