@@ -1,0 +1,34 @@
+Archive and restore a library of the root, and end what did not end when the root is opened
+
+`LibraryHub.archive(library_id, *, expected_revision, reason=None)` and
+`LibraryHub.restore(library_id, *, expected_revision)` move the directory of a
+library below `topics/.archive/` and back, in the order of the design: `sync` of
+the library, the move, the line of the library in one commit, the line of the
+root, the index of the root, and the registry last. Both return what the commit
+of the library gave. The lock of the root is held from the first step to the
+last; the revision is compared under the lock of the library, before `sync`.
+
+`LibraryHub.open` now checks every library of the registry against its
+directory: one that the registry says is in use and that is below the archive
+was not done being archived, one that it says is archived and that is below
+`topics/` was not done being restored. What is left of the move is done there,
+after a `sync` of the moved directory. Whether a step was made is read from
+the state (where the directory is, the last line of each log, the status in the
+registry), never from a line being there, so that a library archived a second
+time is not taken for archived by the lines of the first.
+
+Two questions are open on #161, and the code follows the first reading of each
+until they are answered:
+
+- the index of the root is written again after the registry changed, since it
+  is made from the registry and the registry is written last;
+- a reason given to an archiving that stopped is nowhere to be read from when
+  the root is opened again: the entry then has no `archive_reason`.
+
+`_registered` now reads its entry through `_named_by`, which finds an archived
+library too; `update` compares the revision through `_expected`, as archiving
+and restoring do.
+
+Co-Authored-By: Claude Code <noreply@anthropic.com>
+Environment: mac-minion
+Model: zhipuai-coding-plan/glm-5.4

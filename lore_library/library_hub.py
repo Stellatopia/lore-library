@@ -192,18 +192,19 @@ def _at(root, place):
         os.close(holder)
 
 
+def _directory_there(root, place):
+    """Whether a directory is at ``place`` below ``root``, a link not followed."""
+    holder = _there(os.dup(root), place)
+    if holder is None:
+        return False
+    os.close(holder)
+    return True
+
+
 def _directories(root, name):
     """``(in_use, set_aside)``: whether the directory of the library ``name`` is below ``topics/`` and
     below ``topics/.archive/``. Nothing else is taken for its directory being there."""
-    found = []
-    for place in (_place(name, False), _place(name, True)):
-        holder = _there(os.dup(root), place)
-        if holder is None:
-            found.append(False)
-        else:
-            os.close(holder)
-            found.append(True)
-    return tuple(found)
+    return tuple(_directory_there(root, _place(name, archived)) for archived in (False, True))
 
 
 def _occupied(root, place):
@@ -241,8 +242,8 @@ def _shift(root, name, *, archived):
 
 def _last_turn(records, name):
     """The description of the newest of the entries of ``records`` that archive or restore
-    ``name``, or None when there is none. One that ends with the commit the write started from
-    reads without it."""
+    ``name``, or None when there is none. It is as ``read_log`` gives it: without the commit the
+    write started from."""
     turns = {f"{verb} topic {name}" for verb in ("archived", "restored")}
     found = [
         record["description"]
