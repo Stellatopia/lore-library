@@ -839,6 +839,54 @@ def test_sources_over_the_limit_are_refused_at_the_edge(compiled, monkeypatch):
     assert generate(client, library_id).json()["status"] == "completed"
 
 
+def test_the_plan_prompt_tells_how_to_write_a_slug(compiled):
+    client, library_id, model, paths = compiled
+    model.replies = {"plan": plan_reply(paths), f"write:{SLUG}": write_reply(paths)}
+
+    report = generate(client, library_id).json()
+
+    assert report["published"] is True
+    prompt = model.prompts["plan"]
+    assert "小写字母" in prompt and "连字符" in prompt and "字母开头" in prompt and "60" in prompt
+    assert "来源的路径" in prompt and "不写进" in prompt
+    assert "不能一样" in prompt
+    assert "也不能和上面“库里现有的文章”里的任何一个一样" in prompt
+
+
+def test_a_report_of_a_duplicate_slug_names_both_articles(compiled):
+    client, library_id, model, paths = compiled
+    plan = json.loads(plan_reply(paths))
+    plan["articles"].append(dict(plan["articles"][0]))
+    model.replies = {"plan": json.dumps(plan, ensure_ascii=False)}
+
+    report = generate(client, library_id).json()
+
+    assert report["status"] == "failed"
+    assert report["failure_reason"] == "compile-plan-invalid"
+    assert {"path": "articles[1].slug", "code": "duplicate-slug", "detail": SLUG} in report["errors"]
+    detail = report["failure_detail"]
+    assert "articles[1]" in detail and "duplicate-slug" in detail and "articles[0]" in detail
+    line = [item for item in detail.splitlines() if "duplicate-slug" in item][0]
+    assert line.index("articles[0]") < line.index("要不一样")  # who is at fault, then the rule
+    assert "。。" not in detail and "。；" not in detail and "。，" not in detail
+    assert report["model_calls"] == 1
+
+
+def test_an_invalid_slug_of_a_path_no_longer_hides_its_sources(compiled):
+    client, library_id, model, paths = compiled
+    plan = json.loads(plan_reply(paths))
+    plan["articles"][0]["slug"] = paths[0]
+    model.replies = {"plan": json.dumps(plan, ensure_ascii=False)}
+
+    report = generate(client, library_id).json()
+
+    assert report["failure_reason"] == "compile-plan-invalid"
+    assert report["errors"][0] == {"path": "articles[0].slug", "code": "invalid-slug", "detail": paths[0]}
+    assert "uncovered-source-missing" not in [error["code"] for error in report["errors"]]
+    detail = report["failure_detail"]
+    assert "articles[0]" in detail and "invalid-slug" in detail and "小写字母" in detail
+
+
 # -- a source that is expired or superseded -----------------------------------------------------
 
 
