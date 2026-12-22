@@ -1144,6 +1144,7 @@ def register(app):
     app.add_exception_handler(LibraryError, library_problem)
     app.include_router(libraries)
     app.include_router(sources)
+    from lore_library.files_ask import ask_router  # the ask hangs here, one line
     from lore_library.files_compile import compile_router, runs, wiki  # they depend on this module
     from lore_library.files_index import indexes, register_index  # the index hangs here, one line
     from lore_library.files_search import search_router  # the search hangs here, one line
@@ -1154,6 +1155,7 @@ def register(app):
     app.include_router(compile_router)
     app.include_router(indexes)
     app.include_router(search_router)
+    app.include_router(ask_router)
     from lore_library.files_relations import relations_router  # the relations, one line more
 
     app.include_router(relations_router)
