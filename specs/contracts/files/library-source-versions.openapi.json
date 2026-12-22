@@ -1000,6 +1000,14 @@
             "minimum": 1,
             "description": "The pages of a PDF source. Away for a source of another format."
           },
+          "textless_pages": {
+            "type": "array",
+            "items": {
+              "type": "integer",
+              "minimum": 1
+            },
+            "description": "The pages of a PDF source from which no text could be extracted, each numbered from one, not repeated, in order; the body keeps their page markers and one note line under each. A PDF source has the field, empty when every page has text; away for a source of another format."
+          },
           "valid_from": {
             "type": [
               "string",
