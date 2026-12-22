@@ -13,6 +13,8 @@ from test_library_hub_adopt import wiki
 from test_library_routes import entry, listed, read
 from test_pages_actions import make_client, post
 
+from files.files_tools import library_root, runtime_dir
+
 SAME = {"Sec-Fetch-Site": "same-origin"}
 
 
@@ -258,3 +260,20 @@ def test_the_pages_escape_what_the_registry_holds(tmp_path, monkeypatch):
         page = client.get(f"/page/libraries/{body['id']}")
         assert "<b>" not in page.text and "&lt;b&gt;" in page.text
         assert json.dumps(entry(client, body)["description"]) is not None  # the registry is untouched
+
+
+def test_the_pages_show_no_absolute_paths(tmp_path, monkeypatch):
+    """The pages name libraries by title and name, never by where they are on disk (LL-204)."""
+    with make_client(tmp_path, monkeypatch) as client:
+        body = make_library(client, title="考勤和休假制度")
+        paths = [str(tmp_path), str(library_root(tmp_path)), str(runtime_dir(tmp_path))]
+        page = client.get(f"/page/libraries/{body['id']}")
+        assert page.status_code == 200, page.text
+        for shown in paths:
+            assert shown not in page.text
+
+        archive_through_the_page(client, body["id"], reason="被新库取代")
+        listing = client.get("/page/libraries")
+        assert "已归档的库" in listing.text  # the archived section is there
+        for shown in [*paths, "topics/.archive"]:
+            assert shown not in listing.text

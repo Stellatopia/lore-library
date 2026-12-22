@@ -2841,7 +2841,7 @@
             ],
             "minimum": 1,
             "readOnly": true,
-            "description": "The number of commits of the library, whoever made them. Null where the library is not opened: asked to be archived again. In a listing an archived library carries the revision counted on its repository by one Git process — the revision restoring it needs — while its created_at and updated_at are null."
+            "description": "The number of commits of the library, whoever made them. Counted on the library's repository by one Git process: for an archived library in a listing this is the revision restoring it needs — the same revision answering a second archive request carries — while its created_at and updated_at are null."
           },
           "path": {
             "type": "string",
