@@ -306,6 +306,10 @@ def plan_prompt(config, schema, uncovered, forced, readable, records):
         "# 任务\n按上面的材料回一个 JSON 对象：articles 是一个列表，每项有 slug、action（create 或 "
         "update）、title、category（concept、topic 或 reference）、sources（raw/ 下的路径）、reason；"
         "drop 是一个列表，每项有 slug、reason；not_covered 是一个列表，每项有 path、reason。"
+        "slug 是文章在库里的标识，别的文章以后靠它引用这一篇：只能用小写字母、数字和连字符，"
+        "字母开头，不超过 60 个字符。它不是文件名，来源的路径只写在 sources 里，不写进 slug。"
+        "同一次计划里两篇文章的 slug 不能一样，也不能和上面“库里现有的文章”里的任何一个一样："
+        "create 的 slug 是新的，update 的 slug 要在那张单子里。"
         "每一份未覆盖的来源要么在某篇文章的 sources 里，要么在 not_covered 里。"
         "被标记或过时的文章要么以 action=update 出现在 articles 里，要么在 drop 里。"
     )
@@ -329,18 +333,21 @@ def _check_plan(plan, uncovered, forced, readable, records, limit, shown_chars):
         category, sources = item.get("category"), item.get("sources")
         if not isinstance(slug, str) or not SLUG.fullmatch(slug):
             errors.append({"path": f"{where}.slug", "code": "invalid-slug", "detail": str(slug)})
-            continue
-        if slug in slugs:
-            errors.append({"path": f"{where}.slug", "code": "duplicate-slug", "detail": slug})
-        slugs.add(slug)
-        if action == "create":
-            if slug in readable:
-                errors.append({"path": f"{where}.slug", "code": "slug-exists", "detail": slug})
-        elif action == "update":
-            if slug not in readable:
-                errors.append({"path": f"{where}.slug", "code": "slug-not-found", "detail": slug})
+            if not isinstance(slug, str):  # the checks below would trip on a non-string
+                continue
         else:
-            errors.append({"path": f"{where}.action", "code": "invalid-plan", "detail": str(action)})
+            if slug in slugs:
+                errors.append({"path": f"{where}.slug", "code": "duplicate-slug", "detail": slug})
+            slugs.add(slug)
+            if action == "create":
+                if slug in readable:
+                    errors.append({"path": f"{where}.slug", "code": "slug-exists", "detail": slug})
+            elif action == "update":
+                if slug not in readable:
+                    errors.append({"path": f"{where}.slug", "code": "slug-not-found", "detail": slug})
+            else:
+                errors.append({"path": f"{where}.action", "code": "invalid-plan", "detail": str(action)})
+            planned.add(slug)
         if category not in CATEGORY_DIRS:
             errors.append({"path": f"{where}.category", "code": "invalid-category", "detail": str(category)})
         if not isinstance(sources, list) or not sources:
@@ -363,7 +370,6 @@ def _check_plan(plan, uncovered, forced, readable, records, limit, shown_chars):
                 }
             )
         covered_by.update(path for path in sources if isinstance(path, str))
-        planned.add(slug)
     dropped = {
         item.get("slug")
         for item in plan["drop"]
@@ -377,6 +383,52 @@ def _check_plan(plan, uncovered, forced, readable, records, limit, shown_chars):
         if path not in covered_by and path not in not_covered:
             errors.append({"path": "not_covered", "code": "uncovered-source-missing", "detail": path})
     return errors
+
+
+PLAN_FAULTS = {
+    "invalid-plan": "articles、drop、not_covered 都要是列表，每篇文章是一个对象，"
+    "action 是 create 或 update。",
+    "uncovered-source-missing": "这份未覆盖的来源没有被任何文章的 sources 列出，也没有放进 not_covered；"
+    "把它写进某篇的 sources 或 not_covered。",
+    "flagged-article-missing": "这篇被标记或过时的文章没有出现在计划里；"
+    "以 action=update 写进 articles，或放进 drop。",
+    "invalid-slug": "标识只能用小写字母、数字和连字符，字母开头，不超过 60 个字符；"
+    "来源的路径写在 sources 里，不写在标识里。",
+    "duplicate-slug": "同一次计划里每篇文章的标识要不一样，给其中一篇换一个。",
+    "slug-exists": "create 的标识要是一个新的：库里已经有一篇用它，换一个标识，或改成 action=update。",
+    "slug-not-found": "update 的标识要在“库里现有的文章”那张单子里：改成 action=create，"
+    "或用那张单子里的标识。",
+    "invalid-category": "category 只能是 concept、topic 或 reference。",
+    "empty-sources": "每篇文章至少列一份 raw/ 下的来源。",
+    "source-outside-raw": "sources 里只能写 raw/ 下的路径。",
+    "source-not-found": "sources 里的路径要在上面给出的来源清单里。",
+    "input-too-large": "这一篇的来源加起来太长；把其中一些分给别的文章或放进 not_covered。",
+}
+
+
+def _plan_fault_lines(errors, plan):
+    """One line per entry of ``errors``, in the same order: which article, which rule, how to fix."""
+    first_seen, titles = {}, {}
+    if isinstance(plan, dict):
+        for index, item in enumerate(plan.get("articles") or []):
+            if isinstance(item, dict) and isinstance(item.get("slug"), str):
+                first_seen.setdefault(item["slug"], index)
+                titles.setdefault(index, item.get("title"))
+    lines = []
+    for error in errors:
+        where, code, detail = error["path"], error["code"], error["detail"]
+        said = PLAN_FAULTS.get(code)
+        note = said if said else f"违反了 {code} 这一条要求"
+        match = re.fullmatch(r"articles\[(\d+)\](?:\.\w+)?", where)
+        if match:
+            index = int(match.group(1))
+            title = titles.get(index)
+            if title:
+                note += f"，这篇给的标题是“{title}”"
+        if code == "duplicate-slug" and detail in first_seen:
+            note += f"；它和 articles[{first_seen[detail]}] 用的是同一个标识"
+        lines.append(f"{where} {code}：{note}。")
+    return "\n".join(lines)
 
 
 # -- the write of one article -------------------------------------------------------------------
@@ -817,7 +869,10 @@ def _compile(library, hooks, scope, report, call, env):
         _check_plan(plan, uncovered, flagged | stale, readable, records, limit, shown_chars) if plan else []
     )
     if not plan or errors:
-        report.update(status="failed", failure_reason="compile-plan-invalid", errors=errors)
+        detail = "模型的回复两次都不是一个 JSON 对象。" if not plan else _plan_fault_lines(errors, plan)
+        report.update(
+            status="failed", failure_reason="compile-plan-invalid", errors=errors, failure_detail=detail
+        )
         return
     report["planned_count"] = len(plan["articles"])
     report["not_covered"] = plan["not_covered"]
