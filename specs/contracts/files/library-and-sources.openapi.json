@@ -342,6 +342,180 @@
         }
       }
     },
+    "/v1/libraries/adopt": {
+      "post": {
+        "operationId": "adoptLibrary",
+        "summary": "Adopt a library of llm-wiki",
+        "description": "Makes the library that stands at topics/<name> below the library root one of LoreLibrary: it keeps every file it holds byte for byte, and is read and written like a library made here afterwards. Its directory becomes the repository of the library: one it had with commits is kept as it is, whatever Kover left uncommitted stays so; one without commits, and a directory that was no repository, is begun and its content is committed once. The title and the description are read from its config.md; the id is its wiki_id, or the id its entry in wikis.json names, or a fresh UUID, the one of the two that is missing being filled with the other in one commit. 201 when the library was adopted, whatever it was before: the answer is the library, as making one answers.",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/AdoptLibrary"
+              },
+              "example": {
+                "name": "attendance"
+              }
+            }
+          }
+        },
+        "responses": {
+          "201": {
+            "description": "Library adopted",
+            "headers": {
+              "ETag": {
+                "description": "Strong ETag equal to the quoted current revision: the number of commits.",
+                "schema": {
+                  "type": "string",
+                  "pattern": "^\"[1-9][0-9]*\"$"
+                },
+                "example": "\"1\""
+              },
+              "Location": {
+                "description": "Library resource URI",
+                "schema": {
+                  "type": "string",
+                  "format": "uri-reference"
+                },
+                "example": "/v1/libraries/95c4f9df-1fbe-49d9-8275-f330287cc956"
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Library"
+                },
+                "example": {
+                  "id": "95c4f9df-1fbe-49d9-8275-f330287cc956",
+                  "name": "attendance",
+                  "title": "考勤",
+                  "description": "谁在，什么时候",
+                  "status": "active",
+                  "revision": 1,
+                  "path": "topics/attendance",
+                  "created_at": "2026-12-22T01:02:03Z",
+                  "updated_at": "2026-12-22T01:02:03Z"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "The body is not JSON in UTF-8",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                },
+                "examples": {
+                  "standard": {
+                    "value": {
+                      "type": "urn:lorelibrary:problem:malformed-json",
+                      "title": "Malformed JSON",
+                      "status": 400
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "A library of that name is registered already",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                },
+                "examples": {
+                  "standard": {
+                    "value": {
+                      "type": "urn:lorelibrary:problem:duplicate-library-name",
+                      "title": "Duplicate library name",
+                      "status": 409,
+                      "detail": "library-exists: a library named attendance is registered already"
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "The body is not an object whose only field is a name, the name cannot name a library, there is no topics/<name> below the root, the directory is not laid out as llm-wiki lays a wiki out (the detail says what is missing, and to run llm-wiki lint --fix first), its config.md cannot be read, it belongs to another repository, or the id of wikis.json and the wiki_id of config.md differ or one of them is malformed.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                },
+                "examples": {
+                  "standard": {
+                    "value": {
+                      "type": "urn:lorelibrary:problem:invalid-input",
+                      "title": "Invalid input",
+                      "status": 422
+                    }
+                  },
+                  "structure": {
+                    "value": {
+                      "type": "urn:lorelibrary:problem:invalid-input",
+                      "title": "Invalid input",
+                      "status": 422,
+                      "detail": "invalid-library: topics/attendance is not laid out as llm-wiki lays a wiki out: wiki/references/_index.md is missing; run llm-wiki lint --fix first"
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "Unexpected internal failure",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                },
+                "examples": {
+                  "standard": {
+                    "value": {
+                      "type": "urn:lorelibrary:problem:internal-error",
+                      "title": "Unexpected internal failure",
+                      "status": 500
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "The library root or Git failed, or the commit outcome is unknown",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                },
+                "examples": {
+                  "git": {
+                    "value": {
+                      "type": "urn:lorelibrary:problem:storage-failure",
+                      "title": "Storage failure",
+                      "status": 503,
+                      "detail": "git-unavailable: git init did not finish"
+                    }
+                  },
+                  "unknown_commit": {
+                    "value": {
+                      "type": "urn:lorelibrary:problem:commit-outcome-unknown",
+                      "title": "Commit outcome unknown",
+                      "status": 503,
+                      "detail": "The library cannot be read or written until it is opened again"
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/v1/libraries/{library_id}": {
       "parameters": [
         {
@@ -1888,6 +2062,20 @@
             "maxLength": 2000,
             "pattern": "^[^\\u0000]*$",
             "description": "Not trimmed. Null or absent: no description is given, and the title stands in for it."
+          }
+        }
+      },
+      "AdoptLibrary": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "name"
+        ],
+        "properties": {
+          "name": {
+            "type": "string",
+            "minLength": 1,
+            "description": "Surrounding whitespace is trimmed. Then it has to be a name a library can have (see Library.name), and the directory topics/<name> below the root has to be a library of llm-wiki: 422 otherwise. The library is not made, only adopted: a title or a description is not taken."
           }
         }
       },

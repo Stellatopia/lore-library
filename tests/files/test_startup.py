@@ -35,6 +35,7 @@ HELD = "another process holds the library root"
 LIBRARY_PATHS = {  # the libraries (LL-L2d-1b) and the sources (LL-L2d-1c); content, resolve and
     # citations/verify are LL-L2d-2's
     "/v1/libraries",
+    "/v1/libraries/adopt",
     "/v1/libraries/{library_id}",
     "/v1/libraries/{library_id}/archive",
     "/v1/libraries/{library_id}/restore",
