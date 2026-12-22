@@ -1111,7 +1111,9 @@ def register(app):
     app.include_router(sources)
     from lore_library.files_compile import compile_router  # the compile hangs here, one line
     from lore_library.files_index import indexes, register_index  # the index hangs here, one line
+    from lore_library.files_search import search_router  # the search hangs here, one line
 
     register_index()
     app.include_router(compile_router)
     app.include_router(indexes)
+    app.include_router(search_router)

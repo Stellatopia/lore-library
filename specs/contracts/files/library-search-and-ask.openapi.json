@@ -61,6 +61,94 @@
           "503": {"description": "Runtime unavailable, as a problem of the library contract."}
         }
       }
+    },
+    "/v1/libraries/{library_id}/search": {
+      "post": {
+        "operationId": "searchLibrary",
+        "summary": "Search the Wiki of the library and follow its citations to the original lines",
+        "description": "The three steps of a search (LL-L6a-2 #144): the query as given, its words when that finds nothing, and the raw layer when the Wiki gives no verified reference. No model and no credentials are needed; a library that is not there is 404, an archived one 409, bad input 422 and a QMD failure 503 without a processing record.",
+        "parameters": [
+          {
+            "name": "library_id",
+            "in": "path",
+            "required": true,
+            "schema": {"type": "string"}
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {"$ref": "#/components/schemas/SearchRequest"},
+              "example": {"query": "现在的年假有几天？", "top_k": 5}
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "The hits with their verified source excerpts and the processing record id.",
+            "content": {
+              "application/json": {
+                "schema": {"$ref": "#/components/schemas/SearchResponse"},
+                "example": {
+                  "query": "现在的年假有几天？",
+                  "queries": ["现在的年假有几天？", "年假"],
+                  "engine": "qmd",
+                  "mode": "bm25",
+                  "fallback": false,
+                  "hits": [
+                    {
+                      "hit_id": "qmd:1",
+                      "original_rank": 1,
+                      "score": {"value": 0, "semantics": "bm25"},
+                      "layer": "wiki",
+                      "library_id": "3f2504e0-4f89-41d3-9a0c-0305e82c3301",
+                      "library_name": "attendance",
+                      "library_title": "考勤和休假",
+                      "title": "年假规定",
+                      "category": "reference",
+                      "updated": "2026-12-20",
+                      "needs_recompile": false,
+                      "snippet": "# 年假规定\n\n全职员工每年享有十天年假，按入职日期折算。[^k1]",
+                      "document": {
+                        "filename": "wiki/references/annual-leave.md",
+                        "start_line": 13,
+                        "end_line": 16,
+                        "match_line": 15
+                      },
+                      "mapping_status": "mapped",
+                      "source_count": 2,
+                      "source_refs": [
+                        {
+                          "library_id": "3f2504e0-4f89-41d3-9a0c-0305e82c3301",
+                          "source_id": "c6c484b5-baa5-4282-a766-7fc5bce368f4",
+                          "version": 7,
+                          "path": "raw/articles/2026-12-20-leave.md",
+                          "title": "年假",
+                          "type": "articles",
+                          "status": "current",
+                          "start_line": 3,
+                          "end_line": 3,
+                          "file_line_start": 18,
+                          "page": null,
+                          "content_sha256": "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad",
+                          "text": "全职员工每年享有十天年假，按入职日期折算。",
+                          "cited_by": [{"path": "wiki/references/annual-leave.md", "key": "k1"}]
+                        }
+                      ]
+                    }
+                  ],
+                  "run_id": "3f2504e0-4f89-41d3-9a0c-0305e82c3302"
+                }
+              }
+            }
+          },
+          "404": {"description": "Library not found, as a problem of the library contract."},
+          "409": {"description": "Archived library, as a problem of the library contract."},
+          "422": {"description": "The request is not one, as a problem of the library contract."},
+          "503": {"description": "Runtime unavailable, as a problem of the library contract."}
+        }
+      }
     }
   },
   "components": {
@@ -110,6 +198,113 @@
           "duration_s": {"type": "number", "description": "The seconds the refresh took, updating included."}
         },
         "required": ["engine", "mode", "collections", "wiki_files", "raw_files", "dirty", "current", "duration_s"],
+        "additionalProperties": false
+      },
+      "SearchRequest": {
+        "type": "object",
+        "description": "One search of one library.",
+        "properties": {
+          "query": {"type": "string", "minLength": 1, "maxLength": 500, "description": "The question or keywords, trimmed by the service before counting."},
+          "top_k": {"type": "integer", "minimum": 1, "maximum": 20, "default": 5, "description": "The most hits of each layer."}
+        },
+        "required": ["query"],
+        "additionalProperties": false
+      },
+      "SearchResponse": {
+        "type": "object",
+        "description": "The answer of a search: the words searched, whether the raw layer was searched, the hits and the id of the processing record.",
+        "properties": {
+          "query": {"type": "string", "description": "The query, trimmed."},
+          "queries": {"type": "array", "items": {"type": "string"}, "description": "The words actually searched, in the order first searched, once each."},
+          "engine": {"type": "string", "const": "qmd"},
+          "mode": {"type": "string", "const": "bm25"},
+          "fallback": {"type": "boolean", "description": "Whether the raw layer was searched: no Wiki hit had a verified reference."},
+          "hits": {"type": "array", "items": {"$ref": "#/components/schemas/SearchHit"}},
+          "run_id": {"type": "string", "format": "uuid", "description": "The id of the processing record."}
+        },
+        "required": ["query", "queries", "engine", "mode", "fallback", "hits", "run_id"],
+        "additionalProperties": false
+      },
+      "SearchHit": {
+        "type": "object",
+        "description": "One hit of a search: a Wiki article or a raw source.",
+        "properties": {
+          "hit_id": {"type": "string", "description": "qmd:<position in the final result, from 1>."},
+          "original_rank": {"type": "integer", "minimum": 1, "description": "The rank of the hit in its own column."},
+          "score": {
+            "type": "object",
+            "properties": {
+              "value": {"type": "number"},
+              "semantics": {"type": "string", "const": "bm25"}
+            },
+            "required": ["value", "semantics"],
+            "additionalProperties": false
+          },
+          "layer": {"type": "string", "enum": ["wiki", "raw"]},
+          "library_id": {"type": "string"},
+          "library_name": {"type": "string"},
+          "library_title": {"type": "string"},
+          "title": {"type": "string", "description": "The title of the article from its front matter, or the title of the raw source."},
+          "category": {"type": ["string", "null"]},
+          "updated": {"type": ["string", "null"]},
+          "needs_recompile": {"type": ["boolean", "null"]},
+          "snippet": {"type": "string", "description": "The context QMD gave, without its @@ line."},
+          "document": {
+            "type": "object",
+            "properties": {
+              "filename": {"type": "string", "description": "The path relative to the library root."},
+              "start_line": {"type": "integer"},
+              "end_line": {"type": "integer"},
+              "match_line": {"type": "integer"}
+            },
+            "required": ["filename", "start_line", "end_line", "match_line"],
+            "additionalProperties": false
+          },
+          "mapping_status": {"type": "string", "enum": ["mapped", "partial", "missing"]},
+          "source_count": {"type": "integer", "minimum": 0, "description": "How many citations of the article were verified, before the 10-item limit."},
+          "source_refs": {"type": "array", "maxItems": 10, "items": {"$ref": "#/components/schemas/SourceExcerpt"}}
+        },
+        "required": [
+          "hit_id", "original_rank", "score", "layer", "library_id", "library_name", "library_title",
+          "title", "category", "updated", "needs_recompile", "snippet", "document", "mapping_status",
+          "source_count", "source_refs"
+        ],
+        "additionalProperties": false
+      },
+      "SourceExcerpt": {
+        "type": "object",
+        "description": "The verified lines of one raw source a hit points at.",
+        "properties": {
+          "library_id": {"type": "string"},
+          "source_id": {"type": "string"},
+          "version": {"type": "integer", "description": "The revision of the library when the lines were read."},
+          "path": {"type": "string", "description": "The path of the raw file relative to the library root."},
+          "title": {"type": "string"},
+          "type": {"type": "string", "description": "The directory below raw/."},
+          "status": {"type": "string"},
+          "start_line": {"type": "integer", "description": "The first line in the body of the raw file."},
+          "end_line": {"type": "integer"},
+          "file_line_start": {"type": "integer", "description": "The first line as an editor shows it."},
+          "page": {"type": ["integer", "null"], "description": "The page of the first line of a PDF; null otherwise."},
+          "text": {"type": "string", "description": "The lines, joined by line breaks."},
+          "content_sha256": {"type": "string", "description": "The sha256 of the body of the raw file."},
+          "cited_by": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "properties": {
+                "path": {"type": "string"},
+                "key": {"type": "string"}
+              },
+              "required": ["path", "key"],
+              "additionalProperties": false
+            }
+          }
+        },
+        "required": [
+          "library_id", "source_id", "version", "path", "title", "type", "status", "start_line",
+          "end_line", "file_line_start", "page", "text", "content_sha256", "cited_by"
+        ],
         "additionalProperties": false
       }
     }
