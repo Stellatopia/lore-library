@@ -523,3 +523,24 @@ def test_two_uploads_at_once_are_two_commits_of_their_own(files_client):
         assert len(paths) == 1  # each commit carries its own raw file, and nothing of the other
     assert listed(files_client, library)["next_offset"] is None
     assert git("status", "--porcelain", cwd=where(files_client, library)) == ""
+
+
+# ---- what the summary holds, and what an upload may not cover (LL-186-2, LL-186-6) ---------
+
+
+def test_an_upload_with_control_characters_is_listed_and_read(files_client):
+    library = made(files_client)
+    source = ingested(files_client, library["id"], "Rules.md", b"\x1b[31mred\nbody\n")
+    assert listed(files_client, library) == {"items": [source], "next_offset": None}  # not a warning
+    assert read(files_client, library, source["id"]) == source
+
+
+def test_an_upload_does_not_cover_a_raw_file_that_cannot_be_read(files_client):
+    library = made(files_client)
+    kept = ingested(files_client, library["id"], "Anchor.md", FIRST)
+    day = kept["path"].rsplit("/", 1)[-1][:10]  # the day of the uploads, the first of the name
+    broken = where(files_client, library) / "raw" / "articles" / f"{day}-x.md"
+    broken.write_bytes(b"---\ntitle: [\n---\n\nbroken\n")  # a front matter no one can read
+    second = ingested(files_client, library["id"], "x.md", b"a body of its own\n")
+    assert second["path"].endswith("-x-2.md")  # not the name of the broken file
+    assert broken.read_bytes() == b"---\ntitle: [\n---\n\nbroken\n"  # not one byte of it

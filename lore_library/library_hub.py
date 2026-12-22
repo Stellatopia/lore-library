@@ -941,7 +941,7 @@ class LibraryHub:
         finally:
             library.close()
 
-    def archive(self, library_id, *, expected_revision, reason=None):
+    def archive(self, library_id, *, expected_revision, reason=None, library=None):
         """Move the library in use whose id is ``library_id`` below ``topics/.archive/``; return
         ``(revision, commit)``, those of the commit the step makes in the library.
 
@@ -953,28 +953,33 @@ class LibraryHub:
         last. From the first step to the last the lock of the root is held.
 
         ``expected_revision`` is compared before ``sync``, under the lock of the library: see
-        ``update``. ``library-archived``: the library is archived already. ``library-exists``:
-        ``topics/.archive/<name>`` is there already. ``library-unavailable``: the directory of the
-        library is not there. A ``sync`` that fails stops before the directory is moved, and leaves
-        the directory and the registry as they were.
+        ``update``. ``library`` is the object the service holds for the library in use: given, the
+        first step runs on it, under its lock, and it is closed before the directory is moved, so
+        that a write going on in the service ends before the library is touched. Without it a
+        library is opened where it stands. ``library-archived``: the library is archived already.
+        ``library-exists``: ``topics/.archive/<name>`` is there already. ``library-unavailable``:
+        the directory of the library is not there. A ``sync`` that fails stops before the directory
+        is moved, and leaves the directory and the registry as they were.
         """
-        return self._set_aside(library_id, expected_revision, archived=True, reason=reason)
+        return self._set_aside(library_id, expected_revision, archived=True, reason=reason, library=library)
 
-    def restore(self, library_id, *, expected_revision):
+    def restore(self, library_id, *, expected_revision, library=None):
         """Move the archived library whose id is ``library_id`` back below ``topics/``; return
         ``(revision, commit)``, those of the commit the step makes in the library. The steps are
         those of ``archive``, read from the archive; the entry of the library in the registry ends
         with ``path``, ``status: active`` and ``restored``, without ``archived`` and
         ``archive_reason``. The index of the root is written last.
 
+        ``library`` is what it is for ``archive``. For a restore the service holds no object: a
+        library in use is refused before, an archived one was taken out when it was archived.
         ``library-not-found``: no entry names the id. ``library-exists``: ``topics/<name>`` is
         there already, as it is for a library in use that is asked to be restored: it is not
         archived, and there is nothing to take back. ``library-unavailable``: the directory of the
         library is not there below the archive.
         """
-        return self._set_aside(library_id, expected_revision, archived=False)
+        return self._set_aside(library_id, expected_revision, archived=False, library=library)
 
-    def _set_aside(self, library_id, expected_revision, *, archived, reason=None):
+    def _set_aside(self, library_id, expected_revision, *, archived, reason=None, library=None):
         """Steps 1 to 6 of archiving (``archived``) or of restoring the library whose id is
         ``library_id``, under the lock of the root from the first to the last."""
         with self._lock:  # outside the lock of the library, as every step that takes both does
@@ -985,10 +990,20 @@ class LibraryHub:
             arriving = _place(name, archived)
             if _occupied(self._root, arriving):
                 raise LibraryError("library-exists", f"{arriving} is there already")
-            with self._library_at(_place(name, not archived)) as library:
+            if library is None:
+                with self._library_at(_place(name, not archived)) as library:
+                    with library.locked():
+                        _expected(library, expected_revision)
+                        library.sync()
+            else:
+                # The object the service holds: a write going on there ends before this goes on.
+                # TODO(主路径外): the path of the object is not checked against the registry.
                 with library.locked():
                     _expected(library, expected_revision)
                     library.sync()
+                # The library is closed before its directory is moved, and opened again where it is
+                # now: the path of a library is fixed when it is opened.
+                library.close()
             # The reason is written down before the directory is moved: when the root is opened to
             # end an archiving that stopped, the step that changes the entry reads it there.
             if archived:

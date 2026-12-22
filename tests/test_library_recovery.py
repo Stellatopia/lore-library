@@ -426,3 +426,89 @@ def test_the_lock_of_a_killed_git_process_is_taken_away_when_the_library_is_open
         assert git("status", "--porcelain", cwd=library.path) == ""
     finally:
         reopened.close()
+
+
+# ---- an archive or restore beside a write that is going on (LL-186-1) --------------------
+
+
+def test_an_archive_half_way_through_a_write_waits_and_leaves_the_write_whole(tmp_path, monkeypatch):
+    """An archive that passes the object the service holds runs its first step under the lock of
+    that object: a write half way through the swap ends whole, and the archive commits after it,
+    with no ``sync`` commit of its own in between."""
+    import threading
+
+    from test_library_hub import TITLE
+
+    from lore_library.library_hub import ARCHIVED, LibraryHub
+
+    root = tmp_path / "root"
+    root.mkdir()
+    for module in (library_disk,):
+        monkeypatch.setattr(module, "today", lambda: DAY)
+    hub = LibraryHub.open(root, clock=clock())
+    try:
+        library = hub.create(name="notes", title=TITLE)
+        identity = library.config()["wiki_id"]
+        stored(library, "rules.md", FIRST)
+        stored(library, "plan.csv", b"a,b\n1,2\n")
+        library.apply({ARTICLE: b"old article\n"}, "compile", "the write before")
+        moved, release = threading.Event(), threading.Event()
+        original_move = library_disk.DiskLibrary._move
+
+        def slow_move(self, staged, path, state):
+            original_move(self, staged, path, state)
+            if not moved.is_set():  # the first file of the write: hold the rest of it back
+                moved.set()
+                assert release.wait(30)
+
+        monkeypatch.setattr(library_disk.DiskLibrary, "_move", slow_move)
+        changes = {
+            RULES: b"changed\n",
+            ARTICLE: b'---\ntitle: "Rules"\n---\n\nbody\n',
+            NOTE: b"note\n",
+            PLAN: None,
+        }
+        writing, archiving = {}, {}
+
+        def write():
+            try:
+                writing["result"] = library.apply(changes, "compile", "half way")
+            except BaseException as error:
+                writing["error"] = error
+
+        def archive():
+            try:
+                # This waits for the lock of the library, as the first step of the archive does
+                # inside; the revision is read once the write has ended.
+                with library.locked():
+                    archiving["result"] = hub.archive(
+                        identity, expected_revision=library.revision(), library=library
+                    )
+            except BaseException as error:
+                archiving["error"] = error
+
+        writer = threading.Thread(target=write)
+        writer.start()
+        assert moved.wait(30)
+        archiver = threading.Thread(target=archive)
+        archiver.start()
+        release.set()
+        writer.join(30)
+        archiver.join(30)
+        assert "error" not in writing and "result" in writing  # the write went through
+        assert "result" in archiving  # the archive was not refused either
+        moved_to = root / "topics" / ARCHIVED / "notes"  # the archive moved the library
+        for path, data in changes.items():
+            if data is None:
+                assert not (moved_to / path).exists()  # nothing of the write was taken back
+            else:
+                assert (moved_to / path).read_bytes() == data
+        assert names(moved_to / ".lore") == []  # no undoing left behind
+        subjects = [
+            line.split(" ", 1)[1] for line in git("log", "--format=%s", cwd=moved_to).strip().split("\n")[:2]
+        ]
+        # The commit of the write first, then the one of the archive: no ``sync`` in between.
+        assert subjects == ["archived topic notes", "half way"]
+        assert library._root is None  # the archive closed the object of the service
+    finally:
+        hub.close()
