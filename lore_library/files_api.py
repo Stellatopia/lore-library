@@ -428,6 +428,24 @@ def create_library(request: Request, values: Metadata):
         library.close()  # the next request takes the library from ``app.state.libraries``
 
 
+@libraries.post(COLLECTION + "/adopt", operation_id="adoptLibrary")
+def adopt_library(request: Request, values: Metadata):
+    """The library of llm-wiki at ``topics/<name>``, adopted: it keeps every file and is a library
+    of LoreLibrary afterwards. The title and the description are read from its ``config.md``.
+    Only ``name`` is taken: a body that gives a title or a description is 422, the library owns
+    them and they are not changed by adopting it."""
+    if set(values) - {"name"}:
+        raise invalid()
+    hub = request.app.state.hub
+    library = hub.adopt(name=values["name"])
+    try:
+        return library_response(
+            described(record_held(hub, library), library, library.revision()), created=True
+        )
+    finally:
+        library.close()  # the next request takes the library from ``app.state.libraries``
+
+
 @libraries.get(COLLECTION, operation_id="listLibraries")
 def list_libraries(request: Request):
     hub = request.app.state.hub

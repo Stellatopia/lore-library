@@ -704,3 +704,63 @@ def test_archiving_or_restoring_is_refused_without_one_well_formed_revision(file
         response, 428 if given is None else 422, "missing-precondition" if given is None else "invalid-input"
     )
     assert (entry(files_client, body), commits(files_client, body)) == before  # nothing was written
+
+
+# -- adopting a library of llm-wiki (LL-L2e) -----------------------------------------------
+
+
+def adopted(client, name="attendance"):
+    """A library of llm-wiki laid out below topics/ of the root, adopted through the route: the
+    body the route answered."""
+    from test_library_hub_adopt import wiki
+
+    wiki(client.app.state.hub.path, name=name)
+    response = client.post(f"{COLLECTION}/adopt", json={"name": name})
+    assert response.status_code == 201, response.text
+    assert response.headers["location"] == f"/v1/libraries/{response.json()['id']}"
+    assert response.headers["etag"] == f'"{response.json()["revision"]}"'
+    described_by_the_contract(client, response.json(), "Library")
+    return response.json()
+
+
+def test_a_library_of_llm_wiki_is_adopted_and_read_like_one_made(files_client):
+    body = adopted(files_client)
+    assert body["name"] == "attendance" and body["status"] == "active"
+    assert body["path"] == "topics/attendance" and body["revision"] == 1
+    assert read(files_client, body)["id"] == body["id"]
+    assert [record["name"] for record in listed(files_client)["items"]] == ["attendance"]
+    config = json.loads((files_client.app.state.hub.path / "wikis.json").read_text(encoding="utf-8"))
+    assert config["wikis"]["attendance"]["id"] == body["id"]
+    assert listed(files_client)["items"][0]["description"] == "考勤和休假制度"  # of its config.md
+
+
+def test_adopting_a_library_that_is_adopted_already_is_refused(files_client):
+    body = adopted(files_client)
+    response = files_client.post(f"{COLLECTION}/adopt", json={"name": "attendance"})
+    assert problem(response, 409, "duplicate-library-name")["detail"].startswith("library-exists: ")
+    assert read(files_client, body)["revision"] == 1
+
+
+def test_adopting_takes_the_name_alone(files_client):
+    adopted(files_client)
+    response = files_client.post(f"{COLLECTION}/adopt", json={"name": "notes", "title": "New"})
+    problem(response, 422, "invalid-input")
+
+
+def test_adopting_a_directory_that_is_not_a_library_of_llm_wiki_is_refused(files_client):
+    hub = files_client.app.state.hub
+    path = hub.path / "topics" / "attendance"
+    (path / "wiki" / "references").mkdir(parents=True)
+    (path / "config.md").write_text("---\ntitle: Attendance\n---\n\n# Wiki Configuration\n", encoding="utf-8")
+    response = files_client.post(f"{COLLECTION}/adopt", json={"name": "attendance"})
+    body = problem(response, 422, "invalid-input")
+    assert "is missing" in body["detail"] and "llm-wiki lint --fix" in body["detail"]
+    assert not (path / ".git").exists()
+    assert "attendance" not in json.loads((hub.path / "wikis.json").read_text(encoding="utf-8"))["wikis"]
+
+
+def test_adopting_a_name_that_cannot_name_a_library_is_refused(files_client):
+    for name in ("hub", "Attendance", "with.dot"):
+        response = files_client.post(f"{COLLECTION}/adopt", json={"name": name})
+        problem(response, 422, "invalid-input")
+    assert listed(files_client) == {"items": [], "next_offset": None}

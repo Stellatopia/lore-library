@@ -49,19 +49,32 @@ import stat
 import threading
 from contextlib import contextmanager
 from pathlib import Path
+from uuid import uuid4
 
 from lore_library import frontmatter, library_index, source_store
 from lore_library.clock import today
 from lore_library.frontmatter import FrontmatterError
 from lore_library.library_disk import (
     CONFIG,
+    GITIGNORE,
     INDEX,
     LOG,
     LOG_TITLE,
+    LORE,
+    OUTPUT,
+    RAW,
+    RAW_TYPES,
+    README,
+    README_TEXT,
+    STATE,
+    WIKI,
+    WIKI_DIRECTORIES,
+    WIKI_ID,
     DiskLibrary,
     _chain,
     _directory,
     _exists,
+    _instant,
     _is_directory,
     _load,
     _write,
@@ -69,8 +82,9 @@ from lore_library.library_disk import (
     read_log,
     refuse_through_link,
     valid_name,
+    write_message,
 )
-from lore_library.library_git import LibraryError, refuse_inside_repository, utc_now
+from lore_library.library_git import LibraryError, LibraryGit, refuse_inside_repository, utc_now
 
 REGISTRY = "wikis.json"
 TOPICS = "topics"
@@ -210,6 +224,33 @@ def _directories(root, name):
     """``(in_use, set_aside)``: whether the directory of the library ``name`` is below ``topics/`` and
     below ``topics/.archive/``. Nothing else is taken for its directory being there."""
     return tuple(_directory_there(root, _place(name, archived)) for archived in (False, True))
+
+
+def _unprepared(holder):
+    """What a directory that is to be adopted lacks of the layout llm-wiki checks: the three files
+    of a library, ``raw/`` and its five type directories, ``wiki/`` and its four category
+    directories, ``output/``, and the index of each of them."""
+    files = [
+        CONFIG,
+        INDEX,
+        LOG,
+        f"{RAW}/{INDEX}",
+        f"{WIKI}/{INDEX}",
+        f"{OUTPUT}/{INDEX}",
+        *(f"{RAW}/{kind}/{INDEX}" for kind in RAW_TYPES),
+        *(f"{WIKI}/{kind}/{INDEX}" for kind in WIKI_DIRECTORIES),
+    ]
+    directories = [
+        RAW,
+        WIKI,
+        OUTPUT,
+        *(f"{RAW}/{kind}" for kind in RAW_TYPES),
+        *(f"{WIKI}/{kind}" for kind in WIKI_DIRECTORIES),
+    ]
+    return sorted(
+        [path for path in files if not _is_file(holder, path)]
+        + [path for path in directories if not _is_directory(holder, path)]
+    )
 
 
 def _occupied(root, place):
@@ -521,6 +562,178 @@ class LibraryHub:
                 library.close()
                 raise
             return library
+
+    def adopt(self, *, name):
+        """The library of llm-wiki at ``topics/<name>``, adopted (LL-L2e): it keeps every file it
+        holds, byte for byte, and is a library of LoreLibrary afterwards. It is returned open.
+
+        Its directory becomes the repository of a library: one it did not have, or one without a
+        commit, is begun here and its content is committed once (``init: <name>``, the line
+        ``adopt | adopted by LoreLibrary`` included); a repository with commits is kept as it is,
+        its local configuration gaining ``maintenance.auto=false`` and ``gc.auto=0``, and whatever
+        Kover left uncommitted stays uncommitted. ``.gitignore`` of such a repository gains
+        ``.lore/`` in one commit of that file alone when it does not ignore it. A ``.git`` that is
+        not a directory, a library of another repository, is refused: the first phase adopts
+        libraries that stand alone. The identity of the library is the ``wiki_id`` of its
+        ``config.md``, or the ``id`` its entry in the registry names, or a fresh UUID: where one of
+        the two is missing it is filled with the other, ``config.md`` being changed in one commit
+        (``identity``); two that differ are refused. The entry in ``wikis.json``, the line in the
+        log of the root and the index of the root are written last.
+
+        ``invalid-library``: the name cannot name a library, the directory is not there, it is not
+        laid out as llm-wiki lays a wiki out (the detail says what is missing, and to run
+        ``llm-wiki lint --fix`` first), its ``config.md`` cannot be read, it belongs to another
+        repository, or its two ids differ or one of them is malformed. ``library-exists``: a
+        library is registered under the name already.
+        """
+        if not valid_name(name):
+            raise LibraryError("invalid-library", "a name is lower-case letters, digits and hyphens")
+        with self._lock:
+            if not _exists(self._root, REGISTRY):
+                self._complete()  # a root that held nothing yet, as ``create`` makes it whole
+            data = _read_registry(self._root)
+            place = _place(name, False)
+            holder = _there(os.dup(self._root), place)
+            if holder is None:
+                raise LibraryError("invalid-library", f"{place} is not there to adopt")
+            try:
+                missing = _unprepared(holder)
+                fields = _fields(holder)
+                linked = _exists(holder, ".git") and not _is_directory(holder, ".git")
+            finally:
+                os.close(holder)
+            if missing:
+                raise LibraryError(
+                    "invalid-library",
+                    f"{place} is not laid out as llm-wiki lays a wiki out: "
+                    f"{', '.join(sorted(missing))} is missing; run llm-wiki lint --fix first",
+                )
+            if fields is None:
+                raise LibraryError("invalid-library", f"{place}: {CONFIG} cannot be read")
+            if linked:
+                raise LibraryError(
+                    "invalid-library",
+                    f"{place}: its .git is not a directory, so the library belongs to another "
+                    "repository, which the first phase does not adopt",
+                )
+            entry = data["wikis"].get(name)
+            declared = str(entry.get("id")) if entry and entry.get("id") else None
+            if declared is not None and fields.get("wiki_id") == declared:
+                # both names say the same library: it was adopted already
+                raise LibraryError("library-exists", f"a library named {name} is registered already")
+            if declared is not None and fields.get("wiki_id"):
+                detail = f"{CONFIG} names library {fields['wiki_id']}, {REGISTRY} names {declared}"
+                raise LibraryError("invalid-library", detail)
+            path = self.path / place
+            self._readied(path, name)
+            identity = self._identified(path, data["wikis"].get(name), fields)
+            self._enroll(name, fields, identity)
+            return DiskLibrary.open(path, clock=self.clock)
+
+    def _identified(self, path, entry, fields):
+        """The id the adopted library is known by, with ``config.md`` holding it: the one it names
+        when it does, else the one the registry entry names when there is one and it is well
+        formed, else a fresh UUID; the entry of the registry is answered for by ``_enroll``. Where
+        ``config.md`` named none it is changed, and the line ``identity`` is added to ``log.md``:
+        one commit of the two files, which a work tree that is not clean does not stand in the way
+        of, Kover's changes being left for ``sync``."""
+        declared = str(entry.get("id")) if entry and entry.get("id") else None
+        found = fields.get("wiki_id")
+        if found and declared and found != declared:
+            detail = f"{CONFIG} names library {found}, {REGISTRY} names {declared}"
+            raise LibraryError("invalid-library", detail)
+        if found:
+            return str(found)
+        if declared is not None and not WIKI_ID.fullmatch(declared):
+            raise LibraryError("invalid-library", f"{REGISTRY} names {declared}, no id a library can have")
+        identity = declared or str(uuid4())
+        summary = f"assigned stable wiki identity {identity}"
+        try:
+            text = (path / CONFIG).read_text(encoding="utf-8")
+            changed = frontmatter.replace(text, {"wiki_id": identity})
+            (path / CONFIG).write_bytes(changed.encode("utf-8"))
+            log = path / LOG
+            log.write_bytes(log.read_bytes() + log_entry(today(), "identity", summary).encode("utf-8"))
+        except (UnicodeDecodeError, FrontmatterError, OSError):
+            detail = f"{CONFIG} or {LOG} of {path.name} cannot be read"
+            raise LibraryError("invalid-library", detail) from None
+        git = LibraryGit(path, self.clock)
+        git.commit(write_message("identity", summary, str(uuid4())), [CONFIG, LOG], _instant(self.clock))
+        return identity
+
+    def _readied(self, path, name):
+        """Make the directory the repository of a library: its own configuration carries
+        ``maintenance.auto=false`` and ``gc.auto=0``. A repository with commits keeps its history
+        and its uncommitted changes; a repository without a commit, and a directory that was no
+        repository, gets its content committed once, the line ``adopt`` included, as ``init:``."""
+        git = LibraryGit(path, self.clock)
+        begun = (path / ".git").is_dir()
+        if begun:
+            git.run("config", "maintenance.auto", "false")
+            git.run("config", "gc.auto", "0")
+            if git.command(["rev-parse", "--verify", "--quiet", "HEAD"], check=False).returncode == 0:
+                self._ignore_state(path, git)
+                return
+        else:
+            git.init()
+            git.run("config", "maintenance.auto", "false")
+            git.run("config", "gc.auto", "0")
+        for directory in (LORE, STATE):
+            (path / directory).mkdir(exist_ok=True)
+        self._starters(path)
+        entry = log_entry(today(), "adopt", "adopted by LoreLibrary")
+        log = path / LOG
+        log.write_bytes(log.read_bytes() + entry.encode("utf-8"))
+        if git.commit_all(f"init: {name}", _instant(self.clock)) is None:
+            raise LibraryError("invalid-library", f"nothing was committed for {name}")
+
+    def _starters(self, path):
+        """``.gitignore`` and ``README.md`` of a library that is begun: written when there is none,
+        kept as it is when Kover wrote one, and gained ``.lore/`` when ``.gitignore`` ignores it
+        not."""
+        ignore = path / ".gitignore"
+        if not ignore.exists():
+            ignore.write_bytes(GITIGNORE)
+        else:
+            text = ignore.read_text(errors="replace")
+            if not any(line.strip().rstrip("/") == ".lore" for line in text.splitlines()):
+                with ignore.open("a", encoding="utf-8") as handle:
+                    handle.write(".lore/\n" if text.endswith("\n") else "\n.lore/\n")
+        readme = path / README
+        if not readme.exists():
+            readme.write_bytes(README_TEXT.format(name=path.name).encode("utf-8"))
+
+    def _ignore_state(self, path, git):
+        """``.gitignore`` of a repository with commits: it gains ``.lore/``, in one commit of that
+        file alone, when it does not ignore it already."""
+        ignore = path / ".gitignore"
+        text = ignore.read_text(errors="replace") if ignore.exists() else None
+        if text is not None and any(line.strip().rstrip("/") == ".lore" for line in text.splitlines()):
+            return
+        data = (
+            GITIGNORE
+            if text is None
+            else (text.encode("utf-8") + (b"" if text.endswith("\n") else b"\n") + b".lore/\n")
+        )
+        ignore.write_bytes(data)
+        message = write_message("adopt", "ignore .lore/", str(uuid4()))
+        git.commit(message, [".gitignore"], _instant(self.clock))
+
+    def _enroll(self, name, fields, identity):
+        """Write down the adopted library: its entry in ``wikis.json`` (kept when there was one, an
+        ``id`` it lacked being added), the line in the log of the root and the index of the root,
+        in that order."""
+        data = _read_registry(self._root)
+        data["default"] = DEFAULT  # as llm-wiki's checker wants both of these
+        data["wikis"].setdefault(HUB, dict(HUB_ENTRY))
+        entry = data["wikis"].setdefault(name, {})
+        entry.setdefault("path", _place(name, False))
+        entry.setdefault("id", identity)
+        entry.setdefault("description", str(fields.get("description") or fields.get("title") or ""))
+        entry.setdefault("status", "active")
+        _write(self._root, REGISTRY, _registry_bytes(data))
+        self._append_log("adopt", f"adopted topic {name}")
+        self._write_index()
 
     def _complete(self):
         """Write what a root that holds nothing yet lacks: ``topics/`` and the three files, as those

@@ -34,6 +34,7 @@ from lore_library.library_hub import LibraryHub
 HELD = "another process holds the library root"
 LIBRARY_PATHS = {  # the libraries alone (LL-L2d-1b): no source is served yet (LL-L2d-1c)
     "/v1/libraries",
+    "/v1/libraries/adopt",
     "/v1/libraries/{library_id}",
     "/v1/libraries/{library_id}/archive",
     "/v1/libraries/{library_id}/restore",
