@@ -55,6 +55,7 @@ LIBRARY_PATHS = {  # the libraries (LL-L2d-1b) and the sources (LL-L2d-1c); cont
     "/v1/search",  # the search of several libraries (LL-L6b #145)
     "/v1/libraries/{library_id}/sources/{source_id}/expire",  # versions (LL-L8a-1 #147)
     "/v1/libraries/{library_id}/sources/{source_id}/reinstate",
+    "/v1/libraries/{library_id}/sources/{source_id}/remove",  # the removal (LL-L8a-2 #148)
     "/v1/libraries/{library_id}/history",
     "/v1/libraries/{library_id}/history/{revision}",
     "/v1/libraries/{library_id}/ask",  # the ask (LL-L7a #146)
