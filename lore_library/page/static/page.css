@@ -1,0 +1,229 @@
+:root {
+  color-scheme: light dark;
+  --line: #d0d7de;
+  --muted: #57606a;
+  --highlight: #fff3b0;
+  --failed: #b42318;
+  --ok: #1a7f37;
+  --grounded: #1a7f37;
+  --article-only: #9a6700;
+}
+
+* {
+  box-sizing: border-box;
+}
+
+body {
+  margin: 0;
+  font-family: system-ui, -apple-system, "Segoe UI", sans-serif;
+  line-height: 1.6;
+}
+
+.top {
+  padding: 0.6rem 1.2rem;
+  border-bottom: 1px solid var(--line);
+}
+
+.top .home {
+  font-weight: 600;
+  text-decoration: none;
+  color: inherit;
+}
+
+.page {
+  padding: 1.2rem;
+}
+
+.page-status {
+  margin: 0;
+  padding: 0.3rem 1.2rem;
+  background: var(--line);
+}
+
+.two-columns {
+  display: grid;
+  grid-template-columns: minmax(14rem, 20rem) 1fr;
+  gap: 1.5rem;
+  align-items: start;
+}
+
+.sidebar {
+  border-right: 1px solid var(--line);
+  padding-right: 1rem;
+  overflow-wrap: anywhere;
+}
+
+.tree .dir {
+  margin: 0.15rem 0;
+}
+
+.tree summary {
+  cursor: pointer;
+}
+
+.tree .dir-children {
+  margin-left: 0.9rem;
+}
+
+.tree-file {
+  margin: 0.1rem 0;
+}
+
+.badge {
+  display: inline-block;
+  margin-left: 0.35rem;
+  padding: 0 0.35rem;
+  border: 1px solid currentColor;
+  border-radius: 0.25rem;
+  font-size: 0.8em;
+}
+
+.badge.expired,
+.badge.superseded,
+.badge.needs-recompile,
+.rewrite-flag {
+  color: var(--failed);
+}
+
+.libraries {
+  padding-left: 1.2rem;
+}
+
+.library {
+  margin-bottom: 1rem;
+}
+
+.library-name,
+.description,
+.stats,
+.meta-field dt,
+.meta-field dd {
+  color: var(--muted);
+}
+
+.notice.uncommitted {
+  padding: 0.4rem 0.6rem;
+  border: 1px solid var(--line);
+}
+
+.article-meta {
+  margin-bottom: 1rem;
+}
+
+.meta {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.3rem 1rem;
+  margin: 0;
+}
+
+.meta-field {
+  display: flex;
+  gap: 0.3rem;
+}
+
+.meta-field dd {
+  margin: 0;
+}
+
+.citation-marker {
+  font-size: 0.8em;
+  text-decoration: none;
+  vertical-align: super;
+}
+
+.citation-table {
+  border-collapse: collapse;
+  width: 100%;
+}
+
+.citation-table th,
+.citation-table td {
+  border: 1px solid var(--line);
+  padding: 0.25rem 0.5rem;
+  text-align: left;
+  vertical-align: top;
+}
+
+.citation-row.ok .citation-status.ok {
+  color: var(--ok);
+}
+
+.citation-row.failed .citation-status.failed {
+  color: var(--failed);
+  font-weight: 600;
+}
+
+.citation-reason,
+.citation-detail {
+  display: block;
+  font-weight: 400;
+}
+
+.frontmatter pre,
+.source {
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-size: 0.9rem;
+}
+
+.source-line,
+.source-page {
+  display: flex;
+  gap: 0.5rem;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.source-line.highlight,
+.source-page.highlight {
+  background: var(--highlight);
+}
+
+.line-no {
+  flex: 0 0 3.5rem;
+  text-align: right;
+  color: var(--muted);
+  user-select: none;
+}
+
+.source-page {
+  margin: 0.6rem 0;
+  padding: 0.2rem 0;
+  border-top: 1px solid var(--line);
+  border-bottom: 1px solid var(--line);
+  font-weight: 600;
+}
+
+.answer-status.grounded {
+  color: var(--grounded);
+}
+
+.answer-status.article_only {
+  color: var(--article-only);
+}
+
+.answer-status.insufficient_evidence,
+.answer-status.failed {
+  color: var(--failed);
+}
+
+.error {
+  max-width: 48rem;
+}
+
+.error-status,
+.error-kind {
+  font-weight: 600;
+}
+
+@media (max-width: 720px) {
+  .two-columns {
+    grid-template-columns: 1fr;
+  }
+
+  .sidebar {
+    border-right: none;
+    border-bottom: 1px solid var(--line);
+    padding: 0 0 1rem;
+  }
+}

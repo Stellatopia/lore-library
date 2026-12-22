@@ -1,0 +1,461 @@
+"""The read-only pages of the ``files`` storage (LL-L10a-1).
+
+Every route of this module is outside the OpenAPI document (``include_in_schema=False``) and only
+answers a request whose ``Host`` is a loopback address. A problem of the service is answered as a
+page that holds its status code, its kind and the detail, never as a blank page or a 500. The
+pages read the content of the last commit: what is uncommitted in the work tree is counted, not
+shown. Nothing here writes a library file.
+"""
+
+import posixpath
+import re
+from pathlib import Path
+
+from fastapi import APIRouter, Request
+from fastapi.responses import HTMLResponse, RedirectResponse, Response
+from fastapi.routing import APIRoute
+
+from lore_library import frontmatter
+from lore_library.citations import CitationError, parse_article, split_lines, verify_article
+from lore_library.files_api import problem_for
+from lore_library.files_compile import needs_recompile
+from lore_library.frontmatter import FrontmatterError
+from lore_library.library_disk import ARTICLE_CATEGORIES
+from lore_library.library_git import LibraryError
+from lore_library.page import render, views
+from lore_library.problems import Problem
+from lore_library.source_view import SourceFileError, make_raw_source
+
+CSP = "default-src 'self'"
+LOOPBACK_HOSTS = {"127.0.0.1", "localhost", "[::1]"}
+STATIC_DIR = Path(__file__).resolve().parent / "static"
+STATIC_FILES = {"page.css": "text/css", "app.js": "text/javascript"}
+SCHEME = re.compile(r"^[A-Za-z][A-Za-z0-9+.-]*:")
+
+
+def loopback_host(host):
+    """Whether ``Host`` names the local machine: ``127.0.0.1``, ``localhost`` or ``[::1]``, with
+    or without a port."""
+    if not host:
+        return False
+    host = host.strip()
+    if host.startswith("["):
+        end = host.find("]")
+        if end < 0:
+            return False
+        name, rest = host[: end + 1].lower(), host[end + 1 :]
+        if rest and not (rest.startswith(":") and rest[1:].isdigit()):
+            return False
+    else:
+        if ":" in host:
+            name, _, port = host.partition(":")
+            if not port.isdigit():
+                return False
+        else:
+            name = host
+        name = name.lower()
+    return name in LOOPBACK_HOSTS
+
+
+def secure(response):
+    response.headers["Content-Security-Policy"] = CSP
+    return response
+
+
+def html(content, status=200):
+    return secure(HTMLResponse(content, status_code=status))
+
+
+def problem_response(error):
+    detail = error.detail
+    return html(views.error_page(error.status, error.kind, detail), error.status)
+
+
+class PageRoute(APIRoute):
+    """The route of a page: the loopback host, the security header and the errors as pages."""
+
+    def get_route_handler(self):
+        original = super().get_route_handler()
+
+        async def handle(request: Request):
+            if not loopback_host(request.headers.get("host", "")):
+                return html(
+                    views.error_page(403, "host-not-allowed", "Host must be a loopback address"),
+                    403,
+                )
+            try:
+                response = await original(request)
+            except Problem as error:
+                response = problem_response(error)
+            except LibraryError as error:
+                response = problem_response(problem_for(error))
+            return secure(response)
+
+        return handle
+
+
+pages = APIRouter(route_class=PageRoute, include_in_schema=False)
+
+
+class Snapshot:
+    """The files of the library as the last commit holds them, and nothing of the work tree."""
+
+    def __init__(self, library):
+        self.library = library
+        self.head = library.git.head()
+        listing = library.git.command(("ls-tree", "-r", "-z", "--name-only", self.head)).stdout.decode(
+            "utf-8"
+        )
+        self.paths = sorted(
+            path for path in listing.split("\0") if path and path != ".lore" and not path.startswith(".lore/")
+        )
+
+    def data(self, path):
+        return self.library.git.content(self.head, path)
+
+    def text(self, path):
+        return self.data(path).decode("utf-8")
+
+
+def raw_source_paths(paths):
+    return [
+        path
+        for path in paths
+        if path.startswith("raw/") and path.endswith(".md") and path.rsplit("/", 1)[-1] != "_index.md"
+    ]
+
+
+def article_paths(paths):
+    found = []
+    for path in paths:
+        parts = path.split("/")
+        if (
+            len(parts) == 3
+            and parts[0] == "wiki"
+            and parts[1] in ARTICLE_CATEGORIES
+            and parts[2].endswith(".md")
+            and parts[2] != "_index.md"
+        ):
+            found.append(path)
+    return found
+
+
+def fields_of(snapshot, path):
+    try:
+        head, _ = frontmatter.split(snapshot.text(path))
+        return frontmatter.load(head)
+    except (LibraryError, UnicodeDecodeError, FrontmatterError):
+        return None
+
+
+def marks_of(snapshot):
+    """The marks of the tree: expired and superseded sources, articles to rewrite."""
+    marks = {}
+    for path in raw_source_paths(snapshot.paths):
+        fields = fields_of(snapshot, path)
+        if fields is None:
+            continue
+        status = fields.get("lore_status", "current")
+        if status == "expired":
+            marks.setdefault(path, []).append(("过期", "expired"))
+        elif status == "superseded":
+            marks.setdefault(path, []).append(("被取代", "superseded"))
+    for path in snapshot.paths:
+        if path.startswith("wiki/") and path.endswith(".md"):
+            fields = fields_of(snapshot, path)
+            if fields is not None and needs_recompile(fields):
+                marks.setdefault(path, []).append(("待重写", "needs-recompile"))
+    return marks
+
+
+def uncommitted_count(library):
+    listing = library.git.run("status", "--porcelain", "-z", "--no-renames", "-uall")
+    return len([entry for entry in listing.split("\0") if entry])
+
+
+def last_compile_time(library):
+    for entry in library.history():
+        if entry["operation"] == "compile":
+            return entry["time"]
+    return None
+
+
+def checked_path(path):
+    """A library-relative path of one file, or 422 when it is absent or not one."""
+    if not isinstance(path, str) or not path or "\0" in path or "\\" in path or path.startswith("/"):
+        raise Problem("invalid-input")
+    if any(part in ("", ".", "..") for part in path.split("/")):
+        raise Problem("invalid-input")
+    return path
+
+
+def safe_back(back):
+    """The address ``返回`` may point to: a path of this service, never another site."""
+    if isinstance(back, str) and back.startswith("/") and not back.startswith("//"):
+        if "\r" not in back and "\n" not in back:
+            return back
+    return None
+
+
+def line_range(start, end, count):
+    """``(first, last)`` of a body range, None when neither is given, 422 when it is not valid."""
+    if start is None and end is None:
+        return None
+    if start is None or end is None:
+        raise Problem("invalid-input")
+    if not (start.isdigit() and end.isdigit()):
+        raise Problem("invalid-input")
+    first, last = int(start), int(end)
+    if first < 1 or last < first or last > count:
+        raise Problem("invalid-input")
+    return first, last
+
+
+def raw_source_of(snapshot, path):
+    """The raw file of the last commit as ``citations`` reads it, or ``invalid-source-file``."""
+    try:
+        data = snapshot.data(path)
+        text = data.decode("utf-8")
+        head, _ = frontmatter.split(text)
+        frontmatter.load(head)
+        return make_raw_source(path, data)
+    except UnicodeDecodeError:
+        raise Problem("invalid-source-file", path) from None
+    except FrontmatterError as error:
+        raise Problem("invalid-source-file", f"{path}: {error}") from None
+    except SourceFileError as error:
+        raise Problem("invalid-source-file", str(error)) from None
+
+
+@pages.get("/")
+def root():
+    return RedirectResponse("/page/libraries", status_code=307)
+
+
+@pages.get("/page/libraries")
+def libraries(request: Request):
+    hub = request.app.state.hub
+    records, warnings = hub.libraries("active")
+    items = []
+    for record in records:
+        library = request.app.state.libraries.get(record["id"])
+        snapshot = Snapshot(library)
+        items.append(
+            {
+                "id": record["id"],
+                "name": record["name"],
+                "title": record.get("title") or record["name"],
+                "description": record.get("description") or "",
+                "source_count": len(raw_source_paths(snapshot.paths)),
+                "article_count": len(article_paths(snapshot.paths)),
+            }
+        )
+    return html(views.libraries_page(items, warnings))
+
+
+@pages.get("/page/libraries/{library_id}")
+def library_page(request: Request, library_id: str):
+    library = request.app.state.libraries.get(library_id)
+    snapshot = Snapshot(library)
+    config = fields_of(snapshot, "config.md") or {}
+    name = library.path.name
+    title = str(config.get("title") or name)
+    paths = snapshot.paths
+    articles = article_paths(paths)
+    needs = sum(1 for path in articles if (fields := fields_of(snapshot, path)) and needs_recompile(fields))
+    overview = {
+        "sources": len(raw_source_paths(paths)),
+        "articles": len(articles),
+        "needs_recompile": needs,
+        "last_compile": last_compile_time(library),
+    }
+    tree = views.sidebar_html(library_id, paths, marks_of(snapshot))
+    return html(
+        views.library_page(
+            title,
+            name,
+            overview,
+            tree,
+            uncommitted=uncommitted_count(library),
+        )
+    )
+
+
+@pages.get("/page/libraries/{library_id}/view")
+def view_file(
+    request: Request,
+    library_id: str,
+    path: str | None = None,
+    start: str | None = None,
+    end: str | None = None,
+    back: str | None = None,
+):
+    library = request.app.state.libraries.get(library_id)
+    path = checked_path(path)
+    snapshot = Snapshot(library)
+    if path not in snapshot.paths:
+        raise Problem("path-not-found")
+    sidebar = views.sidebar_html(library_id, snapshot.paths, marks_of(snapshot))
+    back = safe_back(back)
+    if path.startswith("raw/") and path.endswith(".md"):
+        title, content = source_view(snapshot, path, start, end)
+    elif path.startswith("wiki/") and path.endswith(".md"):
+        title, content = wiki_view(snapshot, library_id, path)
+    elif path.endswith(".md"):
+        title, content = markdown_view(snapshot, path)
+    else:
+        title, content = path.rsplit("/", 1)[-1], views.unsupported_body(path)
+    return html(views.view_page(title, content, sidebar=sidebar, back=back))
+
+
+def source_view(snapshot, path, start, end):
+    source = raw_source_of(snapshot, path)
+    text = snapshot.text(path)
+    head, _ = frontmatter.split(text)
+    count = len(split_lines(source.body))
+    highlight = line_range(start, end, count)
+    body_html = render.source_body_html(source.body, line_offset=source.line_offset, highlight=highlight)
+    title = source.title or path.rsplit("/", 1)[-1]
+    return title, views.source_page(head, body_html, title=title, status=source.status)
+
+
+def wiki_view(snapshot, library_id, path):
+    try:
+        text = snapshot.text(path)
+        article = parse_article(text, posixpath.dirname(path))
+    except (LibraryError, UnicodeDecodeError, CitationError, FrontmatterError):
+        return markdown_view(snapshot, path)
+    fields = article.frontmatter
+    cached = {}
+
+    def source_info(source_path):
+        if source_path not in cached:
+            try:
+                source = make_raw_source(source_path, snapshot.data(source_path))
+                cached[source_path] = (source.title, source.line_offset)
+            except (LibraryError, UnicodeDecodeError, FrontmatterError, SourceFileError):
+                cached[source_path] = (None, None)
+        return cached[source_path]
+
+    def load(source_path):
+        try:
+            return make_raw_source(source_path, snapshot.data(source_path))
+        except (LibraryError, UnicodeDecodeError, FrontmatterError, SourceFileError):
+            return None
+
+    checked = verify_article(article, load)
+    by_key = {check.citation.key: check for check in checked.checks}
+    article_url = views.view_url(library_id, path)
+    catalog = {}
+    for kept in snapshot.paths:
+        if kept.startswith("wiki/") and kept.endswith(".md"):
+            slug = kept.rsplit("/", 1)[-1].removesuffix(".md")
+            if slug != "_index":
+                catalog.setdefault(slug, kept)
+
+    def citation_for(key):
+        check = by_key.get(key)
+        if check is None:
+            return None
+        citation = check.citation
+        file_line = check.file_line_start
+        if file_line is None:
+            _, offset = source_info(citation.path)
+            file_line = citation.start_line + offset if offset is not None else None
+        href = views.view_url(
+            library_id,
+            citation.path,
+            start=citation.start_line,
+            end=citation.end_line,
+            back=article_url,
+        )
+        if file_line is not None:
+            href += f"#L{file_line}"
+        return href, citation.quote
+
+    def wikilink_for(target, name):
+        if target in catalog:
+            return views.view_url(library_id, catalog[target])
+        if target in snapshot.paths and target.startswith("wiki/") and target.endswith(".md"):
+            return views.view_url(library_id, target)
+        return None
+
+    def link_for(href):
+        if not href or href.startswith(("#", "/")) or SCHEME.match(href):
+            return None
+        target, separator, fragment = href.partition("#")
+        if not target:
+            return None
+        resolved = posixpath.normpath(posixpath.join(posixpath.dirname(path), target))
+        if resolved.startswith("wiki/") and resolved.endswith(".md"):
+            rewritten = views.view_url(library_id, resolved)
+            return rewritten + (f"#{fragment}" if separator else "")
+        return None
+
+    body_html = render.article_html(
+        article.body,
+        citation_for=citation_for,
+        wikilink_for=wikilink_for,
+        link_for=link_for,
+    )
+    rows = []
+    for check in checked.checks:
+        citation = check.citation
+        source_title, _ = source_info(citation.path)
+        rows.append(
+            {
+                "key": citation.key,
+                "title": source_title or citation.path.rsplit("/", 1)[-1],
+                "start_line": citation.start_line,
+                "end_line": citation.end_line,
+                "ok": check.ok,
+                "code": check.code,
+                "detail": check.detail,
+                "href": views.view_url(
+                    library_id,
+                    citation.path,
+                    start=citation.start_line,
+                    end=citation.end_line,
+                    back=article_url,
+                ),
+            }
+        )
+    content = (
+        views.article_meta(fields, needs_recompile=needs_recompile(fields))
+        + f"\n{body_html}\n"
+        + views.citation_table(rows)
+    )
+    title = str(fields.get("title") or path.rsplit("/", 1)[-1].removesuffix(".md"))
+    return title, content
+
+
+def markdown_view(snapshot, path):
+    try:
+        text = snapshot.text(path)
+    except (LibraryError, UnicodeDecodeError):
+        raise Problem("invalid-source-file", path) from None
+    head, body = frontmatter.split(text)
+    title = path.rsplit("/", 1)[-1]
+    try:
+        fields = frontmatter.load(head)
+        title = str(fields.get("title") or title)
+    except FrontmatterError:
+        pass
+    return title, views.markdown_page(head, body)
+
+
+@pages.get("/page/static/{name}")
+def static_file(name: str):
+    media = STATIC_FILES.get(name)
+    if media is None:
+        raise Problem("path-not-found")
+    try:
+        content = (STATIC_DIR / name).read_bytes()
+    except OSError:
+        raise Problem("path-not-found") from None
+    return secure(Response(content, media_type=media))
+
+
+def register(app):
+    """Hang the pages on ``app``, outside its OpenAPI document."""
+    app.include_router(pages)
