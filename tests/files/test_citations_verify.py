@@ -138,7 +138,7 @@ def test_a_raw_file_that_is_not_there_is_source_not_found(files_client):
     assert answer["detail"] == "the raw file does not exist in this library"
     assert answer["file_line_start"] is None and answer["file_line_end"] is None
     assert answer["page"] is None and answer["title"] is None and answer["status"] is None
-    assert answer["type"] == "notes"  # the type the path names is known all the same
+    assert answer["type"] is None  # nothing of the source is known when it is not there
 
 
 # ---- what is asked of the request ---------------------------------------------------------------

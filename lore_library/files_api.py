@@ -105,7 +105,7 @@ def locked(runtime_dir, root):
 
 
 @contextmanager
-def started(app, *, root, runtime_dir, libraries, max_upload_bytes=None, model=None, hooks=None):
+def started(app, *, root, runtime_dir, libraries, max_upload_bytes=None, model=None, hooks=None, qmd=None):
     """Have the service hold, while it runs, what every route under ``files`` needs. It is what
     ``lifespan`` runs, in order:
 
@@ -134,13 +134,20 @@ def started(app, *, root, runtime_dir, libraries, max_upload_bytes=None, model=N
     with locked(settings.runtime_dir, hub.path):
         app.state.hub = hub
         app.state.settings = settings
+        app.state.runtime_dir = settings.runtime_dir
         app.state.libraries = OpenLibraries(hub) if libraries is None else libraries
         app.state.model = model
         if hooks is None:
             from lore_library.files_relations import CompileHooks
 
             hooks = CompileHooks()  # [L4d] #142: the rebuild of lore/relations.jsonl is real
-        app.state.hooks = hooks
+        # The one call of QMD, and the home of its directories below the runtime directory. A test
+        # injects its own ``qmd``; None is the real one (LL-L6a-1 #143).
+        from lore_library.files_index import RefreshHooks, home_of, qmd_factory
+
+        app.state.qmd_home = home_of(settings.runtime_dir)
+        app.state.qmd = qmd if qmd is not None else qmd_factory(app.state.qmd_home)
+        app.state.hooks = RefreshHooks(hooks, app.state.qmd, app.state.qmd_home)
         try:
             yield
         finally:
@@ -447,6 +454,24 @@ def create_library(request: Request, values: Metadata):
     library = hub.create(
         name=values["name"], title=values.get("title"), description=values.get("description")
     )
+    try:
+        return library_response(
+            described(record_held(hub, library), library, library.revision()), created=True
+        )
+    finally:
+        library.close()  # the next request takes the library from ``app.state.libraries``
+
+
+@libraries.post(COLLECTION + "/adopt", operation_id="adoptLibrary")
+def adopt_library(request: Request, values: Metadata):
+    """The library of llm-wiki at ``topics/<name>``, adopted: it keeps every file and is a library
+    of LoreLibrary afterwards. The title and the description are read from its ``config.md``.
+    Only ``name`` is taken: a body that gives a title or a description is 422, the library owns
+    them and they are not changed by adopting it."""
+    if set(values) - {"name"}:
+        raise invalid()
+    hub = request.app.state.hub
+    library = hub.adopt(name=values["name"])
     try:
         return library_response(
             described(record_held(hub, library), library, library.revision()), created=True
@@ -1077,7 +1102,7 @@ def verified(library, path, start, end, quote):
         "file_line_end": None,
         "page": None,
         "title": None,
-        "type": path.split("/")[1],
+        "type": None,
         "status": None,
     }
     try:
@@ -1098,6 +1123,7 @@ def verified(library, path, start, end, quote):
         page=source.page_of_line(start) if source.page_of_line is not None else None,
         title=source.title,
         status=source.status,
+        type=path.split("/")[1],  # only once the source is there: it is null on source_not_found
     )
     return answer
 
@@ -1118,9 +1144,16 @@ def register(app):
     app.add_exception_handler(LibraryError, library_problem)
     app.include_router(libraries)
     app.include_router(sources)
-    from lore_library.files_compile import compile_router  # the compile hangs here, one line
+    from lore_library.files_compile import compile_router, runs, wiki  # they depend on this module
+    from lore_library.files_index import indexes, register_index  # the index hangs here, one line
+    from lore_library.files_search import search_router  # the search hangs here, one line
 
+    register_index()
+    app.include_router(wiki)
+    app.include_router(runs)
     app.include_router(compile_router)
+    app.include_router(indexes)
+    app.include_router(search_router)
     from lore_library.files_relations import relations_router  # the relations, one line more
 
     app.include_router(relations_router)
