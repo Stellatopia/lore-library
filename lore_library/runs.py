@@ -9,6 +9,7 @@ last changed.
 """
 
 import json
+import logging
 import os
 import uuid
 from collections.abc import Mapping
@@ -18,6 +19,8 @@ from pathlib import Path
 KINDS = ("compile", "search", "ask", "network-rebuild")
 KEPT = 500
 RUNS = "runs"
+
+LOGGER = logging.getLogger(__name__)
 
 
 def _instant(clock=None):
@@ -50,14 +53,25 @@ def read_run(runtime_dir, run_id):
 
 
 def _prune(directory, kind, most):
-    """Leave at most ``most`` files of ``kind`` in ``directory``, by the time each was changed."""
-    held = sorted(
-        (path for path in directory.glob(f"{kind}-*.json") if path.is_file()),
-        key=lambda path: path.stat().st_mtime,
-        reverse=True,
-    )
-    for path in held[most:]:
-        path.unlink(missing_ok=True)
+    """Leave at most ``most`` files of ``kind`` in ``directory``, by the time each was changed.
+
+    A file that another request's prune removes while this one lists, times or unlinks it costs
+    its own place alone: it is skipped, the rest are kept as they were.
+    """
+    held = []
+    for path in directory.glob(f"{kind}-*.json"):
+        try:
+            if not path.is_file():
+                continue
+            held.append((path.stat().st_mtime, path))
+        except OSError:
+            continue
+    held.sort(key=lambda pair: pair[0], reverse=True)
+    for _, path in held[most:]:
+        try:
+            path.unlink(missing_ok=True)
+        except OSError:
+            continue
 
 
 class Run:
@@ -93,5 +107,8 @@ class Run:
         temporary = path.with_suffix(".json.partial")
         temporary.write_text(json.dumps(record, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
         os.replace(temporary, path)
-        _prune(directory, self.kind, KEPT)
+        try:
+            _prune(directory, self.kind, KEPT)
+        except OSError as error:
+            LOGGER.warning("pruning %s failed, the record is kept all the same: %s", directory, error)
         return record
