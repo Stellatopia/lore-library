@@ -81,9 +81,36 @@ def test_the_response_of_the_record_names_the_reply_and_its_usage():
     }
 
 
+@pytest.mark.parametrize(
+    "message, content",
+    [
+        ({"content": "answer", "reasoning_content": REASONING}, "answer"),
+        ({"content": " \nanswer \n"}, " \nanswer \n"),
+        ({"content": "<think>" + REASONING + "</think> \nanswer\n"}, " \nanswer\n"),
+        ({"content": " \n<think>" + REASONING + "</think>\n answer"}, " \n\n answer"),
+        ({"content": " \n<think>x</think>answer", "reasoning_content": REASONING}, " \nanswer"),
+        ({"content": "a <think>not at the start</think> b"}, "a <think>not at the start</think> b"),
+    ],
+    ids=[
+        "separate-field",
+        "as-it-came",
+        "in-content",
+        "in-content-after-whitespace",
+        "in-content-wins",
+        "tag-not-at-the-start",
+    ],
+)
+def test_the_recorded_content_is_the_content_with_the_reasoning_cut_out(message, content):
+    """Nothing is done to the recorded content but cutting out ``<think>…</think>``: whitespace
+    stays, and a separate reasoning field is not recorded."""
+    _, response, _ = read_reply(body(message))
+    assert response["content"] == content
+    assert list(response) == ["content", "finish_reason", "model", "usage"]
+
+
 @pytest.mark.parametrize("finish", ["stop", "length"])
 @pytest.mark.parametrize(
-    "message, detail, text, reasoning_chars",
+    "message, detail, content, reasoning_chars",
     [
         (
             {"content": " \n<think>" + REASONING},
@@ -91,15 +118,15 @@ def test_the_response_of_the_record_names_the_reply_and_its_usage():
             "",
             len("<think>") + len(REASONING),
         ),
-        ({"content": " \n "}, "content is empty", "", 0),
+        ({"content": " \n "}, "content is empty", " \n ", 0),
         ({"content": None}, "content is empty", "", 0),
         ({"content": ["a", "b"]}, "content is empty", "", 0),
-        ({"content": "<think>r</think> \n "}, "content is empty", "", 1 + TAGS),
+        ({"content": "<think>r</think> \n "}, "content is empty", " \n ", 1 + TAGS),
     ],
     ids=["unclosed-think", "blank", "no-content", "content-not-text", "blank-after-think"],
 )
 def test_text_that_is_nothing_but_the_reasoning_or_whitespace_is_a_failure(
-    message, detail, text, reasoning_chars, finish
+    message, detail, content, reasoning_chars, finish
 ):
     with pytest.raises(ReplyError) as raised:
         read_reply(body(message, finish))
@@ -108,16 +135,14 @@ def test_text_that_is_nothing_but_the_reasoning_or_whitespace_is_a_failure(
     assert error.code == FAILED
     assert error.detail == (f"finish_reason is '{finish}'" if finish == "length" else detail)
     assert (error.response["content"], error.response["finish_reason"], error.reasoning_chars) == (
-        text,
+        content,
         finish,
         reasoning_chars,
     )
 
 
 def test_a_reply_that_cannot_be_read_raises_without_a_response():
-    with pytest.raises(
-        ReplyError, match=r"^runtime-failed: HTTP 200: the reply has no choices: \[\]$"
-    ) as raised:
+    with pytest.raises(ReplyError, match=r"^runtime-failed: the reply has no choices: \[\]$") as raised:
         read_reply(b"[]", 200)
     assert (raised.value.response, raised.value.reasoning_chars) == (None, 0)
 

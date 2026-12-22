@@ -36,11 +36,11 @@ def read_key(token_command, env=None):
     ``token_command`` is the argument sequence. ``env`` is the environment to read, ``os.environ``
     by default; the command itself receives only the variables ``CREDENTIAL_ENV`` names. A command
     that cannot run, exits with anything but 0, does not answer in time or prints nothing but
-    whitespace raises ``ModelError``. So does one whose output is not one ASCII word: it goes into
-    an HTTP header as it is, and the library that refuses the header names the whole value in its
-    error. Nothing of what the command printed is in ``ModelError`` or in its traceback: the
-    command is raised away with ``from None`` because a chained ``CalledProcessError`` carries its
-    output.
+    whitespace raises ``ModelError``. So does one whose output is not one printable ASCII word
+    without whitespace or control characters: it goes into an HTTP header as it is, and the library
+    that refuses the header names the whole value in its error. Nothing of what the command printed
+    is in ``ModelError`` or in its traceback: the command is raised away with ``from None`` because
+    a chained ``CalledProcessError`` carries its output.
     """
     from lore_library.knowledge.llm import ModelError  # here: that module imports this one
 
@@ -60,6 +60,6 @@ def read_key(token_command, env=None):
         raise ModelError(UNAVAILABLE, "credential command failed") from None
     if not key:
         raise ModelError(UNAVAILABLE, "credential command returned an empty key")
-    if not key.isascii() or any(character.isspace() for character in key):
+    if not key.isascii() or any(not 0x21 <= ord(character) <= 0x7E for character in key):
         raise ModelError(UNAVAILABLE, "credential command returned a key that is not one ASCII word")
     return key

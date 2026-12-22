@@ -53,6 +53,7 @@ CONTEXT_FINISH = "model_context_window_exceeded"  # the provider's own "prompt t
 CONTEXT_CODE = "1261"  # Zhipu's business code for the same
 THINK_START = "<think>"
 THINK_END = "</think>"
+KEY_MARK = "[key]"  # what the key is replaced by on the rare chance a reply echoes it
 
 # Fields of the provider's ``usage`` -> the keys of the record. What the provider does not report
 # stays None; nothing is made 0.
@@ -260,32 +261,35 @@ class ReplyError(ModelError):
         self.reasoning_chars = reasoning_chars
 
 
-def read_reply(raw, status=200):
+def read_reply(raw, status=200, *, key=None):
     """The body of a successful reply -> (the text without the reasoning, the record's ``response``,
     the number of characters of the reasoning).
 
-    ``raw`` is the body as it arrived and ``status`` its HTTP status, which ``detail`` carries when
-    the body cannot be read. A reply that cannot be used raises ``ReplyError``: only a ``stop``
-    with text left after the reasoning is a success.
+    ``raw`` is the body as it arrived and ``status`` its HTTP status. ``key`` is the key the request
+    carried: should the body be one that cannot be read and echo it, ``detail`` does not. A reply
+    that cannot be used raises ``ReplyError``: only a ``stop`` with text left after the reasoning is
+    a success.
     """
     try:
         text = raw.decode("utf-8")
     except UnicodeDecodeError:
-        raise ReplyError(FAILED, _unusable(status, "the reply is not UTF-8", raw)) from None
+        raise ReplyError(FAILED, _unusable(status, "the reply is not UTF-8", raw, key)) from None
     try:
         reply = json.loads(text)
     except ValueError:
-        raise ReplyError(FAILED, _unusable(status, "the reply is not JSON", text)) from None
+        raise ReplyError(FAILED, _unusable(status, "the reply is not JSON", text, key)) from None
     choices = reply.get("choices") if isinstance(reply, dict) else None
     first = choices[0] if isinstance(choices, list) and choices and isinstance(choices[0], dict) else None
     message = first.get("message") if first is not None else None
     if not isinstance(message, dict):
-        raise ReplyError(FAILED, _unusable(status, "the reply has no choices", text)) from None
+        raise ReplyError(FAILED, _unusable(status, "the reply has no choices", text, key)) from None
     content = message.get("content")
-    text, reasoning_chars, closed = _without_reasoning(content if isinstance(content, str) else "", message)
+    text, shown, reasoning_chars, closed = _without_reasoning(
+        content if isinstance(content, str) else "", message
+    )
     finish = first.get("finish_reason")
     response = {
-        "content": text,
+        "content": shown,
         "finish_reason": finish,
         "model": reply.get("model"),
         "usage": _usage(reply.get("usage")),
@@ -301,32 +305,51 @@ def read_reply(raw, status=200):
     return text, response, reasoning_chars
 
 
-def _unusable(status, what, shown):
-    """``detail`` of a reply whose body cannot be read: the status and the first 300 characters."""
+def _unusable(status, what, shown, key=None):
+    """``detail`` of a reply whose body cannot be read: which kind of unusable reply it is, then the
+    first 300 characters of the body. A reply that is not 2xx also carries its status."""
+    detail = f"{what}: {_opening(shown, key)}"
+    return detail if 200 <= status < 300 else f"HTTP {status}: {detail}"
+
+
+def _opening(shown, key=None):
+    """The first 300 characters of a reply's body, with the key replaced should the peer have echoed
+    the request it refused. ``shown`` is text or the bytes as they arrived."""
     if isinstance(shown, bytes):
         shown = shown.decode("utf-8", errors="replace")
-    return f"HTTP {status}: {what}: {shown[:DETAIL_CHARS]}"
+    if key:
+        shown = shown.replace(key, KEY_MARK)
+    return shown[:DETAIL_CHARS]
 
 
 def _without_reasoning(content, message):
-    """The text of ``content`` -> (the text, characters of the reasoning, whether the reasoning ended).
+    """The reply's ``content`` -> (the text, the ``content`` of the record, characters of the
+    reasoning, whether the reasoning ended).
 
     The reasoning is in ``content`` when that begins with ``<think>``: everything up to and
     including the first ``</think>``. Otherwise it is in the separate field ``reasoning_content``,
-    or ``reasoning``; one that holds whitespace only counts as none.
+    or ``reasoning``; one that holds whitespace only counts as none. The text has the whitespace
+    around it and around the reasoning taken off. The recorded content is the reply's with nothing
+    done to it but the ``<think>…</think>`` cut out, so it may begin and end with whitespace; a
+    separate reasoning field is not part of it.
     """
-    content = content.lstrip()
-    if content.startswith(THINK_START):
-        end = content.find(THINK_END)
-        if end < 0:
-            return "", len(content), False
-        cut = end + len(THINK_END)
-        return content[cut:].lstrip(), cut, True
-    for name in ("reasoning_content", "reasoning"):
-        reasoning = message.get(name)
-        if isinstance(reasoning, str) and reasoning.strip():
-            return content, len(reasoning), True
-    return content, 0, True
+    bare = content.lstrip()
+    if not bare.startswith(THINK_START):
+        reasoning_field = next(
+            (message[name] for name in ("reasoning_content", "reasoning") if _has_text(message.get(name))),
+            None,
+        )
+        return bare, content, len(reasoning_field) if reasoning_field else 0, True
+    start = len(content) - len(bare)
+    end = bare.find(THINK_END)
+    if end < 0:
+        return "", "", len(bare), False
+    cut = start + end + len(THINK_END)
+    return content[cut:].lstrip(), content[:start] + content[cut:], cut - start, True
+
+
+def _has_text(value):
+    return isinstance(value, str) and bool(value.strip())
 
 
 def _usage(reported):
@@ -511,16 +534,11 @@ class HttpModel:
         if connection.expired:  # the read may end as a hang-up does, without an exception
             return _timed_out(settings.timeout_s, elapsed_ms)
         if len(raw) > RESPONSE_LIMIT:
-            return _Outcome(
-                code=FAILED,
-                detail=f"the reply is larger than {RESPONSE_LIMIT} bytes",
-                status=reply.status,
-                elapsed_ms=elapsed_ms,
-            )
+            return _too_large(reply, raw, key, elapsed_ms)
         if not 200 <= reply.status < 300:
-            return _refused(reply.status, raw, elapsed_ms)
+            return _refused(reply.status, raw, key, elapsed_ms)
         try:
-            _, response, reasoning_chars = read_reply(raw, reply.status)
+            _, response, reasoning_chars = read_reply(raw, reply.status, key=key)
         except ReplyError as error:
             return _Outcome(
                 code=error.code,
@@ -584,15 +602,29 @@ def _describe(error):
     return type(error).__name__ + (f": {text[:DETAIL_CHARS]}" if text else "")
 
 
-def _refused(status, raw, elapsed_ms):
+def _too_large(reply, raw, key, elapsed_ms):
+    """The outcome of a reply over the limit: it is not read to the end and it is not resent, whatever
+    its status."""
+    announced = reply.getheader("Content-Length")
+    length = f" (Content-Length: {announced})" if announced is not None else ""
+    return _Outcome(
+        code=FAILED,
+        detail=(
+            f"HTTP {reply.status}: the reply is over 8 MiB and was not read to the end{length}; "
+            f"start: {_opening(raw, key)}"
+        ),
+        status=reply.status,
+        elapsed_ms=elapsed_ms,
+    )
+
+
+def _refused(status, raw, key, elapsed_ms):
     """The outcome of a reply whose status is not 2xx."""
     text = raw.decode("utf-8", errors="replace")
     provider_code = _provider_code(text)
     detail = f"HTTP {status}"
-    if provider_code:
-        detail += f": code {provider_code}"
-    if text.strip():
-        detail += f": {text[:DETAIL_CHARS]}"
+    if text.strip():  # the business code is in attempt_log's provider_code, not written here again
+        detail += f": {_opening(text, key)}"
     if status == 429 or status >= 500:  # a 429 is retried like a 5xx: at most six seconds more
         code, retry = UNAVAILABLE, True
     elif status == 400 and provider_code == CONTEXT_CODE:

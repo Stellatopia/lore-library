@@ -231,7 +231,7 @@ def test_a_reply_that_cannot_be_read_fails_once(server, step, what):
 def test_an_empty_content_is_a_failure(server):
     error = fails(model_for(server, say(reply(" \n")), sleep=NO_SLEEP))
     assert (error.code, error.detail) == (FAILED, "content is empty")
-    assert error.record["response"]["content"] == ""
+    assert error.record["response"]["content"] == " \n"  # the content as it came: nothing is stripped
 
 
 def test_a_4xx_is_rejected_with_what_the_provider_said(server):
@@ -239,7 +239,7 @@ def test_a_4xx_is_rejected_with_what_the_provider_said(server):
     model = model_for(server, refusal(provider, 404), sleep=NO_SLEEP)
     error = fails(model)
     assert error.code == REJECTED
-    assert error.detail == "HTTP 404: code 1211: " + json.dumps({"error": provider})
+    assert error.detail == "HTTP 404: " + json.dumps({"error": provider})
     row = error.record["attempt_log"]
     assert len(row) == 1
     assert {key: row[0][key] for key in ("n", "result", "status", "provider_code")} == {
@@ -296,7 +296,7 @@ def test_the_providers_own_prompt_too_long_is_named_so(server):
     )
     assert by_finish.code == by_code.code == TOO_LARGE
     assert by_finish.detail == "finish_reason is 'model_context_window_exceeded'"
-    assert by_code.detail.startswith("HTTP 400: code 1261:")
+    assert by_code.detail.startswith("HTTP 400:")
     assert by_finish.record["attempts"] == by_code.record["attempts"] == 1
 
 
@@ -394,7 +394,24 @@ def test_a_reply_over_8_mib_fails(server, waits, size):
     step = say(b"x" * size)
     error = fails(model_for(server, step, sleep=sleep))
     assert error.code == FAILED
-    assert error.detail == "the reply is larger than 8388608 bytes"
+    assert error.detail == (
+        f"HTTP 200: the reply is over 8 MiB and was not read to the end (Content-Length: {size}); "
+        f"start: {'x' * 300}"
+    )
+    assert (error.record["attempts"], slept, len(server.received)) == (1, [], 1)
+    assert "response" not in error.record
+
+
+def test_a_reply_over_8_mib_names_the_status_and_only_a_content_length_that_came(server, waits):
+    """A reply that is refused and announces no length is still over the limit, and still not resent."""
+    slept, sleep = waits
+    body = b"y" * (llm.RESPONSE_LIMIT + 1)
+    step = write(STATUS_LINE.replace(b"200 OK", b"500 Oops") + b"\r\n" + body)
+    error = fails(model_for(server, step, sleep=sleep))
+    assert (error.code, error.detail) == (
+        FAILED,
+        f"HTTP 500: the reply is over 8 MiB and was not read to the end; start: {'y' * 300}",
+    )
     assert (error.record["attempts"], slept, len(server.received)) == (1, [], 1)
     assert "response" not in error.record
 
@@ -418,9 +435,7 @@ def test_two_server_failures_then_a_reply_make_three_attempts(server, waits):
 
 def test_a_200_without_choices_says_what_came(server):
     error = fails(model_for(server, say({"error": {"code": "1301", "message": "empty"}}), sleep=NO_SLEEP))
-    assert error.detail == (
-        'HTTP 200: the reply has no choices: {"error": {"code": "1301", "message": "empty"}}'
-    )
+    assert error.detail == 'the reply has no choices: {"error": {"code": "1301", "message": "empty"}}'
 
 
 # -- the record of a failed call -----------------------------------------------------
@@ -481,7 +496,7 @@ def test_a_resent_call_that_fails_is_one_record(server, waits):
     model = model_for(server, *([say(busy, status=429)] * 3), sleep=sleep)
     error = fails(model, ModelRequest(ASK.system, ASK.prompt, 16000, label="plan"))
     record = error.record
-    assert (error.code, error.detail) == (UNAVAILABLE, f"HTTP 429: code 1316: {busy}")
+    assert (error.code, error.detail) == (UNAVAILABLE, f"HTTP 429: {busy}")
     assert list(record) == [
         "label",
         "outcome",
@@ -524,6 +539,20 @@ def test_a_key_that_cannot_be_read_fails_before_any_request(server, counting_com
     assert server.received == [] and not log.exists()
 
 
+def test_a_key_with_a_control_character_is_refused_before_it_reaches_a_header(server):
+    """http.client refuses such a header value when the request is written, in an error whose text
+    is the whole value, key included."""
+    error = fails(
+        model_for(server, env=env_for(server, LORE_LIBRARY_TOKEN_COMMAND=f"/bin/echo {FAKE_KEY}\x7f"))
+    )
+    assert (error.code, error.detail) == (
+        UNAVAILABLE,
+        "credential command returned a key that is not one ASCII word",
+    )
+    assert (error.record["attempts"], server.received) == (0, [])
+    assert FAKE_KEY not in error.detail + json.dumps(error.record)
+
+
 def test_the_key_is_read_again_for_every_resend(server, counting_command):
     setting, log = counting_command()
     model = model_for(
@@ -556,10 +585,34 @@ def test_the_key_is_in_no_record_no_error_and_no_log(server, counting_command, c
         write(b"NOT HTTP\r\n\r\n"),
         hang_up,
         say(reply("The policy", "length")),
+        say(f"Authorization: Bearer {FAKE_KEY}", status=403, content_type="text/plain"),
+        say(f"Bearer {FAKE_KEY}<html>", content_type="text/html"),
     ):
         assert FAKE_KEY not in texts(step), step
     assert FAKE_KEY not in texts(say(reply()), too_long)
     assert FAKE_KEY not in caplog.text
+
+
+@pytest.mark.parametrize("status", [404, 401, None], ids=["404", "401", "over-8-mib"])
+def test_a_reply_that_echoes_the_key_does_not_carry_it_into_the_detail(server, counting_command, status):
+    """The body goes into ``detail`` as the peer sent it, except for the key: a gateway that echoes
+    the request it refused must not put the key into the record."""
+    setting, _ = counting_command()
+    opening = f"Bearer {llm.KEY_MARK}"
+    if status is None:  # over the limit, so that the attempt is not resent whatever the status
+        echoed = opening.replace(llm.KEY_MARK, FAKE_KEY)
+        step = say(echoed + "x" * llm.RESPONSE_LIMIT, status=500)
+        detail = (
+            f"HTTP 500: the reply is over 8 MiB and was not read to the end "
+            f"(Content-Length: {len(echoed) + llm.RESPONSE_LIMIT}); "
+            f"start: {opening}{'x' * (300 - len(opening))}"
+        )
+    else:
+        step = say(f"Authorization: Bearer {FAKE_KEY} was refused", status=status, content_type="text/plain")
+        detail = f"HTTP {status}: Authorization: {opening} was refused"
+    error = fails(model_for(server, step, sleep=NO_SLEEP, env=env_for(server, **setting)))
+    assert error.detail == detail
+    assert FAKE_KEY not in error.detail + json.dumps(error.record)
 
 
 # -- the surroundings ---------------------------------------------------------------

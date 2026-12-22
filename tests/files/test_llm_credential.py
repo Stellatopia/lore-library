@@ -15,6 +15,7 @@ from lore_library.knowledge.credential import CREDENTIAL_ENV, read_key
 from lore_library.knowledge.llm import UNAVAILABLE, ModelError
 
 SENTINEL = "synthetic-sentinel-output"
+BETWEEN_CONTROLS = b"\x1b[0m" + FAKE_KEY.encode() + b"\x7f"  # an escape before the key, a DEL after it
 
 
 def shell(script):
@@ -62,8 +63,22 @@ def test_the_environment_given_is_the_one_read():
         # the interpreter, not the shell: which escapes printf knows differs between sh implementations
         ([sys.executable, "-c", "import sys; sys.stdout.buffer.write(b'\\xff')"], "not one ASCII word"),
         (shell(f"printf '{FAKE_KEY}\\textra'"), "returned a key that is not one ASCII word"),
+        # the interpreter, not the shell: the key between an escape and a DEL
+        (
+            [sys.executable, "-c", f"import sys; sys.stdout.buffer.write({BETWEEN_CONTROLS!r})"],
+            "returned a key that is not one ASCII word",
+        ),
     ],
-    ids=["missing", "none", "exit-3", "blank", "two-lines", "not-ascii", "inner-tab"],
+    ids=[
+        "missing",
+        "none",
+        "exit-3",
+        "blank",
+        "two-lines",
+        "not-ascii",
+        "inner-tab",
+        "control-characters",
+    ],
 )
 def test_a_key_that_cannot_be_used_raises_without_what_the_command_printed(command, detail):
     with pytest.raises(ModelError) as raised:
