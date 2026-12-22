@@ -1,0 +1,22 @@
+Start the service on the files storage: configuration, startup checks, the lock of the root
+
+Under LORE_LIBRARY_STORAGE=files the service reads its library root and its runtime
+directory, checks and opens the root with LibraryHub.open, holds an exclusive lock below
+<runtime directory>/locks while it runs, and reaches no database. A root that cannot be
+used refuses the start: one line on standard error and a non-zero exit status.
+
+- Settings: storage, root and runtime_dir. The database URL is not required under files.
+- create_app(): storage, library_root, runtime_dir and libraries decide the routes, the
+  contract and the startup. The postgres path is as before.
+- files_api.py: the startup, OpenLibraries, opened_library, and the answer to a
+  LibraryError.
+- problems.py: Problem takes a detail; three kinds of the files storage.
+- contracts.py: the merge and the route check of both storages. The route check now sees
+  the routers an application includes, which FastAPI 0.165 no longer flattens.
+- specs/contracts/files/library-and-sources.openapi.json: the frame, no operation yet.
+- tests/files: the startup and its refusals, in process and as a process of its own; the
+  CI job verify-files runs them without PostgreSQL.
+
+Co-Authored-By: Claude Code <noreply@anthropic.com>
+Environment: mac-minion
+Model: zhipuai-coding-plan/glm-5.4
