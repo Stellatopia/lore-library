@@ -444,8 +444,8 @@ def source_actions(library_id, source_id, fields, current_sources):
     """The forms of the version operations for one source page, by the status it has now.
 
     ``fields`` is the front matter of the source, ``current_sources`` the ``(source_id, title)``
-    of the other current sources of the library, for the supersede dropdown. No form of deletion:
-    that is LL-207.
+    of the other current sources of the library, for the supersede dropdown. Deletion is not
+    here: it is one link away, to its own confirm page (``source_danger_zone``, LL-207).
     """
     base = f"/page/libraries/{escape(library_id)}/sources/{escape(source_id)}"
     status = fields.get("lore_status", "current")
@@ -492,11 +492,77 @@ def source_actions(library_id, source_id, fields, current_sources):
     return "\n".join(parts)
 
 
+def source_danger_zone(library_id, source_id):
+    """The one link to the removal confirm page, set apart from the version operations (LL-207).
+
+    No form here: the deletion is irreversible, so the post happens from its own page, after a
+    checkbox and a reason.
+    """
+    href = f"/page/libraries/{escape(library_id)}/sources/{escape(source_id)}/remove"
+    return f'<section class="source-danger">{_link("删除这份来源", href, css="danger-link")}</section>'
+
+
+def remove_confirm_page(library_id, source_id, title, filename, is_pdf, affected, warnings, back):
+    """The page that confirms the removal of one source (LL-207).
+
+    It says what is deleted, which articles change, that the step cannot be undone; the form asks
+    for a checkbox and a reason before it posts to the same address. ``affected`` holds the
+    articles that cite the source below the three article categories, as ``_mark_articles`` saw
+    them when the page was opened.
+    """
+    base = f"/page/libraries/{escape(library_id)}/sources/{escape(source_id)}"
+    parts = [
+        '<section class="remove-confirm">',
+        "<h1>删除这份来源</h1>",
+        '<p class="remove-source-name">标题：'
+        f"{escape(title or '没填')}　文件名：{escape(filename or '没填')}</p>",
+        "<h2>会删掉什么</h2>",
+        '<ul class="remove-what">',
+        "<li>这份来源的文件。</li>",
+    ]
+    if is_pdf:
+        parts.append("<li>上传时的原件和位置表。</li>")
+    parts += [
+        "</ul>",
+        '<p class="remove-warning">这一步撤不回。</p>',
+        "<h2>会改到哪些文章</h2>",
+    ]
+    if affected:
+        parts.append('<ul class="remove-affected">')
+        for path in affected:
+            parts.append(
+                "<li>"
+                f"{_link(path, view_url(library_id, path))}"
+                "——里面引用它的地方会被删掉；<code>sources</code> 里只有它的文章会整篇删掉。</li>"
+            )
+        parts.append("</ul>")
+    else:
+        parts.append('<p class="empty">没有文章引用它。</p>')
+    if warnings:
+        parts.append('<ul class="warnings">')
+        parts += [f"<li>{escape(warning)}</li>" for warning in warnings]
+        parts.append("</ul>")
+    parts += [
+        '<p class="form-note">打开这一页的时候是上面这样；提交前库可能又变了。</p>',
+        f'<form method="post" action="{base}">',
+        '<label><input type="checkbox" name="confirm" value="yes" required> 我知道这一步撤不回</label>',
+        "<label>原因（写进提交说明，以后在历史里看得到） "
+        '<input type="text" name="reason" required maxlength="500"></label>',
+        '<button type="submit">确认删除</button>',
+        "</form>",
+        f'<p class="back-row">{_link("不删，回去", back)}</p>',
+        "</section>",
+    ]
+    return document("删除这份来源", "\n".join(parts))
+
+
 def source_result_page(library_id, action, body):
-    """The result of an expire, a reinstate or a validity change, as ``ask_result_page`` is.
+    """The result of an expire, a reinstate, a validity change or a removal, as ``ask_result_page``
+    is.
 
     ``body`` is the answer of the ``*_with`` function. ``body['superseded_by_path']``, which the
-    route adds when it can, links the source that superseded this one.
+    route adds when it can, links the source that superseded this one; ``body['reason']``, which
+    the removal route adds, is the sentence the user gave (LL-207).
     """
     source = body.get("source") or {}
     status = source.get("status") or ""
@@ -504,54 +570,73 @@ def source_result_page(library_id, action, body):
         "expire": "已过期" if status != "superseded" else "已被取代",
         "reinstate": "已恢复成现行",
         "validity": "已改有效期",
+        "remove": "已删除",
     }
     title = titles.get(action, "来源已更新")
     parts = ['<section class="source-result">', f"<h1>{escape(title)}</h1>"]
-    validity_line = _validity_line(source.get("valid_from"), source.get("valid_until"))
-    parts.append("<h2>这份来源现在的情况</h2>")
-    parts.append(
-        '<ul class="source-now">'
-        f'<li class="source-file">文件：{escape(source.get("filename") or "")}</li>'
-        f'<li class="source-status">状态：{escape(STATUS_LABELS.get(status, status))}</li>'
-        f'<li class="source-validity">有效期：{validity_line}</li>'
-        f'<li class="source-reason">原因：{escape(source.get("reason") or "没填")}</li>'
-        "</ul>"
-    )
-    if status == "superseded" and source.get("superseded_by"):
-        superseded_by_path = body.get("superseded_by_path")
-        if superseded_by_path:
-            href = view_url(library_id, superseded_by_path)
-            parts.append(f'<p class="superseded-by">取代它的来源：{_link(superseded_by_path, href)}</p>')
-        else:
-            parts.append('<p class="superseded-by">取代它的来源已不在库里。</p>')
-    parts.append("<h2>受影响的文章</h2>")
+    if action == "remove":
+        parts.append(
+            '<p class="removed-file">已删除：'
+            f"{escape(source.get('filename') or source.get('path') or '这份来源')}</p>"
+        )
+        if reason := body.get("reason"):
+            parts.append(f'<p class="source-reason">原因：{escape(reason)}</p>')
+    else:
+        validity_line = _validity_line(source.get("valid_from"), source.get("valid_until"))
+        parts.append("<h2>这份来源现在的情况</h2>")
+        parts.append(
+            '<ul class="source-now">'
+            f'<li class="source-file">文件：{escape(source.get("filename") or "")}</li>'
+            f'<li class="source-status">状态：{escape(STATUS_LABELS.get(status, status))}</li>'
+            f'<li class="source-validity">有效期：{validity_line}</li>'
+            f'<li class="source-reason">原因：{escape(source.get("reason") or "没填")}</li>'
+            "</ul>"
+        )
+        if status == "superseded" and source.get("superseded_by"):
+            superseded_by_path = body.get("superseded_by_path")
+            if superseded_by_path:
+                href = view_url(library_id, superseded_by_path)
+                parts.append(f'<p class="superseded-by">取代它的来源：{_link(superseded_by_path, href)}</p>')
+            else:
+                parts.append('<p class="superseded-by">取代它的来源已不在库里。</p>')
+    removing = action == "remove"
+    parts.append(f"<h2>{'改写的文章' if removing else '受影响的文章'}</h2>")
     affected = body.get("affected_articles") or []
     if not affected:
-        parts.append('<p class="empty">没有文章引用它，不用重写。</p>')
+        empty = "没有文章要改。" if removing else "没有文章引用它，不用重写。"
+        parts.append(f'<p class="empty">{empty}</p>')
     else:
         parts.append('<ul class="affected-articles">')
         parts += [f"<li>{_link(path, view_url(library_id, path))}</li>" for path in affected]
         parts.append("</ul>")
-    for heading, key, css in (
-        ("删掉的文章", "deleted_articles", "deleted-articles"),
-        ("连带改过的来源", "changed_sources", "changed-sources"),
-    ):
-        listed = body.get(key) or []
-        if not listed:
-            continue
-        parts.append(f"<h2>{heading}</h2>")
-        parts.append(f'<ul class="{css}">')
-        parts += [f"<li>{_link(path, view_url(library_id, path))}</li>" for path in listed]
+    deleted = body.get("deleted_articles") or []
+    if deleted or removing:
+        parts.append("<h2>删掉的文章</h2>")
+        if deleted:
+            parts.append('<ul class="deleted-articles">')
+            # the files are gone: their paths as text, never a link back to a 404 (LL-207)
+            parts += [f"<li>{escape(path)}</li>" for path in deleted]
+            parts.append("</ul>")
+        else:
+            parts.append('<p class="empty">没有文章被整篇删掉。</p>')
+    changed = body.get("changed_sources") or []
+    if changed:
+        parts.append("<h2>连带改过的来源</h2>")
+        parts.append('<ul class="changed-sources">')
+        parts += [f"<li>{_link(path, view_url(library_id, path))}</li>" for path in changed]
         parts.append("</ul>")
     warnings = body.get("warnings") or []
     if warnings:
         parts.append('<ul class="warnings">')
         parts += [f"<li>{escape(warning)}</li>" for warning in warnings]
         parts.append("</ul>")
-    href = view_url(library_id, source.get("path") or "")
     parts.append(f'<p class="revision">库现在是第 {escape(body.get("revision"))} 版</p>')
     library_href = f"/page/libraries/{escape(library_id)}"
-    back_row = f"{_link('回到这份来源', href)}　{_link('回到库', library_href)}"
+    if removing:
+        back_row = _link("回到库", library_href)  # the source is gone; no link back to a 404
+    else:
+        href = view_url(library_id, source.get("path") or "")
+        back_row = f"{_link('回到这份来源', href)}　{_link('回到库', library_href)}"
     parts.append(f'<p class="back-row">{back_row}</p>')
     parts.append("</section>")
     return document(title, "\n".join(parts))
