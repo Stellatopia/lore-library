@@ -727,8 +727,9 @@ class LibraryHub:
 
     def _note(self, name, key, value):
         """Write ``value`` under ``key`` in the entry of ``name``, or take the key out when there is
-        none; nothing else of the entry and of the registry is touched, and nothing is written when
-        the entry says so already."""
+        none or it is empty, as llm-wiki writes no empty reason; nothing else of the entry and of the
+        registry is touched, and nothing is written when the entry says so already."""
+        value = value or None
         data, entry = self._entry_of(name)
         if entry.get(key) == value:
             return

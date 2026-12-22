@@ -271,6 +271,26 @@ def test_the_reason_is_written_only_when_one_is_given(root, hub):
     assert "archive_reason" not in json.dumps(data["wikis"])
 
 
+def test_an_empty_reason_is_as_none_when_the_directory_is_not_yet_moved(root, hub, monkeypatch):
+    """An empty reason is taken as none from the moment the registry would hold it: stopped between
+    that moment and the moving of the directory, the library is in use still and its entry has no
+    ``archive_reason``, not an empty one; the registry is not written at all."""
+
+    def not_moved(*arguments, **keywords):
+        raise LibraryError("io-failure", "stopped before the directory was moved")
+
+    identity = made_and_closed(hub)
+    registry = registered(root)
+    with monkeypatch.context() as stopped:
+        stopped.setattr(library_hub, "_shift", not_moved)
+        with pytest.raises(LibraryError):
+            hub.archive(identity, expected_revision=1, reason="")
+    assert (root / TOPICS / "attendance").is_dir()  # still in use
+    assert registered(root) == registry  # no key in the place of the reason
+    hub.archive(identity, expected_revision=1, reason="")
+    archived(root, identity)  # ended once made: no empty reason in the entry of the archived library
+
+
 def test_an_archived_library_is_not_listed_by_default_and_is_not_opened(root, hub):
     identity = made_and_closed(hub)
     hub.archive(identity, expected_revision=1)
