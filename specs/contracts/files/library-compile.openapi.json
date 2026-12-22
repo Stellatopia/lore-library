@@ -5,6 +5,57 @@
     "version": "1.0.0"
   },
   "paths": {
+    "/v1/libraries/{library_id}/relations": {
+      "get": {
+        "operationId": "listRelations",
+        "summary": "List the relations of the library",
+        "description": "The lines of lore/relations.jsonl (LL-L4d #142), in the order the file holds them: the article-cites-source, article-see-also, concept-relation and source-supersedes rows of the last compile. A kind that is not one of the four is 422; a library that is not there is 404, an archived one 409; the file that is not there yet is an empty list.",
+        "parameters": [
+          {
+            "name": "library_id",
+            "in": "path",
+            "required": true,
+            "schema": {"type": "string"}
+          },
+          {
+            "name": "kind",
+            "in": "query",
+            "schema": {
+              "type": "string",
+              "enum": ["article-cites-source", "article-see-also", "concept-relation", "source-supersedes"]
+            },
+            "description": "Only the rows of this kind, when it is given."
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "The rows, in the order of the file, all of them or only those of kind.",
+            "content": {
+              "application/json": {
+                "schema": {"$ref": "#/components/schemas/RelationsPage"},
+                "example": {
+                  "relations": [
+                    {"kind": "concept-relation", "article": "wiki/references/msft-fy2024.md", "n": 0,
+                     "subject": "微软", "subject_type": "organization", "verb": "reports",
+                     "object": "营业利润", "object_type": "metric",
+                     "value": "109433", "unit": "百万美元", "qualifiers": {"报告期": "2024 财年"},
+                     "note": "按年报的口径",
+                     "evidence": [{"key": "k5", "path": "raw/papers/2026-07-30-10k-excerpt.md",
+                                   "start_line": 40, "end_line": 40,
+                                   "quote": "营业利润为 109,433 百万美元。",
+                                   "source_id": "3b5d52f1e1d4ef2b0a9c1e8f6a2d7c4b9e0f3a6d8c1b4e7f0a3d6c9b2e5f8a1d",
+                                   "source_status": "current"}]}
+                  ]
+                }
+              }
+            }
+          },
+          "404": {"description": "Library not found, as a problem of the library contract."},
+          "409": {"description": "Archived library, as a problem of the library contract."},
+          "422": {"description": "A kind that is not one of the four, as a problem of the library contract."}
+        }
+      }
+    },
     "/v1/libraries/{library_id}/wiki/generate": {
       "parameters": [
         {
@@ -847,6 +898,14 @@
             ]
           }
         }
+      },
+      "RelationsPage": {
+        "type": "object",
+        "description": "The rows of lore/relations.jsonl, all of them or only those of one kind.",
+        "properties": {
+          "relations": {"type": "array", "items": {"type": "object"}}
+        },
+        "required": ["relations"]
       },
       "CompiledArticle": {
         "type": "object",

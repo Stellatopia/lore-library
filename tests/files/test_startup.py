@@ -48,6 +48,7 @@ LIBRARY_PATHS = {  # the libraries (LL-L2d-1b) and the sources (LL-L2d-1c); cont
     "/v1/libraries/{library_id}/wiki/{filename}",
     "/v1/libraries/{library_id}/wiki/backlog",
     "/v1/libraries/{library_id}/wiki/generate",  # the compile (LL-L4b-2 #141)
+    "/v1/libraries/{library_id}/relations",  # the relations (LL-L4d #142)
     "/v1/runs/{run_id}",
 }
 

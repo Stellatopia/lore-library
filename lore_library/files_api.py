@@ -138,9 +138,9 @@ def started(app, *, root, runtime_dir, libraries, max_upload_bytes=None, model=N
         app.state.libraries = OpenLibraries(hub) if libraries is None else libraries
         app.state.model = model
         if hooks is None:
-            from lore_library.files_compile import DefaultCompileHooks
+            from lore_library.files_relations import CompileHooks
 
-            hooks = DefaultCompileHooks()
+            hooks = CompileHooks()  # [L4d] #142: the rebuild of lore/relations.jsonl is real
         app.state.hooks = hooks
         try:
             yield
@@ -1128,3 +1128,6 @@ def register(app):
     app.include_router(wiki)
     app.include_router(runs)
     app.include_router(compile_router)
+    from lore_library.files_relations import relations_router  # the relations, one line more
+
+    app.include_router(relations_router)
