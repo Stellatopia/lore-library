@@ -304,6 +304,7 @@ def test_an_archived_library_is_not_listed_by_default_and_is_not_opened(root, hu
     }
     assert listed(hub) == []  # the default
     assert listed(hub, "archived") == [old] and listed(hub, "all") == [old]
+    assert hub.archived_revision("attendance") == 2  # the revision archiving answered (LL-204)
     for asking in (hub.entry, hub.open_library):
         with pytest.raises(LibraryError) as refused:
             asking(identity)
@@ -311,6 +312,12 @@ def test_an_archived_library_is_not_listed_by_default_and_is_not_opened(root, hu
     hub.restore(identity, expected_revision=2)
     assert listed(hub) == [{**old, "path": "topics/attendance", "status": "active"}]
     hub.open_library(identity).close()
+
+
+def test_the_revision_of_a_library_without_a_repository_is_none(root, hub):
+    """A directory below the archive that Git cannot count says no revision (LL-204)."""
+    (root / TOPICS / ARCHIVED / "empty").mkdir(parents=True)
+    assert hub.archived_revision("empty") is None
 
 
 # ---- what is refused --------------------------------------------------------------------------
