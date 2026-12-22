@@ -6,6 +6,7 @@ from a library, the registry or a request is escaped.
 
 from urllib.parse import urlencode
 
+from lore_library.library_disk import RAW_TYPES
 from lore_library.page import render
 
 escape = render.escape  # text of HTML, in text and in an attribute, whatever the value was
@@ -172,6 +173,10 @@ def library_page(title, name, overview, tree, *, library_id, uncommitted=0):
         f'<form method="post" action="{base}/sources" enctype="multipart/form-data" '
         'data-waiting="#upload-waiting">\n'
         '<input type="file" name="file" required>\n'
+        '<label>目录 <select name="type">\n'
+        '<option value="">按扩展名自动</option>\n'
+        + "".join(f'<option value="{escape(kind)}">{escape(kind)}</option>' for kind in RAW_TYPES)
+        + "\n</select></label>\n"
         '<button type="submit">上传</button>\n'
         '<span id="upload-waiting" class="waiting"></span>\n'
         "</form>\n"
@@ -194,7 +199,8 @@ def library_page(title, name, overview, tree, *, library_id, uncommitted=0):
         f"{notice}\n"
         '<section class="overview">\n'
         "<h2>概况</h2>\n"
-        f'<p class="count sources">来源：{overview["sources"]} 篇</p>\n'
+        '<p class="count sources">'
+        f"来源：{overview['sources']} 篇（{_link('来源列表', f'{base}/sources')}）</p>\n"
         f'<p class="count articles">文章：{overview["articles"]} 篇</p>\n'
         f'<p class="count needs-recompile">待重写的文章：{overview["needs_recompile"]} 篇</p>\n'
         f'<p class="last-compile">上次编译：{escape(compile_time)}</p>\n'
@@ -284,6 +290,67 @@ def citation_table(rows):
         "<th>键</th><th>来源标题</th><th>行</th><th>核对</th>"
         "</tr></thead>\n<tbody>\n" + "\n".join(body) + "\n</tbody>\n</table>\n</section>"
     )
+
+
+def sources_page(library_id, items, warnings=(), unreadable_count=0):
+    """The list of the sources of a library: one row per source, the title linked to its page.
+
+    ``items`` are the records of ``library.sources()``. ``warnings`` are the paths the library
+    could not read and the sentences about a status written wrong; ``unreadable_count`` is how
+    many of them could not be read at all, said in the sentence above the list.
+    """
+    parts = ['<section class="sources-list">', "<h1>来源列表</h1>"]
+    if warnings:
+        note = ""
+        if unreadable_count:
+            note = f'<p class="warning-note">有 {unreadable_count} 份来源的文件头读不了，没列进来。</p>'
+        listed = "".join(f"<li>{escape(w)}</li>" for w in warnings)
+        parts.append(note + f'<ul class="warnings">{listed}</ul>')
+    if not items:
+        parts.append('<p class="empty">还没有来源。</p>')
+    else:
+        rows = []
+        for record in items:
+            path = record["path"]
+            filename = record.get("filename") or path.rsplit("/", 1)[-1]
+            title = record.get("title") or filename
+            status = record.get("status") or "current"
+            label = {"current": "现行", "expired": "过期", "superseded": "被取代"}.get(status, status)
+            fields = record.get("frontmatter") or {}
+            valid_from = fields.get("lore_valid_from")
+            valid_until = fields.get("lore_valid_until")
+            if valid_from and valid_until:
+                valid = f"{valid_from} 至 {valid_until}"
+            elif valid_from or valid_until:
+                valid = valid_from or valid_until
+            else:
+                valid = "没填"
+            action = ""
+            if record.get("format") == "pdf":
+                action = _link(
+                    "下载原件",
+                    f"/page/libraries/{escape(library_id)}/sources/{escape(record['source_id'])}/original",
+                    css="download",
+                )
+            rows.append(
+                '<tr class="source-row">'
+                f'<td class="source-title">{_link(title, view_url(library_id, path))}</td>'
+                f'<td class="source-filename">{escape(filename)}</td>'
+                f'<td class="source-type">{escape(record["type"])}</td>'
+                f'<td class="source-ingested">{escape(record["ingested"])}</td>'
+                f'<td class="source-status"><span class="badge {escape(status)}">{escape(label)}</span></td>'
+                f'<td class="source-valid">{escape(valid)}</td>'
+                f'<td class="source-actions">{action}</td>'
+                "</tr>"
+            )
+        parts.append(
+            '<table class="source-table">\n<thead><tr>'
+            "<th>标题</th><th>文件名</th><th>类型</th><th>入库日期</th><th>状态</th><th>有效期</th><th>操作</th>"
+            "</tr></thead>\n<tbody>\n" + "\n".join(rows) + "\n</tbody>\n</table>"
+        )
+    parts.append(f'<p><a class="back" href="/page/libraries/{escape(library_id)}">回到库</a></p>')
+    parts.append("</section>")
+    return document("来源列表", "\n".join(parts))
 
 
 def frontmatter_details(head):
