@@ -167,6 +167,9 @@ def library_page(title, name, overview, tree, *, library_id, uncommitted=0):
         notice = f'<p class="notice uncommitted">库里有 {uncommitted} 个没提交的改动</p>'
     compile_time = overview["last_compile"] or "还没有编译过"
     base = f"/page/libraries/{escape(library_id)}"
+    reads = _link("积压清单", f"{base}/backlog")
+    reads += f"　{_link('关系', f'{base}/relations')}"
+    reads += f"　{_link('索引状态', f'{base}/index')}"
     actions = (
         '<section class="actions">\n'
         "<h2>上传来源</h2>\n"
@@ -184,6 +187,17 @@ def library_page(title, name, overview, tree, *, library_id, uncommitted=0):
         f'<form method="post" action="{base}/compile" data-waiting="#compile-waiting">\n'
         '<button type="submit">编译</button>\n'
         '<span id="compile-waiting" class="waiting"></span>\n'
+        "</form>\n"
+        f'<form method="post" action="{base}/compile" data-waiting="#compile-all-waiting">\n'
+        '<input type="hidden" name="scope" value="all">\n'
+        '<button type="submit">全量编译</button>\n'
+        '<span id="compile-all-waiting" class="waiting"></span>\n'
+        "</form>\n"
+        '<p class="form-note">全量编译把每份来源都当作没覆盖、每篇文章都当作待重写，比平时慢得多。</p>\n'
+        "<h2>索引</h2>\n"
+        f'<form method="post" action="{base}/index" data-waiting="#index-rebuild-waiting">\n'
+        '<button type="submit">重建索引</button>\n'
+        '<span id="index-rebuild-waiting" class="waiting"></span>\n'
         "</form>\n"
         "<h2>提问</h2>\n"
         f'<form method="post" action="{base}/ask" data-waiting="#ask-waiting">\n'
@@ -204,6 +218,7 @@ def library_page(title, name, overview, tree, *, library_id, uncommitted=0):
         f'<p class="count articles">文章：{overview["articles"]} 篇</p>\n'
         f'<p class="count needs-recompile">待重写的文章：{overview["needs_recompile"]} 篇</p>\n'
         f'<p class="last-compile">上次编译：{escape(compile_time)}</p>\n'
+        f'<p class="reads">{reads}</p>\n'
         "</section>\n"
         f"{actions}"
     )
@@ -523,6 +538,159 @@ def _error_text(error):
     return f"{code}: {detail}" if detail else code
 
 
+def backlog_page(library_id, survey):
+    """The three lists of the backlog of a library, as ``survey`` holds them: a current source no
+    article covers, an article flagged for a rewrite, an article whose stale sources went out of
+    step with what its front matter records. ``warnings`` are the articles that cannot be read."""
+    base = f"/page/libraries/{escape(library_id)}"
+    parts = ['<section class="backlog">', "<h1>积压清单</h1>"]
+    sections = (
+        (
+            "没覆盖的来源",
+            "现行、却没有任何文章引用它的来源。给它们写文章，或者等下一次全量编译。",
+            [
+                f"{_link(item.get('title') or item['path'], view_url(library_id, item['path']))}"
+                f"（{escape(item.get('type') or '')}）"
+                for item in survey.get("uncovered") or []
+            ],
+        ),
+        (
+            "待重写的文章",
+            "文件头里记着待重写的文章。",
+            [
+                _link(item.get("title") or item["path"], view_url(library_id, item["path"]))
+                for item in survey.get("flagged") or []
+            ],
+        ),
+        (
+            "过时的文章",
+            "引用了过期或被取代的来源、文件头里记的却对不上的文章。",
+            [
+                _link(item.get("title") or item["path"], view_url(library_id, item["path"]))
+                for item in survey.get("stale") or []
+            ],
+        ),
+    )
+    for heading, note, items in sections:
+        parts.append("<h2>" + escape(heading) + "</h2>")
+        parts.append(f'<p class="section-note">{escape(note)}</p>')
+        if not items:
+            parts.append('<p class="empty">没有</p>')
+        else:
+            parts.append('<ul class="backlog-list">')
+            parts += [f"<li>{item}</li>" for item in items]
+            parts.append("</ul>")
+    warnings = survey.get("warnings") or []
+    if warnings:
+        parts.append('<ul class="warnings">')
+        parts += [f"<li>{escape(warning)}</li>" for warning in warnings]
+        parts.append("</ul>")
+    parts.append(f'<p><a class="back" href="{base}">回到库</a></p>')
+    parts.append("</section>")
+    return document("积压清单", "\n".join(parts))
+
+
+RELATION_SECTIONS = (
+    ("article-cites-source", "文章引用来源"),
+    ("article-see-also", "文章互见"),
+    ("concept-relation", "概念关系"),
+    ("source-supersedes", "来源取代"),
+)
+
+
+def relations_page(library_id, relations):
+    """The lines of ``lore/relations.jsonl`` in one table per kind. The columns of a table are
+    every key of the kind, in the order it first appeared; the values are text, never links."""
+    base = f"/page/libraries/{escape(library_id)}"
+    parts = ['<section class="relations">', "<h1>关系</h1>"]
+    for kind, heading in RELATION_SECTIONS:
+        rows = [row for row in relations if row.get("kind") == kind]
+        parts.append("<h2>" + escape(heading) + "</h2>")
+        if not rows:
+            parts.append('<p class="empty">没有</p>')
+            continue
+        columns = []
+        for row in rows:
+            for key in row:
+                if key not in columns:
+                    columns.append(key)
+        body = []
+        for row in rows:
+            values = []
+            for key in columns:
+                value = row.get(key)
+                if isinstance(value, list):
+                    text = "、".join(str(item) for item in value)
+                elif value is None:
+                    text = ""
+                else:
+                    text = str(value)
+                values.append(f'<td class="relation-value">{escape(text)}</td>')
+            body.append('<tr class="relation-row">' + "".join(values) + "</tr>")
+        head = "".join(f"<th>{escape(column)}</th>" for column in columns)
+        parts.append(
+            '<table class="relation-table">\n<thead><tr>'
+            + head
+            + "</tr></thead>\n<tbody>\n"
+            + "\n".join(body)
+            + "\n</tbody>\n</table>"
+        )
+    parts.append(f'<p><a class="back" href="{base}">回到库</a></p>')
+    parts.append("</section>")
+    return document("关系", "\n".join(parts))
+
+
+def _index_fields(status, duration=None):
+    """The lines of the index status, shared by the status page and the result of a rebuild."""
+    collections = status.get("collections") or {}
+    wiki, raw = collections.get("wiki"), collections.get("raw")
+    raw_files = status.get("raw_files")
+    parts = [
+        '<p class="index-engine">引擎：'
+        f"{escape(status.get('engine') or '')}，方式：{escape(status.get('mode') or '')}</p>",
+        '<p class="index-collection">wiki collection：'
+        f"{escape(wiki or '')}，{escape(status.get('wiki_files'))} 个文件</p>",
+        '<p class="index-collection">raw collection：'
+        + (f"{escape(raw)}，{escape(raw_files)} 个文件" if raw else "没有")
+        + "</p>",
+    ]
+    if status.get("dirty"):
+        parts.append('<p class="notice">有没提交的改动，数字可能不准。</p>')
+    if status.get("current"):
+        parts.append('<p class="index-current">索引是最新的。</p>')
+    else:
+        parts.append('<p class="index-current">索引落后了，重建一下。</p>')
+    if duration is not None:
+        parts.append(f'<p class="index-duration">用了 {escape(duration)} 秒</p>')
+    return parts
+
+
+def index_page(library_id, status):
+    """The status of the search index of a library, read only, with the form that rebuilds it."""
+    base = f"/page/libraries/{escape(library_id)}"
+    parts = ['<section class="index">', "<h1>索引状态</h1>", *_index_fields(status)]
+    parts += [
+        f'<form method="post" action="{base}/index" data-waiting="#index-rebuild-waiting">\n'
+        '<button type="submit">重建索引</button>\n'
+        '<span id="index-rebuild-waiting" class="waiting"></span>\n'
+        "</form>",
+        f'<p><a class="back" href="{base}">回到库</a></p>',
+        "</section>",
+    ]
+    return document("索引状态", "\n".join(parts))
+
+
+def index_result_page(library_id, status, duration):
+    """The page after a rebuild: the same fields as the status page, plus the elapsed time."""
+    base = f"/page/libraries/{escape(library_id)}"
+    parts = ['<section class="index">', "<h1>索引已重建</h1>", *_index_fields(status, duration)]
+    parts += [
+        f'<p><a class="back" href="{base}">回到库</a></p>',
+        "</section>",
+    ]
+    return document("索引已重建", "\n".join(parts))
+
+
 def compile_result_page(library_id, report):
     """The result of a compile: status, counts, why an article was not accepted, elapsed time and
     whether the search index was updated."""
@@ -533,6 +701,7 @@ def compile_result_page(library_id, report):
         '<section class="compile-result">',
         "<h1>编译结果</h1>",
         f'<p class="compile-status">状态：{escape(status)}</p>',
+        f'<p class="compile-scope">范围：{"全量" if report.get("scope") == "all" else "增量"}</p>',
         f'<p class="compile-written">写了 {len(articles)} 篇</p>',
     ]
     if report.get("failure_reason"):

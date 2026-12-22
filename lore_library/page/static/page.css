@@ -263,8 +263,41 @@ body {
 .source-now,
 .affected-articles,
 .deleted-articles,
-.changed-sources {
+.changed-sources,
+.backlog-list,
+.warnings {
   padding-left: 1.2rem;
+}
+
+.reads {
+  margin-top: 0.75rem;
+}
+
+.section-note,
+.form-note {
+  color: var(--muted);
+  margin: 0.25rem 0 0.5rem;
+}
+
+.relation-table {
+  border-collapse: collapse;
+  width: 100%;
+  margin-bottom: 1rem;
+}
+
+.relation-table th,
+.relation-table td {
+  border: 1px solid var(--line);
+  padding: 0.25rem 0.5rem;
+  text-align: left;
+  vertical-align: top;
+}
+
+.index-collection,
+.index-current,
+.index-duration,
+.index-engine {
+  margin: 0.4rem 0;
 }
 
 @media (max-width: 720px) {

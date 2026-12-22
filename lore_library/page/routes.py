@@ -10,6 +10,7 @@ shown. Nothing here writes a library file.
 import json
 import posixpath
 import re
+import time
 from pathlib import Path
 from urllib.parse import urlsplit
 
@@ -29,7 +30,9 @@ from lore_library.files_api import (
     problem_for,
 )
 from lore_library.files_ask import ask_route
-from lore_library.files_compile import generate_wiki, needs_recompile
+from lore_library.files_compile import generate_wiki, needs_recompile, survey
+from lore_library.files_index import status_of
+from lore_library.files_relations import list_relations
 from lore_library.files_versions import (
     _date,
     _reason,
@@ -112,6 +115,15 @@ async def form_text(request):
 
 async def empty_receive():
     return {"type": "http.request", "body": b"", "more_body": False}
+
+
+def json_receive(raw):
+    """A receive that answers the inner request of a page action with ``raw`` as its body."""
+
+    async def receive():
+        return {"type": "http.request", "body": raw, "more_body": False}
+
+    return receive
 
 
 class PageRoute(APIRoute):
@@ -411,10 +423,53 @@ async def upload_page(request: Request, library_id: str):
     return RedirectResponse(views.view_url(library_id, record["path"]), status_code=303)
 
 
+@pages.get("/page/libraries/{library_id}/backlog")
+async def backlog_page(request: Request, library_id: str):
+    """The three lists of the backlog: uncovered sources, flagged articles, stale articles."""
+    library = request.app.state.libraries.get(library_id)
+    survey_of = await run_in_threadpool(survey, library)
+    return html(views.backlog_page(library_id, survey_of))
+
+
+@pages.get("/page/libraries/{library_id}/relations")
+async def relations_page(request: Request, library_id: str):
+    """The lines of ``lore/relations.jsonl``, grouped into one table per kind."""
+    library = request.app.state.libraries.get(library_id)
+    body = await list_relations(request, library_id, library)
+    return html(views.relations_page(library_id, body.get("relations") or []))
+
+
+@pages.get("/page/libraries/{library_id}/index")
+async def index_page(request: Request, library_id: str):
+    """The status of the search index, read only: nothing is updated."""
+    library = request.app.state.libraries.get(library_id)
+    status = await run_in_threadpool(
+        status_of, request.app.state.qmd, request.app.state.qmd_home, library, False
+    )
+    return html(views.index_page(library_id, status))
+
+
+@pages.post("/page/libraries/{library_id}/index")
+async def rebuild_index_page(request: Request, library_id: str):
+    """The rebuild of the search index: every collection brought current, and how long it took."""
+    library = request.app.state.libraries.get(library_id)
+    began = time.monotonic()
+    status = await run_in_threadpool(
+        status_of, request.app.state.qmd, request.app.state.qmd_home, library, True
+    )
+    duration_s = round(time.monotonic() - began, 3)
+    return html(views.index_result_page(library_id, status, duration_s))
+
+
 @pages.post("/page/libraries/{library_id}/compile")
 async def compile_page(request: Request, library_id: str):
     library = request.app.state.libraries.get(library_id)
-    inner = Request(request.scope, empty_receive)
+    form = await form_text(request)
+    scope = form.get("scope") or "incremental"
+    if scope not in ("incremental", "all"):
+        raise Problem("invalid-input")
+    body = json.dumps({"scope": scope}).encode("utf-8")
+    inner = Request(request.scope, json_receive(body))
     report = await generate_wiki(inner, library_id, library)
     return html(views.compile_result_page(library_id, report))
 
