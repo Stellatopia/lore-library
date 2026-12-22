@@ -419,8 +419,47 @@ PLAN_FAULTS = {
 }
 
 
-def _plan_fault_lines(errors, plan):
-    """One line per entry of ``errors``, in the same order: which article, which rule, how to fix."""
+def _input_too_large_block(error, plan, records, shown_chars, limit, titles):
+    """The block about one ``input-too-large``: the account of the article, one line per source
+    with its size and its lines, and the way out. ``None`` when the numbers are not at hand."""
+    match = re.fullmatch(r"articles\[(\d+)\]\.sources", error["path"])
+    numbers = re.fullmatch(r"(.+): (\d+) characters", error["detail"])
+    if not match or not numbers or records is None or shown_chars is None or limit is None:
+        return None
+    index, slug, total = int(match.group(1)), numbers.group(1), int(numbers.group(2))
+    item = plan["articles"][index] if isinstance(plan, dict) else None
+    sources = item.get("sources") if isinstance(item, dict) else None
+    if not isinstance(sources, list):
+        return None
+    lines = [
+        f"articles[{index}].sources input-too-large：第 {index + 1} 篇（{slug}，标题“{titles.get(index)}”）"
+        f"的来源加起来 {total} 个字符，上限 {limit}，超了 {total - limit} 个。"
+        "数的是写文章时放进提示的那部分：每份来源正文的每一行，前面加 L<行号>|、后面加换行。"
+    ]
+    listed = [
+        (path, shown_chars.get(path, 0)) for path in sources if isinstance(path, str) and path in records
+    ]
+    lines.extend(
+        f"- {path}：{size} 个字符（{records[path]['line_count']} 行）"
+        for path, size in sorted(listed, key=lambda pair: pair[1], reverse=True)
+    )
+    alone = sorted({path for path, size in listed if size > limit})
+    if alone:
+        names = "、".join(alone)
+        lines.append(
+            f"其中 {names} 一份就超过上限，任何文章都不能直接用它。"
+            "把它拆成几份小一点的文件分别上传（比如按章节拆），或者这一篇先不引用它。"
+        )
+    else:
+        lines.append(
+            "没有哪一份单独超过上限，是几份加起来超的：把其中一两份分给别的文章，或放进 not_covered。"
+        )
+    return lines
+
+
+def _plan_fault_lines(errors, plan, records=None, shown_chars=None, limit=None):
+    """One line per entry of ``errors``, in the same order: which article, which rule, how to fix.
+    An ``input-too-large`` with the numbers at hand becomes a block of lines instead of one."""
     first_seen, titles = {}, {}
     if isinstance(plan, dict):
         for index, item in enumerate(plan.get("articles") or []):
@@ -430,6 +469,11 @@ def _plan_fault_lines(errors, plan):
     lines = []
     for error in errors:
         where, code, detail = error["path"], error["code"], error["detail"]
+        if code == "input-too-large":
+            block = _input_too_large_block(error, plan, records, shown_chars, limit, titles)
+            if block is not None:
+                lines.extend(block)
+                continue
         said = PLAN_FAULTS.get(code)
         note = said if said else f"违反了 {code} 这一条要求"
         match = re.fullmatch(r"articles\[(\d+)\](?:\.\w+)?", where)
@@ -950,7 +994,11 @@ def _compile(library, hooks, scope, report, call, env):
         _check_plan(plan, uncovered, flagged | stale, readable, records, limit, shown_chars) if plan else []
     )
     if not plan or errors:
-        detail = "模型的回复两次都不是一个 JSON 对象。" if not plan else _plan_fault_lines(errors, plan)
+        detail = (
+            "模型的回复两次都不是一个 JSON 对象。"
+            if not plan
+            else _plan_fault_lines(errors, plan, records, shown_chars, limit)
+        )
         report.update(
             status="failed", failure_reason="compile-plan-invalid", errors=errors, failure_detail=detail
         )
