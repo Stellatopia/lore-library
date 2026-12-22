@@ -131,6 +131,7 @@ def started(app, *, root, runtime_dir, libraries, max_upload_bytes=None):
     with locked(settings.runtime_dir, hub.path):
         app.state.hub = hub
         app.state.settings = settings
+        app.state.runtime_dir = settings.runtime_dir
         app.state.libraries = OpenLibraries(hub) if libraries is None else libraries
         try:
             yield
@@ -1095,3 +1096,7 @@ def register(app):
     app.add_exception_handler(LibraryError, library_problem)
     app.include_router(libraries)
     app.include_router(sources)
+    from lore_library.files_compile import runs, wiki  # imported here: it depends on this module
+
+    app.include_router(wiki)
+    app.include_router(runs)

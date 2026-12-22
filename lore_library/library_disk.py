@@ -946,8 +946,13 @@ class DiskLibrary:
             ids.add(named[1].strip().strip("\"'"))
         return ids
 
-    def articles(self):
-        """Every article below ``wiki/concepts``, ``topics`` and ``references``, by path."""
+    def articles(self, *, unreadable=None):
+        """Every article below ``wiki/concepts``, ``topics`` and ``references``, by path.
+
+        An article whose front matter cannot be read is left out: the others are listed all the
+        same. Its path is appended to ``unreadable``, a list the caller passes for them, as
+        ``sources`` does. Read on its own, that article raises ``invalid-article-file``.
+        """
         with self._lock:
             wiki = _chain(os.dup(self._root), WIKI)
             try:
@@ -958,7 +963,15 @@ class DiskLibrary:
                         names = _documents(directory)
                     finally:
                         os.close(directory)
-                    articles += [self._article_record(f"{WIKI}/{category}/{name}") for name in names]
+                    for name in names:
+                        path = f"{WIKI}/{category}/{name}"
+                        try:
+                            articles.append(self._article_record(path))
+                        except LibraryError as error:
+                            if error.reason != "invalid-article-file":
+                                raise
+                            if unreadable is not None:
+                                unreadable.append(path)
             finally:
                 os.close(wiki)
         return sorted(articles, key=lambda article: article["path"])

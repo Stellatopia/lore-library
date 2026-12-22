@@ -1,0 +1,655 @@
+{
+  "openapi": "3.1.0",
+  "info": {
+    "title": "LoreLibrary compile reading API",
+    "version": "1.0.0"
+  },
+  "paths": {
+    "/v1/libraries/{library_id}/wiki": {
+      "parameters": [
+        {
+          "$ref": "#/components/parameters/LibraryId"
+        }
+      ],
+      "get": {
+        "operationId": "listWikiArticles",
+        "summary": "List the articles of the Wiki",
+        "description": "Every article below the three category directories of the Wiki, by path. A file the front matter of which cannot be read, one that cannot be parsed, and one without a single footnote are no article: they are in no list, and their paths are said in warnings.",
+        "responses": {
+          "200": {
+            "description": "The articles and the paths of the files that are none",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "items",
+                    "warnings"
+                  ],
+                  "properties": {
+                    "items": {
+                      "type": "array",
+                      "items": {
+                        "$ref": "#/components/schemas/WikiArticleSummary"
+                      }
+                    },
+                    "warnings": {
+                      "type": "array",
+                      "items": {
+                        "type": "string"
+                      },
+                      "description": "Paths below wiki/ of the files that are no article."
+                    }
+                  }
+                },
+                "example": {
+                  "items": [
+                    {
+                      "slug": "attendance-rules",
+                      "title": "考勤制度",
+                      "category": "references",
+                      "path": "wiki/references/attendance-rules.md",
+                      "summary": "全职员工的工作时间、请假和加班规定。",
+                      "tags": [
+                        "hr",
+                        "attendance"
+                      ],
+                      "sources": [
+                        "raw/articles/2026-12-20-attendance.md"
+                      ],
+                      "updated": "2026-12-20",
+                      "needs_recompile": false
+                    }
+                  ],
+                  "warnings": []
+                }
+              }
+            }
+          },
+          "404": {
+            "$ref": "#/components/responses/LibraryNotFound"
+          }
+        }
+      }
+    },
+    "/v1/libraries/{library_id}/wiki/backlog": {
+      "parameters": [
+        {
+          "$ref": "#/components/parameters/LibraryId"
+        }
+      ],
+      "get": {
+        "operationId": "getWikiBacklog",
+        "summary": "The three lists a compile starts from",
+        "description": "The sources no article covers, the articles flagged for a rewrite, and the articles that are stale. Read from the files as they are now: nothing is committed, a hand edit that is not committed is counted, and the library is not changed.",
+        "responses": {
+          "200": {
+            "description": "The three lists and the paths of the files that are no article",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "uncovered",
+                    "flagged",
+                    "stale",
+                    "warnings"
+                  ],
+                  "properties": {
+                    "uncovered": {
+                      "type": "array",
+                      "items": {
+                        "$ref": "#/components/schemas/UncoveredSource"
+                      }
+                    },
+                    "flagged": {
+                      "type": "array",
+                      "items": {
+                        "$ref": "#/components/schemas/WikiArticleRef"
+                      }
+                    },
+                    "stale": {
+                      "type": "array",
+                      "items": {
+                        "$ref": "#/components/schemas/WikiArticleRef"
+                      }
+                    },
+                    "warnings": {
+                      "type": "array",
+                      "items": {
+                        "type": "string"
+                      }
+                    }
+                  }
+                },
+                "example": {
+                  "uncovered": [
+                    {
+                      "path": "raw/papers/2026-12-21-report.md",
+                      "title": "年度报告节选",
+                      "type": "papers"
+                    }
+                  ],
+                  "flagged": [
+                    {
+                      "slug": "attendance-rules",
+                      "title": "考勤制度",
+                      "path": "wiki/references/attendance-rules.md"
+                    }
+                  ],
+                  "stale": [],
+                  "warnings": []
+                }
+              }
+            }
+          },
+          "404": {
+            "$ref": "#/components/responses/LibraryNotFound"
+          }
+        }
+      }
+    },
+    "/v1/libraries/{library_id}/wiki/{filename}": {
+      "parameters": [
+        {
+          "$ref": "#/components/parameters/LibraryId"
+        },
+        {
+          "name": "filename",
+          "in": "path",
+          "required": true,
+          "schema": {
+            "type": "string",
+            "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]*\\.md$",
+            "description": "The name of the file of the article: the slug and .md. It is looked for in the three category directories; there is no article of that name is 404."
+          }
+        }
+      ],
+      "get": {
+        "operationId": "getWikiArticle",
+        "summary": "Read one article of the Wiki",
+        "description": "The file as it is, everything read out of it, every citation of it and how its check went. The line numbers of the citations are those of the body of the raw file they name; file_line_start, file_line_end and page are where the lines are in the file an editor shows, to jump to them. The lines of the markers are those of the file of the article.",
+        "responses": {
+          "200": {
+            "description": "The article",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "path",
+                    "slug",
+                    "category",
+                    "text",
+                    "frontmatter",
+                    "body_start_line",
+                    "checks",
+                    "markers",
+                    "lore_relations",
+                    "needs_recompile"
+                  ],
+                  "properties": {
+                    "path": {
+                      "type": "string"
+                    },
+                    "slug": {
+                      "type": "string"
+                    },
+                    "category": {
+                      "type": "string",
+                      "enum": [
+                        "concepts",
+                        "topics",
+                        "references"
+                      ]
+                    },
+                    "text": {
+                      "type": "string"
+                    },
+                    "frontmatter": {
+                      "type": "object",
+                      "description": "The front matter as it is read, every value a string or a list of strings."
+                    },
+                    "body_start_line": {
+                      "type": "integer",
+                      "minimum": 1,
+                      "description": "The line of the first line of the body in the file of the article."
+                    },
+                    "checks": {
+                      "type": "array",
+                      "items": {
+                        "$ref": "#/components/schemas/CitationCheck"
+                      }
+                    },
+                    "markers": {
+                      "type": "array",
+                      "items": {
+                        "type": "object",
+                        "required": [
+                          "line",
+                          "key"
+                        ],
+                        "properties": {
+                          "line": {
+                            "type": "integer",
+                            "minimum": 1
+                          },
+                          "key": {
+                            "type": "string",
+                            "pattern": "^k[0-9]+$"
+                          }
+                        }
+                      }
+                    },
+                    "lore_relations": {
+                      "type": "array",
+                      "items": {
+                        "type": "object"
+                      }
+                    },
+                    "needs_recompile": {
+                      "type": "boolean"
+                    }
+                  }
+                },
+                "example": {
+                  "path": "wiki/references/attendance-rules.md",
+                  "slug": "attendance-rules",
+                  "category": "references",
+                  "text": "---\ntitle: \"考勤制度\"\ncategory: \"reference\"\nsources: [\"raw/articles/2026-12-20-attendance.md\"]\n---\n\n# 考勤制度\n\n全职员工每个工作日工作八小时。[^k1]\n\n[^k1]: \"全职员工每个工作日工作八小时。\" — [考勤制度](../../raw/articles/2026-12-20-attendance.md#L3)\n",
+                  "frontmatter": {
+                    "title": "考勤制度",
+                    "category": "reference",
+                    "sources": [
+                      "raw/articles/2026-12-20-attendance.md"
+                    ]
+                  },
+                  "body_start_line": 5,
+                  "checks": [
+                    {
+                      "key": "k1",
+                      "path": "raw/articles/2026-12-20-attendance.md",
+                      "start_line": 3,
+                      "end_line": 3,
+                      "quote": "全职员工每个工作日工作八小时。",
+                      "ok": true,
+                      "code": null,
+                      "detail": null,
+                      "file_line_start": 6,
+                      "file_line_end": 6,
+                      "page": null
+                    }
+                  ],
+                  "markers": [
+                    {
+                      "line": 7,
+                      "key": "k1"
+                    }
+                  ],
+                  "lore_relations": [],
+                  "needs_recompile": false
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "No article of that name is in the three category directories",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                },
+                "example": {
+                  "type": "urn:lorelibrary:problem:wiki-not-found",
+                  "title": "Wiki article not found",
+                  "status": 404
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/runs/{run_id}": {
+      "parameters": [
+        {
+          "name": "run_id",
+          "in": "path",
+          "required": true,
+          "schema": {
+            "type": "string",
+            "format": "uuid",
+            "description": "The id of the run, a UUID v4 the service made when the run began."
+          }
+        }
+      ],
+      "get": {
+        "operationId": "getRun",
+        "summary": "Read one run record",
+        "description": "What the operation answered, its kind, its id, when it started and when it ended, and every call of the model, in order. A run stopped in the middle wrote no record: there is none by that id, and that is 404.",
+        "responses": {
+          "200": {
+            "description": "The record",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RunRecord"
+                },
+                "example": {
+                  "status": "completed",
+                  "kind": "compile",
+                  "run_id": "3f2504e0-4f89-41d3-9a0c-0305e82c3301",
+                  "library_id": "95c4f9df-1fbe-49d9-8275-f330287cc956",
+                  "started_at": "2026-12-20T05:40:19Z",
+                  "ended_at": "2026-12-20T05:52:03Z",
+                  "calls": []
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "No record of that id is below the runtime directory",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                },
+                "example": {
+                  "type": "urn:lorelibrary:problem:run-not-found",
+                  "title": "Run not found",
+                  "status": 404
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  },
+  "components": {
+    "parameters": {
+      "LibraryId": {
+        "name": "library_id",
+        "in": "path",
+        "required": true,
+        "schema": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9][A-Za-z0-9._:-]{7,127}$"
+        },
+        "description": "The id of the library: the wiki_id of its config.md. An id that names no library is 404."
+      }
+    },
+    "responses": {
+      "LibraryNotFound": {
+        "description": "No entry of wikis.json names the id",
+        "content": {
+          "application/problem+json": {
+            "schema": {
+              "$ref": "#/components/schemas/Problem"
+            },
+            "example": {
+              "type": "urn:lorelibrary:problem:library-not-found",
+              "title": "Library not found",
+              "status": 404
+            }
+          }
+        }
+      }
+    },
+    "schemas": {
+      "Problem": {
+        "type": "object",
+        "required": [
+          "type",
+          "title",
+          "status"
+        ],
+        "properties": {
+          "type": {
+            "type": "string",
+            "format": "uri-reference"
+          },
+          "title": {
+            "type": "string"
+          },
+          "status": {
+            "type": "integer",
+            "minimum": 400,
+            "maximum": 599
+          },
+          "detail": {
+            "type": "string",
+            "description": "Why the library modules refused: their reason, what they say of it. A request that is not well formed carries none."
+          },
+          "instance": {
+            "type": "string",
+            "format": "uri-reference"
+          }
+        }
+      },
+      "WikiArticleSummary": {
+        "type": "object",
+        "required": [
+          "slug",
+          "title",
+          "category",
+          "path",
+          "summary",
+          "tags",
+          "sources",
+          "updated",
+          "needs_recompile"
+        ],
+        "properties": {
+          "slug": {
+            "type": "string"
+          },
+          "title": {
+            "type": "string"
+          },
+          "category": {
+            "type": "string",
+            "enum": [
+              "concepts",
+              "topics",
+              "references"
+            ]
+          },
+          "path": {
+            "type": "string",
+            "description": "The path of the file of the article, below the library."
+          },
+          "summary": {
+            "type": "string",
+            "description": "The summary of the article, from its front matter; empty when it names none."
+          },
+          "tags": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "sources": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "The paths of the raw files the sources field of the front matter names."
+          },
+          "updated": {
+            "type": "string",
+            "description": "The day the article was last written, as its front matter names it; empty when it names none."
+          },
+          "needs_recompile": {
+            "type": "boolean",
+            "description": "Whether the article is flagged for a rewrite."
+          }
+        }
+      },
+      "WikiArticleRef": {
+        "type": "object",
+        "required": [
+          "slug",
+          "title",
+          "path"
+        ],
+        "properties": {
+          "slug": {
+            "type": "string"
+          },
+          "title": {
+            "type": "string"
+          },
+          "path": {
+            "type": "string"
+          }
+        }
+      },
+      "UncoveredSource": {
+        "type": "object",
+        "required": [
+          "path",
+          "title",
+          "type"
+        ],
+        "properties": {
+          "path": {
+            "type": "string",
+            "description": "The path of the raw file, below the library."
+          },
+          "title": {
+            "type": "string"
+          },
+          "type": {
+            "type": "string",
+            "enum": [
+              "articles",
+              "papers",
+              "repos",
+              "notes",
+              "data"
+            ]
+          }
+        }
+      },
+      "CitationCheck": {
+        "type": "object",
+        "required": [
+          "key",
+          "path",
+          "start_line",
+          "end_line",
+          "quote",
+          "ok",
+          "code",
+          "detail",
+          "file_line_start",
+          "file_line_end",
+          "page"
+        ],
+        "properties": {
+          "key": {
+            "type": "string",
+            "pattern": "^k[0-9]+$"
+          },
+          "path": {
+            "type": "string",
+            "description": "The path of the raw file, below the library."
+          },
+          "start_line": {
+            "type": "integer",
+            "minimum": 1,
+            "description": "The first line of the body of the raw file the citation names."
+          },
+          "end_line": {
+            "type": "integer",
+            "minimum": 1
+          },
+          "quote": {
+            "type": "string"
+          },
+          "ok": {
+            "type": "boolean"
+          },
+          "code": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The rule that failed, when the check did not pass; null when it did."
+          },
+          "detail": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "file_line_start": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "description": "The line an editor shows, when the check passed; null when it did not or the raw file is not there."
+          },
+          "file_line_end": {
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "page": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "description": "The page of a PDF, when it has one; null otherwise."
+          }
+        }
+      },
+      "RunRecord": {
+        "type": "object",
+        "required": [
+          "kind",
+          "run_id",
+          "library_id",
+          "started_at",
+          "ended_at",
+          "calls"
+        ],
+        "properties": {
+          "kind": {
+            "type": "string",
+            "enum": [
+              "compile",
+              "search",
+              "ask",
+              "network-rebuild"
+            ]
+          },
+          "run_id": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "library_id": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "started_at": {
+            "type": "string",
+            "description": "UTC, ISO 8601 to the second, ending in Z."
+          },
+          "ended_at": {
+            "type": "string"
+          },
+          "calls": {
+            "type": "array",
+            "description": "Every call of the model of the run, in the order they happen. A record of the run that is still under way names none.",
+            "items": {
+              "type": "object"
+            }
+          }
+        }
+      }
+    }
+  }
+}
