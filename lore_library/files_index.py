@@ -135,10 +135,16 @@ def drop_marks(home, name):
         os.replace(temporary, path)
 
 
-def marks_recorded(marks, entry):
-    """Whether the four numbers now are those recorded after the last build or update."""
+def marks_recorded(marks, entry, directory=None):
+    """Whether the four numbers now are those recorded after the last build or update. With a
+    ``directory``, the recorded path must be the one the library is at now: a library that moved is
+    stale even when its four numbers did not change (LL-188-4)."""
     keys = ("tree", "count", "max_mtime", "dirty")
-    return entry is not None and all(marks[key] == entry.get(key) for key in keys)
+    if entry is None or not all(marks[key] == entry.get(key) for key in keys):
+        return False
+    if directory is not None and entry.get("path") != str(Path(directory).resolve()):
+        return False
+    return True
 
 
 # -- the collections ---------------------------------------------------------------------------
@@ -185,7 +191,7 @@ def ensure_current(call, home, library, layer):
     if not ensure_collection(call, name, directory):
         return False
     marks = fingerprint(library.git, layer)
-    if marks_recorded(marks, read_state(home).get(name)):
+    if marks_recorded(marks, read_state(home).get(name), directory):
         return True
     drop_marks(home, name)
     ran(call, "update")  # QMD updates every collection it knows; the paths above were made right first
@@ -239,10 +245,13 @@ class RefreshHooks:
 
     def refresh_search_index(self, library):
         """One update after the release, for the ``wiki`` collection alone: nothing is done for a
-        collection that was never registered — the first search registers and builds it."""
+        collection that was never registered — the first search registers and builds it. A
+        collection registered under a path the library is no longer at is removed and added again
+        first, so the update does not run against the old path (LL-188-4)."""
         name, _ = collection_names(library.config().get("wiki_id"))
         if registered_path(self.call, name) is None:
             return
+        ensure_collection(self.call, name, library.path / "wiki")
         ran(self.call, "update")
         record_marks(self.home, name, library.path / "wiki", fingerprint(library.git, "wiki"))
 

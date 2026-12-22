@@ -168,7 +168,8 @@ def split_query(query: str, corpus: str) -> list[str]:
 
 
 def _corpus(library: DiskLibrary, layer: str) -> str:
-    """The full text of every ``.md`` file of one layer in the work tree."""
+    """The full text of every ``.md`` file of one layer in the work tree. A file that cannot be
+    read is skipped: one bad file does not sink the query (LL-188-5)."""
     root = library.path / layer
     texts = []
     if root.is_dir():
@@ -176,7 +177,10 @@ def _corpus(library: DiskLibrary, layer: str) -> str:
             relative = path.relative_to(root)
             if any(part.startswith(".") for part in relative.parts[:-1]):
                 continue
-            texts.append(path.read_text(encoding="utf-8"))
+            try:
+                texts.append(library.read_bytes(f"{layer}/{relative}").decode("utf-8"))
+            except (LibraryError, OSError, UnicodeDecodeError):
+                continue
     return "\n".join(texts)
 
 
@@ -186,7 +190,7 @@ def _corpus(library: DiskLibrary, layer: str) -> str:
 def _line_count(path: Path) -> int | None:
     try:
         return len(split_lines(path.read_text(encoding="utf-8")))
-    except OSError:
+    except (OSError, UnicodeDecodeError):
         return None
 
 
@@ -304,7 +308,7 @@ def _raw_source(library, path, cache):
     if path not in cache:
         try:
             cache[path] = library.read_source(path)
-        except (LibraryError, SourceFileError, FrontmatterError, CitationError):
+        except (LibraryError, OSError, ValueError, SourceFileError):
             cache[path] = None
     return cache[path]
 
@@ -405,18 +409,28 @@ def _select_citations(article, start_line, end_line, library, cache, rejected):
 def _map_wiki_hit(hit, library, wiki_id, library_name, library_title, revision, records, cache, found):
     filename = f"wiki/{hit['filename']}"
     article_dir = posixpath.dirname(filename)
-    text = (library.path / filename).read_text(encoding="utf-8")
     try:
-        article = parse_article(text, article_dir)
-    except FrontmatterError as error:
-        found["article_errors"].append(
-            {"path": filename, "code": "invalid_frontmatter", "detail": str(error)}
-        )
-        article = None
-    except CitationError as error:
-        found["article_errors"].append({"path": filename, "code": "invalid_citation", "detail": str(error)})
-        article = None
-    fields = _article_fields(article, text, filename)
+        text = library.read_bytes(filename).decode("utf-8")
+    except (LibraryError, OSError, UnicodeDecodeError) as error:
+        # one unreadable hit stays, mapped as missing; the request does not fail (LL-188-5)
+        found["warnings"].append(f"{filename}: 读不了，跳过（{type(error).__name__}: {error}）")
+        text = None
+    article = None
+    fields = _article_fields(None, "", filename)
+    if text is not None:
+        try:
+            article = parse_article(text, article_dir)
+        except FrontmatterError as error:
+            found["article_errors"].append(
+                {"path": filename, "code": "invalid_frontmatter", "detail": str(error)}
+            )
+            article = None
+        except CitationError as error:
+            found["article_errors"].append(
+                {"path": filename, "code": "invalid_citation", "detail": str(error)}
+            )
+            article = None
+        fields = _article_fields(article, text, filename)
     source_refs, source_count, status = [], 0, "missing"
     if article is not None:
         verified, status, _ = _select_citations(
@@ -466,7 +480,7 @@ def _map_raw_hit(hit, library, wiki_id, library_name, library_title, revision, r
     filename = f"raw/{hit['filename']}"
     try:
         source = library.read_source(filename)
-    except (LibraryError, SourceFileError, FrontmatterError, CitationError):
+    except (LibraryError, OSError, ValueError, SourceFileError):
         warnings.append(f"{filename}: 文件头读不了，跳过")
         return None
     total = len(split_lines(source.body))

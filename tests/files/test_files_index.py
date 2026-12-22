@@ -6,6 +6,8 @@ library is real, Git included. The few checks that need the real QMD are run on 
 their result is written into the pull request.
 """
 
+import json
+
 import jsonschema
 import pytest
 
@@ -261,3 +263,43 @@ def test_the_hook_updates_a_registered_collection_and_leaves_an_unregistered_one
         assert len(fake.only("update")) == 1
         recorded = read_state(client.app.state.qmd_home)
         assert recorded[name]["count"] == 5
+
+
+# -- the library moved (LL-188-4) -----------------------------------------------------------------
+
+
+def test_ensure_current_updates_when_only_the_recorded_path_differs(indexed):
+    client, library_id, fake = indexed
+    body = refreshed(client, library_id)
+    name = body["collections"]["wiki"]
+    home = client.app.state.qmd_home
+    library = client.app.state.libraries.get(library_id)
+    state = read_state(home)
+    state[name]["path"] = "/somewhere/the/library/was/wiki"
+    (home / "state.json").write_text(json.dumps(state), encoding="utf-8")
+    updates = len(fake.only("update"))
+
+    refreshed(client, library_id)
+
+    assert len(fake.only("update")) == updates + 1
+    recorded = read_state(home)
+    assert recorded[name]["path"] == str((library.path / "wiki").resolve())
+
+
+def test_the_hook_re_registers_a_collection_whose_path_moved(tmp_path, monkeypatch):
+    from lore_library.files_index import collection_names
+
+    fake = FakeQmd()
+    with service(monkeypatch, tmp_path, qmd=fake) as client:
+        library_id = client.post("/v1/libraries", json={"name": "attendance"}).json()["id"]
+        library = client.app.state.libraries.get(library_id)
+        hooks = client.app.state.hooks
+        (name, _) = collection_names(library.config().get("wiki_id"))
+        fake.registered[name] = "/somewhere/the/library/was/wiki"
+
+        hooks.refresh_search_index(library)
+
+        assert fake.registered[name] == str((library.path / "wiki").resolve())
+        assert len(fake.only("update")) == 1
+        recorded = read_state(client.app.state.qmd_home)
+        assert recorded[name]["path"] == str((library.path / "wiki").resolve())

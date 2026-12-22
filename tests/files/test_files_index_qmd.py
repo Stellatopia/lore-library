@@ -64,3 +64,8 @@ def test_a_real_collection_is_registered_is_updated_and_knows_its_path(tmp_path,
     assert ensure_collection(call, name, library.path / "wiki") is True
     shown = ran(call, "collection", "show", name)
     assert str((library.path / "wiki").resolve()) in shown
+    # LL-188-4: a search right after the re-registration, before any `update`, tells whether
+    # `collection add` builds an index on the spot; a hit is expected here.
+    found = ran(call, "search", "加班", "-c", name, "-n", "5", "--format", "json")
+    print("SEARCH RIGHT AFTER ADD:", found.strip()[:300])
+    assert "overtime.md" in found

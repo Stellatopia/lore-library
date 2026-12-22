@@ -585,6 +585,7 @@
           "library_ids": {
             "type": "array",
             "minItems": 1,
+            "maxItems": 50,
             "uniqueItems": true,
             "items": {
               "type": "string"
@@ -782,6 +783,7 @@
               "runtime-rejected",
               "runtime-failed",
               "model-input-too-large",
+              "internal-error",
               null
             ]
           },
