@@ -566,3 +566,74 @@ def test_a_qmd_failure_is_503_and_writes_no_record(searched):
     assert "search failed" in answer.json()["detail"]
     runs = client.app.state.settings.runtime_dir / "runs"
     assert not runs.exists() or not list(runs.glob("search-*.json"))
+
+
+# -- one bad file does not sink the search (LL-188-5) -------------------------------------------
+
+
+def body_retrieval_warnings(client, body):
+    runs = client.app.state.settings.runtime_dir / "runs" / f"search-{body['run_id']}.json"
+    record = json.loads(runs.read_text(encoding="utf-8"))
+    return record["retrieval"]["warnings"]
+
+
+def test_an_unreadable_wiki_file_is_a_missing_hit_not_a_500(searched):
+    client, library_id, library, fake, paths = searched
+    write_article(library, "wiki/references/annual-leave.md", standard_article(paths))
+    broken = library.path / "wiki" / "references" / "broken.md"
+    broken.write_bytes(b"\xff\xfe\xfd not utf-8")
+    wiki_id = str(library.config().get("wiki_id"))
+    collection = f"lib-{wiki_id}"
+    fake.results[(collection, "年假")] = [
+        replay(collection, "references/broken.md", 1, 1, 1, body="\xff"),
+        replay(collection, "references/annual-leave.md", 10, 10, 3, body="全职员工每年享有十天年假"),
+    ]
+
+    response = client.post(SEARCH.format(library_id=library_id), json={"query": "年假"})
+
+    assert response.status_code == 200, response.text
+    body = response.json()
+    by_name = {hit["document"]["filename"]: hit for hit in body["hits"]}
+    broken_hit = by_name["wiki/references/broken.md"]
+    assert broken_hit["mapping_status"] == "missing"
+    assert broken_hit["source_refs"] == []
+    good_hit = by_name["wiki/references/annual-leave.md"]
+    assert good_hit["mapping_status"] == "mapped" and good_hit["source_refs"]
+    warnings = body_retrieval_warnings(client, body)
+    assert any("wiki/references/broken.md" in warning for warning in warnings)
+
+
+def test_a_symlink_in_the_wiki_is_not_followed(searched, tmp_path):
+    client, library_id, library, fake, paths = searched
+    outside = tmp_path / "outside.md"
+    outside.write_text("库外的机密。", encoding="utf-8")
+    link = library.path / "wiki" / "references" / "link.md"
+    link.symlink_to(outside)
+    wiki_id = str(library.config().get("wiki_id"))
+    collection = f"lib-{wiki_id}"
+    fake.results[(collection, "年假")] = [
+        replay(collection, "references/link.md", 1, 1, 1, body="库外的机密。")
+    ]
+
+    response = client.post(SEARCH.format(library_id=library_id), json={"query": "年假"})
+
+    assert response.status_code == 200, response.text
+    body = response.json()
+    hit = body["hits"][0]
+    # the excerpt is not read from the linked file: no source refs, and a warning says why
+    assert hit["mapping_status"] == "missing" and hit["source_refs"] == []
+    warnings = body_retrieval_warnings(client, body)
+    assert any("wiki/references/link.md" in warning for warning in warnings)
+
+
+def test_an_unreadable_file_in_the_layer_is_skipped_when_splitting_words(searched):
+    client, library_id, library, fake, paths = searched
+    write_article(library, "wiki/references/annual-leave.md", standard_article(paths))
+    broken = library.path / "wiki" / "references" / "broken.md"
+    broken.write_bytes(b"\xff\xfe\xfd not utf-8")
+    # no direct hit: the query falls back to the three steps, which read the whole layer
+    fake.results = {}
+
+    response = client.post(SEARCH.format(library_id=library_id), json={"query": "tendays"})
+
+    assert response.status_code == 200, response.text
