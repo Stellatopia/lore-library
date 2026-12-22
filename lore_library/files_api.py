@@ -137,9 +137,9 @@ def started(app, *, root, runtime_dir, libraries, max_upload_bytes=None, model=N
         app.state.libraries = OpenLibraries(hub) if libraries is None else libraries
         app.state.model = model
         if hooks is None:
-            from lore_library.files_compile import DefaultCompileHooks
+            from lore_library.files_relations import CompileHooks
 
-            hooks = DefaultCompileHooks()
+            hooks = CompileHooks()  # [L4d] #142: the rebuild of lore/relations.jsonl is real
         # The one call of QMD, and the home of its directories below the runtime directory. A test
         # injects its own ``qmd``; None is the real one (LL-L6a-1 #143).
         from lore_library.files_index import RefreshHooks, home_of, qmd_factory
@@ -730,6 +730,21 @@ def source_body(library_id, record, versions, revision):
         "line_count": record["line_count"],
         "status": record["status"],
     }
+    fields = record["frontmatter"]
+    supersedes = fields.get("lore_supersedes")
+    if isinstance(supersedes, list):
+        supersedes = [str(item) for item in supersedes]
+    elif isinstance(supersedes, str) and supersedes:
+        supersedes = [supersedes]
+    else:
+        supersedes = []
+    said.update(
+        valid_from=fields.get("lore_valid_from") or None,
+        valid_until=fields.get("lore_valid_until") or None,
+        reason=fields.get("lore_reason") or None,
+        supersedes=supersedes,
+        superseded_by=fields.get("lore_superseded_by") or None,
+    )
     if said["format"] == "pdf" and "page_count" in record["frontmatter"]:
         said["page_count"] = int(record["frontmatter"]["page_count"])  # a PDF says the pages it has
     return said
@@ -1117,3 +1132,9 @@ def register(app):
     app.include_router(compile_router)
     app.include_router(indexes)
     app.include_router(search_router)
+    from lore_library.files_relations import relations_router  # the relations, one line more
+
+    app.include_router(relations_router)
+    from lore_library.files_versions import versions_router  # the versions of a source, one line
+
+    app.include_router(versions_router)

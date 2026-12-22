@@ -24,6 +24,10 @@ PROBLEMS = {
     "invalid-source-file": (422, "Invalid source file"),
     "duplicate-library-name": (409, "Duplicate library name"),
     "storage-failure": (503, "Storage failure"),
+    "invalid-source-state": (409, "Invalid source state"),
+    "remove-blocked": (409, "Remove blocked"),
+    "revision-not-found": (404, "Revision not found"),
+    "path-not-found": (404, "Path not found"),
 }
 
 

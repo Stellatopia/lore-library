@@ -33,6 +33,7 @@ from lore_library.citations import (
 )
 from lore_library.clock import today
 from lore_library.files_api import opened_library
+from lore_library.files_relations import check_relations, vocabulary_of
 from lore_library.frontmatter import FrontmatterError
 from lore_library.knowledge.llm import ModelError, ModelRequest
 from lore_library.library_disk import RAW, WIKI, DiskLibrary
@@ -550,16 +551,25 @@ def _check_article(library, text, article_dir, shown):
     return article, errors
 
 
-def _assemble(library, planned, given, existing_text, readable, records, shown, categories_of):
+def _assemble(library, planned, given, existing_text, readable, records, shown, categories_of, vocabulary):
     """The file of one article made of what the model gave, checked as a whole.
 
     ``((text, article), errors)``; the first is ``None`` when the check refused the article, and
     the errors say why. The targets of ``see_also`` that are not in the library are taken out, and
-    one note per one of them goes into ``report['notes']`` through ``_assemble.notes``."""
+    one note per one of them goes into ``report['notes']`` through ``_assemble.notes``. A relation
+    that does not pass the rules refuses the article the same way, and the relations that passed go
+    into the front matter; a verb or a type outside the vocabulary is no fault, and comes back as a
+    deviation for the report."""
     slug, category = planned["slug"], planned["category"]
     article_dir = f"{WIKI}/{CATEGORY_DIRS[category]}"
     body = _wikilinks(_strip_sections(str(given.get("body") or "")), category, categories_of)
     citations, errors = _citations_of(given.get("citations"))
+    header_relations, relation_errors, deviations = check_relations(
+        given.get("relations"), {citation.key for citation in citations}, vocabulary
+    )
+    errors = [*errors, *relation_errors]
+    if relation_errors:
+        return None, errors  # a relation that does not pass refuses the article, the same repair
     titles = {path: records[path]["title"] for path in planned["sources"] if path in records}
     notes = {
         note.get("path"): str(note.get("note") or "")
@@ -610,6 +620,8 @@ def _assemble(library, planned, given, existing_text, readable, records, shown, 
             "volatility": volatility,
             "summary": str(given.get("summary") or ""),
         }
+        if header_relations:
+            fields["lore_relations"] = header_relations
         if isinstance(confidence, str):
             fields["confidence"] = confidence
         if stale:
@@ -628,6 +640,7 @@ def _assemble(library, planned, given, existing_text, readable, records, shown, 
             "lore_needs_recompile": None,
             "verified": None,
             "lore_stale_sources": stale or None,
+            "lore_relations": header_relations or None,
         }
         if isinstance(confidence, str):
             updates["confidence"] = confidence
@@ -636,11 +649,18 @@ def _assemble(library, planned, given, existing_text, readable, records, shown, 
     # Every source was given to the model in full, so rule 8 has the whole body as the range shown.
     shown_ranges = {path: ((1, shown[path][1]),) for path in planned["sources"] if path in shown}
     article, check_errors = _check_article(library, text, article_dir, shown_ranges)
-    return (
-        ({"text": text, "article": article, "see_also": see_also_entries}, None)
-        if article is not None and not check_errors
-        else (None, check_errors)
-    )
+    if article is not None and not check_errors:
+        return (
+            {
+                "text": text,
+                "article": article,
+                "see_also": see_also_entries,
+                "relations": len(header_relations),
+                "deviations": deviations,
+            },
+            None,
+        )
+    return None, check_errors
 
 
 _assemble.notes = []  # reset by the compile, read by the report
@@ -789,8 +809,11 @@ def _compile(library, hooks, scope, report, call, env):
 
     # -- step 3: one article at a time ---------------------------------------------------------
     accepted, not_accepted = [], []
+    vocabulary = vocabulary_of(schema)
     for item in plan["articles"]:
-        result = _write_article(library, item, readable, records, shown, categories_of, call, config, schema)
+        result = _write_article(
+            library, item, readable, records, shown, categories_of, call, config, schema, vocabulary
+        )
         if result["ok"]:
             accepted.append(result)
             report["notes"].extend(result["notes"])
@@ -819,7 +842,9 @@ def _compile(library, hooks, scope, report, call, env):
     _publish(library, hooks, report, accepted, not_accepted, drops, readable, records, categories_of)
 
 
-def _write_article(library, planned, readable, records, shown, categories_of, call, config, schema):
+def _write_article(
+    library, planned, readable, records, shown, categories_of, call, config, schema, vocabulary
+):
     """One article, written and checked, at most two calls. ``ok`` says whether it passed; the
     text it produced and what the model said of the others is kept for the release."""
     slug = planned["slug"]
@@ -848,7 +873,7 @@ def _write_article(library, planned, readable, records, shown, categories_of, ca
     attempts, notes = 1, list(_assemble.notes)
     while attempts <= WRITE_ATTEMPTS:
         assembled, errors = _assemble(
-            library, planned, given, existing, readable, records, shown, categories_of
+            library, planned, given, existing, readable, records, shown, categories_of, vocabulary
         )
         notes.extend(_assemble.notes)
         if assembled is not None:
@@ -861,6 +886,8 @@ def _write_article(library, planned, readable, records, shown, categories_of, ca
                 "text": assembled["text"],
                 "article": assembled["article"],
                 "see_also": assembled["see_also"],
+                "relations": assembled["relations"],
+                "deviations": assembled["deviations"],
                 "notes": notes,
                 "errors": [],
             }
@@ -1005,8 +1032,11 @@ def _publish(library, hooks, report, accepted, not_accepted, drops, readable, re
                 "path": _path_of(result, readable),
                 "attempts": result["attempts"],
                 "citations": len(result["article"].citations),
-                "relations": 0,
+                "relations": result["relations"],
             }
+        )
+        report["vocabulary_deviations"].extend(
+            {"article": _path_of(result, readable), **deviation} for deviation in result["deviations"]
         )
     report["dropped"] = [drop for drop in drops if drop["path"]]
     try:
