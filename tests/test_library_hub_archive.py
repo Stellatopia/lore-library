@@ -44,29 +44,29 @@ SET_ASIDE = "archive: archived topic attendance"
 TAKEN_BACK = "archive: restored topic attendance"
 HAND = b"---\ntitle: Hand\n---\n\nwritten by hand\n"
 HAND_FILE = "wiki/topics/hand.md"
-# What does the step that follows each of the steps 2 to 5. Made to fail, the root is left as a
-# process stopped after that step leaves it. The registry alone is refused for the last one: its
-# write is the step after the index.
+# What is made to fail to leave the root as a process stopped after step ``step`` of an archiving or
+# of a restoring leaves it: the step after. The registry is not written where the step after is the
+# registry; the index alone where it is the index. ``5`` is the registry written and the index not:
+# the registry agrees with the directory there, and only the index tells of it.
 AFTER = {
-    2: (library_disk.DiskLibrary, "apply", None),
-    3: (LibraryHub, "_append_log", None),
-    4: (LibraryHub, "_write_index", None),
-    5: (library_hub, "_write", REGISTRY),
+    2: (library_disk.DiskLibrary, "apply"),
+    3: (LibraryHub, "_append_log"),
+    4: (LibraryHub, "_enter"),
+    5: (LibraryHub, "_write_index"),
 }
 STEPS = [2, 3, 4, 5]
 CHANGED = [False, True]
+REASONS = [None, "被 fresh 取代"]
+USE = ("attendance", "topics/attendance", TITLE, TITLE)
 
 
 @contextmanager
 def stopped_after(step, monkeypatch):
     """While the block runs, the next archiving or restoring stops after step ``step``."""
-    owner, name, only = AFTER[step]
-    done = getattr(owner, name)
+    owner, name = AFTER[step]
 
     def not_done(*arguments, **keywords):
-        if only is None or arguments[1] == only:
-            raise LibraryError("io-failure", f"stopped after step {step}")
-        return done(*arguments, **keywords)
+        raise LibraryError("io-failure", f"stopped after step {step}")
 
     with monkeypatch.context() as stopped:
         stopped.setattr(owner, name, not_done)
@@ -376,29 +376,53 @@ def test_the_revision_is_compared_before_sync_commits_what_others_left(root, hub
 # ---- what did not end is ended when the root is opened ---------------------------------------
 
 
+@pytest.mark.parametrize("reason", REASONS, ids=["no-reason", "reason-given"])
 @pytest.mark.parametrize("changed", CHANGED, ids=["untouched", "changed-by-hand"])
 @pytest.mark.parametrize("step", STEPS)
-def test_an_archiving_that_stopped_is_ended_when_the_root_is_opened(root, hub, monkeypatch, step, changed):
-    # No reason is given: one given to a request that stopped is nowhere to be read from when the
-    # root is opened again. What becomes of it is an open question on the Issue of this work.
+def test_an_archiving_that_stopped_is_ended_when_the_root_is_opened(
+    root, hub, monkeypatch, step, changed, reason
+):
+    """What the steps that are left make is what one archiving makes, with the reason when one was
+    given: it is written in the registry before the directory is moved, and read there when the
+    archiving is ended."""
     identity = made_and_closed(hub)
-    registry = (root / REGISTRY).read_bytes()
+    registry = registered(root)
+    index = hub_index(1, 0, USE)  # what the index says while the library is in use
     with stopped_after(step, monkeypatch), pytest.raises(LibraryError):
-        hub.archive(identity, expected_revision=1)
+        hub.archive(identity, expected_revision=1, reason=reason)
     place = place_of(root)
     assert place.is_dir() and not (root / TOPICS / "attendance").exists()  # the directory was moved
-    assert (root / REGISTRY).read_bytes() == registry  # and the registry was not changed
+    said = registered(root)
+    if step < 5:  # the registry was not changed, but for the reason
+        assert said == {**registry, **({"archive_reason": reason} if reason else {})}
+    else:  # the entry is that of an archived library already, and the index is the old one
+        assert said == {
+            **registry,
+            "path": "topics/.archive/attendance",
+            "status": "archived",
+            "archived": str(DAY),
+            **({"archive_reason": reason} if reason else {}),
+        }
+        assert (root / "_index.md").read_text(encoding="utf-8") == index
     if changed:  # Kover worked in the library after its directory was moved
         hand_in(place, HAND_FILE, HAND)
     LibraryHub.open(root, clock=clock()).close()
-    archived(root, identity)
+    # Once the registry says archived, the library is not opened to be ended: what Kover left in it
+    # after that stays uncommitted until the library is restored. Taken away, the root is as one
+    # archiving leaves it.
+    left = changed and step == 5
+    assert clean(place) == (not left)
+    assert (HAND_FILE in tracked_paths(place)) == (changed and not left)
+    if left:
+        (place / HAND_FILE).unlink()
+    archived(root, identity, reason)
     # What Kover left is committed by sync before the steps that are left: before the line of the
     # library when that was still to do, after it when the line was made already. Newest first.
     expected = [SET_ASIDE, INIT]
-    if changed:
+    if changed and not left:
         expected = [SET_ASIDE, SYNC, INIT] if step == 2 else [SYNC, SET_ASIDE, INIT]
     assert subjects(place) == expected
-    assert (HAND_FILE in tracked_paths(place)) == changed
+    assert (root / "_index.md").read_text(encoding="utf-8") == hub_index(0, 1)
     before = tree(root)
     LibraryHub.open(root, clock=clock()).close()
     assert tree(root) == before  # ended once: opening it again writes nothing
@@ -408,22 +432,39 @@ def test_an_archiving_that_stopped_is_ended_when_the_root_is_opened(root, hub, m
 @pytest.mark.parametrize("step", STEPS)
 def test_a_restoring_that_stopped_is_ended_when_the_root_is_opened(root, hub, monkeypatch, step, changed):
     identity = made_and_closed(hub)
-    hub.archive(identity, expected_revision=1)
-    registry = (root / REGISTRY).read_bytes()
+    hub.archive(identity, expected_revision=1, reason="被 fresh 取代")
+    registry = registered(root)
+    assert registry["archive_reason"] == "被 fresh 取代"  # what restoring takes away
     with stopped_after(step, monkeypatch), pytest.raises(LibraryError):
         hub.restore(identity, expected_revision=2)
     place = root / TOPICS / "attendance"
     assert place.is_dir() and not place_of(root).exists()  # the directory was moved back
-    assert (root / REGISTRY).read_bytes() == registry  # and the registry still says archived
+    if step < 5:
+        assert registered(root) == registry  # the registry still says archived, reason and all
+    else:  # the registry says active already, and the index still counts the library as archived
+        assert registered(root) == {
+            **{key: value for key, value in registry.items() if key not in ("archived", "archive_reason")},
+            "path": "topics/attendance",
+            "status": "active",
+            "restored": str(DAY),
+        }
+        assert (root / "_index.md").read_text(encoding="utf-8") == hub_index(0, 1)
     if changed:
         hand_in(place, HAND_FILE, HAND)
     LibraryHub.open(root, clock=clock()).close()
+    # Once the registry says in use, the library is no longer opened to be ended: what Kover left in
+    # it after that is left uncommitted, as in any library in use. Taken away, the root is as one
+    # restoring leaves it.
+    left = changed and step == 5
+    assert clean(place) == (not left)
+    assert (HAND_FILE in tracked_paths(place)) == (changed and not left)
+    if left:
+        (place / HAND_FILE).unlink()
     restored(root, identity)
     expected = [TAKEN_BACK, SET_ASIDE, INIT]  # newest first, as above
-    if changed:
+    if changed and not left:
         expected = [TAKEN_BACK, SYNC, SET_ASIDE, INIT] if step == 2 else [SYNC, TAKEN_BACK, SET_ASIDE, INIT]
     assert subjects(place) == expected
-    assert (HAND_FILE in tracked_paths(place)) == changed
 
 
 @pytest.mark.parametrize("step", [2, 3])
@@ -473,19 +514,62 @@ def test_opening_a_root_whose_libraries_are_where_the_registry_says_writes_nothi
     assert tree(root) == before
 
 
-def test_a_root_whose_archiving_cannot_be_ended_is_not_opened(root, hub, monkeypatch):
+def test_an_index_that_is_not_what_the_registry_makes_is_written_again_when_the_root_is_opened(
+    root, hub, monkeypatch
+):
+    """The index of the root is what the registry makes. Changed by hand, it is written again from
+    the registry, with the date of that day; a date of another day alone does not make it written."""
+    made_and_closed(hub)
+    made(hub, name="fresh", title="Fresh", description="new").close()
+    index = root / "_index.md"
+    wanted = hub_index(2, 0, USE, ("fresh", "topics/fresh", "Fresh", "new"))
+    assert index.read_text(encoding="utf-8") == wanted
+    monkeypatch.setattr(library_hub, "today", lambda: date(2027, 1, 2))  # another day
+    before = tree(root)
+    LibraryHub.open(root, clock=clock()).close()
+    assert tree(root) == before  # a date of another day alone does not make it written
+    index.write_text(wanted.replace("| Fresh |", "| Changed by hand |"), encoding="utf-8")
+    LibraryHub.open(root, clock=clock()).close()
+    assert index.read_text(encoding="utf-8") == wanted.replace(str(DAY), "2027-01-02")  # today now
+    before = tree(root)
+    LibraryHub.open(root, clock=clock()).close()
+    assert tree(root) == before  # written once
+    # A library whose directory is gone is titled as the index titles it, not by its name spelled as
+    # a title, when the index is written again for another difference.
+    made(hub, name="rules", title="Old Rules", description="old").close()
+    shutil.rmtree(root / TOPICS / "rules")
+    index.write_text(index.read_text(encoding="utf-8").replace("| old |", "| Changed by hand |"))
+    LibraryHub.open(root, clock=clock()).close()
+    assert index.read_text(encoding="utf-8") == hub_index(
+        3, 0, USE, ("fresh", "topics/fresh", "Fresh", "new"), ("rules", "topics/rules", "Old Rules", "old")
+    ).replace(str(DAY), "2027-01-02")
+
+
+@pytest.mark.parametrize("aside", [True, False], ids=["archiving", "restoring"])
+def test_a_root_whose_archiving_cannot_be_ended_is_not_opened(root, hub, monkeypatch, aside):
     identity = made_and_closed(hub)
-    with stopped_after(2, monkeypatch), pytest.raises(LibraryError):
+    if aside:
+        with stopped_after(2, monkeypatch), pytest.raises(LibraryError):
+            hub.archive(identity, expected_revision=1)
+        place, said, where = place_of(root), "archiving", f"topics/{ARCHIVED}/attendance"
+    else:
         hub.archive(identity, expected_revision=1)
-    place = place_of(root)
+        with stopped_after(2, monkeypatch), pytest.raises(LibraryError):
+            hub.restore(identity, expected_revision=2)
+        place, said, where = root / TOPICS / "attendance", "restoring", "topics/attendance"
     code_repository(place / "nested")  # what sync refuses: the archiving cannot be ended
     before = tree(root)
     with pytest.raises(LibraryError) as refused:
         LibraryHub.open(root, clock=clock())
     assert refused.value.reason == "nested-repository" and tree(root) == before
+    message = str(refused.value)  # says which library, what did not end, and where to look
+    assert all(part in message for part in (said, "library attendance", where))
     shutil.rmtree(place / "nested")  # what stood in the way is gone: it is ended now
     LibraryHub.open(root, clock=clock()).close()
-    archived(root, identity)
+    if aside:
+        archived(root, identity)
+    else:
+        restored(root, identity)
 
 
 @needs_descriptors

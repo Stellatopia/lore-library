@@ -34,13 +34,17 @@ or not its directory is there.
 The helpers that read and write below a descriptor are those of ``library_disk``: a level is
 opened at a time, a link is never followed.
 
-Archiving a library and restoring it (LL-L2c-2b) moves its directory below ``topics/.archive/`` and
-back, in the order of llm-wiki, with the registry changed last. What stopped in between is told by
-the registry and the directory disagreeing, and ``LibraryHub.open`` ends it.
+Archiving a library and restoring it (LL-L2c-2b) moves its directory below ``topics/.archive/``
+and back, in the order of llm-wiki: what others left uncommitted is committed first, the directory
+is moved, the two logs have their line, the registry is changed, and the index of the root is
+written last, from the registry as it ends up. What stopped in between is told by the registry and
+the directory disagreeing, and ``LibraryHub.open`` ends it. An index that is not what the registry
+makes is written again when the root is opened.
 """
 
 import json
 import os
+import re
 import stat
 import threading
 from contextlib import contextmanager
@@ -76,6 +80,7 @@ DEFAULT = "<HUB>"  # what llm-wiki looks for when no wiki is named
 HUB_ENTRY = {"path": DEFAULT, "description": "Global knowledge base"}
 FILES = (REGISTRY, INDEX, LOG)
 STATUSES = ("active", "archived", "all")
+UPDATED = re.compile(r"^Last updated: .*$", re.MULTILINE)  # the line of the index that is a date
 
 
 def _is_file(parent, name):
@@ -253,6 +258,18 @@ def _last_turn(records, name):
     return found[-1] if found else None
 
 
+def _titles_in(text):
+    """Of an index of the root: the title cell of each row, by the start of the row, which names the
+    library and the link of its entry. A pipe in a cell is escaped there, so ``" | "`` is a cell's
+    end and none of its content."""
+    titles = {}
+    for line in text.split("\n"):
+        if line.startswith("| ["):
+            head, _, cells = line[2:].partition(" | ")  # from ``[``, the name of the library
+            titles[head] = cells.split(" | ")[0]
+    return titles
+
+
 def _present(root, data, status):
     """Of the libraries in ``data`` that ``status`` selects: the ones whose directory is there and
     whose ``config.md`` can be read, by name, with ``(entry, archived, title, description)``. And a
@@ -344,8 +361,10 @@ class LibraryHub:
         service makes before it starts.
 
         A library whose archiving or restoring did not end is ended here, before the root is
-        handed over: ``sync`` of the library, then the steps that are still to do. Nothing else is
-        written or made. Whatever that fails with ends the opening: the root is not handed over.
+        handed over: ``sync`` of the library, then the steps that are still to do. An index of the
+        root that is not what the registry makes is written again. Nothing else is written or made.
+        Whatever the first of these fails with ends the opening: the root is not handed over, with
+        the reason of the failure and which library it is about.
 
         ``hub-unavailable``: there is no such directory. ``library-inside-repository``: the root is
         a repository or is below the top level of one. ``hub-misconfigured``: it holds something
@@ -535,8 +554,38 @@ class LibraryHub:
 
     def _write_index(self):
         """The index of the root, from the registry as it is now: what llm-wiki writes for it."""
+        _write(self._root, INDEX, self._index())
+
+    def _index(self, written=None):
+        """The index of the root as the registry makes it now. A library in use whose directory is not
+        there has for its title its name spelled as a title, its ``config.md`` being nowhere to be
+        read: with ``written`` (the index as it is), it is titled as that titles it instead, so that
+        its being gone alone does not make the index differ from what is there."""
         rows, archived = _rows(self._root, _read_registry(self._root))
-        _write(self._root, INDEX, library_index.hub_index(rows, archived, today()).encode("utf-8"))
+        if written is not None:
+            titles = _titles_in(written)
+            kept = []
+            for name, path, title, description in rows:
+                if not _directory_there(self._root, _place(name, False)):
+                    head = f"[{library_index._cell(name)}]({library_index._destination(path)})"
+                    title = titles.get(head, title)
+                kept.append((name, path, title, description))
+            rows = kept
+        return library_index.hub_index(rows, archived, today()).encode("utf-8")
+
+    def _renew_index(self):
+        """Write the index of the root when what is there is not what the registry makes. The date
+        of the index is left out of the comparison: it is the day of the last write, not of this
+        opening. A registry written and an index not, as when a process stopped between the last
+        two steps of an archiving, is set right here. A root that holds nothing yet has no index,
+        and none is written: the first library made writes it."""
+        written = _load(self._root, INDEX)
+        if written is None:
+            return
+        text = written.decode("utf-8", "replace")
+        wanted = self._index(text).decode("utf-8")
+        if UPDATED.sub("", text) != UPDATED.sub("", wanted):
+            _write(self._root, INDEX, wanted.encode("utf-8"))
 
     def _describe(self, name, description):
         """Write the description of the entry of ``name`` in the registry: the index of the root reads
@@ -595,11 +644,12 @@ class LibraryHub:
         """Move the library in use whose id is ``library_id`` below ``topics/.archive/``; return
         ``(revision, commit)``, those of the commit the step makes in the library.
 
-        In order: what others left uncommitted in the library is committed by ``sync``; the
+        In order: what others left uncommitted in the library is committed by ``sync``; the reason,
+        when one is given, is written in the entry of the registry (``archive_reason`` alone); the
         directory is moved; the library commits one line of its ``log.md`` (``archive``); the root
-        writes the same line in its ``log.md``, its index, and the entry of the library in the
-        registry, last: ``path``, ``status: archived``, ``archived``, and ``archive_reason`` when a
-        reason is given. From the first step to the last the lock of the root is held.
+        writes the same line in its ``log.md``, changes the entry of the library in the registry
+        (``path``, ``status: archived``, ``archived``, with ``archive_reason``) and writes its index
+        last. From the first step to the last the lock of the root is held.
 
         ``expected_revision`` is compared before ``sync``, under the lock of the library: see
         ``update``. ``library-archived``: the library is archived already. ``library-exists``:
@@ -614,10 +664,12 @@ class LibraryHub:
         ``(revision, commit)``, those of the commit the step makes in the library. The steps are
         those of ``archive``, read from the archive; the entry of the library in the registry ends
         with ``path``, ``status: active`` and ``restored``, without ``archived`` and
-        ``archive_reason``.
+        ``archive_reason``. The index of the root is written last.
 
-        ``library-exists``: ``topics/<name>`` is there already. ``library-unavailable``: the
-        directory of the library is not there below the archive.
+        ``library-not-found``: no entry names the id. ``library-exists``: ``topics/<name>`` is
+        there already, as it is for a library in use that is asked to be restored: it is not
+        archived, and there is nothing to take back. ``library-unavailable``: the directory of the
+        library is not there below the archive.
         """
         return self._set_aside(library_id, expected_revision, archived=False)
 
@@ -636,18 +688,21 @@ class LibraryHub:
                 with library.locked():
                     _expected(library, expected_revision)
                     library.sync()
+            # The reason is written down before the directory is moved: when the root is opened to
+            # end an archiving that stopped, the step that changes the entry reads it there.
+            if archived:
+                self._note(name, "archive_reason", reason)
             # The library is closed before its directory is moved, and opened again where it is now:
             # the path of a library is fixed when it is opened.
             _shift(self._root, name, archived=archived)
-            return self._conclude(name, archived=archived, reason=reason)
+            return self._conclude(name, archived=archived)
 
-    def _conclude(self, name, *, archived, reason=None):
+    def _conclude(self, name, *, archived):
         """Steps 3 to 6 of archiving (``archived``) or of restoring ``name``, whose directory was
         moved already. The line of the library, the line of the root and the registry are written
         unless the state says they were already: never because a line is there, since a library
-        archived, restored and archived again holds the lines of the first time. The index is written
-        again whatever the state, and once more when the registry changed after it: the index of the
-        root is what the registry makes, as after ``create`` and ``update``.
+        archived, restored and archived again holds the lines of the first time. The index of the
+        root is written last, once, from the registry as it ends up.
 
         Returns what the commit of the library gave, or None when that commit had been made already.
         """
@@ -659,23 +714,41 @@ class LibraryHub:
                     made = library.apply({}, "archive", line)
         if _last_turn(self.log(), name) != line:
             self._append_log("archive", line)
-        self._write_index()  # step 5
-        if self._enter(name, archived, reason):  # step 6, after it
-            self._write_index()
+        self._enter(name, archived)  # step 6, before the index
+        self._write_index()  # step 5, the last that is written
         return made
 
-    def _enter(self, name, archived, reason):
-        """Step 6: make the entry of ``name`` in the registry that of a library archived (``archived``)
-        or restored today, unless it says so already; return whether it was changed. Other keys of
-        the entry are kept."""
+    def _entry_of(self, name):
+        """The entry of ``name`` in the registry as read now, and the registry that holds it."""
         data = _read_registry(self._root)
         if name not in data["wikis"]:  # taken out of the registry by hand while the library was moved
             raise LibraryError("library-not-found", f"{name} is not registered any more")
-        entry = data["wikis"][name]
+        return data, data["wikis"][name]
+
+    def _note(self, name, key, value):
+        """Write ``value`` under ``key`` in the entry of ``name``, or take the key out when there is
+        none; nothing else of the entry and of the registry is touched, and nothing is written when
+        the entry says so already."""
+        data, entry = self._entry_of(name)
+        if entry.get(key) == value:
+            return
+        if value is None:
+            entry.pop(key, None)
+        else:
+            entry[key] = value
+        _write(self._root, REGISTRY, _registry_bytes(data))
+
+    def _enter(self, name, archived):
+        """Step 6: make the entry of ``name`` in the registry that of a library archived (``archived``)
+        or restored today, unless it says so already; return whether it was changed. An archiving
+        keeps the reason written in the entry before the directory was moved, after the date, where
+        llm-wiki writes it. Other keys of the entry are kept."""
+        data, entry = self._entry_of(name)
         if _archived(entry) == archived:
             return False
         entry["path"], entry["status"] = _place(name, archived), "archived" if archived else "active"
         if archived:
+            reason = entry.pop("archive_reason", None)
             entry["archived"] = str(today())
             if reason:
                 entry["archive_reason"] = reason
@@ -692,7 +765,11 @@ class LibraryHub:
         whose directory is below ``topics/`` was not done being restored. Both are ended here: what
         Kover may have changed in the moved directory is committed by ``sync`` first, then the steps
         that are still to do. A library whose directory is not there, or that is below both, is left
-        alone: nothing can be told from it."""
+        alone: nothing can be told from it. Then the index of the root is compared with what the
+        registry makes, and written again when it differs.
+
+        That an archiving or a restoring cannot be ended is not passed over: the root is not handed
+        over, and the error says which library it is about and where to look."""
         with self._lock:
             for name, entry in _topics(self.registry()).items():
                 if not valid_name(name):  # never looked at below the root
@@ -702,7 +779,16 @@ class LibraryHub:
                 if in_use == set_aside or set_aside == said:
                     continue  # below both or neither; or just where the registry says it is
                 # It was being moved to where its directory is now; the registry was not changed yet.
-                with self._library_at(_place(name, set_aside)) as library:
-                    with library.locked():
-                        library.sync()
-                self._conclude(name, archived=set_aside)
+                try:
+                    with self._library_at(_place(name, set_aside)) as library:
+                        with library.locked():
+                            library.sync()
+                    self._conclude(name, archived=set_aside)
+                except LibraryError as error:
+                    move = "archiving" if set_aside else "restoring"
+                    detail = (
+                        f"the {move} of the library {name} did not end and cannot be ended now; "
+                        f"look at {_place(name, set_aside)} below the root ({error})"
+                    )
+                    raise LibraryError(error.reason, detail) from error
+            self._renew_index()
