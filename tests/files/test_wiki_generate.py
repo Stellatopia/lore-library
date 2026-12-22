@@ -642,6 +642,57 @@ def test_a_plan_that_misses_a_source_is_refused(compiled):
     assert {"path": "not_covered", "code": "uncovered-source-missing", "detail": paths[1]} in report["errors"]
 
 
+def test_an_item_of_not_covered_whose_path_is_not_a_string_refuses_the_plan(compiled):
+    """A path that is a list cannot even join the set of covered paths: the plan is refused by
+    name, not a 500 with the model's answer lost."""
+    client, library_id, model, paths = compiled
+    plan = json.loads(plan_reply(paths))
+    plan["articles"] = []
+    plan["not_covered"] = [{"path": [paths[0]], "reason": "无关"}]
+    model.replies = {"plan": json.dumps(plan, ensure_ascii=False)}
+
+    report = generate(client, library_id).json()
+
+    assert report["status"] == "failed"
+    assert report["failure_reason"] == "compile-plan-invalid"
+    faulted = [error for error in report["errors"] if error["path"] == "not_covered[0]"]
+    assert len(faulted) == 1
+    assert faulted[0]["code"] == "invalid-plan"
+    assert str(paths[0]) in faulted[0]["detail"]
+
+
+def test_an_item_of_not_covered_without_a_reason_refuses_the_plan(compiled):
+    client, library_id, model, paths = compiled
+    plan = json.loads(plan_reply(paths))
+    plan["articles"] = []
+    plan["not_covered"] = [{"path": paths[0]}]
+    model.replies = {"plan": json.dumps(plan, ensure_ascii=False)}
+
+    report = generate(client, library_id).json()
+
+    assert report["status"] == "failed"
+    assert report["failure_reason"] == "compile-plan-invalid"
+    assert any(
+        error["path"] == "not_covered[0]" and error["code"] == "invalid-plan" for error in report["errors"]
+    )
+
+
+def test_an_item_of_not_covered_that_is_not_an_object_refuses_the_plan(compiled):
+    client, library_id, model, paths = compiled
+    plan = json.loads(plan_reply(paths))
+    plan["articles"] = []
+    plan["not_covered"] = [paths[0]]
+    model.replies = {"plan": json.dumps(plan, ensure_ascii=False)}
+
+    report = generate(client, library_id).json()
+
+    assert report["status"] == "failed"
+    assert report["failure_reason"] == "compile-plan-invalid"
+    assert any(
+        error["path"] == "not_covered[0]" and error["code"] == "invalid-plan" for error in report["errors"]
+    )
+
+
 def test_a_create_of_a_slug_that_is_taken_is_refused(compiled):
     client, library_id, model, paths = compiled
     model.replies = {"plan": plan_reply(paths), f"write:{SLUG}": write_reply(paths)}

@@ -772,12 +772,16 @@ class DiskLibrary:
             self._counted = head
         return self._revision
 
-    def sources(self, *, unreadable=None):
+    def sources(self, *, unreadable=None, mistyped=None):
         """Every raw file below ``raw/`` that can be read, by the day it was stored and then by name.
 
         A raw file whose front matter cannot be read is left out: the others are listed all the same.
         Its path is appended to ``unreadable``, a list the caller passes for them. Read on its own,
         that file raises ``invalid-source-file``.
+
+        A file whose ``lore_status`` is none of ``current``, ``expired``, ``superseded`` is listed
+        all the same, and its path is appended to ``mistyped`` for the caller to say it: nothing
+        keeps it on the backlog, and it is never listed there.
 
         A file without ``lore_`` fields, as llm-wiki stores one, is read the same way: its id and its
         digest are the digest of its body, and it counts as current.
@@ -796,12 +800,17 @@ class DiskLibrary:
                     for name in names:
                         path = f"{RAW}/{kind}/{name}"
                         try:
-                            records.append(self._raw_record(path))
+                            record = self._raw_record(path)
                         except LibraryError as error:
                             if error.reason != "invalid-source-file":
                                 raise
                             if unreadable is not None:
                                 unreadable.append(path)
+                            continue
+                        if record["status"] not in ("current", "expired", "superseded"):
+                            if mistyped is not None:
+                                mistyped.append(path)
+                        records.append(record)
             finally:
                 os.close(raw)
         return sorted(records, key=lambda record: (record["ingested"], record["path"]))
