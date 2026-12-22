@@ -11,6 +11,9 @@ import re
 
 MAX_RECENT = 10
 TABLE = ("| File | Summary | Tags | Updated |", "|------|---------|------|---------|")
+HUB_TABLE = ("| Wiki | Title | Description |", "|------|-------|-------------|")
+TOPICS = "topics/"
+ARCHIVE = "topics/.archive/"
 EMPTY = ("", "", "")
 OUTPUT_TABLE = ("| Output | Type | Date |", "|--------|------|------|")
 
@@ -24,6 +27,49 @@ def output_index():
     second line says nothing about LoreLibrary.
     """
     return "\n".join(["# Output Artifacts", "", "## Outputs", "", *OUTPUT_TABLE]) + "\n"
+
+
+def hub_index(topics, archived, updated):
+    """The index of the library root, in the shape of ``write_hub_index`` of llm-wiki.
+
+    ``topics`` holds ``(name, title, description)`` for every library in use, by name, in the order
+    they are listed; ``archived`` is how many are archived. The archived ones are counted and not
+    listed.
+
+    The wording is the one the design names, section by section. Whether it is the text of
+    ``write_hub_index`` of llm-wiki byte for byte is not established yet: see
+    ``tests/test_library_hub_llm_wiki.py``.
+    """
+    rows = [
+        f"| [{name}]({TOPICS}{name}/_index.md) | {_cell(title)} | {_cell(description)} |"
+        for name, title, description in topics
+    ]
+    return (
+        "\n".join(
+            [
+                "# Wiki Hub Index",
+                "",
+                "> Registry of active topic wikis.",
+                "",
+                f"Last updated: {updated}",
+                "",
+                "## Statistics",
+                "",
+                f"- Active topics: {len(topics)}",
+                f"- Archived topics: {archived}",
+                "",
+                "## Topic Wikis",
+                "",
+                *HUB_TABLE,
+                *rows,
+                "",
+                "## Archive",
+                "",
+                f"Archived wikis are kept under `{ARCHIVE}` ({archived} total).",
+            ]
+        )
+        + "\n"
+    )
 
 
 def directory_index(directory, files, updated):

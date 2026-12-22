@@ -53,7 +53,7 @@ import shutil
 import stat
 import threading
 from collections.abc import Mapping
-from contextlib import suppress
+from contextlib import contextmanager, suppress
 from datetime import UTC
 from pathlib import Path
 from uuid import uuid4
@@ -514,6 +514,12 @@ def _acceptable(path):
     return (len(parts) > 1 and parts[0] in AREAS) or path in ROOT_FILES
 
 
+def valid_name(name):
+    """Whether ``name`` can name a library: lower-case letters, digits and hyphens, a letter first,
+    40 characters at most, and never ``hub``, which the library root keeps for itself."""
+    return isinstance(name, str) and LIBRARY_NAME.fullmatch(name) is not None and name != "hub"
+
+
 def _named(data):
     """The front matter of a ``config.md`` holding ``data``. One that cannot be read, or that names no
     well-formed ``wiki_id``, raises ``not-a-library`` and says which of the two it is: a library
@@ -583,12 +589,23 @@ class DiskLibrary:
             os.close(self._root)
             self._root = None
 
+    @contextmanager
+    def locked(self):
+        """The lock of this library, held while the block runs.
+
+        For what is done in several steps that each take the lock on their own, and has to stay
+        one: the library root compares the revision, lets ``sync`` commit and then writes. Reads
+        and writes of this object queue up behind the block, as they do behind one another.
+        """
+        with self._lock:
+            yield
+
     @classmethod
     def create(cls, path, *, name, title=None, description=None, scope=None, clock=None):
         """A new library at ``path``: its directory, its repository, every file of the layout and one
         commit. ``name`` is also the name of the directory, in lower-case letters, digits and
         hyphens; the title shown to people is ``title``, by default the same."""
-        if not isinstance(name, str) or LIBRARY_NAME.fullmatch(name) is None or name == "hub":
+        if not valid_name(name):
             raise LibraryError("invalid-library", "a name is lower-case letters, digits and hyphens")
         for label, value in (("title", title), ("description", description), ("scope", scope)):
             if value is not None and not isinstance(value, str):
