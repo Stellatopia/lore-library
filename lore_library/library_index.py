@@ -12,7 +12,6 @@ import re
 MAX_RECENT = 10
 TABLE = ("| File | Summary | Tags | Updated |", "|------|---------|------|---------|")
 HUB_TABLE = ("| Wiki | Title | Description |", "|------|-------|-------------|")
-TOPICS = "topics/"
 ARCHIVE = "topics/.archive/"
 EMPTY = ("", "", "")
 OUTPUT_TABLE = ("| Output | Type | Date |", "|--------|------|------|")
@@ -30,19 +29,19 @@ def output_index():
 
 
 def hub_index(topics, archived, updated):
-    """The index of the library root, in the shape of ``write_hub_index`` of llm-wiki.
+    """The index of the library root: the text of ``write_hub_index`` of llm-wiki.
 
-    ``topics`` holds ``(name, title, description)`` for every library in use, by name, in the order
-    they are listed; ``archived`` is how many are archived. The archived ones are counted and not
-    listed.
+    ``topics`` holds ``(name, path, title, description)`` for every library in use, by name, in the
+    order they are listed; ``archived`` is how many are archived. The archived ones are counted and
+    not listed. Both are counted from the registry, whether or not the directory of a library is
+    there. ``path`` is the ``path`` of its entry in the registry, the link of the row: the directory
+    of the library, not its index. The description is the one of the entry.
 
-    The wording is the one the design names, section by section. Whether it is the text of
-    ``write_hub_index`` of llm-wiki byte for byte is not established yet: see
-    ``tests/test_library_hub_llm_wiki.py``.
+    The text is compared with what llm-wiki writes in ``tests/test_library_hub_llm_wiki.py``.
     """
     rows = [
-        f"| [{name}]({TOPICS}{name}/_index.md) | {_cell(title)} | {_cell(description)} |"
-        for name, title, description in topics
+        f"| [{_cell(name)}]({_destination(path)}) | {_cell(title)} | {_cell(description)} |"
+        for name, path, title, description in topics
     ]
     return (
         "\n".join(
@@ -65,7 +64,7 @@ def hub_index(topics, archived, updated):
                 "",
                 "## Archive",
                 "",
-                f"Archived wikis are kept under `{ARCHIVE}` ({archived} total).",
+                f"Archived topics are preserved under `{ARCHIVE}`: {archived}",
             ]
         )
         + "\n"
@@ -167,8 +166,15 @@ def _row(name, fields):
         )
     # A name with whitespace or a closing parenthesis is written between < and >, or it would end
     # the link early.
-    target = f"<{name}>" if any(char.isspace() for char in name) or ")" in name else name
-    return f"| [{_cell(title)}]({target}) | {_cell(summary)} | {_cell(tags)} | {_cell(updated)} |"
+    return f"| [{_cell(title)}]({_destination(name)}) | {_cell(summary)} | {_cell(tags)} | {_cell(updated)} |"
+
+
+def _destination(target):
+    """The target of a link, between ``<`` and ``>`` when whitespace or a closing parenthesis in it
+    would end the link early."""
+    if any(char.isspace() for char in target) or ")" in target:
+        return f"<{target}>"
+    return target
 
 
 def _written(value, *fallbacks):

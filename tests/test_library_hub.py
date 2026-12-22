@@ -12,6 +12,7 @@ import subprocess
 import threading
 import time
 from datetime import date
+from uuid import uuid4
 
 import pytest
 from library_files import DAY, changed_in, hand, names, stored, tracked
@@ -44,6 +45,40 @@ FIRST = b"first line\nsecond line\n"
 TITLE = "考勤和休假制度"
 HOURS = "全职员工的工作时间、请假和加班规定。"
 NOBODY = "3f2504e0-4f89-41d3-9a0c-0305e82c3301"  # a well-formed id, that of no library of the tests
+HUB_INDEX = (  # the index of the root, as write_hub_index of llm-wiki writes it
+    "# Wiki Hub Index\n"
+    "\n"
+    "> Registry of active topic wikis.\n"
+    "\n"
+    "Last updated: 2026-12-20\n"
+    "\n"
+    "## Statistics\n"
+    "\n"
+    "- Active topics: {active}\n"
+    "- Archived topics: {archived}\n"
+    "\n"
+    "## Topic Wikis\n"
+    "\n"
+    "| Wiki | Title | Description |\n"
+    "|------|-------|-------------|\n"
+    "{rows}"
+    "\n"
+    "## Archive\n"
+    "\n"
+    "Archived topics are preserved under `topics/.archive/`: {archived}\n"
+)
+
+
+def hub_index(active, archived, *rows):
+    """The index of the root for ``rows`` (``(name, path, title, description)`` each, in the order
+    they are listed): the template above, every cell as llm-wiki writes it."""
+    return HUB_INDEX.format(
+        rows="".join(
+            f"| [{name}]({path}) | {title} | {description} |\n" for name, path, title, description in rows
+        ),
+        active=active,
+        archived=archived,
+    )
 
 
 @pytest.fixture
@@ -126,9 +161,7 @@ def test_a_library_made_in_an_empty_root_completes_the_root_and_is_registered(ro
         "# Wiki Activity Log\n\n## [2026-12-20] init | created topic attendance\n"
     )
     index = (root / "_index.md").read_text(encoding="utf-8")
-    assert index.startswith("# Wiki Hub Index\n")
-    assert f"| [attendance](topics/attendance/_index.md) | {TITLE} | {TITLE} |" in index
-    assert "- Active topics: 1\n- Archived topics: 0\n" in index
+    assert index == hub_index(1, 0, ("attendance", "topics/attendance", TITLE, TITLE))
     record = {
         "id": identity,
         "name": "attendance",
@@ -193,9 +226,18 @@ def test_the_title_and_the_description_are_changed_in_one_commit(hub):
     index = after["_index.md"].decode("utf-8")
     assert f"# {TITLE} Index\n" in index and "考勤制度" not in index
     index = (hub.path / "_index.md").read_text(encoding="utf-8")  # the index of the root follows
-    assert f"| [attendance](topics/attendance/_index.md) | {TITLE} | {HOURS} |" in index
+    assert index == hub_index(1, 0, ("attendance", "topics/attendance", TITLE, HOURS))
     assert "考勤制度" not in index
-    assert (hub.path / "wikis.json").read_bytes() == registry  # the registry is not rewritten
+    before_registry = json.loads(registry)
+    after_registry = json.loads((hub.path / "wikis.json").read_bytes())
+    assert after_registry == {
+        **before_registry,
+        "wikis": {
+            **before_registry["wikis"],
+            "attendance": {**before_registry["wikis"]["attendance"], "description": HOURS},
+        },
+    }  # the description of the entry follows the library; nothing else of the registry moves
+    assert (hub.path / "wikis.json").read_bytes() == (json.dumps(after_registry, indent=2) + "\n").encode()
     assert listed(hub) == [
         {
             "id": registered(hub.path)["id"],
@@ -353,6 +395,85 @@ def test_a_root_whose_registry_cannot_be_read_is_refused(tmp_path, monkeypatch, 
     assert refused.value.reason == "hub-misconfigured" and detail in str(refused.value)
 
 
+def test_a_library_root_made_by_llm_wiki_is_opened_and_its_registry_keeps_what_it_held(tmp_path, monkeypatch):
+    """A library root that LoreLibrary did not make, whose registry holds more than LoreLibrary
+    writes: another library, local wikis, a key of its own at the top and one in the entry of the
+    hub. It is opened as it is, a library is made in it, and nothing of what was there is lost or
+    moved."""
+    for module in (library_disk, library_hub):
+        monkeypatch.setattr(module, "today", lambda: DAY)
+    root = tmp_path / "root"
+    (root / "topics").mkdir(parents=True)
+    other = library_disk.DiskLibrary.create(  # made by llm-wiki, as far as the root is concerned
+        root / "topics" / "old-rules", name="old-rules", title="Old Rules", clock=clock()
+    )
+    identity = other.config()["wiki_id"]
+    other.close()
+    held = {
+        "schema_version": 2,  # what llm-wiki or Kover added: kept, where it was
+        "default": "<HUB>",
+        "wikis": {
+            "hub": {"path": "<HUB>", "description": "Global knowledge base", "pinned": True},
+            "old-rules": {
+                "path": "topics/old-rules",
+                "id": identity,
+                "description": "已经不用的旧制度",
+                "status": "active",
+                "owner": "kover",
+            },
+        },
+        "local_wikis": ["~/notes", {"path": "elsewhere/notes", "description": "a wiki outside the hub"}],
+    }
+    (root / "wikis.json").write_bytes((json.dumps(held, indent=2) + "\n").encode("utf-8"))
+    (root / "_index.md").write_text("# Wiki Hub Index\n", encoding="utf-8")
+    (root / "log.md").write_text(
+        "# Wiki Activity Log\n\n## [2026-12-19] init | created topic old-rules\n", encoding="utf-8"
+    )
+    hub = LibraryHub.open(root, clock=clock())
+    try:
+        assert [record["name"] for record in listed(hub)] == ["old-rules"]
+        hub.create(name="new-one", title="New One").close()
+    finally:
+        hub.close()
+    data = json.loads((root / "wikis.json").read_bytes())
+    made_entry = {
+        "path": "topics/new-one",
+        "id": data["wikis"]["new-one"]["id"],
+        "description": "New One",  # no description was given: the title stands in for it
+        "status": "active",
+    }
+    assert data == {**held, "wikis": {**held["wikis"], "new-one": made_entry}}
+    assert list(data) == list(held) and list(data["wikis"]) == ["hub", "old-rules", "new-one"]
+    assert list(data["wikis"]["hub"]) == ["path", "description", "pinned"]  # the keys are not sorted
+    assert (root / "wikis.json").read_bytes() == (json.dumps(data, indent=2) + "\n").encode("utf-8")
+    assert b"\\u5df2\\u7ecf" in (root / "wikis.json").read_bytes()  # written as llm-wiki escapes it
+    hub = LibraryHub.open(root, clock=clock())  # and it is still a library root
+    try:
+        assert [record["name"] for record in listed(hub)] == ["new-one", "old-rules"]
+        assert hub.log() == [
+            {
+                "date": "2026-12-19",
+                "operation": "init",
+                "description": "created topic old-rules",
+                "previous": None,
+            },
+            {
+                "date": "2026-12-20",
+                "operation": "init",
+                "description": "created topic new-one",
+                "previous": None,
+            },
+        ]
+    finally:
+        hub.close()
+    assert (root / "_index.md").read_text(encoding="utf-8") == hub_index(
+        2,
+        0,
+        ("new-one", "topics/new-one", "New One", "New One"),
+        ("old-rules", "topics/old-rules", "Old Rules", "已经不用的旧制度"),
+    )
+
+
 def test_a_root_that_is_not_there_is_not_opened(tmp_path):
     with pytest.raises(LibraryError) as refused:
         LibraryHub.open(tmp_path / "nowhere", clock=clock())
@@ -425,8 +546,77 @@ def test_a_registered_library_whose_directory_is_gone_is_not_listed_and_is_warne
     assert refused.value.reason == "library-unavailable"
     assert tree(root) == before  # a listing writes nothing, the index included
     made(hub, name="fresh", title="Fresh", description="new").close()  # the next write leaves it out
-    index = (root / "_index.md").read_text(encoding="utf-8")
-    assert "fresh" in index and "attendance" not in index and "- Active topics: 1\n" in index
+    index = (hub.path / "_index.md").read_text(encoding="utf-8")
+    # ... of the listing. The index counts from the registry: the library keeps a row, titled by its name
+    assert index == hub_index(
+        2,
+        0,
+        ("attendance", "topics/attendance", "Attendance", TITLE),
+        ("fresh", "topics/fresh", "Fresh", "new"),
+    )
+
+
+def test_a_registered_library_whose_config_cannot_be_read_is_not_listed_and_is_warned_about(root, hub):
+    library = made(hub)
+    identity = library.config()["wiki_id"]
+    library.close()
+    (library.path / "config.md").write_bytes(b"---\ntitle: [unclosed\n---\n\n# broken\n")
+    hand_written = "topics/attendance is registered, but its config.md cannot be read"
+    before = tree(root)
+    assert hub.libraries() == ([], [hand_written]) and hub.libraries("all") == ([], [hand_written])
+    with pytest.raises(LibraryError) as refused:
+        hub.open_library(identity)
+    assert refused.value.reason == "not-a-library"
+    assert tree(root) == before  # a listing writes nothing: the index still shows the title it read then
+    assert (root / "_index.md").read_text(encoding="utf-8") == hub_index(
+        1, 0, ("attendance", "topics/attendance", TITLE, TITLE)
+    )
+    made(hub, name="fresh", title="Fresh", description="new").close()  # the next write: titled by its name
+    assert (root / "_index.md").read_text(encoding="utf-8") == hub_index(
+        2,
+        0,
+        ("attendance", "topics/attendance", "Attendance", TITLE),
+        ("fresh", "topics/fresh", "Fresh", "new"),
+    )
+
+
+@pytest.mark.parametrize("name", ["../outside", "..", ".archive/old-rules", "Old Rules"])
+def test_a_registered_name_that_cannot_name_a_library_is_left_alone(root, hub, monkeypatch, name):
+    """Written into the registry by hand. With ``..`` in it, ``topics/<name>`` is a directory outside
+    the root (the root itself for ``..``), and ``.archive/`` would pass the status by: none of them is
+    opened. The library is not listed, a warning says so, and it is not found by its id."""
+    outside = root.parent / "outside"  # a directory beside the root, holding what a library's config.md holds
+    outside.mkdir()
+    identity = str(uuid4())
+    (outside / "config.md").write_text(f'---\ntitle: "Outside"\nwiki_id: "{identity}"\n', encoding="utf-8")
+    made(hub).close()
+    path = root / "wikis.json"
+    data = json.loads(path.read_bytes())
+    data["wikis"][name] = {"path": "elsewhere", "id": identity, "description": "outside", "status": "active"}
+    path.write_bytes((json.dumps(data, indent=2) + "\n").encode())
+    opened, asked = library_hub._chain, []
+
+    def asking(parent, *levels, **keywords):
+        asked.extend(levels)
+        return opened(parent, *levels, **keywords)
+
+    monkeypatch.setattr(library_hub, "_chain", asking)
+    before = tree(root)
+    warned = f"{name!r} is registered, but it is not a name a library can have"
+    records, warnings = hub.libraries()
+    assert [record["name"] for record in records] == ["attendance"] and warnings == [warned]
+    assert hub.libraries("all") == (records, [warned])
+    assert hub.libraries("archived") == ([], [])  # not selected: nothing is said of it
+    for asking_for in (hub.entry, hub.open_library):
+        with pytest.raises(LibraryError) as refused:
+            asking_for(identity)
+        assert refused.value.reason == "library-not-found"
+    assert set(asked) <= {"wikis.json", "topics", "attendance"}  # nothing was opened outside the root
+    assert tree(root) == before  # a listing writes nothing, the index included
+    made(hub, name="fresh", title="Fresh", description="new").close()  # the next write leaves it out
+    assert (root / "_index.md").read_text(encoding="utf-8") == hub_index(
+        2, 0, ("attendance", "topics/attendance", TITLE, TITLE), ("fresh", "topics/fresh", "Fresh", "new")
+    )
 
 
 def test_an_archived_library_is_listed_only_when_it_is_asked_for(root, hub):
@@ -459,8 +649,9 @@ def test_an_archived_library_is_listed_only_when_it_is_asked_for(root, hub):
     old = {
         "id": identity,
         "name": "attendance",
-        "title": TITLE,
-        "description": TITLE,
+        "title": TITLE,  # from the config.md of the library
+        # from its entry in the registry, where the index of the root reads it
+        "description": "已经不用的旧制度",
         "path": "topics/.archive/attendance",
         "status": "archived",
     }
@@ -473,8 +664,35 @@ def test_an_archived_library_is_listed_only_when_it_is_asked_for(root, hub):
             asking(identity)
         assert refused.value.reason == "library-archived"
     index = (root / "_index.md").read_text(encoding="utf-8")  # counted, not listed
-    assert "- Active topics: 1\n- Archived topics: 1\n" in index
-    assert "topics/fresh/_index.md" in index and "topics/attendance/_index.md" not in index
+    assert index == hub_index(1, 1, ("fresh", "topics/fresh", "Fresh", "new"))
+
+
+def test_a_library_whose_path_is_below_the_archive_is_archived_as_llm_wiki_reads_it(root, hub):
+    """The entry says ``active``, or nothing, and its path is below ``topics/.archive/``: archived
+    all the same, for the listing as for the index."""
+    library = made(hub)
+    identity = library.config()["wiki_id"]
+    library.close()
+    archive = root / "topics" / ".archive"
+    archive.mkdir()
+    library.path.rename(archive / "attendance")
+    path = root / "wikis.json"
+    data = json.loads(path.read_bytes())
+    del data["wikis"]["attendance"]["status"]
+    data["wikis"]["attendance"]["path"] = "topics/.archive/attendance"
+    path.write_bytes((json.dumps(data, indent=2) + "\n").encode())
+    assert listed(hub) == []
+    assert [(record["path"], record["status"]) for record in listed(hub, "archived")] == [
+        ("topics/.archive/attendance", "archived")
+    ]
+    for asking in (hub.entry, hub.open_library):
+        with pytest.raises(LibraryError) as refused:
+            asking(identity)
+        assert refused.value.reason == "library-archived"
+    made(hub, name="fresh").close()
+    assert (root / "_index.md").read_text(encoding="utf-8") == hub_index(
+        1, 1, ("fresh", "topics/fresh", TITLE, TITLE)
+    )
 
 
 # ---- the title and the description ------------------------------------------------------------
@@ -509,6 +727,52 @@ def test_the_revision_is_compared_before_sync_commits_what_others_left(hub):
         assert [entry["operation"] for entry in library.log()] == ["init", "sync", "config"]
     finally:
         library.close()
+
+
+def test_the_registry_follows_the_description_of_the_library_and_not_its_title(hub):
+    """The index of the root reads the description from the registry: it changes with the library.
+    The title is read from ``config.md``: the registry is not rewritten for it."""
+    library = made(hub)
+    identity, registry = library.config()["wiki_id"], (hub.path / "wikis.json").read_bytes()
+    try:
+        hub.update(library, expected_revision=1, title="考勤制度")
+        assert (hub.path / "wikis.json").read_bytes() == registry
+        assert (hub.path / "_index.md").read_text(encoding="utf-8") == hub_index(
+            1, 0, ("attendance", "topics/attendance", "考勤制度", TITLE)
+        )
+        hub.update(library, expected_revision=2, description="")  # an empty description is a description
+        assert library.config() == {
+            "title": "考勤制度",
+            "description": "",
+            "created": "2026-12-20",
+            "wiki_id": identity,
+        }
+    finally:
+        library.close()
+    assert registered(hub.path)["description"] == ""
+    assert listed(hub)[0]["description"] == "" and listed(hub)[0]["title"] == "考勤制度"
+    assert (hub.path / "_index.md").read_text(encoding="utf-8") == hub_index(
+        1, 0, ("attendance", "topics/attendance", "考勤制度", "")
+    )
+    data = json.loads(registry)
+    data["wikis"]["attendance"]["description"] = ""
+    assert (hub.path / "wikis.json").read_bytes() == (json.dumps(data, indent=2) + "\n").encode()
+
+
+def test_when_the_write_of_the_library_fails_the_registry_stays_as_it_was(hub, monkeypatch):
+    """The registry is written after the commit of the library: a description is not announced for
+    a library that was not changed."""
+    library = made(hub)
+    before = tree(hub.path)
+
+    def not_written(*arguments, **keywords):
+        raise LibraryError("git-unavailable", "injected failure")
+
+    monkeypatch.setattr(library, "apply", not_written)
+    with pytest.raises(LibraryError) as refused:
+        hub.update(library, expected_revision=1, title="New", description=HOURS)
+    assert refused.value.reason == "git-unavailable"
+    assert tree(hub.path) == before and registered(hub.path)["description"] == TITLE
 
 
 def test_an_archived_library_is_not_renamed(root, hub):

@@ -22,8 +22,14 @@ writes of a library run under its own: two writes at once cannot overwrite each 
 
 A library is found by the name it is registered under, at ``topics/<name>`` (below
 ``topics/.archive/`` once it is archived), whatever ``path`` in the registry says: no path taken
-from the file is opened. The title and the description of a library are read from its
-``config.md``; the description in the registry is the one it was registered with.
+from the file is opened. A name that cannot name a library is not looked at at all, whatever it
+says: with ``..`` in it, it would name a directory outside the root. It is not listed, a warning
+says so, and the library is not found by its id.
+
+The title of a library is read from its ``config.md``; its description is the one of its entry in
+the registry, and changes with the description of the library. The index of the root is the text
+llm-wiki writes for the same registry: every library registered and not archived has a row, whether
+or not its directory is there.
 
 The helpers that read and write below a descriptor are those of ``library_disk``: a level is
 opened at a time, a link is never followed.
@@ -127,12 +133,20 @@ def _topics(data):
 
 
 def _archived(entry):
-    return entry.get("status") == "archived"
+    """As llm-wiki reads an entry: archived by its status, or by a path below the archive."""
+    return entry.get("status") == "archived" or str(entry.get("path") or "").startswith(
+        f"{TOPICS}/{ARCHIVED}/"
+    )
 
 
 def _place(name, archived):
     """Where the library ``name`` is, below the root."""
     return f"{TOPICS}/{ARCHIVED}/{name}" if archived else f"{TOPICS}/{name}"
+
+
+def _spelled(name):
+    """The name of a library as a title, as llm-wiki spells it when ``config.md`` names none."""
+    return name.replace("-", " ").title()
 
 
 def _there(root, path):
@@ -159,10 +173,25 @@ def _fields(holder):
         return None
 
 
+def _at(root, place):
+    """``(fields, gone)`` for the library at ``place`` below ``root``: the front matter of its
+    ``config.md``, or None when there is none that can be read, and whether its directory is not
+    there. Nothing outside the root is opened: ``place`` is made here from a name that can name a
+    library."""
+    holder = _there(os.dup(root), place)
+    if holder is None:
+        return None, True
+    try:
+        return _fields(holder), False
+    finally:
+        os.close(holder)
+
+
 def _present(root, data, status):
     """Of the libraries in ``data`` that ``status`` selects: the ones whose directory is there and
     whose ``config.md`` can be read, by name, with ``(entry, archived, title, description)``. And a
-    warning for each one selected that is registered and yet is not there to be listed."""
+    warning for each one selected that is registered and yet is not there to be listed: a name
+    that cannot name a library, a directory that is not there, a ``config.md`` that cannot be read."""
     wanted = {"active": False, "archived": True}.get(status)
     found, warnings = {}, []
     for name, entry in _topics(data).items():
@@ -170,20 +199,45 @@ def _present(root, data, status):
         if wanted is not None and archived != wanted:
             continue
         place = _place(name, archived)
-        holder = _there(os.dup(root), place)
-        if holder is None:
-            warnings.append(f"{place} is registered, but its directory is not there")
+        if not valid_name(name):  # ``..`` in it would name a directory outside the root
+            warnings.append(f"{name!r} is registered, but it is not a name a library can have")
             continue
-        try:
-            fields = _fields(holder)
-        finally:
-            os.close(holder)
+        fields, gone = _at(root, place)
         if fields is None:
-            warnings.append(f"{place} is registered, but its {CONFIG} cannot be read")
+            missing = "its directory is not there" if gone else f"its {CONFIG} cannot be read"
+            warnings.append(f"{place} is registered, but {missing}")
             continue
-        description = fields.get("description", entry.get("description", ""))
-        found[name] = (entry, archived, fields.get("title") or name, description)
+        found[name] = (entry, archived, _titled(fields, name), str(entry.get("description") or ""))
     return found, warnings
+
+
+def _titled(fields, name):
+    """The title of a library whose ``config.md`` holds ``fields``, or the name spelled as a title
+    when it names none: as llm-wiki's ``topic_title`` does."""
+    return str(fields.get("title") or "").strip() or _spelled(name)
+
+
+def _rows(root, data):
+    """What the index of the root lists, as llm-wiki's ``write_hub_index`` reads the registry
+    ``data``: ``(name, path, title, description)`` for every library in use, by name, and how many
+    are archived. Both are counted from the registry alone. ``path`` is the one of the entry."""
+    rows, archived = [], 0
+    for name, entry in _topics(data).items():
+        if not valid_name(name):  # never looked at below the root
+            continue
+        if _archived(entry):
+            archived += 1
+            continue
+        fields, _ = _at(root, _place(name, False))
+        rows.append(
+            (
+                name,
+                str(entry.get("path") or f"{TOPICS}/{name}"),
+                _titled(fields, name) if fields is not None else _spelled(name),
+                str(entry.get("description") or ""),
+            )
+        )
+    return rows, archived
 
 
 # ---- the library root ----------------------------------------------------------------------
@@ -256,8 +310,10 @@ class LibraryHub:
             return self._registered(library_id)
 
     def _registered(self, library_id):
+        """``(name, entry)`` of the library in use whose id is ``library_id``. A name that cannot name
+        a library is passed over: with ``..`` in it, it would be opened outside the root."""
         for name, entry in _topics(_read_registry(self._root)).items():
-            if entry.get("id") == library_id:
+            if valid_name(name) and entry.get("id") == library_id:
                 if _archived(entry):
                     raise LibraryError(
                         "library-archived", f"{_place(name, True)} is archived; restore it first"
@@ -270,7 +326,8 @@ class LibraryHub:
         selected that is registered and yet is not.
 
         ``status`` is ``active`` (the default), ``archived`` or ``all``. A library is listed with
-        its id, name, title, description, path below the root and status.
+        its id, name, title, description, path below the root and status. The title is the one of
+        its ``config.md``; the description is the one of its entry in the registry.
         """
         if status not in STATUSES:
             raise ValueError(f"status is one of {', '.join(STATUSES)}: {status!r}")
@@ -390,23 +447,27 @@ class LibraryHub:
         _write(self._root, LOG, (text + log_entry(today(), operation, description)).encode("utf-8"))
 
     def _write_index(self):
-        """The index of the root, from the registry as it is now."""
-        records, _ = self._listed("all")
-        in_use = [
-            (record["name"], record["title"], record["description"])
-            for record in records
-            if record["status"] == "active"
-        ]
-        archived = sum(record["status"] == "archived" for record in records)
-        _write(self._root, INDEX, library_index.hub_index(in_use, archived, today()).encode("utf-8"))
+        """The index of the root, from the registry as it is now: what llm-wiki writes for it."""
+        rows, archived = _rows(self._root, _read_registry(self._root))
+        _write(self._root, INDEX, library_index.hub_index(rows, archived, today()).encode("utf-8"))
+
+    def _describe(self, name, description):
+        """Write the description of the entry of ``name`` in the registry: the index of the root reads
+        it there. Nothing else of the registry is touched."""
+        data = _read_registry(self._root)
+        if name not in data["wikis"]:  # taken out of the registry by hand while the library was written
+            raise LibraryError("library-not-found", f"{name} is not registered any more")
+        data["wikis"][name]["description"] = description
+        _write(self._root, REGISTRY, _registry_bytes(data))
 
     def update(self, library, *, expected_revision, title=None, description=None):
         """Change the title, the description or both of ``library``; return ``(revision, commit)``.
 
         It is one commit of the library (``config``): ``config.md`` with the two fields replaced and
         nothing else of it touched, and the indexes that follow from them, that of the library and
-        that of the root. ``schema.md`` is Kover's and is not touched. The registry does not
-        change.
+        that of the root. ``schema.md`` is Kover's and is not touched. The description of the entry
+        of the library in the registry changes with the description of the library, after the
+        commit; its title does not: the title is read from ``config.md``.
 
         ``expected_revision`` is the revision the caller saw. It is compared before ``sync``
         commits what others left, and compared, ``sync`` and the write run under the lock of the
@@ -417,7 +478,7 @@ class LibraryHub:
         if not given or not all(isinstance(value, str) for value in given.values()):
             raise LibraryError("invalid-library", "a title or a description is text; give at least one")
         with self._lock:  # outside the lock of the library, as every step that takes both does
-            self._registered(library.config()["wiki_id"])  # an archived library is not written to
+            name, _ = self._registered(library.config()["wiki_id"])  # an archived library is not written to
             with library.locked():
                 if library.revision() != expected_revision:
                     detail = f"the library is at revision {library.revision()}, not {expected_revision}"
@@ -428,5 +489,7 @@ class LibraryHub:
                 text = library.git.content(library.git.head(), CONFIG).decode("utf-8")
                 changed = frontmatter.replace(text, given).encode("utf-8")
                 revision, commit = library.apply({CONFIG: changed}, "config", "updated config")
+            if "description" in given:
+                self._describe(name, given["description"])
             self._write_index()
         return revision, commit
