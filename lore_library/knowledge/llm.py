@@ -364,12 +364,17 @@ class _CutOff:
     drag an attempt out for as long as it likes while the status line, the headers or the body are
     waited for. So a timer starts with the connection and shuts the socket down from another
     thread; the read then fails the way a lost connection does, and ``expired`` tells the two apart.
+
+    The socket is kept here and the timer is not tied to ``close()``: for a reply that ends the
+    connection, http.client closes the connection object once the headers are read and hands the
+    socket to the response, before the body arrives.
     """
 
     def __init__(self, *args, timeout, **kwargs):
         super().__init__(*args, timeout=timeout, **kwargs)
         self._timeout_s = timeout
         self._timer = None
+        self._socket = None
         self.expired = False
 
     def connect(self):
@@ -378,6 +383,7 @@ class _CutOff:
         timer.start()
         try:
             super().connect()
+            self._socket = self.sock
             if self.expired:  # the time passed while the host name was resolved
                 raise TimeoutError
         except BaseException:
@@ -385,18 +391,17 @@ class _CutOff:
             raise
         self._timer = timer
 
-    def close(self):
+    def end_deadline(self):
+        """Call when the attempt is over, whatever came of it."""
         if self._timer is not None:
             self._timer.cancel()
             self._timer = None
-        super().close()
 
     def _on_deadline(self):
         self.expired = True
-        sock = self.sock
-        if sock is not None:
+        if self._socket is not None:
             with suppress(OSError):
-                sock.shutdown(socket.SHUT_RDWR)
+                self._socket.shutdown(socket.SHUT_RDWR)
 
 
 class _HTTPConnection(_CutOff, http.client.HTTPConnection): ...
@@ -413,7 +418,7 @@ class HttpModel:
     """
 
     def __init__(self, settings: ModelSettings, *, sleep=time.sleep):
-        self._settings = settings
+        self.settings = settings
         self._sleep = sleep
 
     @classmethod
@@ -422,9 +427,9 @@ class HttpModel:
         return cls(ModelSettings.from_env(env))
 
     def complete(self, request: ModelRequest):
-        sent = replace(request, variant=effective_variant(request, self._settings.variant))
-        model = self._settings.model
-        max_tokens = min(request.max_output_tokens, self._settings.output_limit)
+        sent = replace(request, variant=effective_variant(request, self.settings.variant))
+        model = self.settings.model
+        max_tokens = min(request.max_output_tokens, self.settings.output_limit)
         started = time.monotonic()
         attempt_log = []
 
@@ -441,12 +446,13 @@ class HttpModel:
             )
 
         if len(request.system) + len(request.prompt) > INPUT_LIMIT:
-            raise ModelError(
-                TOO_LARGE, f"system and prompt together are longer than {INPUT_LIMIT} characters", record()
+            failure = ModelError(
+                TOO_LARGE, f"system and prompt together are longer than {INPUT_LIMIT} characters"
             )
+            raise ModelError(failure.code, failure.detail, record(failure))
         for n in range(1, ATTEMPTS + 1):
             try:
-                key = read_key(self._settings.token_command)
+                key = read_key(self.settings.token_command)
             except ModelError as error:  # read_key raises without a record
                 raise ModelError(error.code, error.detail, record(error)) from None
             outcome = self._send(sent, key, max_tokens)
@@ -481,7 +487,7 @@ class HttpModel:
     def _send(self, request, key, max_tokens):
         """One attempt. The result says what came of it; only a fault of the program itself raises."""
         begun = time.monotonic()
-        settings = self._settings
+        settings = self.settings
         address = urlsplit(settings.base_url)
         connection = (_HTTPSConnection if address.scheme == "https" else _HTTPConnection)(
             address.hostname, address.port, timeout=settings.timeout_s
@@ -491,12 +497,17 @@ class HttpModel:
             connection.request("POST", address.path + COMPLETION_PATH, body=body, headers=_headers(body, key))
             reply = connection.getresponse()
             raw = reply.read(RESPONSE_LIMIT + 1)
+            if reply.length:  # the connection ended before the bytes the reply announced: http.client
+                raise http.client.IncompleteRead(raw, reply.length)  # does not raise for a bounded read
         except (OSError, http.client.HTTPException) as error:
             code, detail, retry = _lost(connection, error, settings.timeout_s)
             return _Outcome(code=code, detail=detail, retry=retry, elapsed_ms=_elapsed_ms(begun))
         finally:
-            connection.close()  # ends the deadline as well
+            connection.end_deadline()
+            connection.close()
         elapsed_ms = _elapsed_ms(begun)
+        if connection.expired:  # the read may end as a hang-up does, without an exception
+            return _timed_out(settings.timeout_s, elapsed_ms)
         if len(raw) > RESPONSE_LIMIT:
             return _Outcome(
                 code=FAILED,
@@ -548,6 +559,11 @@ def _payload(request, model, max_tokens):
     return payload
 
 
+def _timed_out(timeout_s, elapsed_ms=0):
+    """The outcome of an attempt that ran out of time. It is not resent."""
+    return _Outcome(code=UNAVAILABLE, detail=f"timed out after {timeout_s} s", elapsed_ms=elapsed_ms)
+
+
 def _lost(connection, error, timeout_s):
     """(code, detail, resend?) of an attempt that raised while connecting, sending or reading."""
     if connection.expired or isinstance(error, TimeoutError):
@@ -561,8 +577,8 @@ def _lost(connection, error, timeout_s):
 
 
 def _describe(error):
-    """An exception for ``detail``: its class and its first 300 characters."""
-    text = str(error)
+    """An exception for ``detail``: its class and the first 300 characters of its text."""
+    text = str(error).strip()
     return type(error).__name__ + (f": {text[:DETAIL_CHARS]}" if text else "")
 
 

@@ -27,6 +27,7 @@ CREDENTIAL_ENV = (
 # Seconds given to the command. It is not part of LORE_LIBRARY_MODEL_TIMEOUT_S, which bounds one
 # attempt from the moment the connection starts, after the key has been read.
 CREDENTIAL_TIMEOUT = 60
+UNAVAILABLE = "runtime-unavailable"  # the one code read_key raises; llm.py has the other three
 
 
 def read_key(token_command, env=None):
@@ -50,14 +51,15 @@ def read_key(token_command, env=None):
             list(token_command),
             env=child_env,
             capture_output=True,
-            text=True,
+            encoding="utf-8",
+            errors="replace",  # output that is not UTF-8 is refused below, not raised here
             timeout=CREDENTIAL_TIMEOUT,
             check=True,
         ).stdout.strip()
     except (OSError, subprocess.SubprocessError, IndexError):  # IndexError: no command given
-        raise ModelError("runtime-unavailable", "credential command failed") from None
+        raise ModelError(UNAVAILABLE, "credential command failed") from None
     if not key:
-        raise ModelError("runtime-unavailable", "credential command returned an empty key")
+        raise ModelError(UNAVAILABLE, "credential command returned an empty key")
     if not key.isascii() or any(character.isspace() for character in key):
-        raise ModelError("runtime-unavailable", "credential command returned more than one word")
+        raise ModelError(UNAVAILABLE, "credential command returned a key that is not one ASCII word")
     return key

@@ -57,6 +57,17 @@ def trickle(data, *, piece, fast=0, every=0.25):
     return step
 
 
+def write(data):
+    """Write ``data`` to the wire as it is: a status line that cannot be read is made with it."""
+    data = data.encode("utf-8") if isinstance(data, str) else data
+
+    def step(handler):
+        handler.wfile.write(data)
+        handler.wfile.flush()
+
+    return step
+
+
 def hang_up(handler):
     """Close the connection without answering."""
     handler.connection.shutdown(socket.SHUT_RDWR)
@@ -139,9 +150,9 @@ class ScriptedModel:
         self.requests = []  # every request as sent, the variant included
 
     def complete(self, request):
+        sent = replace(request, variant=effective_variant(request, self.variant))
         if len(self.requests) == len(self.answers):
             raise AssertionError("ScriptedModel has no answer left")
-        sent = replace(request, variant=effective_variant(request, self.variant))
         self.requests.append(sent)
 
         def record(error=None, **what):
