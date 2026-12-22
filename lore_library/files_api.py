@@ -548,10 +548,12 @@ def archive_library(request: Request, library_id: str):
     return archive_library_at(request, library_id, seen)
 
 
-def archive_library_at(request: Request, library_id: str, seen: int):
+def archive_library_at(request: Request, library_id: str, seen: int, reason: str | None = None):
     """The archiving of the library ``library_id`` at the revision ``seen`` the caller declared:
     what the route does once the request is read. The page routes call it with the revision of
-    their form."""
+    their form and the reason their confirmation page took (``reason`` is ``None`` unless one was
+    given; the Issue's signature sketch omits it, but the reason is to be written in the registry).
+    The JSON route takes no reason: it has no request body."""
     # No ``opened_library`` here: the status in the registry is read first. An archived library is
     # answered as it is, 200 and nothing written, as under ``postgres``; that door would say 409.
     hub, libraries = request.app.state.hub, request.app.state.libraries
@@ -561,7 +563,7 @@ def archive_library_at(request: Request, library_id: str, seen: int):
         return unopened(record_of(hub, "archived", library_id), hub.archived_revision(name))
     library = libraries.get(library_id)
     title = title_of(library)  # read while the library is open: it is not opened once it is archived
-    revision, _ = hub.archive(library_id, expected_revision=seen)
+    revision, _ = hub.archive(library_id, expected_revision=seen, reason=reason)
     libraries.forget(library_id)  # the directory was moved: the object is stale
     # Said from what the root gave and from the entry as it wrote it, not from a new listing: the
     # step succeeded, and a library beside it that cannot be listed is no reason to say otherwise.
