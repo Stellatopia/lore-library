@@ -1162,3 +1162,6 @@ def register(app):
     from lore_library.files_versions import versions_router  # the versions of a source, one line
 
     app.include_router(versions_router)
+    from lore_library.page.routes import register as register_pages  # the pages (LL-L10a-1)
+
+    register_pages(app)
