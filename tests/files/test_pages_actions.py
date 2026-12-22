@@ -225,6 +225,23 @@ def test_the_upload_form_shows_a_bad_date_as_an_error_page(tmp_path, monkeypatch
         assert "YYYY-MM-DD" in response.text
 
 
+def test_the_upload_form_takes_a_blank_reason_as_not_filled(tmp_path, monkeypatch):
+    """A reason of spaces alone on the form is a reason not filled, not the empty text the API
+    refuses: the form is read by hand, a stray space should not cost an error page."""
+    with make_client(tmp_path, monkeypatch) as client:
+        library_id = client.post("/v1/libraries", json={"name": "handbook"}).json()["id"]
+        response = post(
+            client,
+            f"/page/libraries/{library_id}/sources",
+            files={"file": ("leave.md", LEAVE.encode("utf-8"), "text/markdown")},
+            data={"reason": "   "},
+            follow_redirects=False,
+        )
+        assert response.status_code == 303, response.text
+        page = client.get(response.headers["location"]).text
+        assert "原因" not in page.split('<details class="frontmatter"', 1)[0]  # no reason line at all
+
+
 def upload_with_validity(client, library_id):
     response = client.post(
         f"/v1/libraries/{library_id}/sources",

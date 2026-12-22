@@ -1384,7 +1384,7 @@
             "schema": {
               "type": "string",
               "format": "date",
-              "description": "The day the validity of the source begins, YYYY-MM-DD, a day of the calendar, written into lore_valid_from. Another day is 422. After valid_until is 422. Absent: not written."
+              "description": "The day the validity of the source begins, YYYY-MM-DD, a day of the calendar, written into lore_valid_from. Another day is 422. After valid_until is 422. Absent: not written. The same bytes the library holds already: these four parameters are neither checked nor applied."
             },
             "example": "2026-01-01"
           },
@@ -1394,7 +1394,7 @@
             "schema": {
               "type": "string",
               "format": "date",
-              "description": "The last day of the validity of the source, the day itself included, YYYY-MM-DD, a day of the calendar, written into lore_valid_until. Another day is 422. Before valid_from is 422. Before today while the status is current is 422; use expire for that. Absent: not written."
+              "description": "The last day of the validity of the source, the day itself included, YYYY-MM-DD, a day of the calendar, written into lore_valid_until. Another day is 422. Before valid_from is 422. Before today while the status is current is 422; use expire for that. Absent: not written. The same bytes the library holds already: these four parameters are neither checked nor applied."
             },
             "example": "2026-12-31"
           },
@@ -1407,7 +1407,7 @@
                 "current",
                 "expired"
               ],
-              "description": "The status of the source from the start, written into lore_status. superseded is 422: what supersedes a source is said by expire, with replaced_by. Any other value is 422. Absent: current."
+              "description": "The status of the source from the start, written into lore_status. superseded is 422: what supersedes a source is said by expire, with replaced_by. Any other value is 422. Absent: current. The same bytes the library holds already: these four parameters are neither checked nor applied."
             },
             "example": "expired"
           },
@@ -1418,7 +1418,7 @@
               "type": "string",
               "minLength": 1,
               "maxLength": 500,
-              "description": "Why the source is valid as it is, written into lore_reason. A text of 1 to 500 characters once trimmed; another length is 422. Absent: not written."
+              "description": "Why the source is valid as it is, written into lore_reason. A text of 1 to 500 characters once trimmed; another length is 422. Absent: not written. The same bytes the library holds already: these four parameters are neither checked nor applied."
             },
             "example": "年度准则，年底换版"
           }

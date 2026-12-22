@@ -601,6 +601,19 @@ def test_the_same_bytes_again_with_validity_write_nothing(files_client):
     assert "lore_valid_until" not in head  # the second upload changed no front matter
 
 
+def test_the_same_bytes_again_with_a_bad_validity_are_answered_200_all_the_same(files_client):
+    """The bytes the library holds already are answered 200 without the validity being looked at:
+    a second upload of them with a day that is not a day of the calendar is no 422, and no front
+    matter is written."""
+    library = made(files_client)
+    first = ingested(files_client, library["id"], "Rules.md", FIRST)
+    response = upload(files_client, library["id"], "Rules.md", FIRST, valid_until="2026-13-01")
+    assert response.status_code == 200, response.text
+    assert response.json() == first
+    head, _ = front_of(files_client, library, first)
+    assert "lore_valid_until" not in head
+
+
 def test_a_patch_changes_what_the_upload_wrote(files_client):
     library = made(files_client)
     response = upload(files_client, library["id"], "Rules.md", FIRST, valid_until="2026-12-31")

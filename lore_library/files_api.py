@@ -671,14 +671,19 @@ async def upload_request(request: Request):
     """``(filename, type, data, lore)`` of one upload: the name and the optional type from the
     query, the four optional fields of its validity, the bytes of the body, at most the limit of
     its extension of them within ``UPLOAD_DEADLINE`` seconds. A PDF takes
-    ``LORE_LIBRARY_MAX_UPLOAD_BYTES``, a text upload 1 MiB. ``lore`` is the front matter of the
-    validity, what ``raw_file`` writes besides its own lines.
+    ``LORE_LIBRARY_MAX_UPLOAD_BYTES``, a text upload 1 MiB. ``lore`` is the validity as it was
+    given, what ``create_source`` checks and turns into the front matter ``raw_file`` writes
+    besides its own lines.
 
     A second ``filename``, an unknown query parameter, a ``type`` that is not one of the five, two
-    of them, or validity that does not pass ``check_validity``, is 422. Not
+    of them, is 422. Not
     ``application/octet-stream``, or encoded another way than identity, is 415. A longer or stalled
     body is rejected with 413 or 408 and its connection closed: the rest of the request is neither
     read nor buffered.
+
+    The validity is returned as it was given, not checked here: the bytes the library holds already
+    are answered 200 without the four fields being looked at, so ``create_source`` checks them only
+    once it knows the bytes are new.
     """
     names = request.query_params.getlist("filename")
     kinds = request.query_params.getlist("type")
@@ -692,7 +697,7 @@ async def upload_request(request: Request):
         raise invalid()
     if kinds and kinds[0] not in RAW_TYPES:
         raise invalid()
-    lore = check_validity(*(values[0] if values else None for values in (given[name] for name in VALIDITY)))
+    lore = {name: values[0] if values else None for name, values in given.items()}
     filename = names[0]
     suffix = suffix_of(filename)
     limit = request.app.state.settings.max_upload_bytes if suffix == ".pdf" else MAX_BYTES
@@ -880,7 +885,8 @@ def create_source(
     The name and the bytes are checked first: an extension the library does not take is 415, more
     than the limit of the extension is 413, bytes that are not what the format asks are 422. The
     bytes the library holds already are answered 200, as they were answered the first time, and
-    nothing is written. A new upload goes where its ``type`` puts it, else where its extension
+    nothing is written — the validity the upload carried is neither checked nor applied. A new
+    upload goes where its ``type`` puts it, else where its extension
     does (``.md`` below ``raw/articles/``, ``.csv`` and ``.jsonl`` below ``raw/data/``, ``.pdf``
     below ``raw/papers/``): what others left uncommitted is committed by ``sync`` first, then
     ``apply`` swaps the files in and commits them once, under the lock of the library. A PDF adds
@@ -890,6 +896,7 @@ def create_source(
     check_upload(filename, kind, data)
     digest = hashlib.sha256(data).hexdigest()
     if (record := held_source(library, digest)) is None:
+        lore = check_validity(*(upload[3][name] for name in VALIDITY))
         taken = library.raw_names(kind)  # every name of the directory, readable or not
         if suffix_of(filename) == ".pdf":
             path, changes, lines = pdf_changes(filename, data, kind, taken, lore=lore)

@@ -21,7 +21,7 @@ from starlette.datastructures import UploadFile
 
 from lore_library import frontmatter
 from lore_library.citations import CitationError, parse_article, split_lines, verify_article
-from lore_library.files_api import CHANGES, check_validity, create_library, create_source, problem_for
+from lore_library.files_api import CHANGES, create_library, create_source, problem_for
 from lore_library.files_ask import ask_route
 from lore_library.files_compile import generate_wiki, needs_recompile
 from lore_library.frontmatter import FrontmatterError
@@ -351,10 +351,16 @@ async def upload_page(request: Request, library_id: str):
         value = form.get(name)
         return value if isinstance(value, str) and value.strip() else None
 
-    # The same check the API makes of its query parameters, of the three fields of the form.
-    lore = check_validity(given("valid_from"), given("valid_until"), None, given("reason"))
+    # The same fields the API takes of its query parameters, passed as they were given:
+    # create_source checks them, only once it knows the bytes are new.
+    given_fields = {
+        "valid_from": given("valid_from"),
+        "valid_until": given("valid_until"),
+        "status": None,
+        "reason": given("reason"),
+    }
     response = await run_in_threadpool(
-        create_source, library_id, (upload.filename, None, data, lore), library
+        create_source, library_id, (upload.filename, None, data, given_fields), library
     )
     record = json.loads(response.body)
     return RedirectResponse(views.view_url(library_id, record["path"]), status_code=303)
