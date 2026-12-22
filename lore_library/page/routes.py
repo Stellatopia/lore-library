@@ -30,6 +30,14 @@ from lore_library.files_api import (
 )
 from lore_library.files_ask import ask_route
 from lore_library.files_compile import generate_wiki, needs_recompile
+from lore_library.files_versions import (
+    _date,
+    _reason,
+    _source_id,
+    expire_source_with,
+    reinstate_source_with,
+    update_source_validity_with,
+)
 from lore_library.frontmatter import FrontmatterError
 from lore_library.library_disk import ARTICLE_CATEGORIES, RAW_TYPES
 from lore_library.library_git import LibraryError
@@ -440,7 +448,7 @@ def view_file(
     sidebar = views.sidebar_html(library_id, snapshot.paths, marks_of(snapshot))
     back = safe_back(back)
     if path.startswith("raw/") and path.endswith(".md"):
-        title, content = source_view(snapshot, path, start, end)
+        title, content = source_view(snapshot, library, library_id, path, start, end)
     elif path.startswith("wiki/") and path.endswith(".md"):
         title, content = wiki_view(snapshot, library_id, path)
     elif path.endswith(".md"):
@@ -450,7 +458,7 @@ def view_file(
     return html(views.view_page(title, content, sidebar=sidebar, back=back))
 
 
-def source_view(snapshot, path, start, end):
+def source_view(snapshot, library, library_id, path, start, end):
     source = raw_source_of(snapshot, path)
     text = snapshot.text(path)
     head, _ = frontmatter.split(text)
@@ -458,7 +466,78 @@ def source_view(snapshot, path, start, end):
     highlight = line_range(start, end, count)
     body_html = render.source_body_html(source.body, line_offset=source.line_offset, highlight=highlight)
     title = source.title or path.rsplit("/", 1)[-1]
-    return title, views.source_page(head, body_html, title=title, status=source.status)
+    page = views.source_page(head, body_html, title=title, status=source.status)
+    try:
+        records = library.sources()
+    except LibraryError:
+        records = []
+    mine = next((record for record in records if record["path"] == path), None)
+    if mine is not None:
+        others = [
+            (record["source_id"], record["title"])
+            for record in records
+            if record["status"] == "current" and record["source_id"] != mine["source_id"]
+        ]
+        page += views.source_actions(library_id, mine["source_id"], mine["frontmatter"], others)
+    return title, page
+
+
+def superseded_by_path(library, body):
+    """The path of the source that superseded this one, for the result page; None when it is gone."""
+    superseded_by = (body.get("source") or {}).get("superseded_by")
+    if not superseded_by:
+        return None
+    try:
+        return library.record(superseded_by)["path"]
+    except LibraryError:
+        return None
+
+
+@pages.post("/page/libraries/{library_id}/sources/{source_id}/expire")
+async def expire_page(request: Request, library_id: str, source_id: str):
+    library = request.app.state.libraries.get(library_id)
+    form = await form_text(request)
+    replaced_by = _source_id(form["replaced_by"]) if form.get("replaced_by") else None
+    valid_until = _date(form["valid_until"]) if form.get("valid_until") else None
+    reason = _reason(form["reason"]) if form.get("reason") else None
+    body = await run_in_threadpool(
+        expire_source_with,
+        request,
+        library_id,
+        source_id,
+        library,
+        replaced_by=replaced_by,
+        valid_until=valid_until,
+        reason=reason,
+    )
+    body["superseded_by_path"] = superseded_by_path(library, body)
+    return html(views.source_result_page(library_id, "expire", body))
+
+
+@pages.post("/page/libraries/{library_id}/sources/{source_id}/reinstate")
+async def reinstate_page(request: Request, library_id: str, source_id: str):
+    library = request.app.state.libraries.get(library_id)
+    body = await run_in_threadpool(reinstate_source_with, request, library_id, source_id, library)
+    body["superseded_by_path"] = superseded_by_path(library, body)
+    return html(views.source_result_page(library_id, "reinstate", body))
+
+
+@pages.post("/page/libraries/{library_id}/sources/{source_id}/validity")
+async def validity_page(request: Request, library_id: str, source_id: str):
+    library = request.app.state.libraries.get(library_id)
+    form = await form_text(request)
+    parsed = {
+        "valid_from": _date(form["valid_from"]) if form.get("valid_from") else None,
+        "valid_until": _date(form["valid_until"]) if form.get("valid_until") else None,
+        "reason": _reason(form["reason"]) if form.get("reason") else None,
+    }
+    if not any(parsed.values()):
+        raise Problem("invalid-input")
+    body = await run_in_threadpool(
+        update_source_validity_with, request, library_id, source_id, library, parsed
+    )
+    body["superseded_by_path"] = superseded_by_path(library, body)
+    return html(views.source_result_page(library_id, "validity", body))
 
 
 def wiki_view(snapshot, library_id, path):

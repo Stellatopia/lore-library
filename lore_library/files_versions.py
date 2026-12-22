@@ -513,6 +513,21 @@ async def expire_source(
         replaced_by = _source_id(replaced_by)
     valid_until = _date(values["valid_until"]) if "valid_until" in values else None
     reason = _reason(values["reason"]) if "reason" in values else None
+    return expire_source_with(
+        request,
+        library_id,
+        source_id,
+        library,
+        replaced_by=replaced_by,
+        valid_until=valid_until,
+        reason=reason,
+    )
+
+
+def expire_source_with(
+    request, library_id, source_id, library, *, replaced_by=None, valid_until=None, reason=None
+) -> dict:
+    """Expire or supersede the source, from values that are already checked."""
     record = library.record(source_id)  # 404 / 422 before the lock is taken
     with _model_lock():
         library.sync()
@@ -571,6 +586,11 @@ async def reinstate_source(
     values = await _body(request, set())
     if values:
         raise invalid()
+    return reinstate_source_with(request, library_id, source_id, library)
+
+
+def reinstate_source_with(request, library_id, source_id, library) -> dict:
+    """Bring the source back to current, from values that are already checked."""
     library.record(source_id)  # 404 / 422 before the lock is taken
     with _model_lock():
         library.sync()
@@ -627,6 +647,15 @@ async def update_source_validity(
         parsed["valid_until"] = None if values["valid_until"] is None else _date(values["valid_until"])
     if "reason" in values:
         parsed["reason"] = None if values["reason"] is None else _reason(values["reason"])
+    return update_source_validity_with(request, library_id, source_id, library, parsed)
+
+
+def update_source_validity_with(request, library_id, source_id, library, parsed: dict) -> dict:
+    """Change the validity of the source, from values that are already checked. ``parsed`` holds
+    only the fields the request gave; a ``None`` value deletes the field. An empty ``parsed`` is
+    422, as an empty request body is."""
+    if not parsed:
+        raise invalid()
     record = library.record(source_id)  # 404 / 422 before the lock is taken
     with _model_lock():
         library.sync()
@@ -939,6 +968,11 @@ async def remove_source(
     articles. Nothing is committed when an article cannot be rewritten or its check gets worse."""
     values = await _body(request, {"reason"})
     reason = _reason(values["reason"]) if "reason" in values else None
+    return remove_source_with(request, library_id, source_id, library, reason=reason)
+
+
+def remove_source_with(request, library_id, source_id, library, *, reason=None) -> dict:
+    """Remove the source, from values that are already checked."""
     library.record(source_id)  # 404 / 422 before the lock is taken
     with _model_lock():
         library.sync()
