@@ -124,6 +124,17 @@ class Run:
 # -- the report ---------------------------------------------------------------------------------
 
 
+def _note_model_mismatch(report, record):
+    """A note when the provider answered with a model other than the one that was asked. A record
+    of a failed call, or one that names no model, says nothing."""
+    asked = (record.get("request") or {}).get("model")
+    answered = (record.get("response") or {}).get("model")
+    if asked and answered and answered != asked:
+        report["notes"].append(
+            {"code": "model-mismatch", "detail": f"asked {asked}, the provider answered {answered}"}
+        )
+
+
 def empty_report(library_id, scope):
     """The report before anything ran; every field the design names is there."""
     return {
@@ -210,8 +221,10 @@ def _survey(library, scope, warnings):
     library.sync()
     records = {record["path"]: record for record in library.sources()}
     covered, flagged, stale, readable = set(), set(), set(), {}
+    article_paths = []
     for record in library.articles():
         path, fields = record["path"], record["frontmatter"]
+        article_paths.append(path)
         try:
             article = parse_article(
                 (library.path / path).read_text(encoding="utf-8"), posixpath.dirname(path)
@@ -239,7 +252,7 @@ def _survey(library, scope, warnings):
         uncovered = [path for path in records if records[path]["status"] == "current"]
         flagged = set(readable)
         stale = set(readable)
-    return uncovered, flagged, stale, readable, records
+    return uncovered, flagged, stale, readable, records, article_paths
 
 
 def _shown_text(library, path):
@@ -716,14 +729,23 @@ def generate(library, model, hooks, scope, run=None, env=None):
     started = time.monotonic()
     report = empty_report(str(library.config().get("wiki_id")), scope)
     responses = []
+    taken = 0  # every call, the failed ones included: ``model_calls`` is said of them all
 
     def call(label, system, prompt):
-        response = model.complete(
-            ModelRequest(system=system, prompt=prompt, max_output_tokens=16000, label=label)
-        )
+        nonlocal taken
+        taken += 1
+        try:
+            response = model.complete(
+                ModelRequest(system=system, prompt=prompt, max_output_tokens=16000, label=label)
+            )
+        except ModelError as error:  # the failed call is recorded all the same
+            if error.record is not None and run is not None:
+                run.add_call(error.record)
+            raise
         responses.append(response)
         if run is not None:
             run.add_call(response.record)
+        _note_model_mismatch(report, response.record)
         return response.text
 
     try:
@@ -733,7 +755,7 @@ def generate(library, model, hooks, scope, run=None, env=None):
             status="failed", published=False, failure_reason=error.code, failure_detail=error.detail
         )
     report.update(
-        model_calls=len(responses),
+        model_calls=taken,
         usage=usage_of(responses),
         duration_s=round(time.monotonic() - started, 1),
         revision=library.revision(),
@@ -753,8 +775,12 @@ def _compile(library, hooks, scope, report, call, env):
     config = _read_root(library, "config.md")  # step 0
     schema = _schema_state(library, report)
     warnings = []
-    uncovered, flagged, stale, readable, records = _survey(library, scope, warnings)
+    uncovered, flagged, stale, readable, records, article_paths = _survey(library, scope, warnings)
     report["survey"] = {"uncovered": len(uncovered), "flagged": len(flagged), "stale": len(stale - flagged)}
+    # The digest of every file of ``raw/`` and ``wiki/`` as the survey saw it: what the release
+    # compares against, so that a hand edit made while the model runs is seen even though the
+    # second ``sync`` has committed it by then.
+    baseline = {path: _digest_of(library, path) for path in (*article_paths, *records)}
     if not uncovered and not flagged and not stale:
         return  # nothing to do: no model call, no commit
     shown, shown_chars = {}, {}
@@ -816,7 +842,9 @@ def _compile(library, hooks, scope, report, call, env):
 
     report["not_accepted"] = not_accepted
     # -- step 4: publish -----------------------------------------------------------------------
-    _publish(library, hooks, report, accepted, not_accepted, drops, readable, records, categories_of)
+    _publish(
+        library, hooks, report, accepted, not_accepted, drops, readable, records, categories_of, baseline
+    )
 
 
 def _write_article(library, planned, readable, records, shown, categories_of, call, config, schema):
@@ -831,7 +859,9 @@ def _write_article(library, planned, readable, records, shown, categories_of, ca
     _assemble.notes = []
     reply = call(f"write:{slug}", SYSTEM, prompt)
     given, why = _json_object(reply)
+    asked_again = False
     if given is None:
+        asked_again = True  # the asking again is a repair, and counts in ``attempts``
         reply = call(
             f"write:{slug}:repair",
             SYSTEM,
@@ -845,7 +875,7 @@ def _write_article(library, planned, readable, records, shown, categories_of, ca
                 [{"key": None, "code": "invalid_output", "detail": why or "not a JSON object"}],
                 [],
             )
-    attempts, notes = 1, list(_assemble.notes)
+    attempts, notes = (2 if asked_again else 1), list(_assemble.notes)
     while attempts <= WRITE_ATTEMPTS:
         assembled, errors = _assemble(
             library, planned, given, existing, readable, records, shown, categories_of
@@ -877,7 +907,8 @@ def _write_article(library, planned, readable, records, shown, categories_of, ca
         given, why = _json_object(reply)
         if given is None:
             break
-    return _refused(planned, attempts, errors, notes)
+    # ``attempts`` is the calls that were made: one write and at most one repair, never three.
+    return _refused(planned, min(attempts, WRITE_ATTEMPTS), errors, notes)
 
 
 def _refused(planned, attempts, errors, notes):
@@ -911,20 +942,18 @@ def _path_of(result, readable):
     return f"{WIKI}/{CATEGORY_DIRS[result['category']]}/{result['slug']}.md"
 
 
-def _publish(library, hooks, report, accepted, not_accepted, drops, readable, records, categories_of):
+def _publish(
+    library, hooks, report, accepted, not_accepted, drops, readable, records, categories_of, baseline
+):
     """One commit with everything that passed, one ``apply``. What changed while the compile ran
-    is not touched: it is said in ``skipped``, and the rest is published all the same."""
+    is not touched: it is said in ``skipped``, and the rest is published all the same. ``baseline``
+    holds the digest of every file of ``raw/`` and ``wiki/`` as the survey saw it: a file whose
+    digest is another one now moved during the compile, however the second ``sync`` has committed
+    the move already."""
     library.sync()  # the second sync; what moved since the survey is left out below
-    before = {
-        path: _digest_of(library, path)
-        for path in (
-            *(held["path"] for held in readable.values()),
-            *(citation.path for result in accepted for citation in result["article"].citations),
-        )
-    }
 
     def moved(path):
-        return path in before and before[path] != _digest_of(library, path)
+        return baseline.get(path) != _digest_of(library, path)
 
     written = {result["slug"]: result for result in accepted}
     deleted = {drop["slug"] for drop in drops}
@@ -959,7 +988,7 @@ def _publish(library, hooks, report, accepted, not_accepted, drops, readable, re
     for slug in sorted(backlink_targets):
         if slug in readable and slug not in written and moved(readable[slug]["path"]):
             backlink_targets.discard(slug)  # its See Also is not touched: it changed while we ran
-    if not kept:
+    if not kept and not drops:  # a compile that only drops articles still publishes the drops
         report.update(status="failed", failure_reason="none-accepted")
         return
 
@@ -968,15 +997,37 @@ def _publish(library, hooks, report, accepted, not_accepted, drops, readable, re
     for drop in drops:
         if drop["path"]:
             changes[drop["path"]] = None
+    # Every link to a deleted article is taken out, of the articles written here and of the others
+    # of the library; an article that moved during the compile is left as it is.
     for result in kept:
+        if deleted:
+            result["text"] = remove_links_to_deleted(result["text"], deleted)
         changes[_path_of(result, readable)] = result["text"].encode("utf-8")
     backlinks = _backlinks(kept, written, readable, deleted, categories_of)
     for slug, entries in backlinks.items():
         path = _path_of(written[slug], readable) if slug in written else readable[slug]["path"]
-        text = written[slug]["text"] if slug in written else (library.path / path).read_text(encoding="utf-8")
+        if slug in written:
+            text = written[slug]["text"]
+        else:
+            text = (library.path / path).read_text(encoding="utf-8")
+            if deleted:
+                cleaned = remove_links_to_deleted(text, deleted)
+                if cleaned != text:
+                    if moved(path):
+                        continue  # it moved while we ran: no line is added to it either
+                    text = cleaned
         changes[path] = _with_backlinks(text, entries).encode("utf-8")
+    if deleted:
+        for slug, held in readable.items():
+            if slug in deleted or slug in written or slug in backlinks:
+                continue
+            path = held["path"]
+            text = (library.path / path).read_text(encoding="utf-8")
+            cleaned = remove_links_to_deleted(text, deleted)
+            if cleaned != text and not moved(path):
+                changes[path] = cleaned.encode("utf-8")
+    _note_dangling_see_also(library, report, deleted)
 
-    # TODO(主路径外): theses/ 下的文章指向已删文章的，记一条 dangling-see-also 的 note。
     try:
         relations = hooks.relations_bytes(library, changes)
     except Exception as error:  # a failed hook of the relations never fails the release
@@ -1015,6 +1066,30 @@ def _publish(library, hooks, report, accepted, not_accepted, drops, readable, re
         report["index_error"] = str(error)
     if not_accepted or report["skipped"]:
         report["status"] = "partial"
+
+
+def _note_dangling_see_also(library, report, deleted):
+    """A note per article of ``theses/`` that still points to a deleted article: the ``theses/``
+    files are never touched by a compile."""
+    if not deleted:
+        return
+    theses = library.path / WIKI / "theses"
+    if not theses.is_dir():
+        return
+    for file in sorted(theses.glob("*.md")):
+        try:
+            text = file.read_text(encoding="utf-8")
+        except (OSError, UnicodeDecodeError):
+            continue
+        hits = [slug for slug in sorted(deleted) if f"[[{slug}" in text]
+        if hits:
+            report["notes"].append(
+                {
+                    "code": "dangling-see-also",
+                    "detail": "still points to " + ", ".join(hits),
+                    "article": f"{WIKI}/theses/{file.name}",
+                }
+            )
 
 
 def _backlinks(kept, written, readable, deleted, categories_of):
