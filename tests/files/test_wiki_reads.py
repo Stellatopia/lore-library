@@ -158,6 +158,30 @@ def test_a_hand_edit_of_a_front_matter_is_counted_without_a_commit(files_client)
     assert "wiki/references/attendance.md" in status  # the hand edit is still not committed
 
 
+def test_a_recorded_stale_source_that_is_no_longer_stale_keeps_the_article_stale(files_client):
+    """The third case of the acceptance: ``lore_stale_sources`` lists one source more than the
+    statuses say now — an extra one that has been un-expired — so the article is still stale."""
+    library_id = seeded_id(files_client)
+    library = client_library(files_client)
+    (library.path / "wiki/topics/stale-extra.md").write_text(
+        article_file(
+            "topics",
+            "注记两份",
+            [RAW2],
+            ["# 注记两份", "", "第一页的数据。[^k1]"],
+            [definition("k1", "第一页的数据。", "年度报告", RAW2, 2)],
+            {"lore_stale_sources": [RAW1, RAW2]},  # RAW1 is current now: an extra recorded one
+        ),
+        encoding="utf-8",
+    )
+    response = files_client.get(WIKI.format(library_id=library_id) + "/backlog")
+    assert response.status_code == 200
+    backlog = response.json()
+    assert sorted(entry["slug"] for entry in backlog["stale"]) == ["stale-extra", "stale-old"]
+    assert [entry["slug"] for entry in backlog["flagged"]] == ["flagged"]
+    assert [item["path"] for item in backlog["uncovered"]] == [RAW3]
+
+
 def client_library(client):
     return client.app.state.libraries.get(client.app.state.hub.libraries("active")[0][0]["id"])
 
