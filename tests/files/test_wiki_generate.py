@@ -853,6 +853,21 @@ def test_the_plan_prompt_tells_how_to_write_a_slug(compiled):
     assert "也不能和上面“库里现有的文章”里的任何一个一样" in prompt
 
 
+def test_the_plan_prompt_tells_how_long_the_sources_of_one_article_may_be(compiled, monkeypatch):
+    client, library_id, model, paths = compiled
+    monkeypatch.setenv("LORE_LIBRARY_COMPILE_INPUT_CHARS", "123456")
+    model.replies = {"plan": plan_reply(paths), f"write:{SLUG}": write_reply(paths)}
+
+    report = generate(client, library_id).json()
+
+    assert report["published"] is True
+    prompt = model.prompts["plan"]
+    library = client.app.state.libraries.get(library_id)
+    line = [item for item in prompt.splitlines() if item.startswith(f"- {paths[0]}，")][0]
+    assert f"{shown_chars_of(library, [paths[0]])} 个字符" in line  # the size the check counts
+    assert "一篇文章的 sources 加起来不超过 123456 个字符" in prompt  # and the limit itself
+
+
 def test_a_report_of_a_duplicate_slug_names_both_articles(compiled):
     client, library_id, model, paths = compiled
     plan = json.loads(plan_reply(paths))
