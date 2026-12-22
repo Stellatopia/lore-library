@@ -37,6 +37,7 @@ from lore_library.files_ask import ask_route
 from lore_library.files_compile import generate_wiki, needs_recompile, survey
 from lore_library.files_index import status_of
 from lore_library.files_relations import list_relations
+from lore_library.files_search import _search_values, search_route
 from lore_library.files_versions import (
     _date,
     _mark_articles,
@@ -622,6 +623,32 @@ async def ask_page(request: Request, library_id: str):
     body = await ask_route(request, library_id, {"question": question})
     title = str(library.config().get("title") or library.path.name)
     return html(views.ask_result_page(library_id, title, body))
+
+
+@pages.get("/page/libraries/{library_id}/search")
+def search_form_page(request: Request, library_id: str):
+    """The page that holds only the search form of one library (LL-208)."""
+    request.app.state.libraries.get(library_id)  # 404 as the error page when it is unknown
+    return html(views.search_page(library_id))
+
+
+@pages.post("/page/libraries/{library_id}/search")
+async def search_page(request: Request, library_id: str):
+    """The search of one library: the form values checked here, the JSON route of the same
+    interface does the search and writes the record (LL-208)."""
+    library = request.app.state.libraries.get(library_id)
+    form = await form_text(request)
+    raw_top_k = (form.get("top_k") or "").strip()
+    if not raw_top_k:
+        top_k = 5
+    else:
+        try:
+            top_k = int(raw_top_k)
+        except ValueError:
+            raise Problem("invalid-input") from None
+    values = _search_values({"query": form.get("query") or "", "top_k": top_k})
+    body = await search_route(request, library_id, values, library)
+    return html(views.search_result_page(library_id, body))
 
 
 @pages.get("/page/libraries/{library_id}/view")
