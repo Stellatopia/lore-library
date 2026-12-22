@@ -105,7 +105,7 @@ def locked(runtime_dir, root):
 
 
 @contextmanager
-def started(app, *, root, runtime_dir, libraries, max_upload_bytes=None, model=None, hooks=None):
+def started(app, *, root, runtime_dir, libraries, max_upload_bytes=None, model=None, hooks=None, qmd=None):
     """Have the service hold, while it runs, what every route under ``files`` needs. It is what
     ``lifespan`` runs, in order:
 
@@ -141,7 +141,13 @@ def started(app, *, root, runtime_dir, libraries, max_upload_bytes=None, model=N
             from lore_library.files_relations import CompileHooks
 
             hooks = CompileHooks()  # [L4d] #142: the rebuild of lore/relations.jsonl is real
-        app.state.hooks = hooks
+        # The one call of QMD, and the home of its directories below the runtime directory. A test
+        # injects its own ``qmd``; None is the real one (LL-L6a-1 #143).
+        from lore_library.files_index import RefreshHooks, home_of, qmd_factory
+
+        app.state.qmd_home = home_of(settings.runtime_dir)
+        app.state.qmd = qmd if qmd is not None else qmd_factory(app.state.qmd_home)
+        app.state.hooks = RefreshHooks(hooks, app.state.qmd, app.state.qmd_home)
         try:
             yield
         finally:
@@ -1124,10 +1130,15 @@ def register(app):
     app.include_router(libraries)
     app.include_router(sources)
     from lore_library.files_compile import compile_router, runs, wiki  # they depend on this module
+    from lore_library.files_index import indexes, register_index  # the index hangs here, one line
+    from lore_library.files_search import search_router  # the search hangs here, one line
 
+    register_index()
     app.include_router(wiki)
     app.include_router(runs)
     app.include_router(compile_router)
+    app.include_router(indexes)
+    app.include_router(search_router)
     from lore_library.files_relations import relations_router  # the relations, one line more
 
     app.include_router(relations_router)

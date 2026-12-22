@@ -135,6 +135,7 @@ def create_app(
     libraries=None,
     model=None,
     hooks=None,
+    qmd=None,
 ):
     """The application of one storage.
 
@@ -164,6 +165,7 @@ def create_app(
                 max_upload_bytes=max_upload_bytes,
                 model=model,
                 hooks=hooks,
+                qmd=qmd,
             ):
                 yield
             return
