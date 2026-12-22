@@ -173,6 +173,7 @@ class EDraft:
     replacement: "EDraft | None" = None
     replacement_for: "EDraft | None" = None
     superseded_by_text: str | None = None
+    supersedes_text: str | None = None
     admitted: bool = False
 
 
@@ -345,6 +346,22 @@ def _make_e(
             target_fields = _source_fields(library, target["path"])
             target_title = target_fields.get("title") or Path(target["path"]).stem
             superseded_by_text = f"{target_title}（{target['path']}）"
+    supersedes_text = None
+    supersedes = fields.get("lore_supersedes")
+    if isinstance(supersedes, list):
+        named = []
+        for source_id in supersedes:
+            if not isinstance(source_id, str) or not source_id:
+                continue
+            try:
+                target = library.record(source_id)
+            except LibraryError:
+                continue
+            target_fields = _source_fields(library, target["path"])
+            target_title = target_fields.get("title") or Path(target["path"]).stem
+            named.append(f"{target_title}（{target['path']}）")
+        if named:
+            supersedes_text = "、".join(named)
     draft = EDraft(
         provisional=materials.next_e(),
         origin=origin,
@@ -355,6 +372,7 @@ def _make_e(
         excerpt=excerpt,
         fields=fields,
         superseded_by_text=superseded_by_text,
+        supersedes_text=supersedes_text,
     )
     materials.e_drafts.append(draft)
     materials.dedupe[key] = draft
@@ -618,6 +636,7 @@ def _render_e(edraft: EDraft, number: int | str, number_of, multi: bool) -> str:
     if fields.get("ingested"):
         parts.append(f"入库：{fields['ingested']}")
     parts.append(f"文件：{excerpt['path']}")
+    parts.append(f"编号：{excerpt['source_id']}")
     parts.append(_loc(excerpt))
     attrs = []
     if fields.get("lore_valid_from"):
@@ -633,11 +652,16 @@ def _render_e(edraft: EDraft, number: int | str, number_of, multi: bool) -> str:
     if attrs:
         status_segment += "，" + "，".join(attrs)
     parts.append(status_segment)
+    supersedes_sentence = None
     if edraft.replacement_for is not None:
         try:
-            parts.append(f"它取代的是 {number_of(edraft.replacement_for)} 的来源")
+            supersedes_sentence = f"它取代的是 {number_of(edraft.replacement_for)} 的来源"
         except KeyError:  # the original was not laid out: the half sentence is left out
             pass
+    if supersedes_sentence is not None:
+        parts.append(supersedes_sentence)
+    elif edraft.supersedes_text:
+        parts.append(f"它取代的是：{edraft.supersedes_text}")
     header = f"[E{number}] " + "。".join(parts) + "。"
     return header + "\n" + _neutral_markers(excerpt["text"])
 
