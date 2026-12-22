@@ -220,6 +220,178 @@ def test_materials_show_needs_recompile_and_the_superseding_source(asked):
     assert "自 2026 年 7 月 1 日起，全职员工每年享有十二天年假。" in prompt
 
 
+def e_header(prompt, marker):
+    return next(line for line in prompt.splitlines() if line.startswith(marker + " "))
+
+
+def test_the_e_header_names_the_source_id(asked):
+    client, library_id, library, fake, model, paths = asked
+    model.replies = [answer_json("answered", "全职员工每年享有十天年假。[E1]")]
+
+    body = ask(client, library_id).json()
+
+    assert body["grounding_status"] == "grounded"
+    source_id = body["references"][0]["source_id"]
+    header = e_header(model.prompts[0], "[E1]")
+    assert f"编号：{source_id}" in header
+    assert header.index("文件：") < header.index(f"编号：{source_id}") < header.index("第 1 行")
+
+
+def test_the_raw_fallback_e_header_also_names_the_source_id(asked):
+    client, library_id, library, fake, model, paths = asked
+    write_article(library, article(paths, quote="这句引文不在来源里。"))
+    wiki_id = str(library.config().get("wiki_id"))
+    raw_collection = f"raw-{wiki_id}"
+    fake.results[(f"lib-{wiki_id}", "年假")] = []
+    fake.results[(raw_collection, "年假")] = [
+        replay(raw_collection, paths[0].split("/", 1)[1], 1, 1, 1, body=LEAVE.strip())
+    ]
+    model.replies = [answer_json("answered", "年假十天。[E1]")]
+
+    body = ask(client, library_id).json()
+
+    assert body["grounding_status"] == "grounded"
+    source_id = body["references"][0]["source_id"]
+    header = e_header(model.prompts[0], "[E1]")
+    assert f"编号：{source_id}" in header
+
+
+def test_a_superseding_source_names_what_it_supersedes(asked):
+    client, library_id, library, fake, model, paths = asked
+    old_path = paths[0]
+    new_path = upload(client, library_id, "leave-new.md", NEW_LEAVE)
+    records = {record["path"]: record for record in library.sources()}
+    expired = client.post(
+        f"/v1/libraries/{library_id}/sources/{records[old_path]['source_id']}/expire",
+        json={"replaced_by": records[new_path]["source_id"], "valid_until": "2026-06-30", "reason": "新规定"},
+    )
+    assert expired.status_code == 200, expired.text
+    # The new source appears on its own: found by the raw search, not followed from the old one.
+    write_article(library, article(paths, quote="这句引文不在来源里。"))
+    wiki_id = str(library.config().get("wiki_id"))
+    raw_collection = f"raw-{wiki_id}"
+    fake.results[(f"lib-{wiki_id}", "年假")] = []
+    fake.results[(raw_collection, "年假")] = [
+        replay(raw_collection, new_path.split("/", 1)[1], 1, 1, 1, body=NEW_LEAVE.strip())
+    ]
+    model.replies = [answer_json("answered", "十二天。[E1]")]
+
+    body = ask(client, library_id).json()
+
+    assert body["grounding_status"] == "grounded"
+    header = e_header(model.prompts[0], "[E1]")
+    assert "它取代的是：leave（" + old_path + "）" in header
+
+
+def test_a_supersedes_id_that_is_not_in_the_library_is_left_out(asked):
+    client, library_id, library, fake, model, paths = asked
+    old_path = paths[0]
+    new_path = upload(client, library_id, "leave-new.md", NEW_LEAVE)
+    records = {record["path"]: record for record in library.sources()}
+    expired = client.post(
+        f"/v1/libraries/{library_id}/sources/{records[old_path]['source_id']}/expire",
+        json={"replaced_by": records[new_path]["source_id"], "valid_until": "2026-06-30", "reason": "新规定"},
+    )
+    assert expired.status_code == 200, expired.text
+    # Hand-break the header of the new source: a supersedes id that is not in the library.
+    text = library.read_bytes(new_path).decode("utf-8")
+    head, body = text.split("---", 2)[1], text.split("---", 2)[2]
+    fields = head.splitlines()
+    broken = "\n".join(
+        line if not line.startswith("lore_supersedes:") else "lore_supersedes: ['" + "f" * 64 + "']"
+        for line in fields
+    )
+    library.apply({new_path: ("---" + broken + "---" + body).encode("utf-8")}, "compile", "break header")
+    write_article(library, article(paths, quote="这句引文不在来源里。"))
+    wiki_id = str(library.config().get("wiki_id"))
+    raw_collection = f"raw-{wiki_id}"
+    fake.results[(f"lib-{wiki_id}", "年假")] = []
+    fake.results[(raw_collection, "年假")] = [
+        replay(raw_collection, new_path.split("/", 1)[1], 1, 1, 1, body=NEW_LEAVE.strip())
+    ]
+    model.replies = [answer_json("answered", "十二天。[E1]")]
+
+    response = ask(client, library_id)
+
+    assert response.status_code == 200, response.text
+    prompt = model.prompts[0]
+    assert "它取代的是：" not in prompt
+
+
+def test_a_current_source_without_validity_fields_shows_only_ingest_and_status(asked):
+    client, library_id, library, fake, model, paths = asked
+    model.replies = [answer_json("answered", "全职员工每年享有十天年假。[E1]")]
+
+    body = ask(client, library_id).json()
+
+    assert body["grounding_status"] == "grounded"
+    header = e_header(model.prompts[0], "[E1]")
+    assert "入库：" in header
+    assert "状态：现行。" in header
+    for absent in ("有效到", "从 20", "原因：", "取代它的是", "它取代的是"):
+        assert absent not in header
+
+
+def test_an_expired_source_without_a_replacement_names_no_superseding(asked):
+    client, library_id, library, fake, model, paths = asked
+    records = {record["path"]: record for record in library.sources()}
+    expired = client.post(
+        f"/v1/libraries/{library_id}/sources/{records[paths[0]]['source_id']}/expire",
+        json={"valid_until": "2026-06-30", "reason": "规定废止"},
+    )
+    assert expired.status_code == 200, expired.text
+    model.replies = [answer_json("answered", "曾经是十天。[E1]")]
+
+    body = ask(client, library_id).json()
+
+    assert body["grounding_status"] == "grounded"
+    header = e_header(model.prompts[0], "[E1]")
+    assert "状态：过期，有效到 2026-06-30（含当天），原因：" in header
+    assert "取代它的是" not in header
+    assert "它取代的是" not in header
+
+
+def test_a_source_with_only_a_valid_from_names_no_valid_until(asked):
+    client, library_id, library, fake, model, paths = asked
+    text = library.read_bytes(paths[0]).decode("utf-8")
+    head, body = text.split("---", 2)[1], text.split("---", 2)[2]
+    library.apply(
+        {paths[0]: ("---" + head + 'lore_valid_from: "2026-01-01"\n' + "---" + body).encode("utf-8")},
+        "compile",
+        "add valid_from",
+    )
+    model.replies = [answer_json("answered", "全职员工每年享有十天年假。[E1]")]
+
+    response = ask(client, library_id)
+
+    assert response.status_code == 200, response.text
+    header = e_header(model.prompts[0], "[E1]")
+    assert "从 2026-01-01 起" in header
+    assert "有效到" not in header
+
+
+def test_multi_ask_e_headers_carry_ingest_and_status(asked):
+    client, library_id, library, fake, model, paths = asked
+    made = client.post("/v1/libraries", json={"name": "overtime", "title": "加班"})
+    assert made.status_code == 201
+    other_id = made.json()["id"]
+    other = client.app.state.libraries.get(other_id)
+    other_path = upload(client, other_id, "overtime.md", "加班需要部门负责人批准。\n")
+    write_article(other, article([other_path], quote="加班需要部门负责人批准。"))
+    wiki_hit(other, fake, line=11, body="加班需要部门负责人批准。")
+    model.replies = [answer_json("answered", "年假十天。[E1]")]
+
+    response = client.post(MULTI_ASK, json={"question": "年假"})
+
+    assert response.status_code == 200, response.text
+    for marker in ("[E1]", "[E2]"):
+        header = e_header(model.requests[0].prompt, marker)
+        assert header.startswith(f"{marker} 库：")
+        assert "。来源：" in header
+        assert "入库：" in header
+        assert "状态：现行。" in header
+
+
 def test_article_only_is_when_the_model_cites_only_an_article(asked):
     client, library_id, library, fake, model, paths = asked
     model.replies = [answer_json("answered", "参见年假规定。[A1]")]
