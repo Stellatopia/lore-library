@@ -683,6 +683,9 @@ class DiskLibrary:
             os.close(root)
             raise
         try:
+            # Recovers a write that did not end. This may undo files and take the state away only
+            # because no other object of this library is held by anyone: ``open`` is never called
+            # for a library the service already holds (an archive passes that object instead).
             library._recover(commit_sent=True)  # nobody knows how the last write ended
         except BaseException:
             library.close()
