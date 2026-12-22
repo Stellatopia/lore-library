@@ -7,18 +7,23 @@ pages read the content of the last commit: what is uncommitted in the work tree 
 shown. Nothing here writes a library file.
 """
 
+import json
 import posixpath
 import re
 from pathlib import Path
+from urllib.parse import urlsplit
 
 from fastapi import APIRouter, Request
 from fastapi.responses import HTMLResponse, RedirectResponse, Response
 from fastapi.routing import APIRoute
+from starlette.concurrency import run_in_threadpool
+from starlette.datastructures import UploadFile
 
 from lore_library import frontmatter
 from lore_library.citations import CitationError, parse_article, split_lines, verify_article
-from lore_library.files_api import problem_for
-from lore_library.files_compile import needs_recompile
+from lore_library.files_api import CHANGES, create_library, create_source, problem_for
+from lore_library.files_ask import ask_route
+from lore_library.files_compile import generate_wiki, needs_recompile
 from lore_library.frontmatter import FrontmatterError
 from lore_library.library_disk import ARTICLE_CATEGORIES
 from lore_library.library_git import LibraryError
@@ -71,6 +76,30 @@ def problem_response(error):
     return html(views.error_page(error.status, error.kind, detail), error.status)
 
 
+def same_origin(request):
+    """Whether a page POST comes from this service itself: ``Sec-Fetch-Site`` is ``same-origin`` or
+    ``none`` when the browser sends it, else the ``Origin`` names the ``Host`` of the request."""
+    site = request.headers.get("sec-fetch-site")
+    if site is not None:
+        return site.strip().lower() in ("same-origin", "none")
+    origin = request.headers.get("origin")
+    if not origin:
+        return False
+    parts = urlsplit(origin.strip())
+    host = request.headers.get("host", "").strip().lower()
+    return parts.scheme in ("http", "https") and parts.netloc.lower() == host
+
+
+async def form_text(request):
+    """The text fields of a page form."""
+    form = await request.form()
+    return {name: value for name, value in form.items() if isinstance(value, str)}
+
+
+async def empty_receive():
+    return {"type": "http.request", "body": b"", "more_body": False}
+
+
 class PageRoute(APIRoute):
     """The route of a page: the loopback host, the security header and the errors as pages."""
 
@@ -81,6 +110,13 @@ class PageRoute(APIRoute):
             if not loopback_host(request.headers.get("host", "")):
                 return html(
                     views.error_page(403, "host-not-allowed", "Host must be a loopback address"),
+                    403,
+                )
+            if request.method == "POST" and not same_origin(request):
+                return html(
+                    views.error_page(
+                        403, "cross-origin-request", "Page forms accept same-origin requests only"
+                    ),
                     403,
                 )
             try:
@@ -276,9 +312,63 @@ def library_page(request: Request, library_id: str):
             name,
             overview,
             tree,
+            library_id=library_id,
             uncommitted=uncommitted_count(library),
         )
     )
+
+
+@pages.post("/page/libraries")
+async def create_library_page(request: Request):
+    form = await form_text(request)
+    name = (form.get("name") or "").strip()
+    if not name or "\0" in name or len(name) > 120:
+        raise Problem("invalid-input")
+    values = {
+        "name": name,
+        "title": form.get("title") or None,
+        "description": form.get("description") or None,
+    }
+    for field, longest in CHANGES.items():
+        value = values.get(field)
+        if value is not None and (len(value) > longest or "\0" in value):
+            raise Problem("invalid-input")
+    response = await run_in_threadpool(create_library, request, values)
+    record = json.loads(response.body)
+    return RedirectResponse(f"/page/libraries/{record['id']}", status_code=303)
+
+
+@pages.post("/page/libraries/{library_id}/sources")
+async def upload_page(request: Request, library_id: str):
+    library = request.app.state.libraries.get(library_id)
+    form = await request.form()
+    upload = form.get("file")
+    if not isinstance(upload, UploadFile) or not upload.filename:
+        raise Problem("invalid-input")
+    data = await upload.read()
+    response = await run_in_threadpool(create_source, library_id, (upload.filename, None, data), library)
+    record = json.loads(response.body)
+    return RedirectResponse(views.view_url(library_id, record["path"]), status_code=303)
+
+
+@pages.post("/page/libraries/{library_id}/compile")
+async def compile_page(request: Request, library_id: str):
+    library = request.app.state.libraries.get(library_id)
+    inner = Request(request.scope, empty_receive)
+    report = await generate_wiki(inner, library_id, library)
+    return html(views.compile_result_page(library_id, report))
+
+
+@pages.post("/page/libraries/{library_id}/ask")
+async def ask_page(request: Request, library_id: str):
+    library = request.app.state.libraries.get(library_id)
+    form = await form_text(request)
+    question = (form.get("question") or "").strip()
+    if not 1 <= len(question) <= 2000 or "\0" in question:
+        raise Problem("invalid-input")
+    body = await ask_route(request, library_id, {"question": question})
+    title = str(library.config().get("title") or library.path.name)
+    return html(views.ask_result_page(library_id, title, body))
 
 
 @pages.get("/page/libraries/{library_id}/view")

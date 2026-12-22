@@ -94,12 +94,21 @@ def libraries_page(items, warnings=()):
         listing = '<p class="empty">还没有库。</p>'
     else:
         listing = '<ul class="libraries">\n' + "\n".join(rows) + "\n</ul>"
+    create_form = (
+        '<section class="create-library">\n<h2>新建库</h2>\n'
+        '<form method="post" action="/page/libraries" class="form">\n'
+        '<label>名字 <input type="text" name="name" required></label>\n'
+        '<label>标题 <input type="text" name="title"></label>\n'
+        '<label>描述 <input type="text" name="description"></label>\n'
+        '<button type="submit">新建库</button>\n'
+        "</form>\n</section>"
+    )
     warning_html = ""
     if warnings:
         warning_html = (
             '<ul class="warnings">' + "".join(f"<li>{escape(warning)}</li>" for warning in warnings) + "</ul>"
         )
-    return document("知识库", f"<h1>知识库</h1>\n{listing}\n{warning_html}")
+    return document("知识库", f"<h1>知识库</h1>\n{listing}\n{warning_html}\n{create_form}")
 
 
 def build_tree(paths):
@@ -150,12 +159,35 @@ def sidebar_html(library_id, paths, marks=None):
     )
 
 
-def library_page(title, name, overview, tree, *, uncommitted=0):
+def library_page(title, name, overview, tree, *, library_id, uncommitted=0):
     """The page of one library: the tree on the left, the overview on the right."""
     notice = ""
     if uncommitted:
         notice = f'<p class="notice uncommitted">库里有 {uncommitted} 个没提交的改动</p>'
     compile_time = overview["last_compile"] or "还没有编译过"
+    base = f"/page/libraries/{escape(library_id)}"
+    actions = (
+        '<section class="actions">\n'
+        "<h2>上传来源</h2>\n"
+        f'<form method="post" action="{base}/sources" enctype="multipart/form-data" '
+        'data-waiting="#upload-waiting">\n'
+        '<input type="file" name="file" required>\n'
+        '<button type="submit">上传</button>\n'
+        '<span id="upload-waiting" class="waiting"></span>\n'
+        "</form>\n"
+        "<h2>编译</h2>\n"
+        f'<form method="post" action="{base}/compile" data-waiting="#compile-waiting">\n'
+        '<button type="submit">编译</button>\n'
+        '<span id="compile-waiting" class="waiting"></span>\n'
+        "</form>\n"
+        "<h2>提问</h2>\n"
+        f'<form method="post" action="{base}/ask" data-waiting="#ask-waiting">\n'
+        '<label>问题 <input type="text" name="question" required></label>\n'
+        '<button type="submit">提问</button>\n'
+        '<span id="ask-waiting" class="waiting"></span>\n'
+        "</form>\n"
+        "</section>"
+    )
     main = (
         "<h1>" + escape(title or name) + "</h1>\n"
         f'<p class="library-name">{escape(name)}</p>\n'
@@ -166,7 +198,8 @@ def library_page(title, name, overview, tree, *, uncommitted=0):
         f'<p class="count articles">文章：{overview["articles"]} 篇</p>\n'
         f'<p class="count needs-recompile">待重写的文章：{overview["needs_recompile"]} 篇</p>\n'
         f'<p class="last-compile">上次编译：{escape(compile_time)}</p>\n'
-        "</section>"
+        "</section>\n"
+        f"{actions}"
     )
     layout = (
         '<div class="two-columns">\n'
@@ -282,3 +315,122 @@ def source_page(head, body_html, *, title, status=None):
         f"{frontmatter_details(head)}\n"
         f'<div class="source" aria-label="{escape(title)}">\n{body_html}\n</div>'
     )
+
+
+ANSWER_STATUS = {
+    "grounded": "有原文依据",
+    "article_only": "只依据了 Wiki 文章，没有核到原文的行",
+    "insufficient_evidence": "库里的材料不足以回答这个问题",
+    "failed": "回答没有生成：模型调用出错，或者给出的出处核对不过",
+}
+
+
+def _error_text(error):
+    code = error.get("code") or ""
+    detail = error.get("detail") or ""
+    return f"{code}: {detail}" if detail else code
+
+
+def compile_result_page(library_id, report):
+    """The result of a compile: status, counts, why an article was not accepted, elapsed time and
+    whether the search index was updated."""
+    library_href = f"/page/libraries/{escape(library_id)}"
+    status = report.get("status") or ""
+    articles = report.get("articles") or []
+    parts = [
+        '<section class="compile-result">',
+        "<h1>编译结果</h1>",
+        f'<p class="compile-status">状态：{escape(status)}</p>',
+        f'<p class="compile-written">写了 {len(articles)} 篇</p>',
+    ]
+    if report.get("failure_reason"):
+        detail = report.get("failure_detail")
+        reason = f"{report['failure_reason']}" + (f"：{detail}" if detail else "")
+        parts.append(f'<p class="compile-failure">失败原因：{escape(reason)}</p>')
+    not_accepted = report.get("not_accepted") or []
+    skipped = report.get("skipped") or []
+    plan_errors = report.get("errors") or []
+    parts.append(f'<p class="compile-refused">没通过 {len(not_accepted) + len(skipped)} 篇</p>')
+    if not_accepted or skipped or plan_errors:
+        parts.append('<ul class="compile-errors">')
+        for item in not_accepted:
+            reasons = "；".join(_error_text(error) for error in item.get("errors") or [])
+            parts.append(f'<li><span class="slug">{escape(item.get("slug"))}</span>：{escape(reasons)}</li>')
+        for item in skipped:
+            parts.append(
+                f'<li><span class="slug">{escape(item.get("slug"))}</span>：'
+                f"{escape(item.get('code'))}（{escape(item.get('path'))}）</li>"
+            )
+        for error in plan_errors:
+            parts.append(f"<li>{escape(_error_text(error))}</li>")
+        parts.append("</ul>")
+    survey = report.get("survey") or {}
+    parts.append(f'<p class="compile-uncovered">没覆盖的来源：{int(survey.get("uncovered") or 0)} 份</p>')
+    duration = report.get("duration_s")
+    parts.append(
+        f'<p class="compile-duration">用了 {escape(duration if duration is not None else "未知")} 秒</p>'
+    )
+    if report.get("index_error"):
+        index_text = f"没有更新：{report['index_error']}"
+    else:
+        index_text = "已更新"
+    parts.append(f'<p class="compile-index">检索索引：{escape(index_text)}</p>')
+    parts.append(f'<p><a class="back" href="{library_href}">回到库</a></p>')
+    parts.append("</section>")
+    return document("编译结果", "\n".join(parts))
+
+
+def ask_result_page(library_id, library_title, body):
+    """The result of an ask: question, answer, references and the articles used."""
+    status = body.get("grounding_status") or ""
+    label = ANSWER_STATUS.get(status, status)
+    parts = [
+        '<section class="ask-result">',
+        "<h1>提问结果</h1>",
+        f'<p class="question">问题：{escape(body.get("question") or "")}</p>',
+        f'<p class="answer-status {escape(status)}">{escape(label)}</p>',
+        f'<div class="answer markdown">{render.markdown_html(body.get("answer") or "")}</div>',
+        "<h2>出处</h2>",
+    ]
+    references = body.get("references") or []
+    if not references:
+        parts.append('<p class="empty">没有出处。</p>')
+    else:
+        parts.append('<ul class="references">')
+        for reference in references:
+            path = reference.get("path") or ""
+            start = reference.get("start_line")
+            end = reference.get("end_line")
+            href = view_url(library_id, path, start=start, end=end)
+            if reference.get("file_line_start") is not None:
+                href += f"#L{reference['file_line_start']}"
+            lines = f"第 {start} 行" if start == end else f"第 {start}–{end} 行"
+            page = reference.get("page")
+            page_text = f"，第 {page} 页" if page is not None else ""
+            badge = ""
+            if reference.get("status") in ("superseded", "expired"):
+                css = escape(reference["status"])
+                text = "被取代" if reference["status"] == "superseded" else "过期"
+                badge = f' <span class="badge {css}">{text}</span>'
+            title = reference.get("title") or path.rsplit("/", 1)[-1]
+            parts.append(
+                '<li class="reference">'
+                f'<p class="reference-where">{escape(library_title)} · '
+                f"{_link(title, href)}{badge} · {escape(lines + page_text)}</p>"
+                f'<pre class="reference-text">{escape(reference.get("text") or "")}</pre>'
+                "</li>"
+            )
+        parts.append("</ul>")
+    articles = body.get("articles") or []
+    if articles:
+        parts.append("<h2>用到的文章</h2>")
+        parts.append('<ul class="used-articles">')
+        for article in articles:
+            href = view_url(library_id, article.get("path") or "")
+            parts.append(f"<li>{_link(article.get('title') or article.get('path'), href)}</li>")
+        parts.append("</ul>")
+    if body.get("run_id"):
+        parts.append(f'<p class="run-id">处理记录：{escape(body["run_id"])}</p>')
+    parts.append(f'<p><a class="back" href="/page/libraries/{escape(library_id)}">回到库</a></p>')
+    parts.append("</section>")
+    return document("提问结果", "\n".join(parts))
