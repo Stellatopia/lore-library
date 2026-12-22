@@ -27,7 +27,7 @@ import re
 import sys
 import threading
 from contextlib import contextmanager
-from datetime import UTC, datetime
+from datetime import UTC, date, datetime
 from typing import Annotated
 
 from fastapi import APIRouter, Depends, Request
@@ -587,29 +587,122 @@ UPLOAD_FORMATS = {**FORMATS, ".pdf": "pdf"}  # the suffix of an upload, its form
 LINE_MOST = 400  # lines of a body one request to the lines of a source reads
 CONTEXT_MOST = 20  # lines of context around a range a resolve gives, as under ``postgres``
 KEY = "k1"  # the key of the one citation a resolve or a verify makes of the request
+VALIDITY = ("valid_from", "valid_until", "status", "reason")  # what an upload may be given besides
+DATE = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}")  # a day of the calendar, as the front matter writes it
+LORE_STATUSES = ("current", "expired")  # what an upload may be marked from the start
+
+
+def dated(value, name):
+    """``value`` as a day of the calendar: ``YYYY-MM-DD`` and a day there is. Anything else is 422,
+    the ``detail`` naming the parameter, what was received and what was asked."""
+    if isinstance(value, str) and DATE.fullmatch(value):
+        try:
+            date.fromisoformat(value)
+        except ValueError:
+            pass
+        else:
+            return value
+    raise Problem("invalid-input", detail=f"`{name}` 收到 {value!r}，要 YYYY-MM-DD，而且是日历上有的日子")
+
+
+def check_validity(valid_from, valid_until, status, reason):
+    """The validity one upload is given, checked the way ``PATCH`` checks it: the days are days of
+    the calendar, the reason a text of 1 to 500 characters once trimmed, the status one of
+    ``current`` and ``expired``. What comes back is the ``lore_`` fields of what was given; a
+    status of ``current``, or none, is the line ``raw_file`` writes anyway.
+
+    A ``valid_from`` after the ``valid_until`` is 422. A status of ``superseded`` is 422: what
+    supersedes a source is said by ``expire``. A source that is current and already past its
+    ``valid_until`` is 422, the day itself still being within the validity.
+    """
+    from lore_library.files_versions import CURRENT_PAST_DETAIL  # noqa: PLC0415 - it imports this module
+
+    lore = {}
+    days = {}
+    for name, value in (("valid_from", valid_from), ("valid_until", valid_until)):
+        if value is not None:
+            days[name] = dated(value, name)
+    if (
+        days.get("valid_from") is not None
+        and days.get("valid_until") is not None
+        and days["valid_from"] > days["valid_until"]
+    ):
+        raise Problem(
+            "invalid-input",
+            detail=(
+                f"有效期从哪天不能晚于到哪天：`valid_from` 收到 {days['valid_from']}，"
+                f"`valid_until` 收到 {days['valid_until']}"
+            ),
+        )
+    if status is not None:
+        if status == "superseded":
+            raise Problem(
+                "invalid-input",
+                detail=(
+                    "`status` 收到 'superseded'：上传时不能直接标成被取代，"
+                    "先上传，再对它用 `expire` 并带 `replaced_by`"
+                ),
+            )
+        if status not in LORE_STATUSES:
+            raise Problem("invalid-input", detail=f"`status` 收到 {status!r}，只能填 `current` 或 `expired`")
+    if reason is not None:
+        if not isinstance(reason, str):
+            raise Problem("invalid-input", detail=f"`reason` 收到 {reason!r}，要一段文字")
+        text = reason.strip()
+        if not 1 <= len(text) <= 500:
+            raise Problem(
+                "invalid-input",
+                detail=f"`reason` 去掉首尾空白后收到 {len(text)} 个字符，要 1 到 500 个字符",
+            )
+        lore["lore_reason"] = text
+    lore.update({"lore_" + name: value for name, value in days.items()})
+    if status == "expired":
+        lore["lore_status"] = "expired"
+    if (
+        (status or "current") == "current"
+        and "valid_until" in days
+        and days["valid_until"] < today().isoformat()
+    ):
+        raise Problem("invalid-input", detail=CURRENT_PAST_DETAIL)
+    return lore
 
 
 async def upload_request(request: Request):
-    """``(filename, type, data)`` of one upload: the name and the optional type from the query, the
-    bytes of the body, at most the limit of its extension of them within ``UPLOAD_DEADLINE``
-    seconds. A PDF takes ``LORE_LIBRARY_MAX_UPLOAD_BYTES``, a text upload 1 MiB.
+    """``(filename, type, data, lore)`` of one upload: the name and the optional type from the
+    query, the four optional fields of its validity, the bytes of the body, at most the limit of
+    its extension of them within ``UPLOAD_DEADLINE`` seconds. A PDF takes
+    ``LORE_LIBRARY_MAX_UPLOAD_BYTES``, a text upload 1 MiB. ``lore`` is the validity as it was
+    given, what ``create_source`` checks and turns into the front matter ``raw_file`` writes
+    besides its own lines.
 
-    A second ``filename``, an unknown query parameter, a ``type`` that is not one of the five, or
-    two of them, is 422. Not ``application/octet-stream``, or encoded another way than identity, is
-    415. A longer or stalled body is rejected with 413 or 408 and its connection closed: the rest
-    of the request is neither read nor buffered.
+    A second ``filename``, an unknown query parameter, a ``type`` that is not one of the five, two
+    of them, is 422. Not
+    ``application/octet-stream``, or encoded another way than identity, is 415. A longer or stalled
+    body is rejected with 413 or 408 and its connection closed: the rest of the request is neither
+    read nor buffered.
+
+    The validity is returned as it was given, not checked here: the bytes the library holds already
+    are answered 200 without the four fields being looked at, so ``create_source`` checks them only
+    once it knows the bytes are new.
     """
     names = request.query_params.getlist("filename")
     kinds = request.query_params.getlist("type")
-    if len(names) != 1 or set(request.query_params) - {"filename", "type"} or len(kinds) > 1:
+    given = {name: request.query_params.getlist(name) for name in VALIDITY}
+    if (
+        len(names) != 1
+        or set(request.query_params) - {"filename", "type", *VALIDITY}
+        or len(kinds) > 1
+        or any(len(values) > 1 for values in given.values())
+    ):
         raise invalid()
     if kinds and kinds[0] not in RAW_TYPES:
         raise invalid()
+    lore = {name: values[0] if values else None for name, values in given.items()}
     filename = names[0]
     suffix = suffix_of(filename)
     limit = request.app.state.settings.max_upload_bytes if suffix == ".pdf" else MAX_BYTES
     data = await receive(request, limit)
-    return filename, kinds[0] if kinds else None, data
+    return filename, kinds[0] if kinds else None, data, lore
 
 
 async def receive(request: Request, limit: int):
@@ -667,13 +760,14 @@ def check_upload(filename, kind, data):
         check_text(data)
 
 
-def pdf_changes(filename, data, kind, taken):
+def pdf_changes(filename, data, kind, taken, lore=None):
     """The three files one PDF upload adds to the library, by path: the original as it was sent,
     below ``lore/originals/``; the raw file, whose body is the text that was extracted; and the
     position map of its pages, below ``lore/sources/``.
 
     A PDF the extraction refuses raises 415, the reason of the refusal in ``detail``; nothing is
-    written. ``taken`` are the names the directory below ``raw/`` holds already. What comes back is
+    written. ``taken`` are the names the directory below ``raw/`` holds already. ``lore`` is the
+    validity of the upload, what ``raw_file`` writes into its front matter. What comes back is
     the path of the raw file, the three files, and how many lines the body of the raw file has.
     """
     try:
@@ -687,6 +781,7 @@ def pdf_changes(filename, data, kind, taken):
         kind=kind,
         taken=taken,
         body=extracted.text.encode("utf-8"),
+        lore=lore,
         more={
             "content_format": "pdf",
             "page_count": extracted.page_count,
@@ -790,22 +885,24 @@ def create_source(
     The name and the bytes are checked first: an extension the library does not take is 415, more
     than the limit of the extension is 413, bytes that are not what the format asks are 422. The
     bytes the library holds already are answered 200, as they were answered the first time, and
-    nothing is written. A new upload goes where its ``type`` puts it, else where its extension
+    nothing is written — the validity the upload carried is neither checked nor applied. A new
+    upload goes where its ``type`` puts it, else where its extension
     does (``.md`` below ``raw/articles/``, ``.csv`` and ``.jsonl`` below ``raw/data/``, ``.pdf``
     below ``raw/papers/``): what others left uncommitted is committed by ``sync`` first, then
     ``apply`` swaps the files in and commits them once, under the lock of the library. A PDF adds
     three files in that one commit: its original, its raw file and its position map.
     """
-    filename, kind, data = upload
+    filename, kind, data, lore = upload
     check_upload(filename, kind, data)
     digest = hashlib.sha256(data).hexdigest()
     if (record := held_source(library, digest)) is None:
+        lore = check_validity(*(upload[3][name] for name in VALIDITY))
         taken = library.raw_names(kind)  # every name of the directory, readable or not
         if suffix_of(filename) == ".pdf":
-            path, changes, lines = pdf_changes(filename, data, kind, taken)
+            path, changes, lines = pdf_changes(filename, data, kind, taken, lore=lore)
             summary = f"{path} ({lines} lines)"  # the ingest of a PDF names its raw file and its lines
         else:
-            path, content = raw_file(filename, data, ingested=today(), taken=taken, kind=kind)
+            path, content = raw_file(filename, data, ingested=today(), taken=taken, kind=kind, lore=lore)
             changes, summary = {path: content}, filename
         library.sync()
         library.apply(changes, "ingest", summary)
