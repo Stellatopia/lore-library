@@ -31,6 +31,8 @@ pythonpath = ["."]
 markers = [
   "admin: needs LORELIBRARY_TEST_ADMIN_URL (migration authority on the local socket)",
   "llm: needs LORE_LIBRARY_TEST_LLM=1 and the OpenCode/QMD runtime (authorized model calls)",
+  "llm_basic: needs LORE_LIBRARY_TEST_LLM_DIRECT=1 and the local Qwen on Ollama (free, no credential)",
+  "llm_integration: needs LORE_LIBRARY_TEST_LLM_DIRECT=1 and the GLM endpoint of glm.env (authorized model calls)",
 ]
 
 [tool.ruff]
