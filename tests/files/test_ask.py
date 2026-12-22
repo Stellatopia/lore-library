@@ -28,10 +28,12 @@ class ScriptedModel:
         self.replies = list(replies)
         self.labels = []
         self.requests = []
+        self.prompts = []
 
     def complete(self, request):
         self.labels.append(request.label)
         self.requests.append(request)
+        self.prompts.append(request.prompt)
         text = self.replies.pop(0)
         return ModelResponse(
             text=text,
@@ -158,6 +160,39 @@ def test_the_main_path_answers_grounded_with_checked_references(asked):
     assert "[E1] 来源：" in prompt and "。类型：articles。入库：" in prompt
     assert "文件：raw/articles/" in prompt
     assert [item["id"] for item in run["evidence"]] == ["A1", "E1"]
+
+
+def test_the_prompt_carries_the_question_after_the_date(asked):
+    client, library_id, library, fake, model, paths = asked
+    model.replies = [answer_json("answered", "全职员工每年享有十天年假。[E1]")]
+
+    response = ask(client, library_id, "年假有几天？")
+
+    assert response.status_code == 200, response.text
+    prompt = model.prompts[0]
+    assert "今天是 2026-12-20。\n问题：年假有几天？\n" in prompt
+    assert prompt.index("问题：年假有几天？") < prompt.index("[A1]")
+
+
+def test_two_questions_with_the_same_materials_get_their_own_question(asked):
+    client, library_id, library, fake, model, paths = asked
+    wiki_hit(library, fake, query="年假有几天？")
+    wiki_hit(library, fake, query="年假怎么折算？")
+    model.replies = [
+        answer_json("answered", "全职员工每年享有十天年假。[E1]"),
+        answer_json("answered", "全职员工每年享有十天年假。[E1]"),
+    ]
+
+    assert ask(client, library_id, "年假有几天？").status_code == 200
+    assert ask(client, library_id, "年假怎么折算？").status_code == 200
+
+    first, second = model.prompts
+    assert "问题：年假有几天？" in first and "[A1]" in first and "[E1]" in first
+    assert "问题：年假怎么折算？" in second and "[A1]" in second and "[E1]" in second
+    first_question = [line for line in first.splitlines() if line.startswith("问题：")]
+    second_question = [line for line in second.splitlines() if line.startswith("问题：")]
+    assert first_question == ["问题：年假有几天？"]
+    assert second_question == ["问题：年假怎么折算？"]
 
 
 def test_materials_show_needs_recompile_and_the_superseding_source(asked):
