@@ -1147,9 +1147,7 @@ async def generate_wiki(
     try:
         with try_acquire("model"):
             model = _model_of(request.app)
-            run = new_run(
-                request.app.state.runtime_dir, "compile", str(library.config().get("wiki_id"))
-            )
+            run = new_run(request.app.state.runtime_dir, "compile", str(library.config().get("wiki_id")))
             return await run_in_threadpool(generate, library, model, request.app.state.hooks, scope, run)
     except ModelError as error:  # the model was never configured: the report says so all the same
         report = empty_report(str(library.config().get("wiki_id")), scope)
@@ -1186,6 +1184,8 @@ def _model_of(app):
 
         model = app.state.model = HttpModel.from_env()
     return model
+
+
 # TODO(主路径外): ``scope="all"`` of a compile (every source uncovered, every article flagged) is
 # answered by the survey of the compile below; the ``backlog`` route reads the files as they are.
 

@@ -6,6 +6,11 @@
   },
   "paths": {
     "/v1/libraries/{library_id}/wiki/generate": {
+      "parameters": [
+        {
+          "$ref": "#/components/parameters/LibraryId"
+        }
+      ],
       "post": {
         "operationId": "generateWiki",
         "summary": "Compile the Wiki of the library",
