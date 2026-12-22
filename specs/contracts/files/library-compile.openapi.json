@@ -1,10 +1,68 @@
 {
   "openapi": "3.1.0",
   "info": {
-    "title": "LoreLibrary compile reading API",
+    "title": "LoreLibrary on-disk library API, the Wiki and its compile",
     "version": "1.0.0"
   },
   "paths": {
+    "/v1/libraries/{library_id}/wiki/generate": {
+      "parameters": [
+        {
+          "$ref": "#/components/parameters/LibraryId"
+        }
+      ],
+      "post": {
+        "operationId": "generateWiki",
+        "summary": "Compile the Wiki of the library",
+        "description": "The main path of the compile (LL-L4b-2 #141): survey, plan, one call per article, the check of every citation, one round of repair, and one commit that publishes what passed. Synchronous: the answer, always 200, is the report; a compile that failed says so in its status and its failure_reason. A scope that is not one of the two is 422, a library that is not there is 404, an archived one 409, and a compile or an ask already running is 503 runtime-busy, with no processing record for it.",
+        "requestBody": {
+          "required": false,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/GenerateWiki"
+              },
+              "examples": {
+                "incremental": {
+                  "value": {
+                    "scope": "incremental"
+                  }
+                },
+                "all": {
+                  "value": {
+                    "scope": "all"
+                  }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "The report of the compile, whatever became of it.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/CompileReport"
+                }
+              }
+            }
+          },
+          "404": {
+            "$ref": "#/components/responses/LibraryNotFound"
+          },
+          "409": {
+            "description": "Archived library, as a problem of the library contract."
+          },
+          "422": {
+            "description": "Invalid input, as a problem of the library contract."
+          },
+          "503": {
+            "description": "Runtime busy, as a problem of the library contract."
+          }
+        }
+      }
+    },
     "/v1/libraries/{library_id}/wiki": {
       "parameters": [
         {
@@ -603,6 +661,225 @@
               "null"
             ],
             "description": "The page of a PDF, when it has one; null otherwise."
+          }
+        }
+      },
+      "GenerateWiki": {
+        "type": "object",
+        "properties": {
+          "scope": {
+            "type": "string",
+            "enum": [
+              "incremental",
+              "all"
+            ],
+            "default": "incremental",
+            "description": "incremental rewrites what the survey asks for; all rewrites the whole Wiki."
+          }
+        },
+        "additionalProperties": false
+      },
+      "CompileReport": {
+        "type": "object",
+        "description": "What one compile did. The same object, with kind, run_id, started_at, ended_at and calls added, is the processing record.",
+        "required": [
+          "status",
+          "published",
+          "scope",
+          "survey",
+          "planned_count",
+          "articles",
+          "not_accepted",
+          "skipped",
+          "dropped",
+          "not_covered",
+          "vocabulary_deviations",
+          "notes",
+          "model",
+          "model_calls",
+          "usage",
+          "duration_s",
+          "failure_reason",
+          "failure_detail",
+          "errors",
+          "index_error",
+          "revision",
+          "commit"
+        ],
+        "properties": {
+          "status": {
+            "type": "string",
+            "enum": [
+              "completed",
+              "partial",
+              "failed"
+            ]
+          },
+          "published": {
+            "type": "boolean"
+          },
+          "scope": {
+            "type": "string",
+            "enum": [
+              "incremental",
+              "all"
+            ]
+          },
+          "survey": {
+            "type": "object",
+            "required": [
+              "uncovered",
+              "flagged",
+              "stale"
+            ],
+            "properties": {
+              "uncovered": {
+                "type": "integer"
+              },
+              "flagged": {
+                "type": "integer"
+              },
+              "stale": {
+                "type": "integer"
+              }
+            }
+          },
+          "planned_count": {
+            "type": "integer"
+          },
+          "articles": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/CompiledArticle"
+            }
+          },
+          "not_accepted": {
+            "type": "array",
+            "items": {
+              "type": "object"
+            }
+          },
+          "skipped": {
+            "type": "array",
+            "items": {
+              "type": "object"
+            }
+          },
+          "dropped": {
+            "type": "array",
+            "items": {
+              "type": "object"
+            }
+          },
+          "not_covered": {
+            "type": "array",
+            "items": {
+              "type": "object"
+            }
+          },
+          "vocabulary_deviations": {
+            "type": "array",
+            "items": {
+              "type": "object"
+            }
+          },
+          "notes": {
+            "type": "array",
+            "items": {
+              "type": "object"
+            }
+          },
+          "model": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "model_calls": {
+            "type": "integer"
+          },
+          "usage": {
+            "type": [
+              "object",
+              "null"
+            ]
+          },
+          "duration_s": {
+            "type": [
+              "number",
+              "null"
+            ]
+          },
+          "failure_reason": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "failure_detail": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "errors": {
+            "type": "array",
+            "items": {
+              "type": "object"
+            }
+          },
+          "index_error": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "revision": {
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "commit": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        }
+      },
+      "CompiledArticle": {
+        "type": "object",
+        "required": [
+          "slug",
+          "action",
+          "path",
+          "attempts",
+          "citations",
+          "relations"
+        ],
+        "properties": {
+          "slug": {
+            "type": "string"
+          },
+          "action": {
+            "type": "string",
+            "enum": [
+              "create",
+              "update"
+            ]
+          },
+          "path": {
+            "type": "string"
+          },
+          "attempts": {
+            "type": "integer"
+          },
+          "citations": {
+            "type": "integer"
+          },
+          "relations": {
+            "type": "integer"
           }
         }
       },
