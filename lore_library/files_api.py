@@ -45,7 +45,7 @@ from lore_library.library_hub import HUB, STATUSES, TOPICS, LibraryHub
 from lore_library.pdf_extract import PDF_MAGIC, PdfRejected, extract_pdf
 from lore_library.problems import Problem
 from lore_library.source_view import read_lines
-from lore_library.sources import MAX_BYTES, check_text, count_lines, validate_name
+from lore_library.sources import FORMATS, MAX_BYTES, check_text, count_lines, validate_name
 
 LIBRARY_CONTRACT = "library-and-sources.openapi.json"
 REFUSED = "Service startup refused: "
@@ -549,9 +549,7 @@ SOURCE_CONTENT = SOURCE_ITEM + "/content"
 SOURCE_RESOLVE = SOURCE_COLLECTION + "/resolve"
 CITATIONS = ITEM + "/citations/verify"
 UPLOAD_DEADLINE = 15  # seconds for receiving one upload body, counted from request admission
-FORMATS = {".md": "md", ".csv": "csv", ".jsonl": "jsonl"}  # the suffix of a text upload, its format
-UPLOAD_FORMATS = {**FORMATS, ".pdf": "pdf"}
-TEXT_SUFFIXES = tuple(FORMATS)
+UPLOAD_FORMATS = {**FORMATS, ".pdf": "pdf"}  # the suffix of an upload, its format
 LINE_MOST = 400  # lines of a body one request to the lines of a source reads
 CONTEXT_MOST = 20  # lines of context around a range a resolve gives, as under ``postgres``
 KEY = "k1"  # the key of the one citation a resolve or a verify makes of the request
@@ -763,7 +761,7 @@ def create_source(
         library.sync()
         library.apply(changes, "ingest", summary)
         record = held_source(library, digest)  # the commit carries the files: they are there now
-        created, location = True, {"Location": f"{SOURCE_COLLECTION}/{digest}"}
+        created, location = True, {"Location": f"{SOURCE_COLLECTION.format(library_id=library_id)}/{digest}"}
     else:
         created, location = False, {}
     return JSONResponse(

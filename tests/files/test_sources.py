@@ -7,6 +7,7 @@ hold. They use real Git in temporary directories and no database.
 
 import hashlib
 import threading
+import time
 
 import jsonschema
 import pytest
@@ -64,7 +65,7 @@ def ingested(client, library_id, filename, data):
     """One upload that is meant to succeed: the source it answered."""
     response = upload(client, library_id, filename, data)
     assert response.status_code == 201, response.text
-    assert response.headers["location"].endswith(f"/sources/{sha256(data)}")
+    assert response.headers["location"] == f"{SOURCES.format(library_id=library_id)}/{sha256(data)}"
     body = response.json()
     assert set(body) == FIELDS, body
     by_the_contract(client, body, "Source")
@@ -395,6 +396,52 @@ def test_a_second_filename_parameter_or_another_is_refused(files_client):
         422,
         "invalid-input",
     )
+
+
+def test_a_body_encoded_or_declared_beyond_the_cap_is_refused_before_it_arrives(files_client):
+    """The receipt of the body asks what ``postgres`` asks of it: encoded another way than
+    identity is 415, a declared length beyond the cap 413, both before a byte is read."""
+    library = made(files_client)
+    gzip = files_client.post(
+        SOURCES.format(library_id=library["id"]),
+        params={"filename": "rules.md"},
+        content=FIRST,
+        headers={**OCTET_STREAM, "Content-Encoding": "gzip"},
+    )
+    problem(gzip, 415, "unsupported-media-type")
+    declared = files_client.post(
+        SOURCES.format(library_id=library["id"]),
+        params={"filename": "big.md"},
+        content=b"x",
+        headers={**OCTET_STREAM, "Content-Length": str(1048576 + 1)},
+    )
+    problem(declared, 413, "source-too-large")
+    assert listed(files_client, library)["items"] == []
+
+
+def test_a_body_that_stops_arriving_is_answered_a_timeout(files_client, monkeypatch):
+    """A body that does not arrive within the deadline is answered 408 and nothing is stored."""
+    from lore_library import files_api
+
+    library = made(files_client)
+    monkeypatch.setattr(files_api, "UPLOAD_DEADLINE", 0.5, raising=False)
+
+    def slow_body():
+        yield b"first"
+        time.sleep(2.0)
+        yield b"second"
+
+    problem(
+        files_client.post(
+            SOURCES.format(library_id=library["id"]),
+            params={"filename": "slow.md"},
+            content=slow_body(),
+            headers=OCTET_STREAM,
+        ),
+        408,
+        "upload-timeout",
+    )
+    assert listed(files_client, library)["items"] == []
 
 
 # ---- a library that is archived -----------------------------------------------------------------

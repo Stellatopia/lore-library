@@ -1221,6 +1221,7 @@
             "description": "Source ingested",
             "headers": {
               "Location": {
+                "required": true,
                 "description": "Source resource URI",
                 "schema": {
                   "type": "string",
@@ -1324,6 +1325,25 @@
                       "title": "Library not found",
                       "status": 404,
                       "detail": "library-not-found: 3f2504e0-4f89-41d3-9a0c-0305e82c3301"
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "408": {
+            "description": "Upload timeout: the body did not arrive within 15 seconds of the request, or the client went away mid-body",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                },
+                "examples": {
+                  "standard": {
+                    "value": {
+                      "type": "urn:lorelibrary:problem:upload-timeout",
+                      "title": "Upload timeout",
+                      "status": 408
                     }
                   }
                 }
