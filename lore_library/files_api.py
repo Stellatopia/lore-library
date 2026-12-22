@@ -134,6 +134,7 @@ def started(app, *, root, runtime_dir, libraries, max_upload_bytes=None, model=N
     with locked(settings.runtime_dir, hub.path):
         app.state.hub = hub
         app.state.settings = settings
+        app.state.runtime_dir = settings.runtime_dir
         app.state.libraries = OpenLibraries(hub) if libraries is None else libraries
         app.state.model = model
         if hooks is None:
@@ -447,6 +448,24 @@ def create_library(request: Request, values: Metadata):
     library = hub.create(
         name=values["name"], title=values.get("title"), description=values.get("description")
     )
+    try:
+        return library_response(
+            described(record_held(hub, library), library, library.revision()), created=True
+        )
+    finally:
+        library.close()  # the next request takes the library from ``app.state.libraries``
+
+
+@libraries.post(COLLECTION + "/adopt", operation_id="adoptLibrary")
+def adopt_library(request: Request, values: Metadata):
+    """The library of llm-wiki at ``topics/<name>``, adopted: it keeps every file and is a library
+    of LoreLibrary afterwards. The title and the description are read from its ``config.md``.
+    Only ``name`` is taken: a body that gives a title or a description is 422, the library owns
+    them and they are not changed by adopting it."""
+    if set(values) - {"name"}:
+        raise invalid()
+    hub = request.app.state.hub
+    library = hub.adopt(name=values["name"])
     try:
         return library_response(
             described(record_held(hub, library), library, library.revision()), created=True
@@ -1062,7 +1081,7 @@ def verified(library, path, start, end, quote):
         "file_line_end": None,
         "page": None,
         "title": None,
-        "type": path.split("/")[1],
+        "type": None,
         "status": None,
     }
     try:
@@ -1083,6 +1102,7 @@ def verified(library, path, start, end, quote):
         page=source.page_of_line(start) if source.page_of_line is not None else None,
         title=source.title,
         status=source.status,
+        type=path.split("/")[1],  # only once the source is there: it is null on source_not_found
     )
     return answer
 
@@ -1103,8 +1123,10 @@ def register(app):
     app.add_exception_handler(LibraryError, library_problem)
     app.include_router(libraries)
     app.include_router(sources)
-    from lore_library.files_compile import compile_router  # the compile hangs here, one line
+    from lore_library.files_compile import compile_router, runs, wiki  # they depend on this module
 
+    app.include_router(wiki)
+    app.include_router(runs)
     app.include_router(compile_router)
     from lore_library.files_relations import relations_router  # the relations, one line more
 
