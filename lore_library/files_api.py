@@ -146,10 +146,12 @@ class OpenLibraries:
             library.close()
 
     def close(self):
-        """Close every library: the service stops."""
+        """Close every library: the service stops. They are taken out under the lock and closed
+        outside it: the lock is not reentrant, and closing holds no lock of this object."""
         with self._lock:
-            for library_id in list(self._open):
-                self.forget(library_id)
+            held, self._open = self._open, {}
+        for library in held.values():
+            library.close()
 
 
 def opened_library(library_id: str, request: Request) -> DiskLibrary:

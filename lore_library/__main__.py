@@ -20,6 +20,7 @@ POSTGRES_REFUSAL = "invalid configuration or unavailable schema/database"
 
 
 def main():
+    storage = None  # read in the try: a refusal before it was read is not about the database
     try:
         storage = configured_storage()
         settings = Settings.from_env()

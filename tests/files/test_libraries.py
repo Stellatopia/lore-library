@@ -16,6 +16,7 @@ from fastapi.testclient import TestClient
 from files.files_tools import (
     files_client,  # noqa: F401 - the fixture, imported for pytest
     library_root,
+    lock_is_free,
     no_database,
     runtime_dir,
 )
@@ -130,6 +131,7 @@ def test_the_service_closes_what_it_held_when_it_stops(tmp_path, monkeypatch):
         with hub.create(name="first") as library:
             opened = made.app.state.libraries.get(library.config()["wiki_id"])
     assert closed(opened) and closed(hub)  # the libraries, then the root that lists them
+    assert lock_is_free(runtime_dir(tmp_path), root)  # and the lock of the root went with them
     with TestClient(create_app(storage=FILES, **settings)):  # the root can be opened again
         pass
 

@@ -171,6 +171,11 @@ def test_the_process_refuses_to_start_while_another_holds_the_lock_of_its_root(t
     assert tree(root) == before
 
 
+def test_the_process_refuses_to_start_when_the_storage_is_not_one_of_the_two(tmp_path):
+    variables = configured(tmp_path, root=empty(tmp_path), LORE_LIBRARY_STORAGE="elsewhere")
+    assert_refused(run_service(variables), "LORE_LIBRARY_STORAGE is one of postgres, files")
+
+
 @pytest.mark.parametrize(
     "database",
     [None, "postgresql://nobody@127.0.0.1:1/none"],
