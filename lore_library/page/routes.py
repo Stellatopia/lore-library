@@ -12,7 +12,7 @@ import posixpath
 import re
 import time
 from pathlib import Path
-from urllib.parse import urlsplit
+from urllib.parse import urlencode, urlsplit
 
 from fastapi import APIRouter, Request
 from fastapi.responses import HTMLResponse, RedirectResponse, Response
@@ -38,6 +38,8 @@ from lore_library.files_versions import (
     _reason,
     _source_id,
     expire_source_with,
+    history_content,
+    history_listing,
     reinstate_source_with,
     update_source_validity_with,
 )
@@ -534,7 +536,8 @@ def source_view(snapshot, library, library_id, path, start, end):
             if record["status"] == "current" and record["source_id"] != mine["source_id"]
         ]
         page += views.source_actions(library_id, mine["source_id"], mine["frontmatter"], others)
-    return title, page
+    back = views.view_url(library_id, path, start=start, end=end)
+    return title, views.history_link(library_id, path, back=back) + page
 
 
 def superseded_by_path(library, body):
@@ -702,7 +705,8 @@ def wiki_view(snapshot, library_id, path):
         + views.citation_table(rows)
     )
     title = str(fields.get("title") or path.rsplit("/", 1)[-1].removesuffix(".md"))
-    return title, content
+    link = views.history_link(library_id, path, back=views.view_url(library_id, path))
+    return title, link + content
 
 
 def markdown_view(snapshot, path):
@@ -718,6 +722,48 @@ def markdown_view(snapshot, path):
     except FrontmatterError:
         pass
     return title, views.markdown_page(head, body)
+
+
+@pages.get("/page/libraries/{library_id}/history")
+async def history_page(request: Request, library_id: str, path: str | None = None, back: str | None = None):
+    """The commits that changed one file, newest first, as the versions interface lists them.
+
+    The file does not have to exist now: a removed file still has its history.
+    """
+    library = request.app.state.libraries.get(library_id)
+    path = checked_path(path)
+    back = safe_back(back)
+    listing = await run_in_threadpool(history_listing, library, path, 100)
+    return html(views.history_page(library_id, path, back, listing))
+
+
+@pages.get("/page/libraries/{library_id}/history/view")
+async def revision_view(
+    request: Request,
+    library_id: str,
+    path: str | None = None,
+    revision: str | None = None,
+    back: str | None = None,
+):
+    """One revision of one file, as that commit holds it, said not to be the current content.
+
+    ``revision`` is the number of a revision of the library, or a commit id. The original of a
+    PDF revision is answered as bytes, as a download.
+    """
+    library = request.app.state.libraries.get(library_id)
+    path = checked_path(path)
+    back = safe_back(back)
+    if not revision:
+        raise Problem("invalid-input")
+    answer = await run_in_threadpool(history_content, library, path, revision)
+    if not isinstance(answer, dict):
+        answer.headers["Content-Disposition"] = f'attachment; filename="{path.rsplit("/", 1)[-1]}"'
+        return secure(answer)
+    snapshot = Snapshot(library)
+    sidebar = views.sidebar_html(library_id, snapshot.paths, marks_of(snapshot))
+    if not back:
+        back = f"/page/libraries/{library_id}/history?{urlencode({'path': path})}"
+    return html(views.revision_page(library_id, path, back, answer, sidebar))
 
 
 @pages.get("/page/static/{name}")

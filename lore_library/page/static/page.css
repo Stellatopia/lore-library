@@ -300,6 +300,34 @@ body {
   margin: 0.4rem 0;
 }
 
+.history-link {
+  margin: 0 0 0.5rem;
+}
+
+.history-summary {
+  color: var(--muted);
+  margin: 0.25rem 0 0.5rem;
+}
+
+.history-table {
+  border-collapse: collapse;
+  width: 100%;
+  margin-bottom: 1rem;
+}
+
+.history-table th,
+.history-table td {
+  border: 1px solid var(--line);
+  padding: 0.25rem 0.5rem;
+  text-align: left;
+  vertical-align: top;
+}
+
+.revision-text {
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+
 @media (max-width: 720px) {
   .two-columns {
     grid-template-columns: 1fr;

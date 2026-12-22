@@ -6,8 +6,11 @@ from a library, the registry or a request is escaped.
 
 from urllib.parse import urlencode
 
+from lore_library import frontmatter
+from lore_library.frontmatter import FrontmatterError
 from lore_library.library_disk import RAW_TYPES
 from lore_library.page import render
+from lore_library.source_view import SourceFileError, make_raw_source
 
 escape = render.escape  # text of HTML, in text and in an attribute, whatever the value was
 
@@ -246,6 +249,110 @@ def view_page(title, content_html, *, sidebar, back=None, status_text=None):
         "</div>"
     )
     return document(title, layout, status_text=status_text)
+
+
+def history_link(library_id, path, back=None):
+    """The 历史 line shown above the body of a source or an article: one link to its history.
+
+    ``back`` is the address the history page returns to: the file as it is now.
+    """
+    query = {"path": path}
+    if back:
+        query["back"] = back
+    href = f"/page/libraries/{library_id}/history?{urlencode(query)}"
+    return f'<p class="history-link">{_link("历史", href)}</p>'
+
+
+def history_page(library_id, path, back, listing):
+    """The list of the commits of one file, newest first, one row per commit.
+
+    ``listing`` is the answer of ``history_listing``: whether the file exists now, how many
+    revisions the library has, and the commits that changed the file.
+    """
+    filename = path.rsplit("/", 1)[-1]
+    base = f"/page/libraries/{escape(library_id)}"
+    parts = ['<section class="history">', f"<h1>历史：{escape(filename)}</h1>"]
+    commits = listing.get("commits") or []
+    if listing.get("exists"):
+        parts.append(
+            f'<p class="history-summary">库现在一共第 {escape(listing.get("revisions"))} 版，'
+            f"这个文件改过 {len(commits)} 次</p>"
+        )
+    else:
+        parts.append('<p class="history-summary">这个文件现在不在库里了，下面是它还在的时候的记录</p>')
+    if not commits:
+        parts.append('<p class="empty">没有记录</p>')
+    else:
+        rows = []
+        for entry in commits:
+            query = {"path": path, "revision": entry.get("revision")}
+            if back:
+                query["back"] = back
+            href = f"/page/libraries/{library_id}/history/view?{urlencode(query)}"
+            rows.append(
+                '<tr class="history-row">'
+                f'<td class="history-revision">{_link(entry.get("revision"), href)}</td>'
+                f'<td class="history-time">{escape(entry.get("committed_at") or "")}</td>'
+                f'<td class="history-operation">{escape(entry.get("operation") or "")}</td>'
+                f'<td class="history-summary">{escape(entry.get("summary") or "")}</td>'
+                "</tr>"
+            )
+        parts.append(
+            '<table class="history-table">\n<thead><tr>'
+            "<th>版本</th><th>时间</th><th>操作</th><th>说明</th>"
+            "</tr></thead>\n<tbody>\n" + "\n".join(rows) + "\n</tbody>\n</table>"
+        )
+    backs = []
+    if listing.get("exists") and back:
+        backs.append(_link("回到这份文件", back))
+    backs.append(_link("回到库", base))
+    parts.append(f'<p class="back-row">{"　".join(backs)}</p>')
+    parts.append("</section>")
+    return document(f"历史：{filename}", "\n".join(parts))
+
+
+def revision_body(answer):
+    """The content of one revision of a file, shown the way that kind of file is shown now.
+
+    ``answer`` is the answer of ``history_content`` without its bytes: a raw source gets the
+    folded front matter and the numbered lines, another Markdown file the rendered body, any
+    other file its text in a ``pre``. A raw file that cannot be read as one falls back to the
+    Markdown and then the ``pre`` rendering.
+    """
+    path = answer.get("path") or ""
+    content = answer.get("content") or ""
+    if path.startswith("raw/") and path.endswith(".md"):
+        try:
+            source = make_raw_source(path, content.encode("utf-8"))
+        except (SourceFileError, FrontmatterError):
+            pass
+        else:
+            head, _ = frontmatter.split(content)
+            body_html = render.source_body_html(source.body, line_offset=source.line_offset)
+            return (
+                f"{frontmatter_details(head)}\n"
+                f'<div class="source" aria-label="{escape(path)}">\n{body_html}\n</div>'
+            )
+    if path.endswith(".md"):
+        head, body = frontmatter.split(content)
+        try:
+            frontmatter.load(head)
+            return markdown_page(head, body)
+        except FrontmatterError:
+            pass
+    return f'<pre class="revision-text">{escape(content)}</pre>'
+
+
+def revision_page(library_id, path, back, answer, sidebar):
+    """One revision of a file, on the right of the tree, said not to be the current content."""
+    filename = path.rsplit("/", 1)[-1]
+    revision = answer.get("revision")
+    commit = (answer.get("commit") or "")[:7]
+    label = f"第 {revision} 版" if revision is not None else commit
+    title = f"{label}：{filename}"
+    status = f"这是 {answer.get('committed_at') or ''} 的 {label}，不是现在的内容"
+    content = revision_body(answer)
+    return view_page(title, content, sidebar=sidebar, back=back, status_text=status)
 
 
 def article_meta(fields, *, needs_recompile=False):
