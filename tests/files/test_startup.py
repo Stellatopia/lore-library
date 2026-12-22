@@ -33,8 +33,9 @@ from lore_library.library_hub import LibraryHub
 
 HELD = "another process holds the library root"
 LIBRARY_PATHS = {  # the libraries (LL-L2d-1b) and the sources (LL-L2d-1c); content, resolve and
-    # citations/verify are LL-L2d-2's
+    # citations/verify are LL-L2d-2's; the reads of the Wiki and the run records are LL-L4b-1's
     "/v1/libraries",
+    "/v1/libraries/adopt",
     "/v1/libraries/{library_id}",
     "/v1/libraries/{library_id}/archive",
     "/v1/libraries/{library_id}/restore",
@@ -43,8 +44,12 @@ LIBRARY_PATHS = {  # the libraries (LL-L2d-1b) and the sources (LL-L2d-1c); cont
     "/v1/libraries/{library_id}/sources/{source_id}/content",
     "/v1/libraries/{library_id}/sources/resolve",
     "/v1/libraries/{library_id}/citations/verify",
+    "/v1/libraries/{library_id}/wiki",  # the reads of the Wiki and the run records are LL-L4b-1's
+    "/v1/libraries/{library_id}/wiki/{filename}",
+    "/v1/libraries/{library_id}/wiki/backlog",
     "/v1/libraries/{library_id}/wiki/generate",  # the compile (LL-L4b-2 #141)
     "/v1/libraries/{library_id}/index",  # the state of the search index (LL-L6a-1 #143)
+    "/v1/runs/{run_id}",
 }
 
 

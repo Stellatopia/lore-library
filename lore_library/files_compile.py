@@ -1,12 +1,23 @@
-"""The compile of a Wiki from raw sources, over the ``files`` storage (LL-L4b-2, #141).
+"""The compile of a Wiki from raw sources, and the reads of the Wiki, over the ``files`` storage.
 
-``generate`` walks the main path of the design: survey (no model), plan (one call, at most one
-again), one call per article, the check of every citation against the lines it quotes, one round
-of repair, and one commit that publishes what passed. An article that never passes is left out;
-the others are published all the same. The answer of ``POST
+``generate`` walks the main path of the design (LL-L4b-2, #141): survey (no model), plan (one
+call, at most one again), one call per article, the check of every citation against the lines it
+quotes, one round of repair, and one commit that publishes what passed. An article that never
+passes is left out; the others are published all the same. The answer of ``POST
 /v1/libraries/{library_id}/wiki/generate`` is the report; the same report with ``kind``,
-``run_id``, ``started_at``, ``ended_at`` and ``calls`` added is the processing record (the record
-module of [L4b-1] #140 replaces the ``Run`` here).
+``run_id``, ``started_at``, ``ended_at`` and ``calls`` added is the processing record, written by
+``lore_library.runs`` (LL-L4b-1, #140).
+
+The read-only routes of the Wiki, the backlog and the run records are #140's (LL-L4b-1): the
+list of articles, one article, and the three backlog lists the survey of a compile computes.
+None of them writes: no ``sync``, no commit, a hand edit that is not committed is read as it is
+on disk.
+
+An article is a file below ``wiki/concepts``, ``topics`` or ``references`` that
+``parse_article`` can read (no ``CitationError``, no ``FrontmatterError``) and that carries at
+least one citation. A file the front matter of which cannot be read, one that cannot be parsed,
+and one without a single footnote are not articles: they stand in no list and take no part in a
+compile, and their paths are said in ``warnings``. The relations are LL-L4d.
 """
 
 import hashlib
@@ -15,9 +26,7 @@ import os
 import posixpath
 import re
 import time
-import uuid
 from collections.abc import Collection, Mapping
-from datetime import UTC, datetime
 from typing import Protocol
 
 from fastapi import APIRouter, Depends, Request
@@ -26,6 +35,7 @@ from starlette.concurrency import run_in_threadpool
 from lore_library import frontmatter
 from lore_library.citations import (
     CitationError,
+    check_citation,
     make_citation,
     parse_article,
     render_definition,
@@ -38,10 +48,16 @@ from lore_library.knowledge.llm import ModelError, ModelRequest
 from lore_library.library_disk import RAW, WIKI, DiskLibrary
 from lore_library.library_git import LibraryError
 from lore_library.problems import Problem
+from lore_library.runs import new_run, read_run
 from lore_library.runtime_locks import try_acquire
 
 ITEM = "/v1/libraries/{library_id}"
 GENERATE = ITEM + "/wiki/generate"
+WIKI_ROUTE = ITEM + "/wiki"
+ARTICLE_ROUTE = WIKI_ROUTE + "/{filename}"
+BACKLOG_ROUTE = WIKI_ROUTE + "/backlog"
+RUN_ROUTE = "/v1/runs/{run_id}"
+STALE_STATUSES = ("expired", "superseded")  # citing one of these is what makes an article stale
 CATEGORY_DIRS = {"concept": "concepts", "topic": "topics", "reference": "references"}
 CONFIDENCE = ("high", "medium-high", "medium", "medium-low", "low")
 VOLATILITY = ("hot", "warm", "cold")
@@ -77,51 +93,18 @@ class DefaultCompileHooks:
         pass
 
 
-# -- the processing record (a stand-in for ``runs.py`` of [L4b-1] #140) -------------------------
-
-
-def _moment():
-    return datetime.now(UTC).replace(microsecond=0).isoformat().replace("+00:00", "Z")
-
-
-class Run:
-    """One processing record, written once, at the end, into the runtime directory.
-
-    TODO(主路径外): the retention of 500 records per kind, a replaceable clock and the
-    ``GET /v1/runs/{run_id}`` route are [L4b-1] #140's; this stand-in only writes the file.
-    """
-
-    def __init__(self, kind, library_id, directory=None):
-        self.kind = kind
-        self.library_id = library_id
-        self.directory = directory
-        self.run_id = str(uuid.uuid4())
-        self.started_at = _moment()
-        self.calls = []
-
-    def add_call(self, record):
-        self.calls.append(record)
-
-    def finish(self, fields):
-        record = {
-            **fields,
-            "kind": self.kind,
-            "run_id": self.run_id,
-            "started_at": self.started_at,
-            "ended_at": _moment(),
-            "calls": self.calls,
-        }
-        if self.directory is not None:
-            self.directory.mkdir(parents=True, exist_ok=True)
-            path = self.directory / f"{self.kind}-{self.run_id}.json"
-            body = json.dumps(record, indent=2, ensure_ascii=False) + "\n"
-            temporary = path.with_name(path.name + ".part")
-            temporary.write_text(body, encoding="utf-8")
-            os.replace(temporary, path)
-        return record
-
-
 # -- the report ---------------------------------------------------------------------------------
+
+
+def _note_model_mismatch(report, record):
+    """A note when the provider answered with a model other than the one that was asked. A record
+    of a failed call, or one that names no model, says nothing."""
+    asked = (record.get("request") or {}).get("model")
+    answered = (record.get("response") or {}).get("model")
+    if asked and answered and answered != asked:
+        report["notes"].append(
+            {"code": "model-mismatch", "detail": f"asked {asked}, the provider answered {answered}"}
+        )
 
 
 def empty_report(library_id, scope):
@@ -210,8 +193,10 @@ def _survey(library, scope, warnings):
     library.sync()
     records = {record["path"]: record for record in library.sources()}
     covered, flagged, stale, readable = set(), set(), set(), {}
-    for record in library.articles():
+    article_paths, unreadable_articles = [], []
+    for record in library.articles(unreadable=unreadable_articles):
         path, fields = record["path"], record["frontmatter"]
+        article_paths.append(path)
         try:
             article = parse_article(
                 (library.path / path).read_text(encoding="utf-8"), posixpath.dirname(path)
@@ -239,7 +224,9 @@ def _survey(library, scope, warnings):
         uncovered = [path for path in records if records[path]["status"] == "current"]
         flagged = set(readable)
         stale = set(readable)
-    return uncovered, flagged, stale, readable, records
+    warnings.extend(unreadable_articles)
+    article_paths.extend(unreadable_articles)  # their digests belong to the baseline all the same
+    return uncovered, flagged, stale, readable, records, article_paths
 
 
 def _shown_text(library, path):
@@ -716,14 +703,23 @@ def generate(library, model, hooks, scope, run=None, env=None):
     started = time.monotonic()
     report = empty_report(str(library.config().get("wiki_id")), scope)
     responses = []
+    taken = 0  # every call, the failed ones included: ``model_calls`` is said of them all
 
     def call(label, system, prompt):
-        response = model.complete(
-            ModelRequest(system=system, prompt=prompt, max_output_tokens=16000, label=label)
-        )
+        nonlocal taken
+        taken += 1
+        try:
+            response = model.complete(
+                ModelRequest(system=system, prompt=prompt, max_output_tokens=16000, label=label)
+            )
+        except ModelError as error:  # the failed call is recorded all the same
+            if error.record is not None and run is not None:
+                run.add_call(error.record)
+            raise
         responses.append(response)
         if run is not None:
             run.add_call(response.record)
+        _note_model_mismatch(report, response.record)
         return response.text
 
     try:
@@ -733,7 +729,7 @@ def generate(library, model, hooks, scope, run=None, env=None):
             status="failed", published=False, failure_reason=error.code, failure_detail=error.detail
         )
     report.update(
-        model_calls=len(responses),
+        model_calls=taken,
         usage=usage_of(responses),
         duration_s=round(time.monotonic() - started, 1),
         revision=library.revision(),
@@ -753,8 +749,12 @@ def _compile(library, hooks, scope, report, call, env):
     config = _read_root(library, "config.md")  # step 0
     schema = _schema_state(library, report)
     warnings = []
-    uncovered, flagged, stale, readable, records = _survey(library, scope, warnings)
+    uncovered, flagged, stale, readable, records, article_paths = _survey(library, scope, warnings)
     report["survey"] = {"uncovered": len(uncovered), "flagged": len(flagged), "stale": len(stale - flagged)}
+    # The digest of every file of ``raw/`` and ``wiki/`` as the survey saw it: what the release
+    # compares against, so that a hand edit made while the model runs is seen even though the
+    # second ``sync`` has committed it by then.
+    baseline = {path: _digest_of(library, path) for path in (*article_paths, *records)}
     if not uncovered and not flagged and not stale:
         return  # nothing to do: no model call, no commit
     shown, shown_chars = {}, {}
@@ -816,7 +816,9 @@ def _compile(library, hooks, scope, report, call, env):
 
     report["not_accepted"] = not_accepted
     # -- step 4: publish -----------------------------------------------------------------------
-    _publish(library, hooks, report, accepted, not_accepted, drops, readable, records, categories_of)
+    _publish(
+        library, hooks, report, accepted, not_accepted, drops, readable, records, categories_of, baseline
+    )
 
 
 def _write_article(library, planned, readable, records, shown, categories_of, call, config, schema):
@@ -831,7 +833,9 @@ def _write_article(library, planned, readable, records, shown, categories_of, ca
     _assemble.notes = []
     reply = call(f"write:{slug}", SYSTEM, prompt)
     given, why = _json_object(reply)
+    asked_again = False
     if given is None:
+        asked_again = True  # the asking again is a repair, and counts in ``attempts``
         reply = call(
             f"write:{slug}:repair",
             SYSTEM,
@@ -845,7 +849,7 @@ def _write_article(library, planned, readable, records, shown, categories_of, ca
                 [{"key": None, "code": "invalid_output", "detail": why or "not a JSON object"}],
                 [],
             )
-    attempts, notes = 1, list(_assemble.notes)
+    attempts, notes = (2 if asked_again else 1), list(_assemble.notes)
     while attempts <= WRITE_ATTEMPTS:
         assembled, errors = _assemble(
             library, planned, given, existing, readable, records, shown, categories_of
@@ -877,7 +881,8 @@ def _write_article(library, planned, readable, records, shown, categories_of, ca
         given, why = _json_object(reply)
         if given is None:
             break
-    return _refused(planned, attempts, errors, notes)
+    # ``attempts`` is the calls that were made: one write and at most one repair, never three.
+    return _refused(planned, min(attempts, WRITE_ATTEMPTS), errors, notes)
 
 
 def _refused(planned, attempts, errors, notes):
@@ -911,20 +916,18 @@ def _path_of(result, readable):
     return f"{WIKI}/{CATEGORY_DIRS[result['category']]}/{result['slug']}.md"
 
 
-def _publish(library, hooks, report, accepted, not_accepted, drops, readable, records, categories_of):
+def _publish(
+    library, hooks, report, accepted, not_accepted, drops, readable, records, categories_of, baseline
+):
     """One commit with everything that passed, one ``apply``. What changed while the compile ran
-    is not touched: it is said in ``skipped``, and the rest is published all the same."""
+    is not touched: it is said in ``skipped``, and the rest is published all the same. ``baseline``
+    holds the digest of every file of ``raw/`` and ``wiki/`` as the survey saw it: a file whose
+    digest is another one now moved during the compile, however the second ``sync`` has committed
+    the move already."""
     library.sync()  # the second sync; what moved since the survey is left out below
-    before = {
-        path: _digest_of(library, path)
-        for path in (
-            *(held["path"] for held in readable.values()),
-            *(citation.path for result in accepted for citation in result["article"].citations),
-        )
-    }
 
     def moved(path):
-        return path in before and before[path] != _digest_of(library, path)
+        return baseline.get(path) != _digest_of(library, path)
 
     written = {result["slug"]: result for result in accepted}
     deleted = {drop["slug"] for drop in drops}
@@ -959,7 +962,7 @@ def _publish(library, hooks, report, accepted, not_accepted, drops, readable, re
     for slug in sorted(backlink_targets):
         if slug in readable and slug not in written and moved(readable[slug]["path"]):
             backlink_targets.discard(slug)  # its See Also is not touched: it changed while we ran
-    if not kept:
+    if not kept and not drops:  # a compile that only drops articles still publishes the drops
         report.update(status="failed", failure_reason="none-accepted")
         return
 
@@ -968,15 +971,37 @@ def _publish(library, hooks, report, accepted, not_accepted, drops, readable, re
     for drop in drops:
         if drop["path"]:
             changes[drop["path"]] = None
+    # Every link to a deleted article is taken out, of the articles written here and of the others
+    # of the library; an article that moved during the compile is left as it is.
     for result in kept:
+        if deleted:
+            result["text"] = remove_links_to_deleted(result["text"], deleted)
         changes[_path_of(result, readable)] = result["text"].encode("utf-8")
     backlinks = _backlinks(kept, written, readable, deleted, categories_of)
     for slug, entries in backlinks.items():
         path = _path_of(written[slug], readable) if slug in written else readable[slug]["path"]
-        text = written[slug]["text"] if slug in written else (library.path / path).read_text(encoding="utf-8")
+        if slug in written:
+            text = written[slug]["text"]
+        else:
+            text = (library.path / path).read_text(encoding="utf-8")
+            if deleted:
+                cleaned = remove_links_to_deleted(text, deleted)
+                if cleaned != text:
+                    if moved(path):
+                        continue  # it moved while we ran: no line is added to it either
+                    text = cleaned
         changes[path] = _with_backlinks(text, entries).encode("utf-8")
+    if deleted:
+        for slug, held in readable.items():
+            if slug in deleted or slug in written or slug in backlinks:
+                continue
+            path = held["path"]
+            text = (library.path / path).read_text(encoding="utf-8")
+            cleaned = remove_links_to_deleted(text, deleted)
+            if cleaned != text and not moved(path):
+                changes[path] = cleaned.encode("utf-8")
+    _note_dangling_see_also(library, report, deleted)
 
-    # TODO(主路径外): theses/ 下的文章指向已删文章的，记一条 dangling-see-also 的 note。
     try:
         relations = hooks.relations_bytes(library, changes)
     except Exception as error:  # a failed hook of the relations never fails the release
@@ -1015,6 +1040,30 @@ def _publish(library, hooks, report, accepted, not_accepted, drops, readable, re
         report["index_error"] = str(error)
     if not_accepted or report["skipped"]:
         report["status"] = "partial"
+
+
+def _note_dangling_see_also(library, report, deleted):
+    """A note per article of ``theses/`` that still points to a deleted article: the ``theses/``
+    files are never touched by a compile."""
+    if not deleted:
+        return
+    theses = library.path / WIKI / "theses"
+    if not theses.is_dir():
+        return
+    for file in sorted(theses.glob("*.md")):
+        try:
+            text = file.read_text(encoding="utf-8")
+        except (OSError, UnicodeDecodeError):
+            continue
+        hits = [slug for slug in sorted(deleted) if f"[[{slug}" in text]
+        if hits:
+            report["notes"].append(
+                {
+                    "code": "dangling-see-also",
+                    "detail": "still points to " + ", ".join(hits),
+                    "article": f"{WIKI}/theses/{file.name}",
+                }
+            )
 
 
 def _backlinks(kept, written, readable, deleted, categories_of):
@@ -1098,16 +1147,12 @@ async def generate_wiki(
     try:
         with try_acquire("model"):
             model = _model_of(request.app)
-            run = Run(
-                "compile",
-                str(library.config().get("wiki_id")),
-                request.app.state.settings.runtime_dir / "runs",
-            )
+            run = new_run(request.app.state.runtime_dir, "compile", str(library.config().get("wiki_id")))
             return await run_in_threadpool(generate, library, model, request.app.state.hooks, scope, run)
     except ModelError as error:  # the model was never configured: the report says so all the same
         report = empty_report(str(library.config().get("wiki_id")), scope)
         report.update(status="failed", failure_reason=error.code, failure_detail=error.detail)
-        run = Run("compile", report["library_id"], request.app.state.settings.runtime_dir / "runs")
+        run = new_run(request.app.state.runtime_dir, "compile", report["library_id"])
         run.finish(report)
         report["run_id"] = run.run_id
         return report
@@ -1139,3 +1184,183 @@ def _model_of(app):
 
         model = app.state.model = HttpModel.from_env()
     return model
+
+
+# TODO(主路径外): ``scope="all"`` of a compile (every source uncovered, every article flagged) is
+# answered by the survey of the compile below; the ``backlog`` route reads the files as they are.
+
+
+def load_source(library):
+    """The source a citation names, as ``check_citation`` takes it, or None when there is none."""
+
+    def load(path):
+        try:
+            return library.read_source(path)
+        except LibraryError:
+            return None
+
+    return load
+
+
+def readable_articles(library):
+    """The articles of the library, each with its text and what ``parse_article`` read of it, by
+    path; and the paths of the files that are not articles: the front matter of some cannot be
+    read, some cannot be parsed, some carry not a single footnote."""
+    warnings = []
+    unreadable = []
+    held = []
+    for record in library.articles(unreadable=unreadable):
+        path = record["path"]
+        try:
+            text = library.read_bytes(path).decode("utf-8")
+            article = parse_article(text, posixpath.dirname(path))
+        except (LibraryError, UnicodeDecodeError, CitationError, FrontmatterError):
+            warnings.append(path)
+            continue
+        result = verify_article(article, load_source(library))
+        if any(error.code == "no_citations" for error in result.errors):
+            warnings.append(path)
+            continue
+        held.append({**record, "text": text, "article": article})
+    warnings.extend(unreadable)
+    return sorted(held, key=lambda item: item["path"]), warnings
+
+
+def needs_recompile(fields):
+    """Whether the article is flagged for a rewrite: ``lore_needs_recompile`` is the string
+    ``true``. The values of a front matter are strings, so a boolean is never equal."""
+    return fields.get("lore_needs_recompile") == "true"
+
+
+def survey(library):
+    """The three lists a compile starts from, as the ``backlog`` answers them.
+
+    ``uncovered``: a source that is current and is named in the ``sources`` field of no article.
+    ``flagged``: an article whose ``lore_needs_recompile`` is ``true``. ``stale``: an article the
+    stale sources of which, computed now from the statuses the raw files carry, are not the ones
+    its ``lore_stale_sources`` records — a hand edit of a status, or a library adopted as it is,
+    shows here.
+    """
+    articles, warnings = readable_articles(library)
+    statuses = {record["path"]: record["status"] for record in library.sources()}
+    covered = {path for item in articles for path in (item["frontmatter"].get("sources") or [])}
+    uncovered = [
+        {"path": record["path"], "title": record["title"], "type": record["type"]}
+        for record in library.sources()
+        if record["status"] == "current" and record["path"] not in covered
+    ]
+    flagged, stale = [], []
+    for item in articles:
+        fields = item["frontmatter"]
+        entry = {
+            "slug": item["slug"],
+            "title": item["title"],
+            "path": item["path"],
+        }
+        if needs_recompile(fields):
+            flagged.append(entry)
+        now = {path for path in (fields.get("sources") or []) if statuses.get(path) in STALE_STATUSES}
+        if now != set(fields.get("lore_stale_sources") or []):
+            stale.append(entry)
+    return {"uncovered": uncovered, "flagged": flagged, "stale": stale, "warnings": warnings}
+
+
+def check_of(citation, library):
+    """One citation of an article as the route answers it: the lines it names in the body of the
+    raw file, and where they are in the file an editor shows, with the page."""
+    check = check_citation(citation, load_source(library)(citation.path))
+    return {
+        "key": citation.key,
+        "path": citation.path,
+        "start_line": citation.start_line,
+        "end_line": citation.end_line,
+        "quote": citation.quote,
+        "ok": check.ok,
+        "code": check.code,
+        "detail": check.detail or None,
+        "file_line_start": check.file_line_start,
+        "file_line_end": check.file_line_end,
+        "page": check.page,
+    }
+
+
+def said_article(item, library):
+    """One article as the route answers it: the file as it is, and everything read out of it."""
+    article, fields = item["article"], item["frontmatter"]
+    return {
+        "path": item["path"],
+        "slug": item["slug"],
+        "category": item["category"],
+        "text": item["text"],
+        "frontmatter": fields,
+        "body_start_line": article.body_start_line,
+        "checks": [check_of(citation, library) for citation in article.citations],
+        "markers": [{"line": line, "key": key} for line, key in article.markers],
+        "lore_relations": fields.get("lore_relations", []),
+        "needs_recompile": needs_recompile(fields),
+    }
+
+
+wiki = APIRouter()
+
+
+@wiki.get(WIKI_ROUTE, operation_id="listWikiArticles")
+def list_wiki(library_id: str, library: DiskLibrary = Depends(opened_library)):  # noqa: B008 - as the design writes it
+    """The articles of the library, by path. The files that are not articles are named in
+    ``warnings``, and are in no list here and in the backlog."""
+    articles, warnings = readable_articles(library)
+    items = [
+        {
+            "slug": item["slug"],
+            "title": item["title"],
+            "category": item["category"],
+            "path": item["path"],
+            "summary": item["frontmatter"].get("summary", ""),
+            "tags": item["frontmatter"].get("tags", []),
+            "sources": item["frontmatter"].get("sources", []),
+            "updated": item["frontmatter"].get("updated", ""),
+            "needs_recompile": needs_recompile(item["frontmatter"]),
+        }
+        for item in articles
+    ]
+    return {"items": items, "warnings": warnings}
+
+
+@wiki.get(BACKLOG_ROUTE, operation_id="getWikiBacklog")
+def wiki_backlog(library_id: str, library: DiskLibrary = Depends(opened_library)):  # noqa: B008 - as the design writes it
+    """The three lists the survey of a compile computes, from the files as they are now: nothing
+    is committed, a hand edit that is not committed is counted."""
+    return survey(library)
+
+
+@wiki.get(ARTICLE_ROUTE, operation_id="getWikiArticle")
+def get_article(
+    filename: str,
+    library_id: str,
+    library: DiskLibrary = Depends(opened_library),  # noqa: B008 - as the design writes it
+):
+    """One article, by its file name ``<slug>.md``, looked for in the three category directories.
+    No article of that name is 404 ``wiki-not-found``.
+
+    TODO(主路径外): a file that is there but is not an article is 404 here too; what a route says
+    of a file the front matter of which cannot be read is not settled yet.
+    """
+    slug = filename.removesuffix(".md")
+    articles, _ = readable_articles(library)
+    item = next((held for held in articles if held["slug"] == slug), None)
+    if item is None:
+        raise Problem("wiki-not-found")
+    return said_article(item, library)
+
+
+runs = APIRouter()
+
+
+@runs.get(RUN_ROUTE, operation_id="getRun")
+def get_run(run_id: str, request: Request):
+    """One run record. There is none by that id, or it was never written, is 404
+    ``run-not-found``: a run stopped in the middle writes no record."""
+    record = read_run(request.app.state.runtime_dir, run_id)
+    if record is None:
+        raise Problem("run-not-found")
+    return record
