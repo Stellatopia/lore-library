@@ -41,4 +41,9 @@ target-version = "py312"
 select = ["E", "F", "I", "B", "UP"]
 
 [tool.ruff.lint.isort]
-known-first-party = ["conftest", "lore_library"]
+known-first-party = ["conftest", "files", "lore_library"]
+
+[tool.ruff.lint.per-file-ignores]
+# ``tests/files`` keeps no conftest: its fixtures are imported into each test module, and a test
+# takes the fixture as a parameter of the same name.
+"tests/files/*" = ["F811"]
