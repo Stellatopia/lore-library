@@ -383,10 +383,37 @@ def test_the_deadline_covers_a_peer_that_trickles(server, waits, step):
 # -- what a reply may not exceed ------------------------------------------------------
 
 
-def test_a_reply_over_8_mib_fails(server):
-    error = fails(model_for(server, say(b"x" * (llm.RESPONSE_LIMIT + 1)), sleep=NO_SLEEP))
+@pytest.mark.parametrize(
+    "size",
+    [llm.RESPONSE_LIMIT + 1, llm.RESPONSE_LIMIT + 2, llm.RESPONSE_LIMIT + 2**20],
+    ids=["one-byte-over", "two-bytes-over", "a-mib-over"],
+)
+def test_a_reply_over_8_mib_fails(server, waits, size):
+    """The reply is not read past the limit and is not resent, however much more was announced."""
+    slept, sleep = waits
+    step = say(b"x" * size)
+    error = fails(model_for(server, step, sleep=sleep))
     assert error.code == FAILED
     assert error.detail == "the reply is larger than 8388608 bytes"
+    assert (error.record["attempts"], slept, len(server.received)) == (1, [], 1)
+    assert "response" not in error.record
+
+
+def test_two_server_failures_then_a_reply_make_three_attempts(server, waits):
+    slept, sleep = waits
+    model = model_for(server, say("", status=500), say("", status=503), say(reply("third")), sleep=sleep)
+    response = model.complete(ASK)
+
+    assert response.text == "third"
+    assert slept == [2, 4]
+    record = response.record
+    assert record["attempts"] == 3
+    assert [(row["n"], row["result"], row["status"]) for row in record["attempt_log"]] == [
+        (1, UNAVAILABLE, 500),
+        (2, UNAVAILABLE, 503),
+        (3, "ok", 200),
+    ]
+    assert record["elapsed_ms"] >= sum(row["elapsed_ms"] for row in record["attempt_log"])
 
 
 def test_a_200_without_choices_says_what_came(server):

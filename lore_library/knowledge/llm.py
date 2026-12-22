@@ -497,7 +497,9 @@ class HttpModel:
             connection.request("POST", address.path + COMPLETION_PATH, body=body, headers=_headers(body, key))
             reply = connection.getresponse()
             raw = reply.read(RESPONSE_LIMIT + 1)
-            if reply.length:  # the connection ended before the bytes the reply announced: http.client
+            if len(raw) > RESPONSE_LIMIT:  # not read past the limit, whatever more the reply announced
+                pass
+            elif reply.length:  # the connection ended before the bytes the reply announced: http.client
                 raise http.client.IncompleteRead(raw, reply.length)  # does not raise for a bounded read
         except (OSError, http.client.HTTPException) as error:
             code, detail, retry = _lost(connection, error, settings.timeout_s)
