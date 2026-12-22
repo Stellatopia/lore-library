@@ -77,8 +77,10 @@ def unsupported_page(path):
     return document(path, unsupported_body(path))
 
 
-def libraries_page(items, warnings=()):
-    """The list of libraries: name, description, source count and article count."""
+def libraries_page(items, warnings=(), archived=(), archived_warnings=()):
+    """The list of libraries: name, description, source count and article count; the libraries
+    archived, each with its restore form; the form of a new library and the link to the page that
+    adopts a directory of llm-wiki (LL-204)."""
     rows = []
     for item in items:
         href = f"/page/libraries/{item['id']}"
@@ -102,14 +104,58 @@ def libraries_page(items, warnings=()):
         '<label>标题 <input type="text" name="title"></label>\n'
         '<label>描述 <input type="text" name="description"></label>\n'
         '<button type="submit">新建库</button>\n'
-        "</form>\n</section>"
+        "</form>\n"
+        f'<p class="adopt-link">{_link("接管 topics/ 下现成的目录", "/page/libraries/adopt")}</p>\n'
+        "</section>"
     )
     warning_html = ""
     if warnings:
         warning_html = (
             '<ul class="warnings">' + "".join(f"<li>{escape(warning)}</li>" for warning in warnings) + "</ul>"
         )
-    return document("知识库", f"<h1>知识库</h1>\n{listing}\n{warning_html}\n{create_form}")
+    return document(
+        "知识库",
+        f"<h1>知识库</h1>\n{listing}\n{warning_html}\n"
+        f"{archived_section(archived, archived_warnings)}\n{create_form}",
+    )
+
+
+def archived_section(archived, warnings):
+    """The section of the archived libraries (LL-204): one row each, with its restore form. A
+    library whose revision cannot be read is listed without the form, and the section says why."""
+    if not archived:
+        return ""
+    parts = ['<section class="archived">\n<h2>已归档的库</h2>']
+    if any(item["revision"] is None for item in archived) or warnings:
+        parts.append(
+            '<p class="warning-note">有的库读不到它的版本号，现在恢复不了；等服务下一次能读到再恢复。</p>'
+        )
+    if warnings:
+        parts.append('<ul class="warnings">')
+        parts += [f"<li>{escape(warning)}</li>" for warning in warnings]
+        parts.append("</ul>")
+    rows = []
+    for item in archived:
+        parts_of_row = [
+            "<li>",
+            f"<h3>{escape(item['title'] or item['name'])}</h3>",
+            f'<p class="library-name">{escape(item["name"])}</p>',
+            f'<p class="description">{escape(item["description"])}</p>',
+        ]
+        if item["revision"] is None:
+            parts_of_row.append('<p class="warning-note">读不到它的版本号，现在恢复不了。</p>')
+        else:
+            parts_of_row.append(
+                f'<form method="post" action="/page/libraries/{escape(item["id"])}/restore">\n'
+                f'<input type="hidden" name="revision" value="{escape(item["revision"])}">\n'
+                '<button type="submit">恢复</button>\n'
+                "</form>"
+            )
+        parts_of_row.append("</li>")
+        rows.append("\n".join(parts_of_row))
+    parts.append('<ul class="archived-libraries">\n' + "\n".join(rows) + "\n</ul>")
+    parts.append("</section>")
+    return "\n".join(parts)
 
 
 def build_tree(paths):
@@ -177,13 +223,25 @@ def _search_form(action, waiting_id, query=None):
     )
 
 
-def library_page(title, name, overview, tree, *, library_id, uncommitted=0):
-    """The page of one library: the tree on the left, the overview on the right."""
+def library_page(title, name, overview, tree, *, library_id, uncommitted=0, revision=None, description=""):
+    """The page of one library: the tree on the left, the overview on the right, the form that
+    changes the title and the description (LL-204) and the link to the archive confirmation."""
     notice = ""
     if uncommitted:
         notice = f'<p class="notice uncommitted">库里有 {uncommitted} 个没提交的改动</p>'
     compile_time = overview["last_compile"] or "还没有编译过"
     base = f"/page/libraries/{escape(library_id)}"
+    settings = (
+        '<section class="settings">\n'
+        "<h2>改标题和描述</h2>\n"
+        f'<form method="post" action="{base}/settings">\n'
+        f'<label>标题 <input type="text" name="title" value="{escape(title or name)}"></label>\n'
+        f'<label>描述 <input type="text" name="description" value="{escape(description)}"></label>\n'
+        f'<input type="hidden" name="revision" value="{escape(revision)}">\n'
+        '<button type="submit">保存</button>\n'
+        "</form>\n"
+        "</section>"
+    )
     reads = _link("积压清单", f"{base}/backlog")
     reads += f"　{_link('关系', f'{base}/relations')}"
     reads += f"　{_link('索引状态', f'{base}/index')}"
@@ -242,7 +300,9 @@ def library_page(title, name, overview, tree, *, library_id, uncommitted=0):
         f'<p class="count needs-recompile">待重写的文章：{overview["needs_recompile"]} 篇</p>\n'
         f'<p class="last-compile">上次编译：{escape(compile_time)}</p>\n'
         f'<p class="reads">{reads}</p>\n'
+        f'<p class="archive-link">{_link("归档这个库", f"{base}/archive")}</p>\n'
         "</section>\n"
+        f"{settings}\n"
         f"{actions}"
     )
     layout = (
@@ -1039,3 +1099,66 @@ def search_result_page(library_id, body):
     parts.append(f'<p class="back-row">{_link("回到库", base)}</p>')
     parts.append("</section>")
     return document("检索结果", "\n".join(parts))
+
+
+def archive_confirm_page(library_id, title, name, revision):
+    """The page that asks whether to archive the library (LL-204): what archiving means, the
+    reason it is done, and the revision the step is taken at."""
+    base = f"/page/libraries/{escape(library_id)}"
+    content = (
+        '<section class="archive-confirm">\n'
+        f"<h1>归档 {escape(title or name)}</h1>\n"
+        '<ul class="what-happens">\n'
+        "<li>归档以后，这个库从库列表里消失，不能编译、提问、上传、检索，直到恢复。</li>\n"
+        "<li>库里的文件一个不删：整个目录挪到归档的地方，恢复时原样搬回来。</li>\n"
+        "<li>想好了再点：恢复要去库列表的「已归档的库」那一节。</li>\n"
+        "</ul>\n"
+        f'<form method="post" action="{base}/archive">\n'
+        '<label>原因（可不填） <input type="text" name="reason"></label>\n'
+        f'<input type="hidden" name="revision" value="{escape(revision)}">\n'
+        '<button type="submit">归档</button>\n'
+        "</form>\n"
+        f'<p><a class="back" href="{base}">回到库</a></p>\n'
+        "</section>"
+    )
+    return document(f"归档 {title or name}", content)
+
+
+def adopt_list_page(names):
+    """The page that lists the directories below ``topics/`` that no library holds yet (LL-204)."""
+    parts = ['<section class="adopt-list">', "<h1>接管 topics/ 下现成的目录</h1>"]
+    if not names:
+        parts.append('<p class="empty">topics/ 下没有还没接管的目录。</p>')
+    else:
+        rows = [
+            f'<li class="adopt-dir">{escape(name)} '
+            f"{_link('接管', '/page/libraries/adopt/confirm?' + urlencode({'name': name}))}</li>"
+            for name in names
+        ]
+        parts.append('<ul class="adopt-dirs">\n' + "\n".join(rows) + "\n</ul>")
+    parts.append('<p><a class="back" href="/page/libraries">回到库列表</a></p>')
+    parts.append("</section>")
+    return document("接管目录", "\n".join(parts))
+
+
+def adopt_confirm_page(name):
+    """The page that asks whether to adopt the directory ``name`` (LL-204): what adopting does,
+    and nothing else — the name is taken from the query, the confirmation from the form."""
+    content = (
+        '<section class="adopt-confirm">\n'
+        f"<h1>接管 {escape(name)}</h1>\n"
+        '<ul class="what-happens">\n'
+        "<li>这个目录从此是 LoreLibrary 的一个库，里面的文件一个不改地留着。</li>\n"
+        "<li>它要还不是 Git 仓库，就成了一个；是的话，加上两条本地配置。</li>\n"
+        "<li>它的 .gitignore 里没有 .lore/ 就加一行，然后提交一次。</li>\n"
+        "<li>登记表里多一条；标题和描述从它自己的 config.md 读。</li>\n"
+        "</ul>\n"
+        '<form method="post" action="/page/libraries/adopt">\n'
+        f'<input type="hidden" name="name" value="{escape(name)}">\n'
+        '<input type="hidden" name="confirm" value="yes">\n'
+        '<button type="submit">确认接管</button>\n'
+        "</form>\n"
+        '<p><a class="back" href="/page/libraries/adopt">回到接管列表</a></p>\n'
+        "</section>"
+    )
+    return document(f"接管 {name}", content)

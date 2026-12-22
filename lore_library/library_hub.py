@@ -549,6 +549,20 @@ class LibraryHub:
                 raise
             return library
 
+    def archived_revision(self, name):
+        """The revision of the archived library ``name``: the number of commits of its repository,
+        the same count ``DiskLibrary.revision()`` gives, read by one Git process alone (LL-204).
+
+        The library is not opened: one library is held by one object in the service, and opening
+        would also end a write that did not. ``None`` when Git cannot count (no repository, no
+        commit), as a listing of it said before.
+        """
+        git = LibraryGit(self.path / _place(name, archived=True))
+        try:
+            return int(git.run("rev-list", "--count", "HEAD").strip())
+        except (LibraryError, ValueError):
+            return None
+
     def log(self):
         """Every entry of the ``log.md`` of the root, oldest first, as ``read_log`` gives them."""
         with self._lock:

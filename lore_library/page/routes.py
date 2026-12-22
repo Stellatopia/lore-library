@@ -24,10 +24,14 @@ from lore_library import frontmatter
 from lore_library.citations import CitationError, parse_article, split_lines, verify_article
 from lore_library.files_api import (
     CHANGES,
+    adopt_library,
+    archive_library_at,
     create_library,
     create_source,
     original_bytes,
     problem_for,
+    restore_library_at,
+    update_library_at,
 )
 from lore_library.files_ask import ask_route
 from lore_library.files_compile import generate_wiki, needs_recompile, survey
@@ -45,7 +49,7 @@ from lore_library.files_versions import (
     update_source_validity_with,
 )
 from lore_library.frontmatter import FrontmatterError
-from lore_library.library_disk import ARTICLE_CATEGORIES, RAW_TYPES
+from lore_library.library_disk import ARTICLE_CATEGORIES, RAW_TYPES, valid_name
 from lore_library.library_git import LibraryError
 from lore_library.page import render, views
 from lore_library.problems import Problem
@@ -298,7 +302,7 @@ def root():
 
 
 @pages.get("/page/libraries")
-def libraries(request: Request):
+async def libraries(request: Request):
     hub = request.app.state.hub
     records, warnings = hub.libraries("active")
     items = []
@@ -315,16 +319,75 @@ def libraries(request: Request):
                 "article_count": len(article_paths(snapshot.paths)),
             }
         )
-    return html(views.libraries_page(items, warnings))
+    archived_records, archived_warnings = hub.libraries("archived")
+    archived = []
+    for record in archived_records:
+        # The revision is counted on the repository of the archived library (LL-204): the page
+        # takes it from here, it does not open the directory itself.
+        revision = await run_in_threadpool(hub.archived_revision, record["name"])
+        archived.append(
+            {
+                "id": record["id"],
+                "name": record["name"],
+                "title": record.get("title") or record["name"],
+                "description": record.get("description") or "",
+                "revision": revision,
+            }
+        )
+    return html(views.libraries_page(items, warnings, archived=archived, archived_warnings=archived_warnings))
+
+
+@pages.get("/page/libraries/adopt")
+def adopt_list_page(request: Request):
+    """The directories below ``topics/`` that no registered library holds: the ones a page can
+    adopt. ``.archive`` and every dotted name are not libraries to adopt."""
+    hub = request.app.state.hub
+    try:
+        registered = set(hub.registry()["wikis"])
+    except LibraryError as error:
+        # A root that holds ``topics/`` alone has no registry yet (``_registry_maybe`` says so of
+        # it): every directory below ``topics/`` is one to adopt. A registry that is there and
+        # cannot be read had the service refuse to start, so it is not what this is.
+        if error.reason != "hub-misconfigured":
+            raise
+        registered = set()
+    topics = hub.path / "topics"
+    names = []
+    if topics.is_dir():
+        for path in sorted(topics.iterdir()):
+            if path.is_dir() and not path.name.startswith(".") and path.name not in registered:
+                names.append(path.name)
+    return html(views.adopt_list_page(names))
+
+
+@pages.get("/page/libraries/adopt/confirm")
+def adopt_confirm_page(name: str | None = None):
+    if not valid_name(name):
+        raise Problem("invalid-input")
+    return html(views.adopt_confirm_page(name))
+
+
+@pages.post("/page/libraries/adopt")
+async def adopt_submit_page(request: Request):
+    form = await form_text(request)
+    name = form.get("name")
+    if not valid_name(name) or form.get("confirm") != "yes":  # only the confirm page leads here
+        raise Problem("invalid-input")
+    response = await run_in_threadpool(adopt_library, request, {"name": name})
+    record = json.loads(response.body)
+    return RedirectResponse(f"/page/libraries/{record['id']}", status_code=303)
 
 
 @pages.get("/page/libraries/{library_id}")
-def library_page(request: Request, library_id: str):
+async def library_page(request: Request, library_id: str):
     library = request.app.state.libraries.get(library_id)
     snapshot = Snapshot(library)
     config = fields_of(snapshot, "config.md") or {}
     name = library.path.name
     title = str(config.get("title") or name)
+    # the description of the registry, as record_held reads it
+    _, entry = request.app.state.hub.entry(library_id)
+    revision = await run_in_threadpool(library.revision)
     paths = snapshot.paths
     articles = article_paths(paths)
     needs = sum(1 for path in articles if (fields := fields_of(snapshot, path)) and needs_recompile(fields))
@@ -343,8 +406,66 @@ def library_page(request: Request, library_id: str):
             tree,
             library_id=library_id,
             uncommitted=uncommitted_count(library),
+            revision=revision,
+            description=str(entry.get("description") or ""),
         )
     )
+
+
+def form_revision(form):
+    """The revision a page form carries, as a number; 422 when the form says none."""
+    raw = form.get("revision") or ""
+    if not raw.isdigit():
+        raise Problem("invalid-input")
+    return int(raw)
+
+
+@pages.post("/page/libraries/{library_id}/settings")
+async def settings_page(request: Request, library_id: str):
+    library = request.app.state.libraries.get(library_id)
+    form = await form_text(request)
+    title = form.get("title") or ""
+    description = form.get("description")
+    if not title and not description:
+        raise Problem("invalid-input")  # the interface takes a title or a description, at least one
+    values = {"title": title or None, "description": description}
+    for field, longest in CHANGES.items():
+        value = values.get(field)
+        if value is not None and (len(value) > longest or "\0" in value):
+            raise Problem("invalid-input")
+    await run_in_threadpool(update_library_at, request, library_id, library, form_revision(form), values)
+    return RedirectResponse(f"/page/libraries/{library_id}", status_code=303)
+
+
+@pages.get("/page/libraries/{library_id}/archive")
+async def archive_confirm_page(request: Request, library_id: str):
+    """The page that asks whether to archive the library: it disappears from the list until it is
+    restored, so this step is not done from a link alone."""
+    library = request.app.state.libraries.get(library_id)
+    name = library.path.name
+    title = str(library.config().get("title") or name)
+    revision = await run_in_threadpool(library.revision)
+    return html(views.archive_confirm_page(library_id, title, name, revision))
+
+
+@pages.post("/page/libraries/{library_id}/archive")
+async def archive_page(request: Request, library_id: str):
+    form = await form_text(request)
+    reason = (form.get("reason") or "").strip()
+    if len(reason) > 500 or "\0" in reason:
+        raise Problem("invalid-input")
+    await run_in_threadpool(
+        archive_library_at, request, library_id, form_revision(form), reason=reason or None
+    )
+    # The page of the library is gone with the archive: back to the list.
+    return RedirectResponse("/page/libraries", status_code=303)
+
+
+@pages.post("/page/libraries/{library_id}/restore")
+async def restore_page(request: Request, library_id: str):
+    form = await form_text(request)
+    await run_in_threadpool(restore_library_at, request, library_id, form_revision(form))
+    return RedirectResponse(f"/page/libraries/{library_id}", status_code=303)
 
 
 @pages.post("/page/libraries")
