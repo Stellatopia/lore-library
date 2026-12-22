@@ -16,11 +16,12 @@ GIVEN = {
     "LORE_LIBRARY_MODEL_TIMEOUT_S": "30",
 }
 WRONG = {
-    "LORE_LIBRARY_MODEL": ["", "glm-5.4", "zhipuai-coding-plan/", "/glm-5.4", " "],
+    "LORE_LIBRARY_MODEL": ["", "glm-5.4", "zhipuai-coding-plan/", "/glm-5.4", " ", "a/glm 5.4", "a/glm\t5.4"],
     "LORE_LIBRARY_LLM_BASE_URL": [
         "",
         "llm.example.invalid/v1",
         "ftp://llm.example.invalid/v1",
+        "http://[::1/v1",
         "https://user:secret@llm.example.invalid/v1",
         "https://user@llm.example.invalid/v1",
         "https://llm.example.invalid/v1?x=1",

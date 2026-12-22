@@ -197,6 +197,24 @@ def test_a_successful_call_is_one_record(server):
     assert FAKE_KEY not in json.dumps(record)
 
 
+@pytest.mark.parametrize(
+    "content, recorded, reasoning_chars",
+    [
+        (" \nanswer", " \nanswer", 0),  # the reply begins with whitespace
+        ("<think>r</think>\n answer", "\n answer", 16),  # whitespace follows the reasoning
+    ],
+    ids=["leading-whitespace", "after-the-reasoning"],
+)
+def test_the_text_begins_with_the_answer_while_the_record_keeps_the_whitespace(
+    server, content, recorded, reasoning_chars
+):
+    response = model_for(server, say(reply(content))).complete(ASK)
+    assert response.text == "answer"
+    assert response.record["response"]["content"] == recorded
+    assert response.text != response.record["response"]["content"]
+    assert response.record["reasoning_chars"] == reasoning_chars
+
+
 # -- the four kinds of error ---------------------------------------------------------
 
 
@@ -438,6 +456,23 @@ def test_a_200_without_choices_says_what_came(server):
     assert error.detail == 'the reply has no choices: {"error": {"code": "1301", "message": "empty"}}'
 
 
+@pytest.mark.parametrize("outcome", ["failed", "ok"], ids=["without-choices", "a-success"])
+def test_the_business_code_of_a_200_reply_is_in_the_attempt_log(server, outcome):
+    """The business code is recorded whatever the status: a 200 that carries one is no exception."""
+    if outcome == "failed":
+        step = say({"error": {"code": "1301", "message": "empty"}})
+    else:
+        step = say(reply("考勤制度", error={"code": "1301", "message": "all the same"}))
+    model = model_for(server, step, sleep=NO_SLEEP)
+    if outcome == "failed":
+        record = fails(model).record
+    else:
+        record = model.complete(ASK).record
+    [row] = record["attempt_log"]
+    assert (row["status"], row["provider_code"]) == (200, "1301")
+    assert (record["attempts"], len(server.received)) == (1, 1)
+
+
 # -- the record of a failed call -----------------------------------------------------
 
 
@@ -612,6 +647,8 @@ def test_a_reply_that_echoes_the_key_does_not_carry_it_into_the_detail(server, c
         detail = f"HTTP {status}: Authorization: {opening} was refused"
     error = fails(model_for(server, step, sleep=NO_SLEEP, env=env_for(server, **setting)))
     assert error.detail == detail
+    assert llm.KEY_MARK in detail  # the mark the architect decided on, and no other
+    assert llm.KEY_MARK == "<密钥>"
     assert FAKE_KEY not in error.detail + json.dumps(error.record)
 
 

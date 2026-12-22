@@ -34,7 +34,13 @@ def answer(monkeypatch, tier, variant):
     model = HttpModel.from_env()
     bodies = []
     read = llm.read_reply
-    monkeypatch.setattr(llm, "read_reply", lambda raw, status=200: bodies.append(raw) or read(raw, status))
+
+    def keeping(raw, status=200, **how):
+        """``read_reply`` as ``HttpModel`` calls it, after keeping the body as it arrived."""
+        bodies.append(raw)
+        return read(raw, status, **how)
+
+    monkeypatch.setattr(llm, "read_reply", keeping)
 
     label = f"{tier}:{variant or 'default'}"
     started = time.monotonic()

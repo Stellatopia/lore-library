@@ -53,7 +53,7 @@ CONTEXT_FINISH = "model_context_window_exceeded"  # the provider's own "prompt t
 CONTEXT_CODE = "1261"  # Zhipu's business code for the same
 THINK_START = "<think>"
 THINK_END = "</think>"
-KEY_MARK = "[key]"  # what the key is replaced by on the rare chance a reply echoes it
+KEY_MARK = "<密钥>"  # what the key is replaced by on the rare chance a reply echoes it
 
 # Fields of the provider's ``usage`` -> the keys of the record. What the provider does not report
 # stays None; nothing is made 0.
@@ -122,6 +122,8 @@ class ModelSettings:
         provider, separator, name = model.partition("/")
         if not (separator and provider and name):
             raise _misconfigured(MODEL_ENV, "must be provider/model")
+        if any(character.isspace() for character in model):  # as ``RuntimeSettings.model_ready``
+            raise _misconfigured(MODEL_ENV, "must be provider/model without whitespace")
         base_url = env.get(BASE_URL_ENV, "").strip()
         if not _is_endpoint(base_url):
             raise _misconfigured(
@@ -159,7 +161,9 @@ def _misconfigured(variable, rule):
 
 def _is_endpoint(address):
     """An http or https address with a host, without whitespace, user, query or fragment."""
-    endpoint = urlsplit(address)
+    endpoint = _split(address)
+    if endpoint is None:  # an address urlsplit cannot read, such as an unmatched "["
+        return False
     try:
         port = endpoint.port
     except ValueError:
@@ -174,6 +178,14 @@ def _is_endpoint(address):
         and not endpoint.fragment
         and (port is None or port > 0)
     )
+
+
+def _split(address):
+    """What ``urlsplit`` makes of an address, or None when it cannot read the address."""
+    try:
+        return urlsplit(address)
+    except ValueError:
+        return None
 
 
 def _limit(env, variable, default, width):
@@ -328,10 +340,12 @@ def _without_reasoning(content, message):
 
     The reasoning is in ``content`` when that begins with ``<think>``: everything up to and
     including the first ``</think>``. Otherwise it is in the separate field ``reasoning_content``,
-    or ``reasoning``; one that holds whitespace only counts as none. The text has the whitespace
-    around it and around the reasoning taken off. The recorded content is the reply's with nothing
-    done to it but the ``<think>…</think>`` cut out, so it may begin and end with whitespace; a
-    separate reasoning field is not part of it.
+    or ``reasoning``; one that holds whitespace only counts as none. The text is the content without
+    the whitespace at its beginning and, when the reasoning is in it, without the whitespace that
+    follows the reasoning; nothing else is taken off, not even at the end. The recorded content is
+    the reply's with nothing done to it but the ``<think>…</think>`` cut out, so it begins and ends
+    with the whitespace the reply came with and is not always the text; a separate reasoning field
+    is not part of it.
     """
     bare = content.lstrip()
     if not bare.startswith(THINK_START):
@@ -372,6 +386,7 @@ class _Outcome:
 
     code: str | None = None
     detail: str = ""
+    text: str = ""  # the text of a usable reply, without its reasoning and without leading whitespace
     response: dict | None = None  # the record's ``response``, when a readable reply arrived
     reasoning_chars: int = 0
     retry: bool = False  # whether the same request is to be sent again
@@ -422,9 +437,12 @@ class _CutOff:
 
     def _on_deadline(self):
         self.expired = True
-        if self._socket is not None:
+        # Until ``connect()`` has returned, the socket is the connection's own: during a TLS
+        # handshake it is the plain one the secure one is wrapped over, and it shuts down as well.
+        target = self._socket if self._socket is not None else self.sock
+        if target is not None:
             with suppress(OSError):
-                self._socket.shutdown(socket.SHUT_RDWR)
+                target.shutdown(socket.SHUT_RDWR)
 
 
 class _HTTPConnection(_CutOff, http.client.HTTPConnection): ...
@@ -468,16 +486,18 @@ class HttpModel:
                 **what,
             )
 
+        def failed(code, detail, **what):
+            """The error of a call that failed, carrying the record of the call."""
+            error = ModelError(code, detail)
+            return ModelError(code, detail, record(error, **what))
+
         if len(request.system) + len(request.prompt) > INPUT_LIMIT:
-            failure = ModelError(
-                TOO_LARGE, f"system and prompt together are longer than {INPUT_LIMIT} characters"
-            )
-            raise ModelError(failure.code, failure.detail, record(failure))
+            raise failed(TOO_LARGE, f"system and prompt together are longer than {INPUT_LIMIT} characters")
         for n in range(1, ATTEMPTS + 1):
             try:
                 key = read_key(self.settings.token_command)
             except ModelError as error:  # read_key raises without a record
-                raise ModelError(error.code, error.detail, record(error)) from None
+                raise failed(error.code, error.detail) from None
             outcome = self._send(sent, key, max_tokens)
             attempt_log.append(
                 {
@@ -490,20 +510,16 @@ class HttpModel:
             )
             if outcome.code is None:
                 return ModelResponse(
-                    outcome.response["content"],
+                    outcome.text,
                     outcome.response["usage"],
                     record(response=outcome.response, reasoning_chars=outcome.reasoning_chars),
                 )
-            failure = ModelError(outcome.code, outcome.detail)
             if not outcome.retry or n == ATTEMPTS:
-                raise ModelError(
-                    failure.code,
-                    failure.detail,
-                    record(
-                        failure,
-                        response=outcome.response,
-                        reasoning_chars=outcome.reasoning_chars,
-                    ),
+                raise failed(
+                    outcome.code,
+                    outcome.detail,
+                    response=outcome.response,
+                    reasoning_chars=outcome.reasoning_chars,
                 )
             self._sleep(RETRY_WAITS[n - 1])
 
@@ -537,8 +553,9 @@ class HttpModel:
             return _too_large(reply, raw, key, elapsed_ms)
         if not 200 <= reply.status < 300:
             return _refused(reply.status, raw, key, elapsed_ms)
+        provider_code = _provider_code(raw.decode("utf-8", errors="replace"))  # whatever the status
         try:
-            _, response, reasoning_chars = read_reply(raw, reply.status, key=key)
+            text, response, reasoning_chars = read_reply(raw, reply.status, key=key)
         except ReplyError as error:
             return _Outcome(
                 code=error.code,
@@ -546,10 +563,16 @@ class HttpModel:
                 response=error.response,
                 reasoning_chars=error.reasoning_chars,
                 status=reply.status,
+                provider_code=provider_code,
                 elapsed_ms=elapsed_ms,
             )
         return _Outcome(
-            response=response, reasoning_chars=reasoning_chars, status=reply.status, elapsed_ms=elapsed_ms
+            text=text,
+            response=response,
+            reasoning_chars=reasoning_chars,
+            status=reply.status,
+            provider_code=provider_code,
+            elapsed_ms=elapsed_ms,
         )
 
 
