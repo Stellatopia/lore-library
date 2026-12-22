@@ -4,7 +4,9 @@ Under ``files`` a library is a directory and a Git repository of its own below o
 and nothing is kept in a database. This module is the entry of the routes of that storage: each
 capability has a router, hung here by one line. No route opens a library by itself; each one that
 addresses a library declares ``library: DiskLibrary = Depends(opened_library)`` and takes the root
-from ``request.app.state.hub``.
+from ``request.app.state.hub``. The libraries themselves (LL-L2d-1b: making, listing, reading,
+changing, archiving and restoring one) are the router of this module, on ``LibraryHub``: the route
+reads what was asked, calls the root, and answers what the root lists for the library.
 
 The service starts only when the root can be used; otherwise it refuses to start, says why on
 standard error (``Service startup refused: <reason>``) and exits with a non-zero status. These are
@@ -14,22 +16,28 @@ they are not answered with 503.
 
 import fcntl
 import hashlib
+import json
+import logging
 import os
+import re
 import sys
 import threading
 from contextlib import contextmanager
+from typing import Annotated
 
-from fastapi import Request
+from fastapi import APIRouter, Depends, Request
+from fastapi.responses import JSONResponse
 
 from lore_library import contracts
 from lore_library.config import FILES, Settings
 from lore_library.library_disk import DiskLibrary
 from lore_library.library_git import LibraryError
-from lore_library.library_hub import LibraryHub
+from lore_library.library_hub import STATUSES, TOPICS, LibraryHub
 from lore_library.problems import Problem
 
 LIBRARY_CONTRACT = "library-and-sources.openapi.json"
 REFUSED = "Service startup refused: "
+LOGGER = logging.getLogger(__name__)
 
 
 class StartupRefused(Exception):
@@ -192,6 +200,261 @@ async def library_problem(request, error):
     return problem_for(error).response()
 
 
+# -- the libraries: what a request asks -------------------------------------------------------
+
+COLLECTION = "/v1/libraries"
+ITEM = COLLECTION + "/{library_id}"
+TITLE_LONGEST = 200
+DESCRIPTION_LONGEST = 2000
+LIMIT = (50, 1, 100)  # of a listing: the default, the least and the most
+OFFSET_MOST = 2147483647
+QUOTED = re.compile(r'"([1-9][0-9]*)"')  # a strong ETag: the revision in quotes
+CHANGES = {"title": TITLE_LONGEST, "description": DESCRIPTION_LONGEST}  # by the most characters
+
+
+def invalid():
+    raise Problem("invalid-input")
+
+
+def reject_constant(value):
+    raise ValueError("Non-JSON constant")
+
+
+async def metadata_body(request: Request):
+    """The JSON object of the body that makes a library (``name``, ``title``, ``description``) or
+    changes one (``title``, ``description``, at least one; its name cannot be changed).
+
+    Not JSON is 400. Not an object, a field that is not allowed, a name that is not text or is
+    blank once trimmed, a title or a description that is not text, is too long or holds NUL, or text
+    that is not Unicode is 422. Whether the name can name a library is left to the root, which says
+    why it cannot. A title or a description that is null counts as not given.
+    """
+    media = request.headers.get("content-type", "").split(";", 1)[0].strip().lower()
+    if media not in ("", "application/json"):
+        raise invalid()
+    raw = await request.body()
+    if not raw and not media:
+        raise invalid()
+    try:
+        values = json.loads(raw.decode("utf-8"), parse_constant=reject_constant)
+    except ValueError:
+        raise Problem("malformed-json") from None
+    making = request.method == "POST"
+    fields = {"name", *CHANGES} if making else set(CHANGES)
+    if not isinstance(values, dict) or not values or set(values) - fields:
+        raise invalid()
+    if making and "name" not in values:
+        raise invalid()
+    if "name" in values:
+        if not isinstance(values["name"], str):
+            raise invalid()
+        values["name"] = values["name"].strip()
+        if not values["name"] or "\0" in values["name"]:
+            raise invalid()
+    for field, longest in CHANGES.items():
+        value = values.get(field)
+        if value is not None and (not isinstance(value, str) or len(value) > longest or "\0" in value):
+            raise invalid()
+    try:
+        for value in values.values():
+            if isinstance(value, str):
+                value.encode("utf-8")
+    except UnicodeError:
+        raise invalid() from None
+    return values
+
+
+Metadata = Annotated[dict, Depends(metadata_body)]
+
+
+def revision_seen(request: Request) -> int:
+    """The revision the caller saw, from ``If-Match``: 428 when the header is not there, 422 when it
+    is not exactly one strong ETag."""
+    given = request.headers.getlist("if-match")
+    if not given:
+        raise Problem("missing-precondition")
+    quoted = QUOTED.fullmatch(given[0]) if len(given) == 1 else None
+    if quoted is None:
+        raise invalid()
+    return int(quoted[1])
+
+
+def listing(request: Request):
+    """``(status, limit, offset)`` of a listing, as under ``postgres``: the status among the three the
+    root lists, the limit 1 to 100 (50 by default), the offset from 0. Anything else is 422."""
+    status = request.query_params.get("status", "active")
+    if status not in STATUSES:
+        raise invalid()
+    return status, integer(request, "limit", *LIMIT), integer(request, "offset", 0, 0, OFFSET_MOST)
+
+
+def integer(request, name, default, least, most):
+    raw = request.query_params.get(name, str(default))
+    if not re.fullmatch(r"[0-9]+", raw) or not least <= int(raw) <= most:
+        raise invalid()
+    return int(raw)
+
+
+# -- the libraries: what a response says ------------------------------------------------------
+
+# A record is what a response says of a library before its revision and its times are added: its
+# id, name, title, description, status and path below the root. It has the fields ``LibraryHub``
+# writes for a listing, so that a library reads the same alone and in a listing.
+
+
+def record_of(hub, status, library_id):
+    """The record of the library ``library_id`` among those ``hub.libraries(status)`` lists.
+    ``library-not-found`` when it is not among them."""
+    for found in hub.libraries(status)[0]:  # the warnings are for a listing, which says them
+        if found["id"] == library_id:
+            return found
+    raise LibraryError("library-not-found", f"no library that is {status} has the id {library_id}")
+
+
+def record_held(hub, library):
+    """The record of the library in use that is open as ``library``: its id and its title from its
+    ``config.md``, its name and its description from its entry in the registry, its place below
+    ``topics/``. It is read from the library and the registry alone, not from a listing: a library
+    beside it that cannot be listed stands in the way of nothing here."""
+    config = library.config()
+    name, entry = hub.entry(config["wiki_id"])
+    return {
+        "id": config["wiki_id"],
+        "name": name,
+        "title": str(config.get("title") or ""),
+        "description": str(entry.get("description") or ""),
+        "status": "active",
+        "path": f"{TOPICS}/{name}",
+    }
+
+
+@contextmanager
+def opened_record(hub, record):
+    """The library of a record of ``LibraryHub.libraries()``, open where the record says it is and
+    closed on leaving.
+
+    A library in use is opened by ``LibraryHub.open_library``, which also holds its id against the
+    registry. An archived library has no door there: it is opened here where it is, below the root
+    and at a path the root made from a name it checked. (Provisional, see lore-library#163.)
+    """
+    if record["status"] == "active":
+        library = hub.open_library(record["id"])
+    else:
+        library = DiskLibrary.open(hub.path / record["path"], clock=hub.clock)
+    try:
+        yield library
+    finally:
+        library.close()
+
+
+def described(record, library, revision):
+    """The library in a response: its record, its ``revision``, and when it was made and when it was
+    last changed, which are the times of its first commit and of its last one. (Provisional: see
+    lore-library#163.)"""
+    history = library.history()
+    return {
+        **record,
+        "revision": revision,
+        "created_at": written(history[-1]["time"]),
+        "updated_at": written(history[0]["time"]),
+    }
+
+
+def written(when):
+    """A time Git gives, as the API writes it: UTC ends in ``Z``, as under ``postgres``."""
+    return when.replace("+00:00", "Z")
+
+
+def library_response(body, *, created=False):
+    headers = {"ETag": f'"{body["revision"]}"'}
+    if created:
+        headers["Location"] = f"{COLLECTION}/{body['id']}"
+    return JSONResponse(body, status_code=201 if created else 200, headers=headers)
+
+
+def moved(hub, library_id, status, revision):
+    """The response for a library that was just archived (``status`` is ``archived``) or restored
+    (``active``): it was moved, and is opened again where it is now to say when it was made."""
+    found = record_of(hub, status, library_id)
+    with opened_record(hub, found) as library:
+        return library_response(described(found, library, revision))
+
+
+# -- the libraries: the routes ----------------------------------------------------------------
+
+libraries = APIRouter()
+
+
+@libraries.post(COLLECTION, status_code=201, operation_id="createLibrary")
+def create_library(request: Request, values: Metadata):
+    hub = request.app.state.hub
+    library = hub.create(
+        name=values["name"], title=values.get("title"), description=values.get("description")
+    )
+    try:
+        return library_response(
+            described(record_held(hub, library), library, library.revision()), created=True
+        )
+    finally:
+        library.close()  # the next request takes the library from ``app.state.libraries``
+
+
+@libraries.get(COLLECTION, operation_id="listLibraries")
+def list_libraries(request: Request):
+    hub = request.app.state.hub
+    status, limit, offset = listing(request)
+    records, warnings = hub.libraries(status)
+    for warning in warnings:  # a library registered and not there to be listed
+        LOGGER.warning("A registered library is not listed: %s", warning)
+    items = []
+    for found in records[offset : offset + limit]:  # the page alone is opened
+        with opened_record(hub, found) as library:
+            items.append(described(found, library, library.revision()))
+    return {"items": items, "next_offset": offset + limit if len(records) > offset + limit else None}
+
+
+@libraries.get(ITEM, operation_id="getLibrary")
+def get_library(request: Request, library_id: str, library: DiskLibrary = Depends(opened_library)):  # noqa: B008 - as the design writes it
+    return library_response(
+        described(record_held(request.app.state.hub, library), library, library.revision())
+    )
+
+
+@libraries.patch(ITEM, operation_id="updateLibrary")
+def update_library(
+    request: Request,
+    values: Metadata,
+    library_id: str,
+    library: DiskLibrary = Depends(opened_library),  # noqa: B008 - as the design writes it
+):
+    hub = request.app.state.hub
+    # The root compares the revision, commits what others left and then writes, under the lock of
+    # the library: the route does not ``sync`` first, which would move the revision.
+    revision, _ = hub.update(
+        library,
+        expected_revision=revision_seen(request),
+        title=values.get("title"),
+        description=values.get("description"),
+    )
+    return library_response(described(record_held(hub, library), library, revision))
+
+
+@libraries.post(ITEM + "/archive", operation_id="archiveLibrary")
+def archive_library(request: Request, library_id: str, library: DiskLibrary = Depends(opened_library)):  # noqa: B008 - as the design writes it
+    revision, _ = request.app.state.hub.archive(library_id, expected_revision=revision_seen(request))
+    request.app.state.libraries.forget(library_id)  # the directory was moved: the object is stale
+    return moved(request.app.state.hub, library_id, "archived", revision)
+
+
+@libraries.post(ITEM + "/restore", operation_id="restoreLibrary")
+def restore_library(request: Request, library_id: str):
+    # No ``opened_library`` here: the library is archived, and that door refuses it.
+    hub = request.app.state.hub
+    revision, _ = hub.restore(library_id, expected_revision=revision_seen(request))
+    request.app.state.libraries.forget(library_id)
+    return moved(hub, library_id, "active", revision)
+
+
 # -- the application -------------------------------------------------------------------------
 
 
@@ -206,3 +469,4 @@ def register(app):
     The routes of the ``postgres`` storage are not hung here: the knowledge pipeline and ``/runtime``
     join when their Issues do."""
     app.add_exception_handler(LibraryError, library_problem)
+    app.include_router(libraries)

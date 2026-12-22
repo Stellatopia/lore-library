@@ -6,7 +6,6 @@ lore_library``, told by variables: only a process ends with an exit code, and a 
 not given cannot be imitated by a parameter. No database is configured anywhere here.
 """
 
-import json
 from pathlib import Path
 
 import pytest
@@ -29,7 +28,7 @@ from files.files_tools import (
     service_environment,
     through_link,
 )
-from lore_library.files_api import OpenLibraries, StartupRefused
+from lore_library.files_api import OpenLibraries, StartupRefused, served_contract
 from lore_library.library_hub import LibraryHub
 
 HELD = "another process holds the library root"
@@ -62,12 +61,10 @@ def test_the_service_starts_on_an_empty_root_without_a_database(files_client):
 
 
 def test_the_routes_and_the_contract_of_the_database_storage_are_not_served(files_client):
-    for path in ("/v1/libraries", "/v1/libraries/00000000-0000-0000-0000-000000000000"):
-        assert files_client.get(path).status_code == 404
     assert files_client.get("/runtime").status_code == 404
     served = files_client.get("/openapi.json").json()
-    assert served["paths"] == {}  # no capability of ``files`` is served yet: LL-L2d-1b and LL-L2d-1c add them
-    assert "/v1/libraries" not in json.dumps(served)
+    assert served == served_contract()  # the contracts below specs/contracts/files/, never those of postgres
+    assert "/runtime" not in served["paths"]
 
 
 # A library root that cannot be used, each by the reason the service names.
