@@ -38,13 +38,13 @@ from starlette.requests import ClientDisconnect
 from lore_library import contracts
 from lore_library.citations import check_citation, make_citation
 from lore_library.clock import today
-from lore_library.config import FILES, Settings
+from lore_library.config import FILES, MOST_PAGE_CONTEXT_PAGES, Settings
 from lore_library.library_disk import LORE, RAW, RAW_TYPES, DiskLibrary, raw_file
 from lore_library.library_git import LibraryError
 from lore_library.library_hub import HUB, STATUSES, TOPICS, LibraryHub
 from lore_library.pdf_extract import PDF_MAGIC, PdfRejected, extract_pdf
 from lore_library.problems import Problem
-from lore_library.source_view import read_lines
+from lore_library.source_view import page_around, read_lines
 from lore_library.sources import FORMATS, MAX_BYTES, check_text, count_lines, validate_name
 
 LIBRARY_CONTRACT = "library-and-sources.openapi.json"
@@ -105,7 +105,18 @@ def locked(runtime_dir, root):
 
 
 @contextmanager
-def started(app, *, root, runtime_dir, libraries, max_upload_bytes=None, model=None, hooks=None, qmd=None):
+def started(
+    app,
+    *,
+    root,
+    runtime_dir,
+    libraries,
+    max_upload_bytes=None,
+    page_context_pages=None,
+    model=None,
+    hooks=None,
+    qmd=None,
+):
     """Have the service hold, while it runs, what every route under ``files`` needs. It is what
     ``lifespan`` runs, in order:
 
@@ -126,7 +137,11 @@ def started(app, *, root, runtime_dir, libraries, max_upload_bytes=None, model=N
     """
     try:
         settings = Settings.from_env(
-            storage=FILES, root=root, runtime_dir=runtime_dir, max_upload_bytes=max_upload_bytes
+            storage=FILES,
+            root=root,
+            runtime_dir=runtime_dir,
+            max_upload_bytes=max_upload_bytes,
+            page_context_pages=page_context_pages,
         )
     except ValueError as error:
         refuse(str(error))
@@ -1009,14 +1024,49 @@ def read_content(
     """
     record = library.record(source_id)
     start, end = integer_query(request, "start_line"), integer_query(request, "end_line")
-    if (start is None) != (end is None):
+    page = integer_query(request, "page")
+    asked = "context_pages" in request.query_params
+    pages = integer_query(request, "context_pages") if asked else None
+    if pages is not None and pages > MOST_PAGE_CONTEXT_PAGES:
         raise invalid()
-    if start is None:
+    if page is not None and start is not None:
+        raise invalid()  # one page, or a range of lines, not both
+    if (start is None) != (end is None):
+        raise invalid()  # a range names both of its ends, or neither
+    if start is None and page is None:
+        # The bytes of the original: no page of context is asked for here.
+        if asked:
+            raise invalid()
         return original_bytes(library, record)
+    # The pages of context the answer brings when it brings lines: what the request asked for, else
+    # the default of the setting; a read of one page expands only when the request asked. Zero
+    # brings none.
+    count = pages if asked else (0 if page is not None else request.app.state.settings.page_context_pages)
+    source = library.read_source(record["path"])
+    if page is not None:
+        starts = source.page_starts
+        if starts is None or not 1 <= page <= len(starts):
+            raise invalid()  # a page named that no source without pages can answer
+        last = record["line_count"]
+        ends = starts[page] - 1 if page < len(starts) else last
+        around = page_around(source, starts[page - 1], ends, count)
+        assert around is not None
+        centre, first_page, last_page, first, last = around
+        answer = {
+            "source_id": record["source_id"],
+            "path": record["path"],
+            "start_line": first,
+            "end_line": last,
+            "content_sha256": record["content_sha256"],  # the body as it is on disk, not as it was stored
+            "lines": [line_of(line) for line in read_lines(source, first, last)],
+        }
+        if count > 0:
+            answer["context_pages"] = {"page": centre, "from": first_page, "to": last_page}
+        return answer
     if not 1 <= start <= end <= record["line_count"] or end - start + 1 > LINE_MOST:
         raise invalid()
-    lines = read_lines(library.read_source(record["path"]), start, end)
-    return {
+    lines = read_lines(source, start, end)
+    answer = {
         "source_id": record["source_id"],
         "path": record["path"],
         "start_line": start,
@@ -1024,6 +1074,17 @@ def read_content(
         "content_sha256": record["content_sha256"],  # the body as it is on disk, not as it was stored
         "lines": [line_of(line) for line in lines],
     }
+    around = page_around(source, start, end, count)
+    if around is not None and count > 0:
+        _, first_page, last_page, first, last = around
+        near = read_lines(source, first, last)
+        answer.update(
+            context="\n".join(line.text for line in near),
+            context_start_line=first,
+            context_end_line=last,
+            context_pages={"page": around[0], "from": first_page, "to": last_page},
+        )
+    return answer
 
 
 def integer_query(request, name):
@@ -1066,17 +1127,34 @@ async def resolve_source(
     evidence here is 200 ``failed``, the reason in ``error``: no source, no such range, a range of
     more than ``LINE_MOST`` lines, another content. Anything else is 422.
     """
-    values = await json_body(request, {"source_ref", "context_lines", "quote"}, {"source_ref"})
+    values = await json_body(
+        request, {"source_ref", "context_lines", "context_pages", "quote"}, {"source_ref"}
+    )
     context = values.get("context_lines", 0)
     if not whole(context) or not 0 <= context <= CONTEXT_MOST:
         raise invalid()
+    given_pages = values.get("context_pages")
+    if given_pages is not None and (
+        not whole(given_pages) or not 0 <= given_pages <= MOST_PAGE_CONTEXT_PAGES
+    ):
+        raise invalid()
+    if given_pages is not None and given_pages > 0 and context > 0:
+        raise invalid()  # one kind of context at a time
+    # When the request names no context at all, the default of the setting holds; when it names a
+    # context_pages of 0, the answer carries none. A context_lines above 0 keeps the answer as it
+    # was before pages of context existed.
+    pages = (
+        None
+        if context > 0
+        else (given_pages if given_pages is not None else request.app.state.settings.page_context_pages)
+    )
     quote = values.get("quote")
     if quote is not None and not isinstance(quote, str):
         raise invalid()
-    return await run_in_threadpool(resolved, library, library_id, values["source_ref"], context, quote)
+    return await run_in_threadpool(resolved, library, library_id, values["source_ref"], context, quote, pages)
 
 
-def resolved(library, library_id, ref, context_lines, quote):
+def resolved(library, library_id, ref, context_lines, quote, context_pages=None):
     """The answer of one resolve: ``failed`` with the reason, or the lines, the context asked for
     and the check of the quote."""
     failure = {"status": "failed", "content_hash_verified": False, "library_id": library_id}
@@ -1146,7 +1224,21 @@ def resolved(library, library_id, ref, context_lines, quote):
         "text": "\n".join(line.text for line in lines),
         "lines": [line_of(line) for line in lines],
     }
-    if context_lines:
+    if context_pages:
+        # Pages of context, around the range: the whole pages on both sides, the ``## Page N``
+        # headings among them. A source without pages carries none of it, and neither does one
+        # where the setting or the request asked for no pages.
+        around = page_around(source, start, end, context_pages)
+        if around is not None:
+            page, first_page, last_page, first, last = around
+            near = read_lines(source, first, last)
+            result.update(
+                context="\n".join(line.text for line in near),
+                context_start_line=first,
+                context_end_line=last,
+                context_pages={"page": page, "from": first_page, "to": last_page},
+            )
+    elif context_lines:
         first, last = max(1, start - context_lines), min(record["line_count"], end + context_lines)
         around = read_lines(source, first, last)
         result.update(

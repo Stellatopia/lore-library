@@ -13,10 +13,25 @@ from lore_library.source_view import (
     PageMap,
     SourceFileError,
     make_raw_source,
+    page_around,
     read_lines,
 )
 
 FIRST = b"first line\nsecond line\n"
+
+BODY_OF_FIVE = (
+    "## Page 1\none\ntwo\nthree\n## Page 2\nfour\nfive\nsix\n## Page 3\nseven\neight\nnine\n"
+    "## Page 4\nten\neleven\ntwelve\n## Page 5\nthirteen\nfourteen\nfifteen\n"
+)
+STARTS_OF_FIVE = (1, 5, 9, 13, 17)
+
+
+def source_of_five_pages():
+    """A five-page raw source: four lines of body to a page, twenty lines in all."""
+    _, content = stored("report.pdf", b"%PDF-", body=BODY_OF_FIVE.encode("utf-8"), more={"page_count": 5})
+    return make_raw_source(
+        "raw/papers/2026-12-23-report.md", content, PageMap(STARTS_OF_FIVE, 20), STARTS_OF_FIVE
+    )
 
 
 def stored(filename, data, **options):
@@ -122,3 +137,26 @@ def test_the_raw_file_of_a_pdf_carries_the_fields_of_the_extraction():
     assert 'extraction_tool: "pypdf 6.21.4"' in fields and 'extraction_status: "ok"' in fields
     source = source_of("raw/papers/2026-12-20-report.md", content)
     assert read_lines(source, 1, 1)[0].file_line == 1 + source.line_offset
+
+
+# ---- the pages around a range of lines (LL-212) -------------------------------------------------
+
+
+def test_the_pages_around_a_range_are_its_pages_and_the_ones_on_both_sides():
+    source = source_of_five_pages()
+    assert page_around(source, 6, 7, 1) == (2, 1, 3, 1, 12)
+    assert page_around(source, 6, 6, 0) == (2, 2, 2, 5, 8)  # zero pages of context: the page alone
+    assert page_around(source, 8, 10, 1) == (2, 1, 4, 1, 16)  # a range that crosses a page
+
+
+def test_the_pages_around_a_range_at_the_edges_stay_within_the_body():
+    source = source_of_five_pages()
+    assert page_around(source, 1, 2, 5) == (1, 1, 5, 1, 20)
+    assert page_around(source, 18, 19, 5) == (5, 1, 5, 1, 20)
+
+
+def test_a_source_without_page_starts_has_no_pages_around():
+    _, content = stored("rules.md", FIRST)
+    source = source_of("raw/articles/2026-12-23-rules.md", content)
+    assert source.page_starts is None
+    assert page_around(source, 1, 1, 1) is None
