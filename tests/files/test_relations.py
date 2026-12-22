@@ -7,11 +7,17 @@ No real model is called; the fixture and the scripted replies come from ``test_w
 
 import json
 
-from test_wiki_generate import SLUG, compiled, plan_reply, write_reply  # noqa: F401 - the fixture
+from test_wiki_generate import (  # noqa: F401 - the fixture
+    SLUG,
+    compiled,
+    one_article_reply,
+    plan_reply,
+    write_reply,
+)
 
 from files.files_tools import service  # noqa: F401 - the fixture of the tests, imported for pytest
 from lore_library import frontmatter
-from lore_library.files_relations import canonical_name, relations_bytes
+from lore_library.files_relations import canonical_name, relations_bytes, relations_of
 
 RELATION = {
     "subject": "考勤制度",
@@ -267,3 +273,80 @@ def test_the_rows_of_see_also_and_of_superseding(compiled):
             "source_status": "current",
         }
     ]
+
+
+# -- LL-187 #187: a hand-broken article does not stop the rebuild --------------------------------
+
+
+def test_relations_bytes_skips_the_article_it_cannot_parse(compiled):
+    client, library_id, model, paths = compiled
+    compile_one(client, library_id, model, paths, [RELATION])
+    made = client.post(
+        f"/v1/libraries/{library_id}/sources",
+        params={"filename": "leave.md"},
+        content="请假要提前一天申请。\n".encode(),
+        headers={"Content-Type": "application/octet-stream"},
+    )
+    assert made.status_code == 201
+    new_path = made.json()["path"]
+    model.replies = {
+        "plan": json.dumps(
+            {
+                "articles": [
+                    {
+                        "slug": "leave-policy",
+                        "action": "create",
+                        "title": "请假规定",
+                        "category": "reference",
+                        "sources": [new_path],
+                        "reason": "新来源",
+                    }
+                ],
+                "drop": [],
+                "not_covered": [],
+            },
+            ensure_ascii=False,
+        ),
+        "write:leave-policy": one_article_reply(new_path, "请假要提前一天申请。"),
+    }
+    assert client.post(f"/v1/libraries/{library_id}/wiki/generate", json={}).json()["published"]
+
+    library = client.app.state.libraries.get(library_id)
+    bad_path = f"wiki/references/{SLUG}.md"
+    text = library.read_bytes(bad_path).decode("utf-8")
+    library.apply({bad_path: (text + "\n手改的脚注[^1]\n").encode("utf-8")}, "ingest", "a hand edit")
+
+    skipped = []
+    data = relations_bytes(library, {"raw/none.md": None}, skipped=skipped)
+    rows = [json.loads(line) for line in data.decode("utf-8").split("\n") if line]
+    assert all(row.get("article") != bad_path for row in rows)
+    assert any(row.get("article") == "wiki/references/leave-policy.md" for row in rows)
+    assert skipped == [bad_path]
+
+
+def test_relations_of_skips_the_relation_whose_evidence_is_not_text():
+    fields = {
+        "lore_relations": [
+            {
+                "subject": "考勤制度",
+                "subject_type": "policy",
+                "verb": "applies-to",
+                "object": "全职员工",
+                "object_type": "employee",
+                "evidence": "k1,k2",
+            },
+            {
+                "subject": "加班规定",
+                "subject_type": "policy",
+                "verb": "applies-to",
+                "object": "部门负责人",
+                "object_type": "role",
+                "evidence": ["k1", "k2"],  # a hand edit turned it into a list
+            },
+        ]
+    }
+
+    relations = relations_of(fields)
+
+    assert [relation["subject"] for relation in relations] == ["考勤制度"]
+    assert relations[0]["evidence"] == ["k1", "k2"]

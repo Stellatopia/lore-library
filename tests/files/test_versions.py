@@ -163,3 +163,34 @@ def test_patch_changes_validity_and_a_repeat_commits_nothing(compiled, monkeypat
     assert cleared.status_code == 200, cleared.text
     assert cleared.json()["source"]["valid_from"] is None and cleared.json()["source"]["reason"] is None
     assert cleared.json()["source"]["valid_until"] == "2026-12-31"
+
+
+# -- LL-187 #187: a hand-broken article does not stop a version operation ------------------------
+
+
+def test_expire_succeeds_when_an_article_cannot_be_parsed(compiled, monkeypatch):
+    from datetime import date as date_type
+
+    monkeypatch.setattr(files_versions, "today", lambda: date_type(2026, 7, 15))
+    client, library_id, model, paths = compiled
+    compiled_library(client, library_id, model, paths)
+    library = client.app.state.libraries.get(library_id)
+    ids = source_ids(client, library_id)
+    article_path = f"wiki/references/{SLUG}.md"
+    text = library.read_bytes(article_path).decode("utf-8")
+    library.apply({article_path: (text + "\n手改的脚注[^1]\n").encode("utf-8")}, "ingest", "a hand edit")
+
+    response = client.post(
+        SOURCE.format(library_id=library_id, source_id=ids[paths[0]]) + "/expire",
+        json={"valid_until": "2026-06-30", "reason": "换新规定"},
+    )
+
+    assert response.status_code == 200, response.text
+    body = response.json()
+    assert body["source"]["status"] == "expired"
+    assert any(article_path in warning for warning in body["warnings"]), body["warnings"]
+    after = frontmatter.load(frontmatter.split(library.read_bytes(article_path).decode("utf-8"))[0])
+    assert after["lore_needs_recompile"] == "true"
+    assert git("log", "-1", "--format=%s", cwd=where(client, library_id)).strip() == (
+        f"expire: {paths[0]} expired until 2026-06-30: 换新规定"
+    )

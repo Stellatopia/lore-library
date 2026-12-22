@@ -135,19 +135,27 @@ def _one_relation(item, citation_keys):
 
 def relations_of(fields):
     """The relations the front matter ``fields`` of an article holds, each back the way the model
-    handed it: ``evidence`` a list of keys, every ``qualifier.<名字>`` a name of ``qualifiers``."""
+    handed it: ``evidence`` a list of keys, every ``qualifier.<名字>`` a name of ``qualifiers``.
+    A relation whose ``evidence`` is not text (a hand edit turned it into a list, say) is left
+    out, LL-187 #187."""
     relations = []
     for item in fields.get("lore_relations", []) or []:
         if not isinstance(item, dict):
             continue
         relation = {}
+        broken = False
         for name, value in item.items():
             if name.startswith("qualifier."):
                 relation.setdefault("qualifiers", {})[name[len("qualifier.") :]] = value
             elif name == "evidence":
+                if not isinstance(value, str):
+                    broken = True
+                    break
                 relation["evidence"] = [key for key in value.split(",") if key]
             else:
                 relation[name] = value
+        if broken:
+            continue
         relations.append(relation)
     return relations
 
@@ -155,17 +163,29 @@ def relations_of(fields):
 # -- the rebuild of lore/relations.jsonl --------------------------------------------------------
 
 
-def relations_bytes(library, changes: Mapping[str, bytes | None]) -> bytes | None:
+def relations_bytes(
+    library, changes: Mapping[str, bytes | None], skipped: list[str] | None = None
+) -> bytes | None:
     """The new ``lore/relations.jsonl``, or ``None`` when no article and no raw file is among
     ``changes``. A path of ``changes`` that names one of the two is taken as it is given — the
-    bytes, or ``None`` for a file that is going away — and everything else is read off the disk."""
+    bytes, or ``None`` for a file that is going away — and everything else is read off the disk.
+
+    An article, or a raw file of ``changes``, that cannot be read or parsed is left out, LL-187
+    #187: its path goes into ``skipped`` when the caller passed a list, and the rest is rebuilt
+    all the same."""
     touched = {path for path in changes if path.startswith("wiki/") or path.startswith("raw/")}
     if not touched:
         return None
     texts = {record["path"]: None for record in library.articles()}
     for path in texts:
-        if path not in touched:
+        if path in touched:
+            continue
+        try:
             texts[path] = library.read_bytes(path).decode("utf-8")
+        except Exception:
+            texts.pop(path)
+            if skipped is not None:
+                skipped.append(path)
     for path, data in changes.items():
         if path.startswith("wiki/"):
             texts[path] = None if data is None else data.decode("utf-8")
@@ -176,8 +196,13 @@ def relations_bytes(library, changes: Mapping[str, bytes | None]) -> bytes | Non
         if data is None:
             raws.pop(path, None)
             continue
-        head, _ = frontmatter.split(data.decode("utf-8"))
-        fields = frontmatter.load(head)
+        try:
+            head, _ = frontmatter.split(data.decode("utf-8"))
+            fields = frontmatter.load(head)
+        except Exception:
+            if skipped is not None:
+                skipped.append(path)
+            continue
         raws[path] = {
             "path": path,
             "source_id": fields.get("lore_sha256"),
@@ -197,7 +222,12 @@ def relations_bytes(library, changes: Mapping[str, bytes | None]) -> bytes | Non
         text = texts[path]
         if text is None:
             continue  # the article is going away in this same apply
-        article = parse_article(text, posixpath.dirname(path))
+        try:
+            article = parse_article(text, posixpath.dirname(path))
+        except Exception:  # a hand-broken article is left out, LL-187 #187
+            if skipped is not None:
+                skipped.append(path)
+            continue
         fields = article.frontmatter
         sources = fields.get("sources")
         for n, source in enumerate(sources if isinstance(sources, list) else []):
@@ -267,8 +297,8 @@ class CompileHooks:
     """What the compile calls back once the relations are served: the rebuild is real, the search
     index still waits for [L6a-1] #143."""
 
-    def relations_bytes(self, library, changes):
-        return relations_bytes(library, changes)
+    def relations_bytes(self, library, changes, skipped=None):
+        return relations_bytes(library, changes, skipped)
 
     def refresh_search_index(self, library):
         pass

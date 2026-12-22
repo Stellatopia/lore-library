@@ -234,8 +234,8 @@ class RefreshHooks:
         self.call = call
         self.home = home
 
-    def relations_bytes(self, library, changes):
-        return self.wrapped.relations_bytes(library, changes)
+    def relations_bytes(self, library, changes, **keywords):  # LL-187 #187: skipped goes through
+        return self.wrapped.relations_bytes(library, changes, **keywords)
 
     def refresh_search_index(self, library):
         """One update after the release, for the ``wiki`` collection alone: nothing is done for a

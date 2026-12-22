@@ -22,6 +22,7 @@ compile, and their paths are said in ``warnings``. The relations are LL-L4d.
 
 import hashlib
 import json
+import logging
 import os
 import posixpath
 import re
@@ -66,6 +67,7 @@ SLUG = re.compile(r"[a-z][a-z0-9-]{0,59}")
 WRITE_ATTEMPTS = 2  # one write and one repair, no more
 USAGE_KEYS = ("input_tokens", "output_tokens", "reasoning_tokens", "cached_tokens")
 SYSTEM = "You compile the Wiki of a knowledge library. Answer with one JSON object and nothing else."
+LOGGER = logging.getLogger(__name__)
 
 
 def input_chars_limit(env=None):
@@ -79,7 +81,9 @@ def input_chars_limit(env=None):
 
 
 class CompileHooks(Protocol):
-    def relations_bytes(self, library, changes: Mapping[str, bytes | None]) -> bytes | None: ...
+    def relations_bytes(
+        self, library, changes: Mapping[str, bytes | None], skipped: list | None = None
+    ) -> bytes | None: ...
     def refresh_search_index(self, library) -> None: ...
 
 
@@ -748,12 +752,28 @@ def generate(library, model, hooks, scope, run=None, env=None):
         report.update(
             status="failed", published=False, failure_reason=error.code, failure_detail=error.detail
         )
+    except Exception as error:  # LL-187 #187: whatever breaks, the caller still has a report
+        LOGGER.exception("the compile failed with an error that is not the model's")
+        report.update(
+            status="failed",
+            published=False,
+            failure_reason="internal-error",
+            failure_detail=f"{type(error).__name__}: {error}",
+        )
+    try:
+        revision = library.revision()
+    except Exception:  # the library object was closed under the compile: the contract allows null
+        revision = None
+    try:
+        commit = library.git.head()
+    except Exception:
+        commit = None
     report.update(
         model_calls=taken,
         usage=usage_of(responses),
         duration_s=round(time.monotonic() - started, 1),
-        revision=library.revision(),
-        commit=library.git.head(),
+        revision=revision,
+        commit=commit,
         model=getattr(getattr(model, "settings", None), "model", None),
     )
     if run is not None:
@@ -1030,10 +1050,19 @@ def _publish(
     _note_dangling_see_also(library, report, deleted)
 
     try:
-        relations = hooks.relations_bytes(library, changes)
+        skipped_articles: list = []
+        relations = hooks.relations_bytes(library, changes, skipped=skipped_articles)
     except Exception as error:  # a failed hook of the relations never fails the release
         relations, note = None, {"code": "relations-hook", "detail": str(error)}
         report["notes"].append(note)
+    else:
+        for path in skipped_articles:  # LL-187 #187: the article is said, the rest is rebuilt
+            report["notes"].append(
+                {
+                    "code": "relations-skipped",
+                    "detail": f"{path}: cannot be parsed, it is left out of the relations file",
+                }
+            )
     if relations is not None:
         changes["lore/relations.jsonl"] = relations
 

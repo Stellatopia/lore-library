@@ -190,9 +190,20 @@ def _mark_articles(library, source_path) -> tuple[dict, list[str], list[str]]:
     return changes, affected, warnings
 
 
-def _with_relations(request, library, changes):
+def _with_relations(request, library, changes, warnings):
+    """``changes`` with the rebuilt ``lore/relations.jsonl`` added. The rebuild is never allowed
+    to fail the operation, LL-187 #187: a broken article is said in ``warnings``, another error
+    costs the relations file of this one apply, and the operation goes through all the same."""
     hooks = request.app.state.hooks
-    relations = hooks.relations_bytes(library, changes) if hooks is not None else None
+    if hooks is None:
+        return changes
+    skipped: list = []
+    try:
+        relations = hooks.relations_bytes(library, changes, skipped=skipped)
+    except Exception as error:
+        warnings.append(f"lore/relations.jsonl: not rebuilt this time, {error}")
+        return changes
+    warnings.extend(f"{path}: skipped, it cannot be parsed" for path in skipped)
     if relations is not None:
         changes[RELATIONS_FILE] = relations
     return changes
@@ -545,7 +556,7 @@ async def expire_source(
             summary += f" until {valid_until}"
         if clean_reason is not None:
             summary += f": {clean_reason}"
-        library.apply(_with_relations(request, library, changes), "expire", summary)
+        library.apply(_with_relations(request, library, changes, warnings), "expire", summary)
         return _answer(library, library_id, library.record(source_id), affected, warnings)
 
 
@@ -594,7 +605,7 @@ async def reinstate_source(
         marked, affected, article_warnings = _mark_articles(library, path)
         changes.update(marked)
         warnings += article_warnings
-        library.apply(_with_relations(request, library, changes), "reinstate", f"{path} reinstated")
+        library.apply(_with_relations(request, library, changes, warnings), "reinstate", f"{path} reinstated")
         return _answer(library, library_id, library.record(source_id), affected, warnings)
 
 
@@ -651,7 +662,7 @@ async def update_source_validity(
             f"{path} validity: valid_from {final['valid_from'] or 'none'}, "
             f"valid_until {final['valid_until'] or 'none'}, reason {shown_reason}"
         )
-        library.apply(_with_relations(request, library, changes), "validity", summary)
+        library.apply(_with_relations(request, library, changes, warnings), "validity", summary)
         return _answer(library, library_id, library.record(source_id), affected, warnings)
 
 
@@ -944,7 +955,7 @@ async def remove_source(
         clean_reason = reason.replace("\n", " ") if reason is not None else None
         if clean_reason is not None:
             summary += f": {clean_reason}"
-        library.apply(_with_relations(request, library, changes), "remove-source", summary)
+        library.apply(_with_relations(request, library, changes, warnings), "remove-source", summary)
         return _answer(
             library,
             library_id,
