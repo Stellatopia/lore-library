@@ -209,6 +209,23 @@ def sidebar_html(library_id, paths, marks=None):
     )
 
 
+def _search_form(action, waiting_id, query=None):
+    """The form of a search: the words, at most how many hits, the waiting marker."""
+    value = f' value="{escape(query)}"' if query else ""
+    options = "".join(
+        f'<option value="{number}"{" selected" if number == 5 else ""}>{number}</option>'
+        for number in (5, 10, 20)
+    )
+    return (
+        f'<form method="post" action="{escape(action)}" data-waiting="#{escape(waiting_id)}">\n'
+        f'<label>检索词 <input type="text" name="query" required{value}></label>\n'
+        f'<label>最多几条 <select name="top_k">\n{options}\n</select></label>\n'
+        '<button type="submit">检索</button>\n'
+        f'<span id="{escape(waiting_id)}" class="waiting"></span>\n'
+        "</form>"
+    )
+
+
 def library_page(title, name, overview, tree, *, library_id, uncommitted=0, revision=None, description=""):
     """The page of one library: the tree on the left, the overview on the right, the form that
     changes the title and the description (LL-204) and the link to the archive confirmation."""
@@ -269,6 +286,9 @@ def library_page(title, name, overview, tree, *, library_id, uncommitted=0, revi
         '<button type="submit">提问</button>\n'
         '<span id="ask-waiting" class="waiting"></span>\n'
         "</form>\n"
+        "<h2>检索</h2>\n"
+        f"{_search_form(f'{base}/search', 'library-search-waiting')}\n"
+        '<p class="form-note">在原文和文章里找词，不让模型回答。</p>\n'
         "</section>"
     )
     main = (
@@ -1080,6 +1100,112 @@ def ask_result_page(library_id, library_title, body):
     parts.append(f'<p><a class="back" href="/page/libraries/{escape(library_id)}">回到库</a></p>')
     parts.append("</section>")
     return document("提问结果", "\n".join(parts))
+
+
+def _hit_head(library_id, hit):
+    """The head of one hit: the layer label, the title linked, the category, the day, the flag."""
+    info = hit.get("document") or {}
+    refs = hit.get("source_refs") or []
+    if hit.get("layer") == "wiki":
+        label, title_href = "文章", view_url(library_id, info.get("filename") or "")
+    else:
+        label, title_href = "原文", None
+        if refs:
+            first = refs[0]
+            title_href = view_url(
+                library_id, first.get("path") or "", start=first.get("start_line"), end=first.get("end_line")
+            )
+            if first.get("file_line_start") is not None:
+                title_href += f"#L{first['file_line_start']}"
+    title = hit.get("title") or info.get("filename") or ""
+    title_html = _link(title, title_href) if title_href else escape(title)
+    meta = "　".join(escape(text) for text in (hit.get("category"), hit.get("updated")) if text)
+    badge = '<span class="badge needs-recompile">待重写</span>' if hit.get("needs_recompile") else ""
+    head = f'<p class="hit-head"><span class="hit-layer">{label}</span>　{title_html}'
+    if meta:
+        head += f"　{meta}"
+    if badge:
+        head += f"　{badge}"
+    return head + "</p>"
+
+
+def _hit_refs(library_id, hit):
+    """The source references of one hit, drawn as ``ask_result_page`` draws its references."""
+    refs = hit.get("source_refs") or []
+    if not refs:
+        return '<p class="hit-no-source">没有对得上的出处</p>'
+    parts = ['<ul class="hit-refs">']
+    for reference in refs:
+        path = reference.get("path") or ""
+        start = reference.get("start_line")
+        end = reference.get("end_line")
+        href = view_url(library_id, path, start=start, end=end)
+        if reference.get("file_line_start") is not None:
+            href += f"#L{reference['file_line_start']}"
+        lines = f"第 {start} 行" if start == end else f"第 {start}–{end} 行"
+        page = reference.get("page")
+        page_text = f"，第 {page} 页" if page is not None else ""
+        badge = ""
+        if reference.get("status") in ("superseded", "expired"):
+            css = escape(reference["status"])
+            text = "被取代" if reference["status"] == "superseded" else "过期"
+            badge = f' <span class="badge {css}">{text}</span>'
+        title = reference.get("title") or path.rsplit("/", 1)[-1]
+        parts.append(
+            '<li class="hit-ref">'
+            f'<p class="hit-ref-where">{_link(title, href)}{badge} · {escape(lines + page_text)}</p>'
+            f'<pre class="hit-ref-text">{escape(reference.get("text") or "")}</pre>'
+            "</li>"
+        )
+    parts.append("</ul>")
+    return "\n".join(parts)
+
+
+def search_page(library_id):
+    """The page that holds only the search form of one library."""
+    base = f"/page/libraries/{escape(library_id)}"
+    content = (
+        '<section class="search-page">\n'
+        "<h1>检索</h1>\n"
+        f"{_search_form(f'{base}/search', 'search-waiting')}\n"
+        f'<p class="back-row">{_link("回到库", base)}</p>\n'
+        "</section>"
+    )
+    return document("检索", content)
+
+
+def search_result_page(library_id, body):
+    """The result of a search: the words asked, the words looked up, each hit with its sources."""
+    base = f"/page/libraries/{escape(library_id)}"
+    hits = body.get("hits") or []
+    queries = body.get("queries") or []
+    parts = [
+        '<section class="search-result">',
+        "<h1>检索结果</h1>",
+        f'<p class="search-query">检索词：{escape(body.get("query") or "")}</p>',
+        f'<p class="search-queries">实际查的词：{escape("、".join(str(word) for word in queries))}</p>',
+        f'<p class="search-count">找到 {len(hits)} 条</p>',
+    ]
+    if body.get("fallback"):
+        parts.append('<p class="fallback-note">文章里没找到对得上原文的，改在原文里找了。</p>')
+    for hit in hits:
+        parts.append(
+            '<article class="hit">\n'
+            + _hit_head(library_id, hit)
+            + f'\n<pre class="hit-snippet">{escape(hit.get("snippet") or "")}</pre>\n'
+            + "<h3>出处</h3>\n"
+            + _hit_refs(library_id, hit)
+            + "\n</article>"
+        )
+    if body.get("run_id"):
+        parts.append(f'<p class="run-id">处理记录：{escape(body["run_id"])}</p>')
+    parts.append(
+        "<h2>再查一次</h2>\n"
+        + _search_form(f"{base}/search", "search-again-waiting", query=body.get("query") or "")
+    )
+    parts.append(f'<p class="back-row">{_link("回到库", base)}</p>')
+    parts.append("</section>")
+    return document("检索结果", "\n".join(parts))
 
 
 def archive_confirm_page(library_id, title, name, revision):
