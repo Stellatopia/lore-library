@@ -11,7 +11,1156 @@
     }
   ],
   "security": [],
-  "paths": {},
+  "paths": {
+    "/v1/libraries": {
+      "post": {
+        "operationId": "createLibrary",
+        "summary": "Make a library",
+        "description": "Makes the library below topics/ of the library root, and the root itself when it holds nothing yet. The library starts as one commit (init), so its revision is 1. Its title is the one given, else its name. When no description is given the title stands in for it. The name is final.",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/CreateLibrary"
+              },
+              "examples": {
+                "name": {
+                  "value": {
+                    "name": "attendance"
+                  }
+                },
+                "titled": {
+                  "value": {
+                    "name": "attendance",
+                    "title": "考勤",
+                    "description": "谁在，什么时候"
+                  }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "201": {
+            "description": "Library made",
+            "headers": {
+              "ETag": {
+                "description": "Strong ETag equal to the quoted current revision: the number of commits.",
+                "schema": {
+                  "type": "string",
+                  "pattern": "^\"[1-9][0-9]*\"$"
+                },
+                "example": "\"1\""
+              },
+              "Location": {
+                "description": "Library resource URI",
+                "schema": {
+                  "type": "string",
+                  "format": "uri-reference"
+                },
+                "example": "/v1/libraries/95c4f9df-1fbe-49d9-8275-f330287cc956"
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Library"
+                },
+                "example": {
+                  "id": "95c4f9df-1fbe-49d9-8275-f330287cc956",
+                  "name": "attendance",
+                  "title": "考勤",
+                  "description": "谁在，什么时候",
+                  "status": "active",
+                  "revision": 1,
+                  "path": "topics/attendance",
+                  "created_at": "2026-12-22T01:02:03Z",
+                  "updated_at": "2026-12-22T01:02:03Z"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "The body is not JSON in UTF-8",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                },
+                "examples": {
+                  "standard": {
+                    "value": {
+                      "type": "urn:lorelibrary:problem:malformed-json",
+                      "title": "Malformed JSON",
+                      "status": 400
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "A library of that name is registered already, or its directory is there already",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                },
+                "examples": {
+                  "standard": {
+                    "value": {
+                      "type": "urn:lorelibrary:problem:duplicate-library-name",
+                      "title": "Duplicate library name",
+                      "status": 409,
+                      "detail": "library-exists: a library named attendance is registered already"
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "The body is not an object of the allowed fields, the name is missing, blank or not text, the title is longer than 200 characters, the description longer than 2000, or the name cannot name a library. The last says why; the others carry no detail.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                },
+                "examples": {
+                  "standard": {
+                    "value": {
+                      "type": "urn:lorelibrary:problem:invalid-input",
+                      "title": "Invalid input",
+                      "status": 422
+                    }
+                  },
+                  "name": {
+                    "value": {
+                      "type": "urn:lorelibrary:problem:invalid-input",
+                      "title": "Invalid input",
+                      "status": 422,
+                      "detail": "invalid-library: a name is lower-case letters, digits and hyphens"
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "Unexpected internal failure",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                },
+                "examples": {
+                  "standard": {
+                    "value": {
+                      "type": "urn:lorelibrary:problem:internal-error",
+                      "title": "Unexpected internal failure",
+                      "status": 500
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "The library root or Git failed, or the commit outcome is unknown",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                },
+                "examples": {
+                  "git": {
+                    "value": {
+                      "type": "urn:lorelibrary:problem:storage-failure",
+                      "title": "Storage failure",
+                      "status": 503,
+                      "detail": "git-unavailable: git init did not finish"
+                    }
+                  },
+                  "root": {
+                    "value": {
+                      "type": "urn:lorelibrary:problem:storage-failure",
+                      "title": "Storage failure",
+                      "status": 503,
+                      "detail": "hub-misconfigured: wikis.json is not JSON in UTF-8"
+                    }
+                  },
+                  "unknown_commit": {
+                    "value": {
+                      "type": "urn:lorelibrary:problem:commit-outcome-unknown",
+                      "title": "Commit outcome unknown",
+                      "status": 503,
+                      "detail": "The library cannot be read or written until it is opened again"
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
+      },
+      "get": {
+        "operationId": "listLibraries",
+        "summary": "List libraries",
+        "description": "The libraries whose directory is there and whose config.md can be read, by name. A library that is registered and cannot be read is left out and said in the log of the service. A library in use carries its revision; the listing has no ETag. An archived library is listed only with status archived or all, and from its entry in wikis.json and its config.md alone, no route opening it: its revision, created_at and updated_at are null. The revision restoring an archived library needs is the one archiving it answered.",
+        "parameters": [
+          {
+            "name": "status",
+            "in": "query",
+            "schema": {
+              "type": "string",
+              "enum": [
+                "active",
+                "archived",
+                "all"
+              ],
+              "default": "active"
+            }
+          },
+          {
+            "name": "limit",
+            "in": "query",
+            "schema": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 100,
+              "default": 50
+            }
+          },
+          {
+            "name": "offset",
+            "in": "query",
+            "schema": {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 2147483647,
+              "default": 0
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Ordered page",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/LibraryPage"
+                },
+                "example": {
+                  "items": [
+                    {
+                      "id": "95c4f9df-1fbe-49d9-8275-f330287cc956",
+                      "name": "attendance",
+                      "title": "Attendance",
+                      "description": "Who is here when",
+                      "status": "active",
+                      "revision": 1,
+                      "path": "topics/attendance",
+                      "created_at": "2026-12-22T01:02:03Z",
+                      "updated_at": "2026-12-22T01:02:03Z"
+                    },
+                    {
+                      "id": "95c4f9df-1fbe-49d9-8275-f330287cc956",
+                      "name": "attendance",
+                      "title": "Attendance",
+                      "description": "The old rules",
+                      "status": "archived",
+                      "revision": null,
+                      "path": "topics/.archive/attendance",
+                      "created_at": null,
+                      "updated_at": null
+                    }
+                  ],
+                  "next_offset": null
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "status is not one of the three; limit or offset is not one whole number within its bounds",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                },
+                "examples": {
+                  "standard": {
+                    "value": {
+                      "type": "urn:lorelibrary:problem:invalid-input",
+                      "title": "Invalid input",
+                      "status": 422
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "Unexpected internal failure",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                },
+                "examples": {
+                  "standard": {
+                    "value": {
+                      "type": "urn:lorelibrary:problem:internal-error",
+                      "title": "Unexpected internal failure",
+                      "status": 500
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "The library root failed, or a listed library cannot be opened",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                },
+                "examples": {
+                  "root": {
+                    "value": {
+                      "type": "urn:lorelibrary:problem:storage-failure",
+                      "title": "Storage failure",
+                      "status": 503,
+                      "detail": "hub-misconfigured: wikis.json is not JSON in UTF-8"
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/libraries/{library_id}": {
+      "parameters": [
+        {
+          "name": "library_id",
+          "in": "path",
+          "required": true,
+          "schema": {
+            "type": "string",
+            "pattern": "^[A-Za-z0-9][A-Za-z0-9._:-]{7,127}$",
+            "description": "The id of the library: the wiki_id of its config.md, as the entry of the library in wikis.json names it. An id that names no library, well-formed or not, is 404."
+          }
+        }
+      ],
+      "get": {
+        "operationId": "getLibrary",
+        "summary": "Read a library",
+        "description": "The library as its files are now. What others changed without committing is neither committed nor counted: the revision is the number of commits. An archived library is answered 409.",
+        "responses": {
+          "200": {
+            "description": "Library",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Library"
+                },
+                "example": {
+                  "id": "95c4f9df-1fbe-49d9-8275-f330287cc956",
+                  "name": "attendance",
+                  "title": "Attendance",
+                  "description": "Who is here when",
+                  "status": "active",
+                  "revision": 1,
+                  "path": "topics/attendance",
+                  "created_at": "2026-12-22T01:02:03Z",
+                  "updated_at": "2026-12-22T01:02:03Z"
+                }
+              }
+            },
+            "headers": {
+              "ETag": {
+                "description": "Strong ETag equal to the quoted current revision: the number of commits.",
+                "schema": {
+                  "type": "string",
+                  "pattern": "^\"[1-9][0-9]*\"$"
+                },
+                "example": "\"1\""
+              }
+            }
+          },
+          "404": {
+            "description": "No entry of wikis.json names the id",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                },
+                "examples": {
+                  "standard": {
+                    "value": {
+                      "type": "urn:lorelibrary:problem:library-not-found",
+                      "title": "Library not found",
+                      "status": 404,
+                      "detail": "library-not-found: 3f2504e0-4f89-41d3-9a0c-0305e82c3301"
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "The library is archived",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                },
+                "examples": {
+                  "standard": {
+                    "value": {
+                      "type": "urn:lorelibrary:problem:library-archived",
+                      "title": "Archived library metadata conflict",
+                      "status": 409,
+                      "detail": "library-archived: topics/.archive/attendance is archived; restore it first"
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "Unexpected internal failure",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                },
+                "examples": {
+                  "standard": {
+                    "value": {
+                      "type": "urn:lorelibrary:problem:internal-error",
+                      "title": "Unexpected internal failure",
+                      "status": 500
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "The directory of the library is gone, its config.md names another library than the registry does, or Git failed",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                },
+                "examples": {
+                  "gone": {
+                    "value": {
+                      "type": "urn:lorelibrary:problem:storage-failure",
+                      "title": "Storage failure",
+                      "status": 503,
+                      "detail": "library-unavailable: /libraries/topics/attendance is not a directory that can be opened without following a link"
+                    }
+                  },
+                  "another": {
+                    "value": {
+                      "type": "urn:lorelibrary:problem:storage-failure",
+                      "title": "Storage failure",
+                      "status": 503,
+                      "detail": "not-a-library: wikis.json names library 95c4f9df-1fbe-49d9-8275-f330287cc956, config.md names 3f2504e0-4f89-41d3-9a0c-0305e82c3301"
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
+      },
+      "patch": {
+        "operationId": "updateLibrary",
+        "summary": "Change the title, the description or both",
+        "description": "One commit (config) of the library when the title or the description differs from what the library has, so its revision grows by one. A change that leaves both as they are is no commit: nothing is written, not even what others left uncommitted, and the revision does not move. The revision of If-Match is compared first in both cases, so it is the number of commits the caller saw. The name cannot be changed. The description of the library's entry in wikis.json changes with the description of the library; when only the title is changed and the library has no description, the entry, which held the title standing in for one, is given the new title. An archived library is answered 409.",
+        "parameters": [
+          {
+            "name": "If-Match",
+            "in": "header",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "pattern": "^\"[1-9][0-9]*\"$"
+            },
+            "description": "Exactly one strong ETag: the revision of the library as the caller last read it, in quotes. Missing yields 428, another form 422, another revision 412."
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/UpdateLibrary"
+              },
+              "examples": {
+                "title": {
+                  "value": {
+                    "title": "考勤"
+                  }
+                },
+                "both": {
+                  "value": {
+                    "title": "考勤",
+                    "description": "谁在，什么时候"
+                  }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Library changed",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Library"
+                },
+                "example": {
+                  "id": "95c4f9df-1fbe-49d9-8275-f330287cc956",
+                  "name": "attendance",
+                  "title": "考勤",
+                  "description": "谁在，什么时候",
+                  "status": "active",
+                  "revision": 2,
+                  "path": "topics/attendance",
+                  "created_at": "2026-12-22T01:02:03Z",
+                  "updated_at": "2026-12-22T01:03:04Z"
+                }
+              }
+            },
+            "headers": {
+              "ETag": {
+                "description": "Strong ETag equal to the quoted current revision: the number of commits.",
+                "schema": {
+                  "type": "string",
+                  "pattern": "^\"[1-9][0-9]*\"$"
+                },
+                "example": "\"2\""
+              }
+            }
+          },
+          "400": {
+            "description": "The body is not JSON in UTF-8",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                },
+                "examples": {
+                  "standard": {
+                    "value": {
+                      "type": "urn:lorelibrary:problem:malformed-json",
+                      "title": "Malformed JSON",
+                      "status": 400
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "No entry of wikis.json names the id",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                },
+                "examples": {
+                  "standard": {
+                    "value": {
+                      "type": "urn:lorelibrary:problem:library-not-found",
+                      "title": "Library not found",
+                      "status": 404,
+                      "detail": "library-not-found: 3f2504e0-4f89-41d3-9a0c-0305e82c3301"
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "The library is archived",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                },
+                "examples": {
+                  "standard": {
+                    "value": {
+                      "type": "urn:lorelibrary:problem:library-archived",
+                      "title": "Archived library metadata conflict",
+                      "status": 409,
+                      "detail": "library-archived: topics/.archive/attendance is archived; restore it first"
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "412": {
+            "description": "The library is not at the revision of If-Match",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                },
+                "examples": {
+                  "standard": {
+                    "value": {
+                      "type": "urn:lorelibrary:problem:stale-revision",
+                      "title": "Stale precondition",
+                      "status": 412,
+                      "detail": "stale-revision: the library is at revision 3, not 2"
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "The body is not an object of the allowed fields, gives neither of them, names the library, or holds a title or a description that is not text, is too long or holds NUL; or If-Match is not exactly one quoted number. No detail.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                },
+                "examples": {
+                  "standard": {
+                    "value": {
+                      "type": "urn:lorelibrary:problem:invalid-input",
+                      "title": "Invalid input",
+                      "status": 422
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "428": {
+            "description": "If-Match is missing",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                },
+                "examples": {
+                  "standard": {
+                    "value": {
+                      "type": "urn:lorelibrary:problem:missing-precondition",
+                      "title": "Missing precondition",
+                      "status": 428
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "Unexpected internal failure",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                },
+                "examples": {
+                  "standard": {
+                    "value": {
+                      "type": "urn:lorelibrary:problem:internal-error",
+                      "title": "Unexpected internal failure",
+                      "status": 500
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "The library could not be written: a read, a write or Git went wrong and the library is as it was. The detail names the reason. Or the commit outcome is unknown.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                },
+                "examples": {
+                  "git": {
+                    "value": {
+                      "type": "urn:lorelibrary:problem:storage-failure",
+                      "title": "Storage failure",
+                      "status": 503,
+                      "detail": "git-failed: git add: injected failure"
+                    }
+                  },
+                  "gone": {
+                    "value": {
+                      "type": "urn:lorelibrary:problem:storage-failure",
+                      "title": "Storage failure",
+                      "status": 503,
+                      "detail": "library-unavailable: /libraries/topics/attendance is not a directory that can be opened without following a link"
+                    }
+                  },
+                  "unknown_commit": {
+                    "value": {
+                      "type": "urn:lorelibrary:problem:commit-outcome-unknown",
+                      "title": "Commit outcome unknown",
+                      "status": 503,
+                      "detail": "The library cannot be read or written until it is opened again"
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/libraries/{library_id}/archive": {
+      "parameters": [
+        {
+          "name": "library_id",
+          "in": "path",
+          "required": true,
+          "schema": {
+            "type": "string",
+            "pattern": "^[A-Za-z0-9][A-Za-z0-9._:-]{7,127}$",
+            "description": "The id of the library: the wiki_id of its config.md, as the entry of the library in wikis.json names it. An id that names no library, well-formed or not, is 404."
+          }
+        }
+      ],
+      "post": {
+        "operationId": "archiveLibrary",
+        "summary": "Archive a library",
+        "description": "No request body. What others left uncommitted is committed first, the library is moved below topics/.archive/, and the entry of the library in wikis.json says archived: one commit in the library, so its revision grows by one. The revision of If-Match is compared before anything is written. The answer gives that revision and the entry of the library as the root wrote it; the library is not opened once it is archived, so created_at and updated_at are null. Asked of a library that is archived already: 200, the library as a listing gives it (a null revision, and no ETag), and nothing is written; If-Match is not compared, an archived library having no revision to compare. An archived library cannot be read or changed until it is restored; the revision restoring it needs is the one archiving it answered.",
+        "parameters": [
+          {
+            "name": "If-Match",
+            "in": "header",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "pattern": "^\"[1-9][0-9]*\"$"
+            },
+            "description": "Exactly one strong ETag: the revision of the library as the caller last read it, in quotes. Missing yields 428, another form 422, another revision 412."
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Library archived; or archived already, which writes nothing",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Library"
+                },
+                "example": {
+                  "id": "95c4f9df-1fbe-49d9-8275-f330287cc956",
+                  "name": "attendance",
+                  "title": "Attendance",
+                  "description": "Who is here when",
+                  "status": "archived",
+                  "revision": 2,
+                  "path": "topics/.archive/attendance",
+                  "created_at": null,
+                  "updated_at": null
+                }
+              }
+            },
+            "headers": {
+              "ETag": {
+                "description": "Strong ETag equal to the quoted current revision: the number of commits. Absent when the library was archived already and nothing was written.",
+                "schema": {
+                  "type": "string",
+                  "pattern": "^\"[1-9][0-9]*\"$"
+                },
+                "example": "\"2\""
+              }
+            }
+          },
+          "404": {
+            "description": "No entry of wikis.json names the id",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                },
+                "examples": {
+                  "standard": {
+                    "value": {
+                      "type": "urn:lorelibrary:problem:library-not-found",
+                      "title": "Library not found",
+                      "status": 404,
+                      "detail": "library-not-found: 3f2504e0-4f89-41d3-9a0c-0305e82c3301"
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "Something is below topics/.archive/ with the name of the library already",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                },
+                "examples": {
+                  "taken": {
+                    "value": {
+                      "type": "urn:lorelibrary:problem:duplicate-library-name",
+                      "title": "Duplicate library name",
+                      "status": 409,
+                      "detail": "library-exists: topics/.archive/attendance is there already"
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "412": {
+            "description": "The library is not at the revision of If-Match",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                },
+                "examples": {
+                  "standard": {
+                    "value": {
+                      "type": "urn:lorelibrary:problem:stale-revision",
+                      "title": "Stale precondition",
+                      "status": 412,
+                      "detail": "stale-revision: the library is at revision 3, not 2"
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "If-Match is not exactly one quoted number",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                },
+                "examples": {
+                  "standard": {
+                    "value": {
+                      "type": "urn:lorelibrary:problem:invalid-input",
+                      "title": "Invalid input",
+                      "status": 422
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "428": {
+            "description": "If-Match is missing",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                },
+                "examples": {
+                  "standard": {
+                    "value": {
+                      "type": "urn:lorelibrary:problem:missing-precondition",
+                      "title": "Missing precondition",
+                      "status": 428
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "Unexpected internal failure",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                },
+                "examples": {
+                  "standard": {
+                    "value": {
+                      "type": "urn:lorelibrary:problem:internal-error",
+                      "title": "Unexpected internal failure",
+                      "status": 500
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "The library could not be written: a read, a write or Git went wrong and the library is as it was. The detail names the reason. Or the commit outcome is unknown.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                },
+                "examples": {
+                  "git": {
+                    "value": {
+                      "type": "urn:lorelibrary:problem:storage-failure",
+                      "title": "Storage failure",
+                      "status": 503,
+                      "detail": "git-failed: git add: injected failure"
+                    }
+                  },
+                  "gone": {
+                    "value": {
+                      "type": "urn:lorelibrary:problem:storage-failure",
+                      "title": "Storage failure",
+                      "status": 503,
+                      "detail": "library-unavailable: /libraries/topics/attendance is not a directory that can be opened without following a link"
+                    }
+                  },
+                  "unknown_commit": {
+                    "value": {
+                      "type": "urn:lorelibrary:problem:commit-outcome-unknown",
+                      "title": "Commit outcome unknown",
+                      "status": 503,
+                      "detail": "The library cannot be read or written until it is opened again"
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/libraries/{library_id}/restore": {
+      "parameters": [
+        {
+          "name": "library_id",
+          "in": "path",
+          "required": true,
+          "schema": {
+            "type": "string",
+            "pattern": "^[A-Za-z0-9][A-Za-z0-9._:-]{7,127}$",
+            "description": "The id of the library: the wiki_id of its config.md, as the entry of the library in wikis.json names it. An id that names no library, well-formed or not, is 404."
+          }
+        }
+      ],
+      "post": {
+        "operationId": "restoreLibrary",
+        "summary": "Restore an archived library",
+        "description": "No request body. What others left uncommitted is committed first, the library is moved back below topics/, and the entry of the library in wikis.json says active again: one commit in the library, so its revision grows by one. The revision of If-Match is compared before anything is written; it is the one archiving the library answered, which the caller keeps: a listing does not open an archived library. The answer gives that revision and what the library says where it is now. Asked of a library that is in use: 200, the library as reading it gives it, and nothing is written; the revision of If-Match is compared first.",
+        "parameters": [
+          {
+            "name": "If-Match",
+            "in": "header",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "pattern": "^\"[1-9][0-9]*\"$"
+            },
+            "description": "Exactly one strong ETag: the revision of the library as the caller last read it, in quotes. Missing yields 428, another form 422, another revision 412."
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Library restored; or in use already, which writes nothing",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Library"
+                },
+                "example": {
+                  "id": "95c4f9df-1fbe-49d9-8275-f330287cc956",
+                  "name": "attendance",
+                  "title": "Attendance",
+                  "description": "Who is here when",
+                  "status": "active",
+                  "revision": 3,
+                  "path": "topics/attendance",
+                  "created_at": "2026-12-22T01:02:03Z",
+                  "updated_at": "2026-12-22T01:03:04Z"
+                }
+              }
+            },
+            "headers": {
+              "ETag": {
+                "description": "Strong ETag equal to the quoted current revision: the number of commits.",
+                "schema": {
+                  "type": "string",
+                  "pattern": "^\"[1-9][0-9]*\"$"
+                },
+                "example": "\"3\""
+              }
+            }
+          },
+          "404": {
+            "description": "No entry of wikis.json names the id",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                },
+                "examples": {
+                  "standard": {
+                    "value": {
+                      "type": "urn:lorelibrary:problem:library-not-found",
+                      "title": "Library not found",
+                      "status": 404,
+                      "detail": "library-not-found: 3f2504e0-4f89-41d3-9a0c-0305e82c3301"
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "Something else is below topics/ with the name of the library already, so it cannot be moved back",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                },
+                "examples": {
+                  "in_use": {
+                    "value": {
+                      "type": "urn:lorelibrary:problem:duplicate-library-name",
+                      "title": "Duplicate library name",
+                      "status": 409,
+                      "detail": "library-exists: topics/attendance is there already"
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "412": {
+            "description": "The library is not at the revision of If-Match",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                },
+                "examples": {
+                  "standard": {
+                    "value": {
+                      "type": "urn:lorelibrary:problem:stale-revision",
+                      "title": "Stale precondition",
+                      "status": 412,
+                      "detail": "stale-revision: the library is at revision 3, not 2"
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "If-Match is not exactly one quoted number",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                },
+                "examples": {
+                  "standard": {
+                    "value": {
+                      "type": "urn:lorelibrary:problem:invalid-input",
+                      "title": "Invalid input",
+                      "status": 422
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "428": {
+            "description": "If-Match is missing",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                },
+                "examples": {
+                  "standard": {
+                    "value": {
+                      "type": "urn:lorelibrary:problem:missing-precondition",
+                      "title": "Missing precondition",
+                      "status": 428
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "Unexpected internal failure",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                },
+                "examples": {
+                  "standard": {
+                    "value": {
+                      "type": "urn:lorelibrary:problem:internal-error",
+                      "title": "Unexpected internal failure",
+                      "status": 500
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "The library could not be written: a read, a write or Git went wrong and the library is as it was. The detail names the reason. Or the commit outcome is unknown.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                },
+                "examples": {
+                  "git": {
+                    "value": {
+                      "type": "urn:lorelibrary:problem:storage-failure",
+                      "title": "Storage failure",
+                      "status": 503,
+                      "detail": "git-failed: git add: injected failure"
+                    }
+                  },
+                  "gone": {
+                    "value": {
+                      "type": "urn:lorelibrary:problem:storage-failure",
+                      "title": "Storage failure",
+                      "status": 503,
+                      "detail": "library-unavailable: /libraries/topics/attendance is not a directory that can be opened without following a link"
+                    }
+                  },
+                  "unknown_commit": {
+                    "value": {
+                      "type": "urn:lorelibrary:problem:commit-outcome-unknown",
+                      "title": "Commit outcome unknown",
+                      "status": 503,
+                      "detail": "The library cannot be read or written until it is opened again"
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  },
   "components": {
     "schemas": {
       "Problem": {
@@ -35,11 +1184,173 @@
             "maximum": 599
           },
           "detail": {
-            "type": "string"
+            "type": "string",
+            "description": "Why the library modules refused: their reason, what they say of it. A request that is not well formed carries none."
           },
           "instance": {
             "type": "string",
             "format": "uri-reference"
+          }
+        }
+      },
+      "Library": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "id",
+          "name",
+          "title",
+          "description",
+          "status",
+          "revision",
+          "path",
+          "created_at",
+          "updated_at"
+        ],
+        "properties": {
+          "id": {
+            "type": "string",
+            "pattern": "^[A-Za-z0-9][A-Za-z0-9._:-]{7,127}$",
+            "readOnly": true,
+            "description": "The id of the library: the wiki_id of its config.md, as the entry of the library in wikis.json names it."
+          },
+          "name": {
+            "type": "string",
+            "pattern": "^[a-z][a-z0-9-]{0,39}$",
+            "readOnly": true,
+            "description": "The name of the library, which is the name of its directory: lower-case letters, digits and hyphens, a letter first, 40 characters at most. It cannot be changed."
+          },
+          "title": {
+            "type": "string",
+            "readOnly": true,
+            "description": "Shown to people, in any language. Read from the config.md of the library: what was given when the library was made or its title last changed, else its name spelled as a title. A title changed to an empty string is answered as an empty string, alone and in a listing."
+          },
+          "description": {
+            "type": "string",
+            "readOnly": true,
+            "description": "The description of the entry of the library in wikis.json: what was given when the library was made or its description last changed, else its title, which stands in for it and follows a new title while the library has no description. Not trimmed."
+          },
+          "status": {
+            "type": "string",
+            "enum": [
+              "active",
+              "archived"
+            ],
+            "readOnly": true
+          },
+          "revision": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "minimum": 1,
+            "readOnly": true,
+            "description": "The number of commits of the library, whoever made them. Null where the library is not opened: an archived library in a listing, or asked to be archived again."
+          },
+          "path": {
+            "type": "string",
+            "pattern": "^topics/(\\.archive/)?[a-z][a-z0-9-]{0,39}$",
+            "readOnly": true,
+            "description": "Where the library is, below the library root: topics/<name>, or topics/.archive/<name> once it is archived."
+          },
+          "created_at": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time",
+            "readOnly": true,
+            "description": "When the library was made: the time of its first commit, in UTC. Null for an archived library, which is not opened to answer."
+          },
+          "updated_at": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time",
+            "readOnly": true,
+            "description": "When the library last changed: the time of its last commit, whoever made it and in whatever zone, in UTC. Null for an archived library, which is not opened to answer."
+          }
+        }
+      },
+      "CreateLibrary": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "name"
+        ],
+        "properties": {
+          "name": {
+            "type": "string",
+            "minLength": 1,
+            "description": "Surrounding whitespace is trimmed. Then it has to be a name a library can have (see Library.name): 422 otherwise. 409 when a library has it already."
+          },
+          "title": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "maxLength": 200,
+            "pattern": "^[^\\u0000]*$",
+            "description": "Shown to people, in any language. Not trimmed. Null or absent: the name is the title."
+          },
+          "description": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "maxLength": 2000,
+            "pattern": "^[^\\u0000]*$",
+            "description": "Not trimmed. Null or absent: no description is given, and the title stands in for it."
+          }
+        }
+      },
+      "UpdateLibrary": {
+        "type": "object",
+        "additionalProperties": false,
+        "minProperties": 1,
+        "properties": {
+          "title": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "maxLength": 200,
+            "pattern": "^[^\\u0000]*$",
+            "description": "Null or absent: the title is left as it is."
+          },
+          "description": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "maxLength": 2000,
+            "pattern": "^[^\\u0000]*$",
+            "description": "Null or an empty string clears the description. Absent: it is left as it is."
+          }
+        }
+      },
+      "LibraryPage": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "items",
+          "next_offset"
+        ],
+        "properties": {
+          "items": {
+            "type": "array",
+            "maxItems": 100,
+            "items": {
+              "$ref": "#/components/schemas/Library"
+            }
+          },
+          "next_offset": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "minimum": 0
           }
         }
       }
