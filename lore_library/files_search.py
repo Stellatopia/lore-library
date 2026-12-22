@@ -23,14 +23,17 @@ from lore_library import frontmatter
 from lore_library.citations import CitationError, check_citation, parse_article, split_lines
 from lore_library.files_api import opened_library
 from lore_library.frontmatter import FrontmatterError
-from lore_library.library_disk import DiskLibrary
+from lore_library.library_disk import DiskLibrary, valid_name
 from lore_library.library_git import LibraryError
+from lore_library.library_hub import HUB
 from lore_library.problems import Problem
 from lore_library.runs import new_run
 from lore_library.source_view import SourceFileError, read_lines
 
 ITEM = "/v1/libraries/{library_id}"
 SEARCH = ITEM + "/search"
+MULTI_SEARCH = "/v1/search"
+LIBRARY_IDS_MOST = 50
 HUNK = re.compile(r"@@ -(\d+)(?:,(\d+))? @@")
 HAN = re.compile(r"[\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff]")
 SINGLE_STOPWORDS = frozenset("有是的")
@@ -578,6 +581,45 @@ def search_library(library: DiskLibrary, query: str, top_k: int, call, home) -> 
     return SearchOutcome(mapped_wiki + raw_mapped, retrieval, fallback, queries)
 
 
+# -- the search of several libraries -----------------------------------------------------------
+
+
+def merge_by_rank(outcomes) -> list:
+    """The hits of the libraries by rank in turn: round one takes the first hit of every library in
+    order, round two the second, and so on. Nothing is cut."""
+    merged, depth = [], 0
+    while True:
+        added = False
+        for outcome in outcomes:
+            if depth < len(outcome.hits):
+                merged.append(outcome.hits[depth])
+                added = True
+        if not added:
+            return merged
+        depth += 1
+
+
+def search_libraries(libraries, query, top_k, call, home) -> SearchOutcome:
+    """Search every library on its own, as ``search_library`` does, and merge the hits by rank.
+    ``top_k`` is the most hits of each layer of each library, not of the answer."""
+    outcomes = [search_library(library, query, top_k, call, home) for library in libraries]
+    retrieval = {"libraries": [], "rejected": [], "article_errors": [], "warnings": []}
+    for outcome in outcomes:
+        one = outcome.retrieval
+        retrieval["libraries"].extend(one["libraries"])
+        retrieval["rejected"].extend(one["rejected"])
+        retrieval["article_errors"].extend(one["article_errors"])
+        retrieval["warnings"].extend(one["warnings"])
+    queries = []
+    for outcome in outcomes:
+        for word in outcome.queries:
+            if word not in queries:
+                queries.append(word)
+    return SearchOutcome(
+        merge_by_rank(outcomes), retrieval, any(outcome.fallback for outcome in outcomes), queries
+    )
+
+
 # -- the route ---------------------------------------------------------------------------------
 
 
@@ -585,7 +627,7 @@ def _reject_constant(value):
     raise ValueError("Non-JSON constant")
 
 
-async def search_request(request: Request) -> dict:
+async def _object_body(request: Request) -> dict:
     raw = await request.body()
     if not raw:
         raise Problem("invalid-input")
@@ -593,8 +635,13 @@ async def search_request(request: Request) -> dict:
         values = json.loads(raw.decode("utf-8"), parse_constant=_reject_constant)
     except (ValueError, UnicodeDecodeError):
         raise Problem("malformed-json") from None
-    if not isinstance(values, dict) or "query" not in values or set(values) - {"query", "top_k"}:
+    if not isinstance(values, dict):
         raise Problem("invalid-input")
+    return values
+
+
+def _search_values(values: dict) -> dict:
+    """The ``query`` and ``top_k`` of a search request, checked."""
     query = values["query"]
     if not isinstance(query, str):
         raise Problem("invalid-input")
@@ -609,6 +656,29 @@ async def search_request(request: Request) -> dict:
     except UnicodeError:
         raise Problem("invalid-input") from None
     return {"query": query, "top_k": top_k}
+
+
+async def search_request(request: Request) -> dict:
+    values = await _object_body(request)
+    if "query" not in values or set(values) - {"query", "top_k"}:
+        raise Problem("invalid-input")
+    return _search_values(values)
+
+
+async def multi_search_request(request: Request) -> dict:
+    values = await _object_body(request)
+    if "query" not in values or set(values) - {"query", "top_k", "library_ids"}:
+        raise Problem("invalid-input")
+    checked = _search_values(values)
+    ids = values.get("library_ids")
+    if "library_ids" in values and (
+        not isinstance(ids, list)
+        or not 1 <= len(ids) <= LIBRARY_IDS_MOST
+        or any(not isinstance(item, str) or not item for item in ids)
+        or len(set(ids)) != len(ids)
+    ):
+        raise Problem("invalid-input")
+    return {**checked, "library_ids": ids}
 
 
 def _public_hit(position, hit):
@@ -637,6 +707,47 @@ def _public_hit(position, hit):
     }
 
 
+def _answer_search(request, query, outcome, library_id):
+    hits = [_public_hit(position, hit) for position, hit in enumerate(outcome.hits, start=1)]
+    response = {
+        "query": query,
+        "queries": outcome.queries,
+        "engine": "qmd",
+        "mode": "bm25",
+        "fallback": outcome.fallback,
+        "hits": hits,
+    }
+    run = new_run(request.app.state.runtime_dir, "search", library_id)
+    record = run.finish({**response, "retrieval": outcome.retrieval})
+    response["run_id"] = record["run_id"]
+    return response
+
+
+def _entry_of(hub, library_id):
+    """The registry entry of the library ``library_id``, archived or not; ``library-not-found``
+    when no entry names it."""
+    for name, entry in hub.registry()["wikis"].items():
+        if name != HUB and valid_name(name) and entry.get("id") == library_id:
+            return entry
+    raise LibraryError("library-not-found", str(library_id))
+
+
+def _selected_libraries(request, ids):
+    """The open libraries of one multi search, in the order their hits are merged. Without ids, every
+    library in use, by name. With ids, every id is known to exist before any is refused as archived:
+    the refusals are bad input, not found, archived, and only then the search."""
+    hub = request.app.state.hub
+    if ids is None:
+        records, _warnings = hub.libraries(status="active")
+        ids = [record["id"] for record in records]
+    else:
+        for library_id in ids:
+            _entry_of(hub, library_id)
+        for library_id in ids:
+            hub.entry(library_id)  # 409 library-archived
+    return [request.app.state.libraries.get(library_id) for library_id in ids]
+
+
 search_router = APIRouter()
 
 
@@ -657,16 +768,24 @@ async def search_route(
         request.app.state.qmd,
         request.app.state.qmd_home,
     )
-    hits = [_public_hit(position, hit) for position, hit in enumerate(outcome.hits, start=1)]
-    response = {
-        "query": values["query"],
-        "queries": outcome.queries,
-        "engine": "qmd",
-        "mode": "bm25",
-        "fallback": outcome.fallback,
-        "hits": hits,
-    }
-    run = new_run(request.app.state.runtime_dir, "search", str(library.config().get("wiki_id")))
-    record = run.finish({**response, "retrieval": outcome.retrieval})
-    response["run_id"] = record["run_id"]
-    return response
+    return _answer_search(request, values["query"], outcome, str(library.config().get("wiki_id")))
+
+
+@search_router.post(MULTI_SEARCH, operation_id="searchLibraries")
+async def search_libraries_route(
+    request: Request,
+    values: dict = Depends(multi_search_request),  # noqa: B008 - the body is checked before the libraries are opened
+):
+    from starlette.concurrency import run_in_threadpool
+
+    libraries = _selected_libraries(request, values["library_ids"])
+    outcome = await run_in_threadpool(
+        search_libraries,
+        libraries,
+        values["query"],
+        values["top_k"],
+        request.app.state.qmd,
+        request.app.state.qmd_home,
+    )
+    first_id = str(libraries[0].config().get("wiki_id")) if libraries else ""
+    return _answer_search(request, values["query"], outcome, first_id)
