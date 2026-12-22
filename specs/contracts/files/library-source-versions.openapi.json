@@ -290,6 +290,156 @@
         }
       }
     },
+    "/v1/libraries/{library_id}/sources/{source_id}/remove": {
+      "post": {
+        "operationId": "removeSource",
+        "summary": "Remove a source from the library",
+        "description": "Remove a raw source (LL-L8a-2 #148) in one commit whose operation is remove-source: its raw file, the original and position map of a PDF, the blocks of articles that cite it, footnote definitions and sources entries, and the articles whose sources become empty. Sources the removed source superseded are given to the current source that supersedes it, or become expired. Articles that survive get lore_needs_recompile. An article that cannot be rewritten or whose check gets worse blocks the whole removal with 409 remove-blocked, and nothing is committed. The reason is kept in the commit message only.",
+        "parameters": [
+          {
+            "name": "library_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "source_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "pattern": "^[0-9a-f]{64}$"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": false,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/RemoveChange"
+              },
+              "examples": {
+                "removed": {
+                  "value": {
+                    "reason": "不再使用"
+                  }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "The source before the removal, in the revision of the commit",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/VersionResult"
+                },
+                "example": {
+                  "library_id": "95c4f9df-1fbe-49d9-8275-f330287cc956",
+                  "revision": 9,
+                  "source": {
+                    "id": "9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08",
+                    "library_id": "95c4f9df-1fbe-49d9-8275-f330287cc956",
+                    "filename": "leave.md",
+                    "format": "md",
+                    "version": 2,
+                    "byte_size": 512,
+                    "sha256": "9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08",
+                    "created_at": "2026-07-01T00:00:00Z",
+                    "path": "raw/articles/2026-07-01-leave.md",
+                    "type": "articles",
+                    "line_count": 3,
+                    "status": "current",
+                    "valid_from": null,
+                    "valid_until": null,
+                    "reason": null,
+                    "supersedes": [],
+                    "superseded_by": null
+                  },
+                  "affected_articles": [
+                    "wiki/references/attendance-policy.md"
+                  ],
+                  "deleted_articles": [
+                    "wiki/references/annual-leave.md"
+                  ],
+                  "changed_sources": [
+                    "raw/articles/2026-06-01-leave.md"
+                  ],
+                  "warnings": []
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "The library or the source is not found",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                },
+                "example": {
+                  "type": "urn:lorelibrary:problem:source-not-found",
+                  "title": "Source not found",
+                  "status": 404
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "The library is archived, or an article blocks the removal",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                },
+                "example": {
+                  "type": "urn:lorelibrary:problem:remove-blocked",
+                  "title": "Remove blocked",
+                  "status": 409,
+                  "detail": "remove blocked by 1 article: wiki/references/annual-leave.md: 改完以后 k3 核对不过（quote_not_found）"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "The input or the raw file is not valid",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                },
+                "example": {
+                  "type": "urn:lorelibrary:problem:invalid-input",
+                  "title": "Invalid input",
+                  "status": 422
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "A compile or ask is running, or the storage failed",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                },
+                "example": {
+                  "type": "urn:lorelibrary:problem:runtime-busy",
+                  "title": "Runtime busy",
+                  "status": 503,
+                  "detail": "一个编译或提问正在进行，等它结束再试"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/v1/libraries/{library_id}/history": {
       "get": {
         "operationId": "listHistory",
@@ -547,6 +697,18 @@
           }
         }
       },
+      "RemoveChange": {
+        "type": "object",
+        "additionalProperties": false,
+        "description": "The body of remove: an optional reason, 1 to 500 characters once trimmed. It goes into the commit message only.",
+        "properties": {
+          "reason": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 500
+          }
+        }
+      },
       "VersionResult": {
         "type": "object",
         "additionalProperties": false,
@@ -585,7 +747,7 @@
           "changed_sources": {
             "type": "array",
             "items": {
-              "type": "object"
+              "type": "string"
             }
           },
           "warnings": {
