@@ -150,6 +150,40 @@
         }
       }
     },
+    "/v1/search": {
+      "post": {
+        "operationId": "searchLibraries",
+        "summary": "Search several libraries at once",
+        "description": "Search every library on its own and merge the hits by rank in turn (LL-L6b #145): every library in use, by name, when library_ids is left out, else the libraries given in their order. top_k is the most hits of each layer of each library, not of the answer; the hits are not cut. Empty, repeated or more than 50 library_ids are 422, an unknown library 404, an archived one 409, and a QMD failure 503.",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {"$ref": "#/components/schemas/MultiSearchRequest"},
+              "example": {
+                "query": "现在的年假有几天？",
+                "library_ids": ["3f2504e0-4f89-41d3-9a0c-0305e82c3301"],
+                "top_k": 5
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "The hits of every library merged by rank and the processing record id.",
+            "content": {
+              "application/json": {
+                "schema": {"$ref": "#/components/schemas/SearchResponse"}
+              }
+            }
+          },
+          "404": {"description": "Library not found, as a problem of the library contract."},
+          "409": {"description": "Archived library, as a problem of the library contract."},
+          "422": {"description": "The request is not one, as a problem of the library contract."},
+          "503": {"description": "Runtime unavailable, as a problem of the library contract."}
+        }
+      }
+    },
       "/v1/libraries/{library_id}/ask": {
         "post": {
           "operationId": "askLibrary",
@@ -403,6 +437,24 @@
         "properties": {
           "query": {"type": "string", "minLength": 1, "maxLength": 500, "description": "The question or keywords, trimmed by the service before counting."},
           "top_k": {"type": "integer", "minimum": 1, "maximum": 20, "default": 5, "description": "The most hits of each layer."}
+        },
+        "required": ["query"],
+        "additionalProperties": false
+      },
+      "MultiSearchRequest": {
+        "type": "object",
+        "description": "One search of several libraries (LL-L6b #145).",
+        "properties": {
+          "query": {"type": "string", "minLength": 1, "maxLength": 500, "description": "The question or keywords, trimmed by the service before counting."},
+          "library_ids": {
+            "type": "array",
+            "minItems": 1,
+            "maxItems": 50,
+            "uniqueItems": true,
+            "items": {"type": "string"},
+            "description": "The libraries to search, in the order their hits are merged; every active library by name when left out."
+          },
+          "top_k": {"type": "integer", "minimum": 1, "maximum": 20, "default": 5, "description": "The most hits of each layer of each library."}
         },
         "required": ["query"],
         "additionalProperties": false
