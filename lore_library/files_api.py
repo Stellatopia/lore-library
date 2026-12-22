@@ -490,7 +490,9 @@ def list_libraries(request: Request):
     items = []
     for found in records[offset : offset + limit]:  # the page alone is read
         if found["status"] == "archived":
-            items.append(unopened(found))  # no route opens an archived library: its record is all there is
+            # No route opens an archived library: its revision is counted on its repository by one
+            # Git process (LL-204), the one restoring it needs. Its times stay null.
+            items.append(unopened(found, hub.archived_revision(found["name"])))
         else:
             # The one object the service holds for this library, not closed here: opened again for
             # each listing, it would recover the repository under a write in progress.
@@ -513,10 +515,17 @@ def update_library(
     library_id: str,
     library: DiskLibrary = Depends(opened_library),  # noqa: B008 - as the design writes it
 ):
+    seen = revision_seen(request)
+    return update_library_at(request, library_id, library, seen, values)
+
+
+def update_library_at(request: Request, library_id: str, library: DiskLibrary, seen: int, values: dict):
+    """The change of the title and the description of the library ``library``, at the revision
+    ``seen`` the caller declared: what the route does once the request is read. The page routes
+    call it with the values of their form, which they checked themselves."""
     hub = request.app.state.hub
     if "description" in values and values["description"] is None:
         values["description"] = ""  # a description given as null clears it, as under ``postgres``
-    seen = revision_seen(request)
     held = record_held(hub, library)
     # What changes nothing is not written and moves no revision, as under ``postgres``. The
     # revision is looked at first, as it is for a change that writes: another one is 412.
@@ -535,18 +544,26 @@ def update_library(
 
 @libraries.post(ITEM + "/archive", operation_id="archiveLibrary")
 def archive_library(request: Request, library_id: str):
+    seen = revision_seen(request)
+    return archive_library_at(request, library_id, seen)
+
+
+def archive_library_at(request: Request, library_id: str, seen: int, reason: str | None = None):
+    """The archiving of the library ``library_id`` at the revision ``seen`` the caller declared:
+    what the route does once the request is read. The page routes call it with the revision of
+    their form and the reason their confirmation page took (``reason`` is ``None`` unless one was
+    given; the Issue's signature sketch omits it, but the reason is to be written in the registry).
+    The JSON route takes no reason: it has no request body."""
     # No ``opened_library`` here: the status in the registry is read first. An archived library is
     # answered as it is, 200 and nothing written, as under ``postgres``; that door would say 409.
     hub, libraries = request.app.state.hub, request.app.state.libraries
     name, entry = registered(hub, library_id)
-    seen = revision_seen(request)
     if entry.get("status") == "archived":
-        # Said as a listing says it, which is the one place that reads an archived library's
-        # ``config.md`` (the root does, from its record): no revision to compare, no ETag to give.
-        return unopened(record_of(hub, "archived", library_id))
+        # Said as a listing says it, revision and all (LL-204): no revision to compare, no ETag to give.
+        return unopened(record_of(hub, "archived", library_id), hub.archived_revision(name))
     library = libraries.get(library_id)
     title = title_of(library)  # read while the library is open: it is not opened once it is archived
-    revision, _ = hub.archive(library_id, expected_revision=seen)
+    revision, _ = hub.archive(library_id, expected_revision=seen, reason=reason)
     libraries.forget(library_id)  # the directory was moved: the object is stale
     # Said from what the root gave and from the entry as it wrote it, not from a new listing: the
     # step succeeded, and a library beside it that cannot be listed is no reason to say otherwise.
@@ -556,11 +573,18 @@ def archive_library(request: Request, library_id: str):
 
 @libraries.post(ITEM + "/restore", operation_id="restoreLibrary")
 def restore_library(request: Request, library_id: str):
+    seen = revision_seen(request)
+    return restore_library_at(request, library_id, seen)
+
+
+def restore_library_at(request: Request, library_id: str, seen: int):
+    """The restoring of the library ``library_id`` at the revision ``seen`` the caller declared:
+    what the route does once the request is read. The page routes call it with the revision their
+    listing of the archived libraries gave."""
     # No ``opened_library`` here either: an archived library, the one there is to restore, is
     # refused by that door.
     hub, libraries = request.app.state.hub, request.app.state.libraries
     name, entry = registered(hub, library_id)
-    seen = revision_seen(request)
     if entry.get("status") != "archived":  # in use already: 200 and nothing written, as under ``postgres``
         library = libraries.get(library_id)
         if library.revision() != seen:

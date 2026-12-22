@@ -207,7 +207,7 @@
       "get": {
         "operationId": "listLibraries",
         "summary": "List libraries",
-        "description": "The libraries whose directory is there and whose config.md can be read, by name. A library that is registered and cannot be read is left out and said in the log of the service. A library in use carries its revision; the listing has no ETag. An archived library is listed only with status archived or all, and from its entry in wikis.json and its config.md alone, no route opening it: its revision, created_at and updated_at are null. The revision restoring an archived library needs is the one archiving it answered.",
+        "description": "The libraries whose directory is there and whose config.md can be read, by name. A library that is registered and cannot be read is left out and said in the log of the service. A library in use carries its revision; the listing has no ETag. An archived library is listed only with status archived or all, and from its entry in wikis.json and its config.md alone, no route opening it: its created_at and updated_at are null, and its revision is the number of commits of its repository, counted by one Git process — the revision restoring it needs. The listing has no ETag.",
         "parameters": [
           {
             "name": "status",
@@ -270,7 +270,7 @@
                       "title": "Attendance",
                       "description": "The old rules",
                       "status": "archived",
-                      "revision": null,
+                      "revision": 3,
                       "path": "topics/.archive/attendance",
                       "created_at": null,
                       "updated_at": null
@@ -916,7 +916,7 @@
       "post": {
         "operationId": "archiveLibrary",
         "summary": "Archive a library",
-        "description": "No request body. What others left uncommitted is committed first, the library is moved below topics/.archive/, and the entry of the library in wikis.json says archived: one commit in the library, so its revision grows by one. The revision of If-Match is compared before anything is written. The answer gives that revision and the entry of the library as the root wrote it; the library is not opened once it is archived, so created_at and updated_at are null. Asked of a library that is archived already: 200, the library as a listing gives it (a null revision, and no ETag), and nothing is written; If-Match is not compared, an archived library having no revision to compare. An archived library cannot be read or changed until it is restored; the revision restoring it needs is the one archiving it answered.",
+        "description": "No request body. What others left uncommitted is committed first, the library is moved below topics/.archive/, and the entry of the library in wikis.json says archived: one commit in the library, so its revision grows by one. The revision of If-Match is compared before anything is written. The answer gives that revision and the entry of the library as the root wrote it; the library is not opened once it is archived, so created_at and updated_at are null. Asked of a library that is archived already: 200, the library as a listing gives it (its revision counted on its repository, and no ETag), and nothing is written; If-Match is not compared, an archived library having no revision to compare. An archived library cannot be read or changed until it is restored; the revision restoring it needs is the one a listing of the archived libraries gives.",
         "parameters": [
           {
             "name": "If-Match",
@@ -1133,7 +1133,7 @@
       "post": {
         "operationId": "restoreLibrary",
         "summary": "Restore an archived library",
-        "description": "No request body. What others left uncommitted is committed first, the library is moved back below topics/, and the entry of the library in wikis.json says active again: one commit in the library, so its revision grows by one. The revision of If-Match is compared before anything is written; it is the one archiving the library answered, which the caller keeps: a listing does not open an archived library. The answer gives that revision and what the library says where it is now. Asked of a library that is in use: 200, the library as reading it gives it, and nothing is written; the revision of If-Match is compared first.",
+        "description": "No request body. What others left uncommitted is committed first, the library is moved back below topics/, and the entry of the library in wikis.json says active again: one commit in the library, so its revision grows by one. The revision of If-Match is compared before anything is written; it is the one a listing of the archived libraries gives, counted on the repository of the archived library. The answer gives that revision and what the library says where it is now. Asked of a library that is in use: 200, the library as reading it gives it, and nothing is written; the revision of If-Match is compared first.",
         "parameters": [
           {
             "name": "If-Match",
@@ -2885,7 +2885,7 @@
             ],
             "minimum": 1,
             "readOnly": true,
-            "description": "The number of commits of the library, whoever made them. Null where the library is not opened: an archived library in a listing, or asked to be archived again."
+            "description": "The number of commits of the library, whoever made them. Counted on the library's repository by one Git process: for an archived library in a listing this is the revision restoring it needs — the same revision answering a second archive request carries — while its created_at and updated_at are null."
           },
           "path": {
             "type": "string",
