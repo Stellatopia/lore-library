@@ -45,6 +45,10 @@ LIBRARY_PATHS = {  # the libraries (LL-L2d-1b) and the sources (LL-L2d-1c); cont
     "/v1/libraries/{library_id}/citations/verify",
     "/v1/libraries/{library_id}/wiki/generate",  # the compile (LL-L4b-2 #141)
     "/v1/libraries/{library_id}/relations",  # the relations (LL-L4d #142)
+    "/v1/libraries/{library_id}/sources/{source_id}/expire",  # versions (LL-L8a-1 #147)
+    "/v1/libraries/{library_id}/sources/{source_id}/reinstate",
+    "/v1/libraries/{library_id}/history",
+    "/v1/libraries/{library_id}/history/{revision}",
 }
 
 
