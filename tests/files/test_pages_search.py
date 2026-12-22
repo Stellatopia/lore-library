@@ -109,7 +109,7 @@ def test_a_search_without_hits_says_so(search_env):
     assert 'class="hit"' not in response.text
 
 
-def test_the_query_and_the_snippet_are_escaped(search_env):
+def test_the_query_and_the_snippet_are_escaped(search_env, tmp_path):
     client, library_id, library, fake, _paths, collection = search_env
     query = "<script>alert(1)</script>"
     fake.results[(collection, query)] = []
@@ -127,6 +127,29 @@ def test_the_query_and_the_snippet_are_escaped(search_env):
     assert hit.status_code == 200, hit.text
     assert "<script" not in hit.text
     assert "&lt;script&gt;x&lt;/script&gt;" in hit.text
+    marked = upload(client, library_id, "marked.md", "第 1 行。\n第 2 行有词。\n")
+    bad_article = "\n".join(
+        [
+            "---",
+            'title: "<b>坏标题</b>&<i>"',
+            'category: "reference"',
+            f'sources: ["{marked}"]',
+            'updated: "2026-12-20"',
+            "---",
+            "",
+            "# <b>坏标题</b>&<i>",
+            "",
+            "有词的正文。",
+        ]
+    )
+    write_article(library, bad_article, path="wiki/references/bad-title.md")
+    fake.results[(collection, "坏词")] = [replay(collection, "references/bad-title.md", 11, 11, 1)]
+    raw = post(client, f"/page/libraries/{library_id}/search", data={"query": "坏词", "top_k": "5"})
+    assert raw.status_code == 200, raw.text
+    assert "<b>" not in raw.text and "<i>" not in raw.text
+    assert "&lt;b&gt;坏标题&lt;/b&gt;&amp;&lt;i&gt;" in raw.text
+    assert str(tmp_path) not in raw.text
+    assert str(library.path) not in raw.text
 
 
 def test_bad_form_input_is_a_422_page(search_env):
