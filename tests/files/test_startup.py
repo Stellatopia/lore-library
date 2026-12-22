@@ -43,6 +43,7 @@ LIBRARY_PATHS = {  # the libraries (LL-L2d-1b) and the sources (LL-L2d-1c); cont
     "/v1/libraries/{library_id}/sources/{source_id}/content",
     "/v1/libraries/{library_id}/sources/resolve",
     "/v1/libraries/{library_id}/citations/verify",
+    "/v1/libraries/{library_id}/wiki/generate",  # the compile (LL-L4b-2 #141)
 }
 
 

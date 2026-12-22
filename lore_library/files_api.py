@@ -105,7 +105,7 @@ def locked(runtime_dir, root):
 
 
 @contextmanager
-def started(app, *, root, runtime_dir, libraries, max_upload_bytes=None):
+def started(app, *, root, runtime_dir, libraries, max_upload_bytes=None, model=None, hooks=None):
     """Have the service hold, while it runs, what every route under ``files`` needs. It is what
     ``lifespan`` runs, in order:
 
@@ -116,7 +116,10 @@ def started(app, *, root, runtime_dir, libraries, max_upload_bytes=None):
 
     ``libraries`` is what routes take an open library from (``app.state.libraries``): the one given,
     or one made here. The settings are kept as ``app.state.settings``; the upload route takes the
-    limit of a PDF from them. All of it is closed when the service stops.
+    limit of a PDF from them. ``model`` is what the compile calls (``app.state.model``; ``None``
+    makes one from the environment the first time one is needed) and ``hooks`` what it calls back
+    (``app.state.hooks``; ``None`` is two empty implementations). All of it is closed when the
+    service stops.
 
     ``root``, ``runtime_dir`` and ``max_upload_bytes`` replace what the environment says, for a
     test.
@@ -132,6 +135,12 @@ def started(app, *, root, runtime_dir, libraries, max_upload_bytes=None):
         app.state.hub = hub
         app.state.settings = settings
         app.state.libraries = OpenLibraries(hub) if libraries is None else libraries
+        app.state.model = model
+        if hooks is None:
+            from lore_library.files_compile import DefaultCompileHooks
+
+            hooks = DefaultCompileHooks()
+        app.state.hooks = hooks
         try:
             yield
         finally:
@@ -1094,3 +1103,6 @@ def register(app):
     app.add_exception_handler(LibraryError, library_problem)
     app.include_router(libraries)
     app.include_router(sources)
+    from lore_library.files_compile import compile_router  # the compile hangs here, one line
+
+    app.include_router(compile_router)
