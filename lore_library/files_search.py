@@ -26,6 +26,7 @@ from lore_library.frontmatter import FrontmatterError
 from lore_library.library_disk import DiskLibrary
 from lore_library.library_git import LibraryError
 from lore_library.problems import Problem
+from lore_library.runs import new_run
 from lore_library.source_view import SourceFileError, read_lines
 
 ITEM = "/v1/libraries/{library_id}"
@@ -648,8 +649,6 @@ async def search_route(
 ):
     from starlette.concurrency import run_in_threadpool
 
-    from lore_library.files_compile import Run
-
     outcome = await run_in_threadpool(
         search_library,
         library,
@@ -667,7 +666,7 @@ async def search_route(
         "fallback": outcome.fallback,
         "hits": hits,
     }
-    run = Run("search", str(library.config().get("wiki_id")), request.app.state.settings.runtime_dir / "runs")
+    run = new_run(request.app.state.runtime_dir, "search", str(library.config().get("wiki_id")))
     record = run.finish({**response, "retrieval": outcome.retrieval})
     response["run_id"] = record["run_id"]
     return response

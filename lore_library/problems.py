@@ -18,6 +18,7 @@ PROBLEMS = {
     "upload-timeout": (408, "Upload timeout"),
     "source-integrity-failure": (500, "Source integrity failure"),
     "wiki-not-found": (404, "Wiki article not found"),
+    "run-not-found": (404, "Run not found"),
     "index-missing": (409, "Index missing"),
     "runtime-unavailable": (503, "Runtime unavailable"),
     "runtime-busy": (503, "Runtime busy"),

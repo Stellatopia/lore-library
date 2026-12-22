@@ -22,7 +22,7 @@ from lore_library import frontmatter
 from lore_library.citations import CitationError, check_citation, parse_article, split_lines
 from lore_library.clock import today
 from lore_library.files_api import invalid
-from lore_library.files_compile import Run, usage_of
+from lore_library.files_compile import usage_of
 from lore_library.files_relations import relations_of
 from lore_library.files_search import search_library
 from lore_library.frontmatter import FrontmatterError
@@ -30,6 +30,7 @@ from lore_library.knowledge.llm import HttpModel, ModelError, ModelRequest
 from lore_library.library_disk import DiskLibrary
 from lore_library.library_git import LibraryError
 from lore_library.problems import Problem
+from lore_library.runs import new_run
 from lore_library.runtime_locks import try_acquire
 from lore_library.source_view import read_lines
 
@@ -1064,7 +1065,8 @@ def _ask(
         )
         label = "ask:retry"
 
-    run.calls.extend(calls)
+    for record in calls:
+        run.add_call(record)
     duration_s = round(time.monotonic() - started, 1)
     if failure is not None:
         response = _response(
@@ -1141,7 +1143,9 @@ async def _run_ask(request: Request, question: str, pairs: list[tuple[DiskLibrar
     articles_limit, evidence_chars = ask_settings()  # step 3, after the libraries are known
     with try_acquire("model"):  # step 4
         first_id = pairs[0][1] if pairs else None
-        run = Run("ask", first_id, request.app.state.settings.runtime_dir / "runs")
+        run = new_run(
+            request.app.state.runtime_dir, "ask", str(first_id or "")
+        )  # the runs moved to runs.py (#144)
         try:
             model = request.app.state.model
             if model is None:

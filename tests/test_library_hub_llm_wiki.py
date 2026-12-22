@@ -34,7 +34,7 @@ pytestmark = pytest.mark.skipif(not BIN, reason="LORE_LIBRARY_TEST_LLM_WIKI_BIN 
 def lint(tmp_path, root):
     """What the checker of llm-wiki reports on the root, as its JSON says it."""
     home = tmp_path / "home"
-    home.mkdir()
+    home.mkdir(exist_ok=True)
     result = subprocess.run(
         [sys.executable, BIN, "lint", "--json", str(root)],
         cwd=tmp_path,
@@ -142,6 +142,28 @@ def test_the_index_of_the_root_is_what_llm_wiki_writes(tmp_path, monkeypatch):
     )
     assert "fresh" in index and "attendance" not in index and "moved-by-hand" not in index
     same()
+
+
+def test_an_adopted_library_passes_the_checker_as_it_did_before_it_was_adopted(tmp_path, monkeypatch):
+    """The checker on a library of llm-wiki that is adopted: the findings of before, with two
+    warnings more, for ``lore/`` and ``.lore/`` (LL-L2e)."""
+    from test_library_hub_adopt import wiki
+
+    for module in (library_disk, library_hub):
+        monkeypatch.setattr(module, "today", lambda: DAY)
+    root = tmp_path / "root"
+    root.mkdir()
+    hub = LibraryHub.open(root, clock=clock())
+    try:
+        path = wiki(root)  # the root is a hub already: the library is laid out below its topics/
+        before = lint(tmp_path, path)
+        hub.adopt(name="attendance").close()
+    finally:
+        hub.close()
+    after = lint(tmp_path, path)
+    assert after["counts"] == {**before["counts"], "warning": before["counts"]["warning"] + 2}, after
+    added = {issue["path"] for issue in after["issues"]} - {issue["path"] for issue in before["issues"]}
+    assert added == {".lore", "lore"}, after
 
 
 def test_the_registry_is_what_llm_wiki_writes(tmp_path, monkeypatch):
