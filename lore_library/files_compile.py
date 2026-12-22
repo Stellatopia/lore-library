@@ -784,6 +784,68 @@ def remove_links_to_deleted(text: str, deleted: Collection[str]) -> str:
 # -- the compile --------------------------------------------------------------------------------
 
 
+# One Chinese sentence per failure that is not the model's: what broke and what to do. The raw
+# ``type: message`` of the error follows in brackets either way, so nothing is lost.
+_FAILURE_SENTENCES = {
+    "git-unavailable": "Git 这个程序跑不起来（{detail}）。看本机有没有装 git。",
+    "git-failed": "Git 命令失败了（{detail}）。多半是库目录里还有别的 Git 进程在跑，等一下再试；"
+    "还不行就看 .git 是不是坏了。",
+    "io-failure": "读写库目录失败（{detail}）。看磁盘空间和目录权限。",
+    "nested-repository": "库目录里套了一个 Git 仓库（{detail}）。把它移出去，或者删掉它里面的 .git。",
+    "not-a-library": "config.md 读不了，或者里面的 wiki_id 不对，认不出这个库（{detail}）。"
+    "修好 config.md 再编译。",
+    "not-a-library-repository": "config.md 读不了，或者里面的 wiki_id 不对，认不出这个库（{detail}）。"
+    "修好 config.md 再编译。",
+    "library-closed": "这个库在编译途中被关掉了：归档、恢复，或者服务在停。重新打开库再编译。",
+    "source-integrity-failure": "一份 raw 文件的正文和它文件头里记的摘要对不上（{detail}）。"
+    "重新上传这一份，或者把文件头改对。",
+    "invalid-source-file": "一份 raw 文件读不了（{detail}）。",
+    "commit-outcome-unknown": "Git 提交发出去了，但不知道成没成功（{detail}）。重新打开这个库再看。",
+}
+
+
+def _raw_error(error):
+    """``type: message``, the way the fallback wrote it before: kept for whoever debugs."""
+    return f"{type(error).__name__}: {error}"
+
+
+def _reason_detail(error):
+    """The ``detail`` of a ``LibraryError`` alone, without the ``LibraryError: <reason>:`` head."""
+    message = error.args[0]
+    return message[len(error.reason) + 2 :] if message != error.reason else ""
+
+
+def _failure_detail(library, error):
+    """One Chinese sentence of what broke and what to do, then the raw error in brackets.
+
+    A ``LibraryError`` is named by its reason, an ``OSError`` by the file it could not touch
+    (the path inside the library), an ``UnicodeDecodeError`` by the file that is no UTF-8.
+    Anything the table does not name is a bug of the compile itself, and the sentence says so."""
+    raw = _raw_error(error)
+    if isinstance(error, LibraryError):
+        sentence = _FAILURE_SENTENCES.get(error.reason, "编译程序自己出错了。")
+        return sentence.format(detail=_reason_detail(error)) + f"（原始错误：{raw}）"
+    if isinstance(error, OSError):
+        name = error.filename or ""
+        prefix = str(library.path)
+        where = name[len(prefix) + 1 :] if name.startswith(prefix + os.sep) else name
+        strerror = error.strerror or str(error)
+        return f"读写库里的文件失败（{where}：{strerror}）。看这个文件在不在、权限对不对。（原始错误：{raw}）"
+    if isinstance(error, UnicodeDecodeError):
+        return f"库里的一个文件不是 UTF-8 文本。把它存成 UTF-8 再编译。（原始错误：{raw}）"
+    return f"编译程序自己出错了。（原始错误：{raw}）"
+
+
+def _wiki_id_of(library, fallback=None):
+    """The ``wiki_id`` of ``config.md``, or ``fallback`` when the file cannot be read anymore: the
+    registry number the library object was opened for. A ``config.md`` broken after the open still
+    lets the compile run and the report name the library."""
+    try:
+        return str(library.config().get("wiki_id"))
+    except LibraryError:
+        return str(fallback if fallback is not None else getattr(library, "_wiki_id", None))
+
+
 def generate(library, model, hooks, scope, run=None, env=None):
     """The compile of the Wiki of ``library``, the whole path at once, the report the answer.
 
@@ -791,7 +853,7 @@ def generate(library, model, hooks, scope, run=None, env=None):
     ``scope`` ``incremental`` or ``all``. A ``ModelError`` stops the compile where it is: nothing
     is published, and the report says the code and the one sentence of the model module."""
     started = time.monotonic()
-    report = empty_report(str(library.config().get("wiki_id")), scope)
+    report = empty_report(_wiki_id_of(library), scope)
     responses = []
     taken = 0  # every call, the failed ones included: ``model_calls`` is said of them all
 
@@ -824,7 +886,7 @@ def generate(library, model, hooks, scope, run=None, env=None):
             status="failed",
             published=False,
             failure_reason="internal-error",
-            failure_detail=f"{type(error).__name__}: {error}",
+            failure_detail=_failure_detail(library, error),
         )
     try:
         revision = library.revision()
@@ -843,8 +905,13 @@ def generate(library, model, hooks, scope, run=None, env=None):
         model=getattr(getattr(model, "settings", None), "model", None),
     )
     if run is not None:
-        run.finish(report)
-        report["run_id"] = run.run_id
+        try:
+            run.finish(report)
+        except Exception as error:  # the record is lost, the report the caller asked for is not
+            LOGGER.exception("the processing record could not be written")
+            report["notes"].append({"code": "run-record-failed", "detail": _raw_error(error)})
+        else:
+            report["run_id"] = run.run_id
     return report
 
 
@@ -1143,8 +1210,24 @@ def _publish(
     )
     try:
         library.apply(changes, "compile", summary)
-    except LibraryError:  # the work tree was not clean even after the sync: the library changed
-        report.update(status="failed", failure_reason="library-changed")
+    except LibraryError as error:
+        report.update(status="failed", published=False)
+        if error.reason == "commit-outcome-unknown":
+            # The commit may have gone through: the caller tells by the reason, not by ``published``.
+            report.update(
+                failure_reason="commit-outcome-unknown",
+                failure_detail="Git 提交发出去了，但不知道成没成功。"
+                "重新打开这个库（重启服务，或者归档再恢复）以后，再看 revision 和 commit。"
+                f"（原始错误：{_raw_error(error)}）",
+            )
+        elif error.reason == "dirty-tree":  # the work tree was not clean even after the sync
+            report.update(
+                failure_reason="library-changed",
+                failure_detail="发布以前库有了没提交的改动，这一次什么都没发布"
+                f"（{_reason_detail(error)}）。同步一次再编译。",
+            )
+        else:
+            report.update(failure_reason="internal-error", failure_detail=_failure_detail(library, error))
         return
     report["published"] = True
     for result in kept:
@@ -1275,10 +1358,10 @@ async def generate_wiki(
     try:
         with try_acquire("model"):
             model = _model_of(request.app)
-            run = new_run(request.app.state.runtime_dir, "compile", str(library.config().get("wiki_id")))
+            run = new_run(request.app.state.runtime_dir, "compile", _wiki_id_of(library, library_id))
             return await run_in_threadpool(generate, library, model, request.app.state.hooks, scope, run)
     except ModelError as error:  # the model was never configured: the report says so all the same
-        report = empty_report(str(library.config().get("wiki_id")), scope)
+        report = empty_report(_wiki_id_of(library, library_id), scope)
         report.update(status="failed", failure_reason=error.code, failure_detail=error.detail)
         run = new_run(request.app.state.runtime_dir, "compile", report["library_id"])
         run.finish(report)

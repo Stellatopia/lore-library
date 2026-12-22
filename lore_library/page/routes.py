@@ -21,11 +21,25 @@ from starlette.datastructures import UploadFile
 
 from lore_library import frontmatter
 from lore_library.citations import CitationError, parse_article, split_lines, verify_article
-from lore_library.files_api import CHANGES, create_library, create_source, problem_for
+from lore_library.files_api import (
+    CHANGES,
+    create_library,
+    create_source,
+    original_bytes,
+    problem_for,
+)
 from lore_library.files_ask import ask_route
 from lore_library.files_compile import generate_wiki, needs_recompile
+from lore_library.files_versions import (
+    _date,
+    _reason,
+    _source_id,
+    expire_source_with,
+    reinstate_source_with,
+    update_source_validity_with,
+)
 from lore_library.frontmatter import FrontmatterError
-from lore_library.library_disk import ARTICLE_CATEGORIES
+from lore_library.library_disk import ARTICLE_CATEGORIES, RAW_TYPES
 from lore_library.library_git import LibraryError
 from lore_library.page import render, views
 from lore_library.problems import Problem
@@ -338,6 +352,49 @@ async def create_library_page(request: Request):
     return RedirectResponse(f"/page/libraries/{record['id']}", status_code=303)
 
 
+def mistyped_sentence(record):
+    """The sentence about a source whose ``lore_status`` is none of the three values, as the
+    interface says it (``list_sources``): it is left off the backlog."""
+    return (
+        f"{record['path']}：文件头里 lore_status 写的是 “{record['status']}”，"
+        "不是 current、expired、superseded 之一；这份来源不在待办的任何一张单子里。"
+        "把它改成三个值之一。"
+    )
+
+
+@pages.get("/page/libraries/{library_id}/sources")
+async def sources_page(request: Request, library_id: str):
+    """The list of the sources of the library, every readable one of them, as the library itself
+    lists them: no paging, no fields of the interface. A raw file whose front matter cannot be
+    read, or whose ``lore_status`` is none of the three values, costs no row and is said above
+    the table."""
+    library = request.app.state.libraries.get(library_id)
+    unreadable, mistyped = [], []
+
+    def read_sources():
+        records = library.sources(unreadable=unreadable, mistyped=mistyped)
+        return records, list(unreadable), list(mistyped)
+
+    records, unreadable, mistyped = await run_in_threadpool(read_sources)
+    left_out = set(mistyped)
+    items = [record for record in records if record["path"] not in left_out]
+    warnings = unreadable + [mistyped_sentence(record) for record in records if record["path"] in left_out]
+    return html(views.sources_page(library_id, items, warnings, unreadable_count=len(unreadable)))
+
+
+@pages.get("/page/libraries/{library_id}/sources/{source_id}/original")
+async def original_page(request: Request, library_id: str, source_id: str):
+    """The original of a PDF source as it was uploaded, checked against the digest its name
+    carries, as an attachment named by the digest. A text source has no original: 422."""
+    library = request.app.state.libraries.get(library_id)
+    record = library.record(source_id)
+    if record["format"] != "pdf":
+        raise Problem("invalid-input", detail="这份来源不是 PDF，没有原件可下")
+    response = await run_in_threadpool(original_bytes, library, record)
+    response.headers["Content-Disposition"] = f'attachment; filename="{source_id}.pdf"'
+    return secure(response)
+
+
 @pages.post("/page/libraries/{library_id}/sources")
 async def upload_page(request: Request, library_id: str):
     library = request.app.state.libraries.get(library_id)
@@ -346,7 +403,10 @@ async def upload_page(request: Request, library_id: str):
     if not isinstance(upload, UploadFile) or not upload.filename:
         raise Problem("invalid-input")
     data = await upload.read()
-    response = await run_in_threadpool(create_source, library_id, (upload.filename, None, data), library)
+    kind = form.get("type") or None
+    if kind is not None and (not isinstance(kind, str) or kind not in RAW_TYPES):
+        raise Problem("invalid-input")
+    response = await run_in_threadpool(create_source, library_id, (upload.filename, kind, data), library)
     record = json.loads(response.body)
     return RedirectResponse(views.view_url(library_id, record["path"]), status_code=303)
 
@@ -388,7 +448,7 @@ def view_file(
     sidebar = views.sidebar_html(library_id, snapshot.paths, marks_of(snapshot))
     back = safe_back(back)
     if path.startswith("raw/") and path.endswith(".md"):
-        title, content = source_view(snapshot, path, start, end)
+        title, content = source_view(snapshot, library, library_id, path, start, end)
     elif path.startswith("wiki/") and path.endswith(".md"):
         title, content = wiki_view(snapshot, library_id, path)
     elif path.endswith(".md"):
@@ -398,7 +458,7 @@ def view_file(
     return html(views.view_page(title, content, sidebar=sidebar, back=back))
 
 
-def source_view(snapshot, path, start, end):
+def source_view(snapshot, library, library_id, path, start, end):
     source = raw_source_of(snapshot, path)
     text = snapshot.text(path)
     head, _ = frontmatter.split(text)
@@ -406,7 +466,78 @@ def source_view(snapshot, path, start, end):
     highlight = line_range(start, end, count)
     body_html = render.source_body_html(source.body, line_offset=source.line_offset, highlight=highlight)
     title = source.title or path.rsplit("/", 1)[-1]
-    return title, views.source_page(head, body_html, title=title, status=source.status)
+    page = views.source_page(head, body_html, title=title, status=source.status)
+    try:
+        records = library.sources()
+    except LibraryError:
+        records = []
+    mine = next((record for record in records if record["path"] == path), None)
+    if mine is not None:
+        others = [
+            (record["source_id"], record["title"])
+            for record in records
+            if record["status"] == "current" and record["source_id"] != mine["source_id"]
+        ]
+        page += views.source_actions(library_id, mine["source_id"], mine["frontmatter"], others)
+    return title, page
+
+
+def superseded_by_path(library, body):
+    """The path of the source that superseded this one, for the result page; None when it is gone."""
+    superseded_by = (body.get("source") or {}).get("superseded_by")
+    if not superseded_by:
+        return None
+    try:
+        return library.record(superseded_by)["path"]
+    except LibraryError:
+        return None
+
+
+@pages.post("/page/libraries/{library_id}/sources/{source_id}/expire")
+async def expire_page(request: Request, library_id: str, source_id: str):
+    library = request.app.state.libraries.get(library_id)
+    form = await form_text(request)
+    replaced_by = _source_id(form["replaced_by"]) if form.get("replaced_by") else None
+    valid_until = _date(form["valid_until"]) if form.get("valid_until") else None
+    reason = _reason(form["reason"]) if form.get("reason") else None
+    body = await run_in_threadpool(
+        expire_source_with,
+        request,
+        library_id,
+        source_id,
+        library,
+        replaced_by=replaced_by,
+        valid_until=valid_until,
+        reason=reason,
+    )
+    body["superseded_by_path"] = superseded_by_path(library, body)
+    return html(views.source_result_page(library_id, "expire", body))
+
+
+@pages.post("/page/libraries/{library_id}/sources/{source_id}/reinstate")
+async def reinstate_page(request: Request, library_id: str, source_id: str):
+    library = request.app.state.libraries.get(library_id)
+    body = await run_in_threadpool(reinstate_source_with, request, library_id, source_id, library)
+    body["superseded_by_path"] = superseded_by_path(library, body)
+    return html(views.source_result_page(library_id, "reinstate", body))
+
+
+@pages.post("/page/libraries/{library_id}/sources/{source_id}/validity")
+async def validity_page(request: Request, library_id: str, source_id: str):
+    library = request.app.state.libraries.get(library_id)
+    form = await form_text(request)
+    parsed = {
+        "valid_from": _date(form["valid_from"]) if form.get("valid_from") else None,
+        "valid_until": _date(form["valid_until"]) if form.get("valid_until") else None,
+        "reason": _reason(form["reason"]) if form.get("reason") else None,
+    }
+    if not any(parsed.values()):
+        raise Problem("invalid-input")
+    body = await run_in_threadpool(
+        update_source_validity_with, request, library_id, source_id, library, parsed
+    )
+    body["superseded_by_path"] = superseded_by_path(library, body)
+    return html(views.source_result_page(library_id, "validity", body))
 
 
 def wiki_view(snapshot, library_id, path):

@@ -137,6 +137,30 @@ body {
   width: 100%;
 }
 
+.source-table {
+  border-collapse: collapse;
+  width: 100%;
+  margin-bottom: 1rem;
+}
+
+.source-table th,
+.source-table td {
+  border: 1px solid var(--line);
+  padding: 0.25rem 0.5rem;
+  text-align: left;
+  vertical-align: top;
+}
+
+.source-filename,
+.source-type,
+.source-ingested {
+  color: var(--muted);
+}
+
+.warning-note {
+  color: var(--failed);
+}
+
 .citation-table th,
 .citation-table td {
   border: 1px solid var(--line);
@@ -214,6 +238,33 @@ body {
 .error-status,
 .error-kind {
   font-weight: 600;
+}
+
+.source-actions,
+.source-result {
+  max-width: 48rem;
+}
+
+.source-actions h2 {
+  font-size: 1rem;
+  margin: 1rem 0 0.4rem;
+}
+
+.source-actions label {
+  display: block;
+  margin: 0.4rem 0;
+}
+
+.source-actions input,
+.source-actions select {
+  margin-left: 0.4rem;
+}
+
+.source-now,
+.affected-articles,
+.deleted-articles,
+.changed-sources {
+  padding-left: 1.2rem;
 }
 
 @media (max-width: 720px) {
