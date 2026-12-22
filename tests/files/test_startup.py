@@ -32,6 +32,12 @@ from lore_library.files_api import OpenLibraries, StartupRefused, served_contrac
 from lore_library.library_hub import LibraryHub
 
 HELD = "another process holds the library root"
+LIBRARY_PATHS = {  # the libraries alone (LL-L2d-1b): no source is served yet (LL-L2d-1c)
+    "/v1/libraries",
+    "/v1/libraries/{library_id}",
+    "/v1/libraries/{library_id}/archive",
+    "/v1/libraries/{library_id}/restore",
+}
 
 
 def absent(tmp_path):
@@ -65,6 +71,7 @@ def test_the_routes_and_the_contract_of_the_database_storage_are_not_served(file
     served = files_client.get("/openapi.json").json()
     assert served == served_contract()  # the contracts below specs/contracts/files/, never those of postgres
     assert "/runtime" not in served["paths"]
+    assert set(served["paths"]) == LIBRARY_PATHS
 
 
 # A library root that cannot be used, each by the reason the service names.

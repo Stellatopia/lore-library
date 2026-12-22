@@ -207,7 +207,7 @@
       "get": {
         "operationId": "listLibraries",
         "summary": "List libraries",
-        "description": "The libraries whose directory is there and whose config.md can be read, by name. A library that is registered and cannot be read is left out and said in the log of the service. Every item carries its revision; the listing has no ETag. An archived library is listed only with status archived or all, with its revision, which restoring it needs.",
+        "description": "The libraries whose directory is there and whose config.md can be read, by name. A library that is registered and cannot be read is left out and said in the log of the service. A library in use carries its revision; the listing has no ETag. An archived library is listed only with status archived or all, and from its entry in wikis.json and its config.md alone, no route opening it: its revision, created_at and updated_at are null. The revision restoring an archived library needs is the one archiving it answered.",
         "parameters": [
           {
             "name": "status",
@@ -270,10 +270,10 @@
                       "title": "Attendance",
                       "description": "The old rules",
                       "status": "archived",
-                      "revision": 4,
+                      "revision": null,
                       "path": "topics/.archive/attendance",
-                      "created_at": "2026-12-22T01:02:03Z",
-                      "updated_at": "2026-12-22T01:03:04Z"
+                      "created_at": null,
+                      "updated_at": null
                     }
                   ],
                   "next_offset": null
@@ -483,7 +483,7 @@
       "patch": {
         "operationId": "updateLibrary",
         "summary": "Change the title, the description or both",
-        "description": "One commit (config) of the library, so its revision grows by one, also when the values are those the library already has. What others left uncommitted is committed first (sync) and counts too. The revision of If-Match is compared before that, so it is the number of commits the caller saw. The name cannot be changed. The description of the library's entry in wikis.json changes with the description. An archived library is answered 409.",
+        "description": "One commit (config) of the library when the title or the description differs from what the library has, so its revision grows by one. A change that leaves both as they are is no commit: nothing is written, not even what others left uncommitted, and the revision does not move. The revision of If-Match is compared first in both cases, so it is the number of commits the caller saw. The name cannot be changed. The description of the library's entry in wikis.json changes with the description of the library; when only the title is changed and the library has no description, the entry, which held the title standing in for one, is given the new title. An archived library is answered 409.",
         "parameters": [
           {
             "name": "If-Match",
@@ -742,7 +742,7 @@
       "post": {
         "operationId": "archiveLibrary",
         "summary": "Archive a library",
-        "description": "No request body. What others left uncommitted is committed first, the library is moved below topics/.archive/, and the entry of the library in wikis.json says archived: one commit in the library, so its revision grows by one. The revision of If-Match is compared before anything is written. An archived library is answered 409 and cannot be read or changed until it is restored; the listing with status archived or all still gives its revision, which restoring needs.",
+        "description": "No request body. What others left uncommitted is committed first, the library is moved below topics/.archive/, and the entry of the library in wikis.json says archived: one commit in the library, so its revision grows by one. The revision of If-Match is compared before anything is written. The answer gives that revision and the entry of the library as the root wrote it; the library is not opened once it is archived, so created_at and updated_at are null. Asked of a library that is archived already: 200, the library as a listing gives it (a null revision, and no ETag), and nothing is written; If-Match is not compared, an archived library having no revision to compare. An archived library cannot be read or changed until it is restored; the revision restoring it needs is the one archiving it answered.",
         "parameters": [
           {
             "name": "If-Match",
@@ -757,7 +757,7 @@
         ],
         "responses": {
           "200": {
-            "description": "Library archived",
+            "description": "Library archived; or archived already, which writes nothing",
             "content": {
               "application/json": {
                 "schema": {
@@ -771,14 +771,14 @@
                   "status": "archived",
                   "revision": 2,
                   "path": "topics/.archive/attendance",
-                  "created_at": "2026-12-22T01:02:03Z",
-                  "updated_at": "2026-12-22T01:03:04Z"
+                  "created_at": null,
+                  "updated_at": null
                 }
               }
             },
             "headers": {
               "ETag": {
-                "description": "Strong ETag equal to the quoted current revision: the number of commits.",
+                "description": "Strong ETag equal to the quoted current revision: the number of commits. Absent when the library was archived already and nothing was written.",
                 "schema": {
                   "type": "string",
                   "pattern": "^\"[1-9][0-9]*\"$"
@@ -808,21 +808,13 @@
             }
           },
           "409": {
-            "description": "The library is archived already; or something is below topics/.archive/ with its name already",
+            "description": "Something is below topics/.archive/ with the name of the library already",
             "content": {
               "application/problem+json": {
                 "schema": {
                   "$ref": "#/components/schemas/Problem"
                 },
                 "examples": {
-                  "archived": {
-                    "value": {
-                      "type": "urn:lorelibrary:problem:library-archived",
-                      "title": "Archived library metadata conflict",
-                      "status": 409,
-                      "detail": "library-archived: topics/.archive/attendance is archived; restore it first"
-                    }
-                  },
                   "taken": {
                     "value": {
                       "type": "urn:lorelibrary:problem:duplicate-library-name",
@@ -967,7 +959,7 @@
       "post": {
         "operationId": "restoreLibrary",
         "summary": "Restore an archived library",
-        "description": "No request body. What others left uncommitted is committed first, the library is moved back below topics/, and the entry of the library in wikis.json says active again: one commit in the library, so its revision grows by one. The revision of If-Match is compared before anything is written; it is the one the listing gives for the archived library. 409 when the library is in use: there is nothing to take back.",
+        "description": "No request body. What others left uncommitted is committed first, the library is moved back below topics/, and the entry of the library in wikis.json says active again: one commit in the library, so its revision grows by one. The revision of If-Match is compared before anything is written; it is the one archiving the library answered, which the caller keeps: a listing does not open an archived library. The answer gives that revision and what the library says where it is now. Asked of a library that is in use: 200, the library as reading it gives it, and nothing is written; the revision of If-Match is compared first.",
         "parameters": [
           {
             "name": "If-Match",
@@ -982,7 +974,7 @@
         ],
         "responses": {
           "200": {
-            "description": "Library restored",
+            "description": "Library restored; or in use already, which writes nothing",
             "content": {
               "application/json": {
                 "schema": {
@@ -1033,7 +1025,7 @@
             }
           },
           "409": {
-            "description": "The library is in use, not archived; its directory is below topics/ already",
+            "description": "Something else is below topics/ with the name of the library already, so it cannot be moved back",
             "content": {
               "application/problem+json": {
                 "schema": {
@@ -1231,12 +1223,12 @@
           "title": {
             "type": "string",
             "readOnly": true,
-            "description": "Shown to people, in any language. Read from the config.md of the library: what was given when the library was made or its title last changed, else its name spelled as a title."
+            "description": "Shown to people, in any language. Read from the config.md of the library: what was given when the library was made or its title last changed, else its name spelled as a title. A title changed to an empty string is answered as an empty string, alone and in a listing."
           },
           "description": {
             "type": "string",
             "readOnly": true,
-            "description": "The description of the entry of the library in wikis.json: what was given when the library was made or its description last changed, else its title, which stands in for it. Not trimmed."
+            "description": "The description of the entry of the library in wikis.json: what was given when the library was made or its description last changed, else its title, which stands in for it and follows a new title while the library has no description. Not trimmed."
           },
           "status": {
             "type": "string",
@@ -1247,10 +1239,13 @@
             "readOnly": true
           },
           "revision": {
-            "type": "integer",
+            "type": [
+              "integer",
+              "null"
+            ],
             "minimum": 1,
             "readOnly": true,
-            "description": "The number of commits of the library, whoever made them."
+            "description": "The number of commits of the library, whoever made them. Null where the library is not opened: an archived library in a listing, or asked to be archived again."
           },
           "path": {
             "type": "string",
@@ -1259,16 +1254,22 @@
             "description": "Where the library is, below the library root: topics/<name>, or topics/.archive/<name> once it is archived."
           },
           "created_at": {
-            "type": "string",
+            "type": [
+              "string",
+              "null"
+            ],
             "format": "date-time",
             "readOnly": true,
-            "description": "When the library was made: the time of its first commit."
+            "description": "When the library was made: the time of its first commit, in UTC. Null for an archived library, which is not opened to answer."
           },
           "updated_at": {
-            "type": "string",
+            "type": [
+              "string",
+              "null"
+            ],
             "format": "date-time",
             "readOnly": true,
-            "description": "When the library last changed: the time of its last commit."
+            "description": "When the library last changed: the time of its last commit, whoever made it and in whatever zone, in UTC. Null for an archived library, which is not opened to answer."
           }
         }
       },
@@ -1325,7 +1326,7 @@
             ],
             "maxLength": 2000,
             "pattern": "^[^\\u0000]*$",
-            "description": "Null or absent: the description is left as it is. An empty string clears it."
+            "description": "Null or an empty string clears the description. Absent: it is left as it is."
           }
         }
       },

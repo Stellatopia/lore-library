@@ -603,7 +603,9 @@ class LibraryHub:
         nothing else of it touched, and the indexes that follow from them, that of the library and
         that of the root. ``schema.md`` is Kover's and is not touched. The description of the entry
         of the library in the registry changes with the description of the library, after the
-        commit; its title does not: the title is read from ``config.md``.
+        commit; its title does not: the title is read from ``config.md``. One exception: when only
+        the title is changed and the library has no description, the entry had the title standing
+        in for one, as when the library was made; it is given the new title.
 
         ``expected_revision`` is the revision the caller saw. It is compared before ``sync``
         commits what others left, and compared, ``sync`` and the write run under the lock of the
@@ -621,10 +623,13 @@ class LibraryHub:
                 # What ``sync`` committed is what the work tree holds now, and Git gives it back
                 # without a path being opened: as the library itself reads, no link is followed.
                 text = library.git.content(library.git.head(), CONFIG).decode("utf-8")
+                had_description = bool(frontmatter.load(frontmatter.split(text)[0]).get("description"))
                 changed = frontmatter.replace(text, given).encode("utf-8")
                 revision, commit = library.apply({CONFIG: changed}, "config", "updated config")
             if "description" in given:
                 self._describe(name, given["description"])
+            elif "title" in given and not had_description:
+                self._describe(name, given["title"])  # the title stood in for a description: it follows
             self._write_index()
         return revision, commit
 

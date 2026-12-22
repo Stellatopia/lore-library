@@ -6,17 +6,20 @@ the library and its repository hold. They use real Git in temporary directories 
 """
 
 import json
+import os
 import shutil
+import subprocess
 from datetime import datetime
 
 import jsonschema
 import pytest
-from library_tools import git
+from library_tools import TEST_COMMITTER, git
 
 from files.files_tools import (
     files_client,  # noqa: F401 - the fixture, imported for pytest
 )
 from lore_library import frontmatter, library_git
+from lore_library.library_disk import DiskLibrary
 from lore_library.library_git import LibraryError
 
 COLLECTION = "/v1/libraries"
@@ -66,6 +69,12 @@ def read(client, library):
 def without_the_last_change(library):
     """The body of a library without ``updated_at``, which a write moves."""
     return {key: value for key, value in library.items() if key != "updated_at"}
+
+
+def as_archived(library):
+    """The body of a library that was archived, as a listing gives it: no route opens an archived
+    library, so its revision, which only its repository gives, is null there."""
+    return {**library, "revision": None}
 
 
 def changed(client, library, revision, values):
@@ -194,21 +203,23 @@ def test_an_archived_library_is_moved_listed_as_archived_and_restored(files_clie
     response = moved(files_client, body, 1, "archive")
     assert response.status_code == 200, response.text
     assert response.headers["etag"] == '"2"'
-    assert without_the_last_change(response.json()) == {
-        **without_the_last_change(body),
+    assert response.json() == {  # its revision from the root, the rest from the entry: the library, ...
+        **body,
         "status": "archived",
         "revision": 2,
         "path": "topics/.archive/attendance",
+        "created_at": None,  # ... moved, is not opened again to say when
+        "updated_at": None,
     }
     archived = response.json()
     assert not before.exists() and where(files_client, archived).is_dir()  # the directory was moved
     assert entry(files_client, body)["status"] == "archived"
     assert listed(files_client) == {"items": [], "next_offset": None}
-    both = {"items": [archived], "next_offset": None}  # listed as archived, and among all
+    both = {"items": [as_archived(archived)], "next_offset": None}  # listed as archived, and among all
     assert listed(files_client, status="archived") == listed(files_client, status="all") == both
     problem(files_client.get(item(body)), 409, "library-archived")
 
-    response = moved(files_client, body, 2, "restore")  # the revision the listing gave
+    response = moved(files_client, body, 2, "restore")  # the revision archiving it answered
     assert response.status_code == 200, response.text
     assert response.headers["etag"] == '"3"'
     assert without_the_last_change(response.json()) == {
@@ -216,7 +227,7 @@ def test_an_archived_library_is_moved_listed_as_archived_and_restored(files_clie
         "revision": 3,
     }
     restored = response.json()
-    assert instant(restored["updated_at"]) >= instant(archived["updated_at"])
+    assert instant(restored["updated_at"]) >= instant(body["updated_at"])
     assert before.is_dir() and entry(files_client, body)["status"] == "active"
     assert listed(files_client, status="archived") == {"items": [], "next_offset": None}
     assert read(files_client, body) == response.json()
@@ -258,6 +269,32 @@ def test_a_library_is_one_object_and_is_opened_again_after_it_was_moved(files_cl
     assert held[0].path == where(files_client, body) and libraries.get(body["id"]) is held[0]
 
 
+def test_a_listing_opens_no_library_that_the_service_holds(files_client, monkeypatch):
+    """A library in use is read through the one object the service holds. Opened again for a
+    listing, it would recover the repository while a write might be going on."""
+    libraries = files_client.app.state.libraries
+    body = made(files_client)
+    opened = []
+    opening = DiskLibrary.open
+
+    def counted(owner, path, **options):  # every library opened, by the root or by a route
+        opened.append(opening(path, **options))
+        return opened[-1]
+
+    monkeypatch.setattr(DiskLibrary, "open", classmethod(counted))
+    held = libraries.get(body["id"])  # the object the service holds
+    assert len(opened) == 1
+    assert listed(files_client) == {"items": [body], "next_offset": None}
+    assert listed(files_client, status="all") == {"items": [body], "next_offset": None}
+    assert len(opened) == 1  # the listing opened nothing beside it, ...
+    assert held._root is not None and libraries.get(body["id"]) is held  # ... and closed nothing
+    assert read(files_client, body) == body and len(opened) == 1
+    libraries.forget(body["id"])  # the object is dropped, as after an archive or a restore
+    assert listed(files_client) == {"items": [body], "next_offset": None}
+    assert len(opened) == 2 and libraries.get(body["id"]) is opened[1]  # opened once, and held
+    assert listed(files_client) == {"items": [body], "next_offset": None} and len(opened) == 2
+
+
 @pytest.mark.parametrize("step", ["get", "patch", "archive", "restore"])
 def test_a_library_that_is_not_registered_is_not_found(files_client, step):
     url = f"{COLLECTION}/{NOBODY}"
@@ -271,17 +308,59 @@ def test_a_library_that_is_not_registered_is_not_found(files_client, step):
     assert body["detail"] == f"library-not-found: {NOBODY}"
 
 
-@pytest.mark.parametrize("step", ["get", "patch", "archive"])
-def test_an_archived_library_is_a_conflict_to_every_route_but_restore(files_client, step):
+@pytest.mark.parametrize("step", ["get", "patch"])
+def test_an_archived_library_is_a_conflict_to_every_route_but_archive_and_restore(files_client, step):
     body = made(files_client)
     assert moved(files_client, body, 1, "archive").status_code == 200
     response = {
         "get": files_client.get(item(body)),
         "patch": changed(files_client, body, 2, {"title": "New"}),
-        "archive": files_client.post(f"{item(body)}/archive", headers={"If-Match": '"2"'}),
     }[step]
     body = problem(response, 409, "library-archived")
     assert body["detail"].startswith("library-archived: topics/.archive/attendance is archived")
+
+
+# ---- what changes nothing, as under postgres -------------------------------------------------
+
+
+def test_archiving_an_archived_library_changes_nothing_and_is_200(files_client):
+    body = made(files_client)
+    archived = moved(files_client, body, 1, "archive").json()
+    before = entry(files_client, body), commits(files_client, archived)
+    again = files_client.post(f"{item(body)}/archive", headers={"If-Match": '"1"'})  # any revision: ...
+    assert again.status_code == 200, again.text  # ... an archived library has none to compare
+    assert again.json() == as_archived(archived) and "etag" not in again.headers
+    assert (entry(files_client, body), commits(files_client, archived)) == before
+    assert git("status", "--porcelain", cwd=where(files_client, archived)) == ""
+    assert where(files_client, archived).is_dir() and not where(files_client, body).exists()
+    assert listed(files_client) == {"items": [], "next_offset": None}
+
+
+def test_restoring_a_library_in_use_changes_nothing_and_is_200(files_client):
+    body = made(files_client, title=TITLE)
+    response = moved(files_client, body, 1, "restore")
+    assert response.status_code == 200, response.text
+    assert response.json() == body and response.headers["etag"] == '"1"'
+    assert read(files_client, body) == body  # nothing was written: the same revision, the same commits
+    refused = moved(files_client, body, 2, "restore")  # the revision is looked at, as it is to write
+    assert (
+        problem(refused, 412, "stale-revision")["detail"]
+        == "stale-revision: the library is at revision 1, not 2"
+    )
+    assert read(files_client, body) == body
+
+
+def test_a_change_that_changes_nothing_is_not_a_commit(files_client):
+    body = made(files_client, title=TITLE, description=HOURS)
+    for values in ({"title": TITLE}, {"description": HOURS}, {"title": TITLE, "description": HOURS}):
+        response = changed(files_client, body, 1, values)
+        assert response.status_code == 200, response.text
+        assert response.json() == body and response.headers["etag"] == '"1"'
+    assert commits(files_client, body) == ["init: attendance"]
+    assert problem(changed(files_client, body, 2, {"title": TITLE}), 412, "stale-revision")
+    (where(files_client, body) / "notes.md").write_text("by hand\n", encoding="utf-8")
+    assert changed(files_client, body, 1, {"title": TITLE}).json() == body  # and commits nothing of others
+    assert git("status", "--porcelain", cwd=where(files_client, body)).strip() == "?? notes.md"
 
 
 # ---- what is asked of a change ---------------------------------------------------------------
@@ -383,6 +462,54 @@ def test_a_body_that_is_not_json_is_malformed_and_one_of_another_media_is_refuse
     assert read(files_client, body) == body
 
 
+def test_a_description_given_as_null_or_as_nothing_clears_it(files_client):
+    """As under ``postgres``: a description given as null clears it, and so does an empty text."""
+    body = made(files_client, title=TITLE, description=HOURS)
+    response = changed(files_client, body, 1, {"description": None})
+    assert response.status_code == 200, response.text
+    cleared = {**body, "description": "", "revision": 2}
+    assert without_the_last_change(response.json()) == without_the_last_change(cleared)
+    assert config(files_client, body)["description"] == entry(files_client, body)["description"] == ""
+    assert read(files_client, body) == response.json()
+    response = changed(files_client, cleared, 2, {"title": "考勤制度"})  # a library without a description ...
+    assert response.json()["description"] == "考勤制度"  # ... again: its entry follows the new title
+    body = made(files_client, name="empty-text", title=TITLE, description=HOURS)
+    response = changed(files_client, body, 1, {"description": ""})
+    assert response.status_code == 200 and response.json()["description"] == "", response.text
+    assert entry(files_client, body)["description"] == ""
+    body = made(files_client, name="null-when-made", description=None)
+    assert body["description"] == body["title"]  # null makes no description: the title stands in
+
+
+def test_an_empty_title_is_empty_alone_and_in_a_listing_and_is_written_as_given(files_client):
+    """The name is not spelled in place of a title a route is given: a library then reads the same
+    alone and in a listing."""
+    body = made(files_client)
+    response = changed(files_client, body, 1, {"title": ""})
+    assert response.status_code == 200, response.text
+    assert config(files_client, body)["title"] == ""  # written as given, not replaced by the name
+    assert response.json()["title"] == ""
+    assert read(files_client, body) == response.json()
+    assert listed(files_client)["items"] == listed(files_client, status="all")["items"] == [response.json()]
+
+
+@pytest.mark.parametrize("described", [None, HOURS], ids=["never-described", "described"])
+def test_the_description_of_the_entry_follows_a_new_title_only_where_the_title_stood_in_for_one(
+    files_client, described
+):
+    body = made(files_client, title=TITLE, **({"description": described} if described else {}))
+    response = changed(files_client, body, 1, {"title": "考勤制度"})
+    assert response.status_code == 200, response.text
+    assert (
+        response.json()["description"]
+        == entry(files_client, body)["description"]
+        == (described or "考勤制度")
+    )
+    fields = config(files_client, body)
+    assert fields["description"] == described if described else not fields.get("description")
+    assert listed(files_client)["items"] == [response.json()]
+
+
 # ---- the listing -----------------------------------------------------------------------------
 
 
@@ -422,6 +549,72 @@ def test_a_library_is_read_from_its_own_files_while_a_library_beside_it_cannot_b
     refused = files_client.get(COLLECTION)
     assert refused.status_code == 503 and refused.json()["detail"] == "not-a-directory: broken"
     assert read(files_client, body) == body
+
+
+@pytest.mark.parametrize("step", ["archive", "restore"])
+def test_archiving_or_restoring_is_answered_without_a_new_listing(files_client, monkeypatch, step):
+    """The step is written by then. Its answer is made from what the root gave, from the entry of the
+    library and from the library where it is now, not from a listing: a listing that fails (a
+    library beside it that cannot be listed, say) is no reason to answer 503 to a step that
+    succeeded."""
+    hub = files_client.app.state.hub
+    body = made(files_client)
+    if step == "restore":
+        body = moved(files_client, body, 1, "archive").json()
+
+    def refusing(status="active"):
+        raise LibraryError("not-a-directory", "a library beside it")
+
+    monkeypatch.setattr(hub, "libraries", refusing)
+    response = moved(files_client, body, body["revision"], step)
+    assert response.status_code == 200, response.text
+    assert response.headers["etag"] == f'"{body["revision"] + 1}"'
+    answered = response.json()
+    assert answered["status"] == ("archived" if step == "archive" else "active")
+    assert where(files_client, answered).is_dir()
+    monkeypatch.undo()  # the listing works again: the answer was what it lists
+    if step == "archive":
+        assert listed(files_client, status="archived")["items"] == [as_archived(answered)]
+    else:
+        assert read(files_client, body) == answered
+
+
+def committed_by_hand(directory, when):
+    """A commit someone else makes in the library, at ``when``, written in the zone it names."""
+    environment = {name: value for name, value in os.environ.items() if not name.startswith("GIT_")}
+    environment["GIT_COMMITTER_DATE"] = when
+    result = subprocess.run(
+        [
+            "git",
+            "-C",
+            str(directory),
+            "-c",
+            f"user.name={TEST_COMMITTER[0]}",
+            "-c",
+            f"user.email={TEST_COMMITTER[1]}",
+            "-c",
+            "commit.gpgsign=false",
+            "commit",
+            "--allow-empty",
+            "-m",
+            "by hand",
+        ],
+        env=environment,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert result.returncode == 0, result.stderr
+
+
+def test_the_times_of_a_library_are_utc_whatever_the_zone_its_commits_were_made_in(files_client):
+    body = made(files_client)
+    committed_by_hand(where(files_client, body), "2026-12-21T18:30:00+08:00")
+    response = files_client.get(item(body))
+    assert response.status_code == 200, response.text
+    assert response.json()["updated_at"] == "2026-12-21T10:30:00Z" and response.json()["revision"] == 2
+    assert response.json()["created_at"] == body["created_at"]  # of the first commit, still in UTC
+    assert listed(files_client)["items"] == [response.json()]
 
 
 # ---- a write that fails ----------------------------------------------------------------------
@@ -490,15 +683,24 @@ def test_what_others_left_uncommitted_is_not_committed_by_a_read(files_client):
 @pytest.mark.parametrize("step", ["archive", "restore"])
 def test_archiving_or_restoring_at_another_revision_is_refused_and_nothing_is_moved(files_client, step):
     body = made(files_client)
-    if step == "restore":  # a library to restore: archived at revision 2
-        assert moved(files_client, body, 1, "archive").status_code == 200
-    library = read_listed(files_client, body, step)
-    response = moved(files_client, body, library["revision"] + 1, step)
+    if step == "restore":  # a library to restore: archived, at the revision archiving it answered
+        body = moved(files_client, body, 1, "archive").json()
+    response = moved(files_client, body, body["revision"] + 1, step)
     assert problem(response, 412, "stale-revision")["detail"].startswith("stale-revision: ")
-    assert listed(files_client, status="all")["items"] == [library]
-    assert where(files_client, library).is_dir()
+    listed_as = body if step == "archive" else as_archived(body)  # archived: not opened by a listing
+    assert listed(files_client, status="all")["items"] == [listed_as]
+    assert where(files_client, body).is_dir()
 
 
-def read_listed(client, body, step):
-    """The library as the listing of its status gives it."""
-    return listed(client, status="archived" if step == "restore" else "active")["items"][0]
+@pytest.mark.parametrize("step", ["archive", "restore"])
+@pytest.mark.parametrize("given", [None, "1"], ids=["missing", "malformed"])
+def test_archiving_or_restoring_is_refused_without_one_well_formed_revision(files_client, step, given):
+    body = made(files_client)
+    if step == "restore":
+        body = moved(files_client, body, 1, "archive").json()
+    before = entry(files_client, body), commits(files_client, body)
+    response = files_client.post(f"{item(body)}/{step}", headers={} if given is None else {"If-Match": given})
+    problem(
+        response, 428 if given is None else 422, "missing-precondition" if given is None else "invalid-input"
+    )
+    assert (entry(files_client, body), commits(files_client, body)) == before  # nothing was written
