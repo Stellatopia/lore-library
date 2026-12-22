@@ -84,6 +84,8 @@ def test_history_page_lists_commits_newest_first(tmp_path, monkeypatch):
         page = client.get(f"/page/libraries/{library_id}/history?{urlencode({'path': path})}")
         assert page.status_code == 200, page.text
         assert "改过 2 次" in page.text
+        root = str(client.app.state.libraries.get(library_id).path)
+        assert root not in page.text
         assert page.text.index("expire") < page.text.index("ingest")
         assert "换新规定" in page.text
         rows = page.text.count('<tr class="history-row">')
@@ -116,6 +118,9 @@ def test_revision_page_shows_the_content_of_that_version(tmp_path, monkeypatch):
         assert second.status_code == 200, second.text
         assert "不是现在的内容" in second.text
         assert "lore_status: &quot;expired&quot;" in second.text
+        root = str(client.app.state.libraries.get(library_id).path)
+        assert root not in first.text
+        assert root not in second.text
 
 
 def test_history_errors_are_the_existing_error_pages(tmp_path, monkeypatch):
@@ -134,6 +139,13 @@ def test_history_errors_are_the_existing_error_pages(tmp_path, monkeypatch):
         )
         assert mistyped.status_code == 422, mistyped.text
         assert "invalid-input" in mistyped.text
+
+        # revision 1 is the initial commit of the library, before the file was uploaded
+        absent = client.get(
+            f"/page/libraries/{library_id}/history/view?{urlencode({'path': path, 'revision': 1})}"
+        )
+        assert absent.status_code == 404, absent.text
+        assert "path-not-found" in absent.text
 
         no_path = client.get(f"/page/libraries/{library_id}/history")
         assert no_path.status_code == 422, no_path.text
