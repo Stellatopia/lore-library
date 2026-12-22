@@ -799,6 +799,7 @@ def test_the_plan_prompt_tells_how_to_write_a_slug(compiled):
     assert "小写字母" in prompt and "连字符" in prompt and "字母开头" in prompt and "60" in prompt
     assert "来源的路径" in prompt and "不写进" in prompt
     assert "不能一样" in prompt
+    assert "也不能和上面“库里现有的文章”里的任何一个一样" in prompt
 
 
 def test_a_report_of_a_duplicate_slug_names_both_articles(compiled):
@@ -814,6 +815,9 @@ def test_a_report_of_a_duplicate_slug_names_both_articles(compiled):
     assert {"path": "articles[1].slug", "code": "duplicate-slug", "detail": SLUG} in report["errors"]
     detail = report["failure_detail"]
     assert "articles[1]" in detail and "duplicate-slug" in detail and "articles[0]" in detail
+    line = [item for item in detail.splitlines() if "duplicate-slug" in item][0]
+    assert line.index("articles[0]") < line.index("要不一样")  # who is at fault, then the rule
+    assert "。。" not in detail and "。；" not in detail and "。，" not in detail
     assert report["model_calls"] == 1
 
 

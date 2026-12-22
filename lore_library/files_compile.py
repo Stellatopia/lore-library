@@ -386,23 +386,21 @@ def _check_plan(plan, uncovered, forced, readable, records, limit, shown_chars):
 
 
 PLAN_FAULTS = {
-    "invalid-plan": "articles、drop、not_covered 都要是列表，每篇文章是一个对象，"
-    "action 是 create 或 update。",
+    "invalid-plan": "articles、drop、not_covered 都要是列表，每篇文章是一个对象，action 是 create 或 update",
     "uncovered-source-missing": "这份未覆盖的来源没有被任何文章的 sources 列出，也没有放进 not_covered；"
-    "把它写进某篇的 sources 或 not_covered。",
+    "把它写进某篇的 sources 或 not_covered",
     "flagged-article-missing": "这篇被标记或过时的文章没有出现在计划里；"
-    "以 action=update 写进 articles，或放进 drop。",
+    "以 action=update 写进 articles，或放进 drop",
     "invalid-slug": "标识只能用小写字母、数字和连字符，字母开头，不超过 60 个字符；"
-    "来源的路径写在 sources 里，不写在标识里。",
-    "duplicate-slug": "同一次计划里每篇文章的标识要不一样，给其中一篇换一个。",
-    "slug-exists": "create 的标识要是一个新的：库里已经有一篇用它，换一个标识，或改成 action=update。",
-    "slug-not-found": "update 的标识要在“库里现有的文章”那张单子里：改成 action=create，"
-    "或用那张单子里的标识。",
-    "invalid-category": "category 只能是 concept、topic 或 reference。",
-    "empty-sources": "每篇文章至少列一份 raw/ 下的来源。",
-    "source-outside-raw": "sources 里只能写 raw/ 下的路径。",
-    "source-not-found": "sources 里的路径要在上面给出的来源清单里。",
-    "input-too-large": "这一篇的来源加起来太长；把其中一些分给别的文章或放进 not_covered。",
+    "来源的路径写在 sources 里，不写在标识里",
+    "duplicate-slug": "同一次计划里每篇文章的标识要不一样，给其中一篇换一个",
+    "slug-exists": "create 的标识要是一个新的：库里已经有一篇用它，换一个标识，或改成 action=update",
+    "slug-not-found": "update 的标识要在“库里现有的文章”那张单子里：改成 action=create，或用那张单子里的标识",
+    "invalid-category": "category 只能是 concept、topic 或 reference",
+    "empty-sources": "每篇文章至少列一份 raw/ 下的来源",
+    "source-outside-raw": "sources 里只能写 raw/ 下的路径",
+    "source-not-found": "sources 里的路径要在上面给出的来源清单里",
+    "input-too-large": "这一篇的来源加起来太长；把其中一些分给别的文章或放进 not_covered",
 }
 
 
@@ -426,7 +424,8 @@ def _plan_fault_lines(errors, plan):
             if title:
                 note += f"，这篇给的标题是“{title}”"
         if code == "duplicate-slug" and detail in first_seen:
-            note += f"；它和 articles[{first_seen[detail]}] 用的是同一个标识"
+            # the naming comes before the rule, so one reads who is at fault and then how to fix it
+            note = f"它和 articles[{first_seen[detail]}] 用的是同一个标识；{note}"
         lines.append(f"{where} {code}：{note}。")
     return "\n".join(lines)
 
