@@ -63,6 +63,7 @@ from lore_library.citations import RawSource, split_lines
 from lore_library.clock import today
 from lore_library.frontmatter import FrontmatterError
 from lore_library.library_git import LibraryError, LibraryGit, refuse_inside_repository, utc_now
+from lore_library.source_view import PageMap, SourceFileError, make_raw_source
 from lore_library.sources import count_lines
 
 INDEX = "_index.md"
@@ -850,6 +851,54 @@ class DiskLibrary:
             fields.get("title", ""),
             line_offset,
         )
+
+    def read_bytes(self, path):
+        """The bytes of any one file of the library below ``raw/``, ``wiki/`` or ``lore/``. A path
+        outside them, or one there is no file at, is ``invalid-source-file``."""
+        with self._lock:
+            parts = path.split("/") if isinstance(path, str) else []
+            if len(parts) < 2 or parts[0] not in (RAW, WIKI, LORE):
+                raise LibraryError("invalid-source-file", str(path))
+            data = _load(self._root, path)
+            if data is None:
+                raise LibraryError("invalid-source-file", path)
+            return data
+
+    def read_source(self, path):
+        """A raw file as ``source_view`` reads it: the bytes of the file and, for a PDF, the page
+        of every line of its body, from the position map beside it. The original of a PDF is
+        checked against the digest it is named by first: one that no longer matches is
+        ``source-integrity-failure``. A file that is not there or cannot be read is
+        ``invalid-source-file``; so is one whose recorded line count is not the count of its body.
+
+        The map is read from the file beside the raw file, which carries the name of it: a raw file
+        named ``…-2.md`` keeps its map beside it, under ``lore/sources/<type>/``.
+        """
+        with self._lock:
+            fields, _, _, _ = self._read_raw(path)
+            pages = None
+            if fields.get("lore_format") == "pdf":
+                pages = self._pages(path, fields)
+            try:
+                return make_raw_source(path, _load(self._root, path), pages)
+            except SourceFileError as error:
+                raise LibraryError("invalid-source-file", str(error)) from None
+
+    def _pages(self, path, fields):
+        """The position map of the PDF whose raw file is at ``path``, or None when it has none. The
+        original of the PDF is checked against the digest it is named by first."""
+        digest = fields.get("lore_sha256")
+        original = f"{LORE}/originals/{digest}.pdf"
+        data = _load(self._root, original)
+        if not isinstance(digest, str) or data is None or _digest(data) != digest:
+            raise LibraryError("source-integrity-failure", original)
+        name = path.rsplit("/", 1)[-1].removesuffix(".md")
+        kind = path.split("/")[1]
+        held = _load(self._root, f"{LORE}/sources/{kind}/{name}.json")
+        if held is None:
+            return None
+        starts = json.loads(held.decode("utf-8"))["page_starts"]
+        return PageMap(starts, int(fields["lore_line_count"]))
 
     def _path_of(self, source_id):
         unreadable = []
