@@ -17,6 +17,7 @@ faults of the configuration and of the environment, which would not heal while t
 they are not answered with 503.
 """
 
+import asyncio
 import fcntl
 import hashlib
 import json
@@ -31,13 +32,16 @@ from typing import Annotated
 
 from fastapi import APIRouter, Depends, Request
 from fastapi.responses import JSONResponse
+from starlette.requests import ClientDisconnect
 
 from lore_library import contracts
+from lore_library.clock import today
 from lore_library.config import FILES, Settings
-from lore_library.library_disk import DiskLibrary
+from lore_library.library_disk import DiskLibrary, raw_file
 from lore_library.library_git import LibraryError
 from lore_library.library_hub import HUB, STATUSES, TOPICS, LibraryHub
 from lore_library.problems import Problem
+from lore_library.sources import FORMATS, MAX_BYTES, validate_upload
 
 LIBRARY_CONTRACT = "library-and-sources.openapi.json"
 REFUSED = "Service startup refused: "
@@ -185,6 +189,8 @@ KINDS = {
     "library-archived": "library-archived",
     "library-exists": "duplicate-library-name",
     "stale-revision": "stale-revision",
+    "invalid-source-file": "invalid-source-file",
+    "source-not-found": "source-not-found",
     "hub-unavailable": "storage-failure",
     "hub-misconfigured": "storage-failure",
     "library-inside-repository": "storage-failure",
@@ -523,6 +529,171 @@ def restore_library(request: Request, library_id: str):
     return library_response(described(record_held(hub, library), library, revision))
 
 
+# -- the sources: what a request asks ---------------------------------------------------------
+
+SOURCE_COLLECTION = ITEM + "/sources"
+SOURCE_ITEM = SOURCE_COLLECTION + "/{source_id}"
+UPLOAD_DEADLINE = 15  # seconds for receiving one upload body, counted from request admission
+
+
+async def upload_body(request: Request):
+    """The bytes of the body, at most ``MAX_BYTES`` of them within ``UPLOAD_DEADLINE`` seconds.
+
+    Not ``application/octet-stream``, or encoded another way than identity, is 415. A longer or
+    stalled body is rejected with 413 or 408 and its connection closed: the rest of the request is
+    neither read nor buffered.
+    """
+    encoding = request.headers.get("content-encoding", "identity").strip().lower()
+    media = request.headers.get("content-type", "").split(";", 1)[0].strip().lower()
+    if media != "application/octet-stream" or encoding not in ("", "identity"):
+        raise Problem("unsupported-media-type")
+    declared = request.headers.get("content-length")
+    if declared and (not declared.isdigit() or int(declared) > MAX_BYTES):
+        raise Problem("source-too-large", close=True)
+    loop = asyncio.get_running_loop()
+    deadline = loop.time() + UPLOAD_DEADLINE
+    chunks, received = [], 0
+    try:
+        async with asyncio.timeout_at(deadline):
+            async for chunk in request.stream():
+                if loop.time() > deadline:
+                    raise Problem("upload-timeout", close=True)
+                received += len(chunk)
+                if received > MAX_BYTES:
+                    raise Problem("source-too-large", close=True)
+                chunks.append(chunk)
+    except (TimeoutError, ClientDisconnect):
+        raise Problem("upload-timeout", close=True) from None
+    return b"".join(chunks)
+
+
+async def filename_parameter(request: Request):
+    values = request.query_params.getlist("filename")
+    if len(values) != 1 or set(request.query_params) - {"filename"}:
+        raise invalid()
+    return values[0]
+
+
+Body = Annotated[bytes, Depends(upload_body)]
+Filename = Annotated[str, Depends(filename_parameter)]
+
+
+# -- the sources: what a response says ---------------------------------------------------------
+
+
+def held_source(library, digest):
+    """The record of the raw file whose id is ``digest``, or None when no file is known by it."""
+    return next((record for record in library.sources() if record["source_id"] == digest), None)
+
+
+def source_body(library_id, record, versions, revision):
+    """The source of one raw file in a response: what ``postgres`` says of one, and what ``files``
+    says besides.
+
+    ``id`` and ``sha256`` are the source id, the 64 digits of the sha256 of the upload (of the body,
+    of a file the library stored without ``lore_`` fields). ``version`` is the revision of the
+    commit that added the raw file, the revision of the library now when that commit cannot be
+    told. ``created_at`` is the day the file says it was ingested, at midnight: the day alone is
+    exact. A file stored by hand names no ``lore_filename`` and no ``lore_format``: its own name
+    and extension stand in for them.
+    """
+    path = record["path"]
+    name = path.rsplit("/", 1)[-1]
+    suffix = name.rsplit(".", 1)[1].lower() if "." in name else ""
+    ingested = record["ingested"]
+    return {
+        "id": record["source_id"],
+        "library_id": library_id,
+        "filename": record["filename"] or name,
+        "format": record["format"] or FORMATS.get(f".{suffix}", "md"),
+        "version": versions.get(path, revision),
+        "byte_size": record["byte_size"],
+        "sha256": record["source_id"],
+        "created_at": f"{ingested}T00:00:00Z" if ingested else None,
+        "path": path,
+        "type": record["type"],
+        "line_count": record["line_count"],
+        "status": record["status"],
+    }
+
+
+def said(library, library_id, record):
+    """The source in a response, its version read through the cache of the library."""
+    return source_body(library_id, record, library.source_versions(), library.revision())
+
+
+# -- the sources: the routes -------------------------------------------------------------------
+
+sources = APIRouter()
+
+
+@sources.post(SOURCE_COLLECTION, status_code=201, operation_id="createSource")
+def create_source(
+    library_id: str,
+    data: Body,
+    filename: Filename,
+    library: DiskLibrary = Depends(opened_library),  # noqa: B008 - as the design writes it
+):
+    """One upload, one commit of the library (``ingest``), the bytes the body of its raw file.
+
+    The name and the bytes are checked as ``postgres`` checks them: an extension it does not take
+    is 415, more than ``MAX_BYTES`` 413, bytes that are not text without a BOM or a NUL, or no
+    bytes at all, 422. The bytes the library holds already are answered 200, as they were answered
+    the first time, and nothing is written. A new upload goes where the extension of the name puts
+    it (``.md`` below ``raw/articles/``, ``.csv`` and ``.jsonl`` below ``raw/data/``): what others
+    left uncommitted is committed by ``sync`` first, then ``apply`` swaps the file in and commits
+    it, under the lock of the library.
+    """
+    validate_upload(filename, data)  # the format it gives names nothing here: the file name does
+    digest = hashlib.sha256(data).hexdigest()
+    if (record := held_source(library, digest)) is None:
+        taken = [other["path"].rsplit("/", 1)[-1] for other in library.sources()]
+        path, content = raw_file(filename, data, ingested=today(), taken=taken)
+        library.sync()
+        library.apply({path: content}, "ingest", filename)
+        record = held_source(library, digest)  # the commit carries the file: it is there now
+        created, location = True, {"Location": f"{SOURCE_COLLECTION.format(library_id=library_id)}/{digest}"}
+    else:
+        created, location = False, {}
+    return JSONResponse(
+        said(library, library_id, record), status_code=201 if created else 200, headers=location
+    )
+
+
+@sources.get(SOURCE_COLLECTION, operation_id="listSources")
+def list_sources(
+    request: Request,
+    library_id: str,
+    library: DiskLibrary = Depends(opened_library),  # noqa: B008 - as the design writes it
+):
+    """The sources of the library, by the day each was ingested and then by name, a page as under
+    ``postgres``. A raw file whose front matter cannot be read costs its own place alone: it is
+    left out of the page, and its path is said in ``warnings``."""
+    limit = integer(request, "limit", *LIMIT)
+    offset = integer(request, "offset", 0, 0, OFFSET_MOST)
+    unreadable = []
+    records = library.sources(unreadable=unreadable)
+    items = [said(library, library_id, record) for record in records[offset : offset + limit]]
+    page = {
+        "items": items,
+        "next_offset": offset + limit if len(records) > offset + limit else None,
+    }
+    if unreadable:
+        page["warnings"] = unreadable
+    return page
+
+
+@sources.get(SOURCE_ITEM, operation_id="getSource")
+def get_source(
+    library_id: str,
+    source_id: str,
+    library: DiskLibrary = Depends(opened_library),  # noqa: B008 - as the design writes it
+):
+    """The source whose id is ``source_id``: 404 when no raw file of the library is known by it,
+    422 ``invalid-source-file`` when the one that is cannot be read."""
+    return said(library, library_id, library.record(source_id))
+
+
 # -- the application -------------------------------------------------------------------------
 
 
@@ -538,3 +709,4 @@ def register(app):
     join when their Issues do."""
     app.add_exception_handler(LibraryError, library_problem)
     app.include_router(libraries)
+    app.include_router(sources)

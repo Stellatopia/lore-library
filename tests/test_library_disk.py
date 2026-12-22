@@ -394,6 +394,7 @@ def test_the_raw_file_of_a_text_upload_is_the_upload_behind_its_front_matter(lib
             "ingested": "2026-12-20",
             "status": "current",
             "line_count": 2,
+            "byte_size": len(file),
             "line_offset": 15,
             "content_sha256": sha256(FIRST),
             "stored_sha256": sha256(FIRST),

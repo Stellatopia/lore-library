@@ -577,6 +577,8 @@ class DiskLibrary:
         self._wiki_id = None  # the identity the library was opened for; no write may change it
         self._counted = None  # the HEAD whose commits were counted last, and their number
         self._revision = 0
+        self._versions_head = None  # the HEAD the versions of the raw files were read at
+        self._versions = {}  # the path of a raw file, the revision of the commit that added it
 
     def __enter__(self):
         return self
@@ -746,21 +748,53 @@ class DiskLibrary:
                 os.close(raw)
         return sorted(records, key=lambda record: (record["ingested"], record["path"]))
 
+    def source_versions(self):
+        """The revision of the commit that added each raw file, by its path below the library.
+
+        Counted once per HEAD: one ``git rev-list HEAD``, oldest first, its nth commit being the
+        revision n; and one ``git log`` of the files added below ``raw/``. A file whose adding
+        commit cannot be told, as one that was there before the history began, has none here: the
+        caller answers the revision the library is at now for it.
+        """
+        with self._lock:
+            head = self.git.head()
+            if head != self._versions_head:
+                numbers = {
+                    commit: number
+                    for number, commit in enumerate(reversed(self.git.run("rev-list", "HEAD").split()), 1)
+                }
+                versions, commit = {}, None
+                listing = self.git.run(
+                    "log", "--diff-filter=A", "--name-only", "--format=%H", "--", f"{RAW}/"
+                )
+                for line in listing.split("\n"):
+                    if re.fullmatch(r"[0-9a-f]{40}", line):
+                        commit = line
+                    elif line:
+                        versions[line] = numbers.get(commit)
+                self._versions, self._versions_head = versions, head
+            return dict(self._versions)
+
     def _read_raw(self, path):
-        """The front matter and the body of the raw file at ``path``, and by how many lines the file
-        is ahead of its body."""
+        """The front matter, the body and the size on disk of the raw file at ``path``, and by how
+        many lines the file is ahead of its body."""
         data = _load(self._root, path)
         if data is None:
             raise LibraryError("source-not-found", path)
         try:
             text = data.decode("utf-8")
             head, body = frontmatter.split(text)
-            return frontmatter.load(head), body, text.count("\n", 0, len(text) - len(body))
+            return (
+                frontmatter.load(head),
+                body,
+                text.count("\n", 0, len(text) - len(body)),
+                len(data),
+            )
         except (UnicodeDecodeError, FrontmatterError):
             raise LibraryError("invalid-source-file", path) from None
 
     def _raw_record(self, path):
-        fields, body, line_offset = self._read_raw(path)
+        fields, body, line_offset, byte_size = self._read_raw(path)
         digest = _digest(body.encode("utf-8"))
         return {
             "path": path,
@@ -772,6 +806,7 @@ class DiskLibrary:
             "ingested": fields.get("ingested", ""),
             "status": fields.get("lore_status", "current"),
             "line_count": count_lines(body.encode("utf-8")),
+            "byte_size": byte_size,  # the raw file as it is on disk, front matter included
             "content_sha256": digest,  # the body as it is on disk
             "stored_sha256": fields.get("lore_body_sha256"),  # the body as it was stored; None if unknown
             "line_offset": line_offset,  # the line in an editor is the line of the body plus this
@@ -786,16 +821,26 @@ class DiskLibrary:
     def lines(self, source_id, first, last):
         """Lines ``first`` to ``last`` of the body of a raw file, counted from its first line."""
         with self._lock:
-            _, body, _ = self._read_raw(self._path_of(source_id))
+            _, body, _, _ = self._read_raw(self._path_of(source_id))
             if not 1 <= first <= last:
                 raise ValueError("lines are counted from 1, the first not after the last")
             return list(split_lines(body)[first - 1 : last])
+
+    def record(self, source_id):
+        """The record of the raw file whose id is ``source_id``, as ``sources()`` lists one.
+
+        The file is found the way ``source()`` finds it: among the files whose front matter can be
+        read, and then, by the ids it may be known by, among those it cannot. ``source-not-found``
+        when no file is known by the id, ``invalid-source-file`` when the one that is cannot be read.
+        """
+        with self._lock:
+            return self._raw_record(self._path_of(source_id))
 
     def raw_source(self, path):
         """A raw file as ``citations`` checks it. A file that recorded no digest of its body is
         checked without rule 5."""
         with self._lock:
-            fields, body, line_offset = self._read_raw(path)
+            fields, body, line_offset, _ = self._read_raw(path)
         recorded = fields.get("lore_body_sha256")
         return RawSource(
             path,
