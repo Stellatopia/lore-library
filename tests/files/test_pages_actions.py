@@ -189,3 +189,111 @@ def test_page_posts_accept_only_the_same_origin(tmp_path, monkeypatch):
             follow_redirects=False,
         )
         assert by_origin.status_code == 303
+
+
+# ---- uploads and sources that carry validity on the pages: LL-197 -------------------------------
+
+
+def test_the_upload_form_takes_validity_and_reason(tmp_path, monkeypatch):
+    with make_client(tmp_path, monkeypatch) as client:
+        library_id = client.post("/v1/libraries", json={"name": "handbook"}).json()["id"]
+        response = post(
+            client,
+            f"/page/libraries/{library_id}/sources",
+            files={"file": ("leave.md", LEAVE.encode("utf-8"), "text/markdown")},
+            data={"valid_from": "2026-01-01", "valid_until": "2026-12-31", "reason": "年底换版"},
+            follow_redirects=False,
+        )
+        assert response.status_code == 303, response.text
+        page = client.get(response.headers["location"]).text
+        assert "2026-12-31" in page
+        assert "2026-01-01" in page
+        assert "年底换版" in page
+
+
+def test_the_upload_form_shows_a_bad_date_as_an_error_page(tmp_path, monkeypatch):
+    with make_client(tmp_path, monkeypatch) as client:
+        library_id = client.post("/v1/libraries", json={"name": "handbook"}).json()["id"]
+        response = post(
+            client,
+            f"/page/libraries/{library_id}/sources",
+            files={"file": ("leave.md", LEAVE.encode("utf-8"), "text/markdown")},
+            data={"valid_until": "2026-13-01"},
+        )
+        assert response.status_code == 422, response.text
+        assert "valid_until" in response.text
+        assert "YYYY-MM-DD" in response.text
+
+
+def test_the_upload_form_takes_a_blank_reason_as_not_filled(tmp_path, monkeypatch):
+    """A reason of spaces alone on the form is a reason not filled, not the empty text the API
+    refuses: the form is read by hand, a stray space should not cost an error page."""
+    with make_client(tmp_path, monkeypatch) as client:
+        library_id = client.post("/v1/libraries", json={"name": "handbook"}).json()["id"]
+        response = post(
+            client,
+            f"/page/libraries/{library_id}/sources",
+            files={"file": ("leave.md", LEAVE.encode("utf-8"), "text/markdown")},
+            data={"reason": "   "},
+            follow_redirects=False,
+        )
+        assert response.status_code == 303, response.text
+        page = client.get(response.headers["location"]).text
+        assert "原因" not in page.split('<details class="frontmatter"', 1)[0]  # no reason line at all
+
+
+def upload_with_validity(client, library_id):
+    response = client.post(
+        f"/v1/libraries/{library_id}/sources",
+        params={
+            "filename": "leave.md",
+            "valid_from": "2026-01-01",
+            "valid_until": "2026-12-31",
+            "reason": "年底换版",
+        },
+        content=LEAVE.encode("utf-8"),
+        headers={"Content-Type": "application/octet-stream"},
+    )
+    assert response.status_code == 201, response.text
+    return response.json()
+
+
+def view_of(client, library_id, source):
+    return client.get(f"/page/libraries/{library_id}/view", params={"path": source["path"]}).text
+
+
+def test_the_source_page_shows_the_validity_outside_the_front_matter(tmp_path, monkeypatch):
+    with make_client(tmp_path, monkeypatch) as client:
+        library_id = client.post("/v1/libraries", json={"name": "handbook"}).json()["id"]
+        source = upload_with_validity(client, library_id)
+        page = view_of(client, library_id, source)
+        assert "有效期" in page
+        assert "2026-01-01" in page and "2026-12-31" in page
+        assert "（含当天）" in page
+        assert "年底换版" in page
+        details_at = page.index('<details class="frontmatter"')
+        for mark in ("有效期", "2026-12-31", "年底换版"):
+            assert page.index(mark) < details_at  # shown without opening the front matter
+
+
+def test_the_source_page_of_a_source_without_validity_says_so(tmp_path, monkeypatch):
+    with make_client(tmp_path, monkeypatch) as client:
+        library_id = client.post("/v1/libraries", json={"name": "handbook"}).json()["id"]
+        path = upload(client, library_id, "leave.md", LEAVE)
+        page = view_of(client, library_id, {"path": path})
+        assert "没填" in page
+        assert "lore_valid" not in page.split('<details class="frontmatter"', 1)[0]
+
+
+def test_a_cleared_valid_until_shows_the_day_that_is_left(tmp_path, monkeypatch):
+    with make_client(tmp_path, monkeypatch) as client:
+        library_id = client.post("/v1/libraries", json={"name": "handbook"}).json()["id"]
+        source = upload_with_validity(client, library_id)
+        cleared = client.patch(
+            f"/v1/libraries/{library_id}/sources/{source['id']}",
+            json={"valid_from": None, "valid_until": None},
+        )
+        assert cleared.status_code == 200, cleared.text
+        page = view_of(client, library_id, source)
+        assert "没填" in page
+        assert "2026-12-31" not in page.split('<details class="frontmatter"', 1)[0]

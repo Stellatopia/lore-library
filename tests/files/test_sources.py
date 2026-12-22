@@ -8,6 +8,7 @@ hold. They use real Git in temporary directories and no database.
 import hashlib
 import threading
 import time
+from datetime import date
 
 import jsonschema
 import pytest
@@ -16,6 +17,7 @@ from library_tools import git
 from files.files_tools import (
     files_client,  # noqa: F401 - the fixture, imported for pytest
 )
+from lore_library.files_versions import CURRENT_PAST_DETAIL
 
 COLLECTION = "/v1/libraries"
 SOURCES = COLLECTION + "/{library_id}/sources"
@@ -572,3 +574,166 @@ def test_an_upload_does_not_cover_a_raw_file_that_cannot_be_read(files_client):
     second = ingested(files_client, library["id"], "x.md", b"a body of its own\n")
     assert second["path"].endswith("-x-2.md")  # not the name of the broken file
     assert broken.read_bytes() == b"---\ntitle: [\n---\n\nbroken\n"  # not one byte of it
+
+
+# ---- uploads that carry validity: LL-197 ----------------------------------------------------
+
+
+def front_of(client, library, source):
+    """The front matter and the body of the raw file of one source, as they are stored."""
+    raw = (where(client, library) / source["path"]).read_bytes()
+    opening, body = raw.split(b"\n---\n\n", 1)
+    return opening.decode("utf-8"), body
+
+
+def test_an_upload_that_carries_validity_writes_it_in_the_front_matter(files_client):
+    library = made(files_client)
+    response = upload(
+        files_client,
+        library["id"],
+        "Rules.md",
+        FIRST,
+        valid_from="2026-01-01",
+        valid_until="2026-12-31",
+        reason="年度准则，年底换版",
+    )
+    assert response.status_code == 201, response.text
+    source = response.json()
+    assert source["valid_from"] == "2026-01-01"
+    assert source["valid_until"] == "2026-12-31"
+    assert source["reason"] == "年度准则，年底换版"
+    head, body = front_of(files_client, library, source)
+    assert 'lore_valid_from: "2026-01-01"' in head
+    assert 'lore_valid_until: "2026-12-31"' in head
+    assert 'lore_reason: "年度准则，年底换版"' in head
+    assert body == FIRST  # the body of the upload is there as it was
+
+
+def test_an_upload_without_validity_writes_no_lore_validity_fields(files_client):
+    library = made(files_client)
+    source = ingested(files_client, library["id"], "Rules.md", FIRST)
+    head, _ = front_of(files_client, library, source)
+    assert "lore_valid_from" not in head
+    assert "lore_valid_until" not in head
+    assert "lore_reason" not in head
+    assert 'lore_status: "current"' in head  # the status line stays as it always was
+
+
+def test_the_same_bytes_again_with_validity_write_nothing(files_client):
+    library = made(files_client)
+    first = ingested(files_client, library["id"], "Rules.md", FIRST)
+    response = upload(files_client, library["id"], "Rules.md", FIRST, valid_until="2026-12-31")
+    assert response.status_code == 200, response.text
+    assert response.json() == first
+    head, _ = front_of(files_client, library, first)
+    assert "lore_valid_until" not in head  # the second upload changed no front matter
+
+
+def test_the_same_bytes_again_with_a_bad_validity_are_answered_200_all_the_same(files_client):
+    """The bytes the library holds already are answered 200 without the validity being looked at:
+    a second upload of them with a day that is not a day of the calendar is no 422, and no front
+    matter is written."""
+    library = made(files_client)
+    first = ingested(files_client, library["id"], "Rules.md", FIRST)
+    response = upload(files_client, library["id"], "Rules.md", FIRST, valid_until="2026-13-01")
+    assert response.status_code == 200, response.text
+    assert response.json() == first
+    head, _ = front_of(files_client, library, first)
+    assert "lore_valid_until" not in head
+
+
+def test_a_patch_changes_what_the_upload_wrote(files_client):
+    library = made(files_client)
+    response = upload(files_client, library["id"], "Rules.md", FIRST, valid_until="2026-12-31")
+    source = response.json()
+    changed = files_client.patch(
+        SOURCE.format(library_id=library["id"], source_id=source["id"]), json={"valid_until": "2027-06-30"}
+    )
+    assert changed.status_code == 200, changed.text
+    assert changed.json()["source"]["valid_until"] == "2027-06-30"
+    head, _ = front_of(files_client, library, source)
+    assert 'lore_valid_until: "2027-06-30"' in head
+
+
+def test_a_bad_valid_until_is_refused_with_a_reason(files_client):
+    library = made(files_client)
+    for value in ("2026/12/31", "2026-13-01", "2026-02-30", "20261231"):
+        body = problem(
+            upload(files_client, library["id"], "Rules.md", FIRST, valid_until=value), 422, "invalid-input"
+        )
+        assert "valid_until" in body["detail"], body
+        assert value in body["detail"], body
+        assert "YYYY-MM-DD" in body["detail"], body
+
+
+def test_a_valid_from_after_the_valid_until_is_refused(files_client):
+    library = made(files_client)
+    body = problem(
+        upload(
+            files_client,
+            library["id"],
+            "Rules.md",
+            FIRST,
+            valid_from="2027-01-01",
+            valid_until="2026-12-31",
+        ),
+        422,
+        "invalid-input",
+    )
+    assert "不能晚于" in body["detail"], body
+
+
+def test_a_current_upload_that_is_already_past_is_refused(files_client, monkeypatch):
+    import lore_library.files_api as files_api
+
+    library = made(files_client)
+    monkeypatch.setattr(files_api, "today", lambda: date(2026, 7, 15))
+    body = problem(
+        upload(files_client, library["id"], "Rules.md", FIRST, valid_until="2026-07-14"), 422, "invalid-input"
+    )
+    assert body["detail"] == CURRENT_PAST_DETAIL, body
+    today = upload(files_client, library["id"], "Today.md", SECOND, valid_until="2026-07-15")
+    assert today.status_code == 201, today.text  # the day itself is still within the validity
+
+
+def test_an_upload_marked_expired_may_be_past(files_client, monkeypatch):
+    import lore_library.files_api as files_api
+
+    library = made(files_client)
+    monkeypatch.setattr(files_api, "today", lambda: date(2026, 7, 15))
+    response = upload(
+        files_client, library["id"], "Rules.md", FIRST, status="expired", valid_until="2026-07-14"
+    )
+    assert response.status_code == 201, response.text
+    head, _ = front_of(files_client, library, response.json())
+    assert 'lore_status: "expired"' in head
+
+
+def test_a_status_of_superseded_is_refused(files_client):
+    library = made(files_client)
+    body = problem(
+        upload(files_client, library["id"], "Rules.md", FIRST, status="superseded"), 422, "invalid-input"
+    )
+    assert "被取代" in body["detail"], body
+
+
+def test_a_status_the_upload_does_not_take_is_refused(files_client):
+    library = made(files_client)
+    body = problem(
+        upload(files_client, library["id"], "Rules.md", FIRST, status="archived"), 422, "invalid-input"
+    )
+    assert "current" in body["detail"] and "expired" in body["detail"], body
+
+
+def test_a_reason_of_501_characters_is_refused(files_client):
+    library = made(files_client)
+    body = problem(
+        upload(files_client, library["id"], "Rules.md", FIRST, reason="长" * 501), 422, "invalid-input"
+    )
+    assert "reason" in body["detail"], body
+
+
+def test_an_empty_reason_is_refused(files_client):
+    library = made(files_client)
+    body = problem(upload(files_client, library["id"], "Rules.md", FIRST, reason="  "), 422, "invalid-input")
+    assert "reason" in body["detail"], body

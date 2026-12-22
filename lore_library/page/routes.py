@@ -418,7 +418,22 @@ async def upload_page(request: Request, library_id: str):
     kind = form.get("type") or None
     if kind is not None and (not isinstance(kind, str) or kind not in RAW_TYPES):
         raise Problem("invalid-input")
-    response = await run_in_threadpool(create_source, library_id, (upload.filename, kind, data), library)
+
+    def given(name):
+        value = form.get(name)
+        return value if isinstance(value, str) and value.strip() else None
+
+    # The same fields the API takes of its query parameters, passed as they were given:
+    # create_source checks them, only once it knows the bytes are new.
+    given_fields = {
+        "valid_from": given("valid_from"),
+        "valid_until": given("valid_until"),
+        "status": None,
+        "reason": given("reason"),
+    }
+    response = await run_in_threadpool(
+        create_source, library_id, (upload.filename, kind, data, given_fields), library
+    )
     record = json.loads(response.body)
     return RedirectResponse(views.view_url(library_id, record["path"]), status_code=303)
 
@@ -517,11 +532,15 @@ def source_view(snapshot, library, library_id, path, start, end):
     source = raw_source_of(snapshot, path)
     text = snapshot.text(path)
     head, _ = frontmatter.split(text)
+    try:
+        fields = frontmatter.load(head)
+    except FrontmatterError:
+        fields = {}  # a head that cannot be read costs the meta block alone, not the body
     count = len(split_lines(source.body))
     highlight = line_range(start, end, count)
     body_html = render.source_body_html(source.body, line_offset=source.line_offset, highlight=highlight)
     title = source.title or path.rsplit("/", 1)[-1]
-    page = views.source_page(head, body_html, title=title, status=source.status)
+    page = views.source_page(head, body_html, title=title, status=source.status, fields=fields)
     try:
         records = library.sources()
     except LibraryError:
