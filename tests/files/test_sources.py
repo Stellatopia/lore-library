@@ -334,6 +334,34 @@ def test_a_listing_without_a_file_that_cannot_be_read_says_no_warnings(files_cli
     assert "warnings" not in listed(files_client, library)
 
 
+def mistyped_status(client, library, source, written="Current"):
+    """Write a ``lore_status`` the three values are not, the way a hand in an editor does."""
+    path = where(client, library) / source["path"]
+    text = path.read_text(encoding="utf-8")
+    path.write_text(text.replace('lore_status: "current"', f'lore_status: "{written}"'), encoding="utf-8")
+
+
+def test_a_mistyped_lore_status_is_said_in_the_warnings(files_client):
+    library = made(files_client)
+    good = ingested(files_client, library["id"], "rules.md", FIRST)
+    typed = ingested(files_client, library["id"], "typed.md", SECOND)
+    mistyped_status(files_client, library, typed)
+    page = listed(files_client, library)
+    assert [item["id"] for item in page["items"]] == [good["id"]]
+    warning = page["warnings"]
+    assert len(warning) == 1
+    assert typed["path"] in warning[0]
+    assert "Current" in warning[0]
+    assert all(value in warning[0] for value in ("current", "expired", "superseded"))
+    assert read(files_client, library, good["id"]) == good
+
+
+def test_a_listing_without_a_mistyped_lore_status_says_no_warnings(files_client):
+    library = made(files_client)
+    ingested(files_client, library["id"], "rules.md", FIRST)
+    assert "warnings" not in listed(files_client, library)
+
+
 # ---- what is asked of an upload -----------------------------------------------------------------
 
 
