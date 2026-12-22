@@ -1,0 +1,190 @@
+"""The sources list page, the download of a PDF original and the directory select of the upload
+form (Issue 203).
+
+No database, no model and no browser: the PDF is generated as ``tests/test_pdf_extract.py``
+generates one, hand-written raw files are committed with ``sync``.
+"""
+
+import hashlib
+import re
+
+import pytest
+from test_pages import hrefs, query_of, raw_file, write
+from test_pages_actions import LEAVE, make_client, post
+from test_pdf_extract import HELVETICA, pdf, text
+
+
+@pytest.fixture
+def env(tmp_path, monkeypatch):
+    with make_client(tmp_path, monkeypatch) as client:
+        library_id = client.post("/v1/libraries", json={"name": "handbook"}).json()["id"]
+        library = client.app.state.libraries.get(library_id)
+        yield client, library_id, library
+
+
+def upload_file(client, library_id, filename, data, media, **fields):
+    return post(
+        client,
+        f"/page/libraries/{library_id}/sources",
+        files={"file": (filename, data, media)},
+        data=fields or None,
+        follow_redirects=False,
+    )
+
+
+def path_of(response):
+    """The library path the 303 of an upload points at."""
+    return query_of(response.headers["location"])["path"]
+
+
+def rows_of(page):
+    return re.findall(r"<tr\b.*?</tr>", page, re.S)
+
+
+def seed_three_sources(client, library_id, library):
+    """A markdown upload, a PDF upload and a hand-written expired source."""
+    pdf_data = pdf(text((72, HELVETICA, ["Annual Report", "Fiscal Year 2026"])))
+    md = upload_file(client, library_id, "leave.md", LEAVE.encode("utf-8"), "text/markdown")
+    assert md.status_code == 303, md.text
+    report = upload_file(client, library_id, "report.pdf", pdf_data, "application/pdf")
+    assert report.status_code == 303, report.text
+    write(
+        library.path,
+        "raw/notes/2026-12-19-old.md",
+        raw_file("旧考勤", "2026-12-19", ["旧的规定。"], {"lore_status": "expired"}),
+    )
+    library.sync()
+    return path_of(md), path_of(report), pdf_data
+
+
+def test_the_sources_page_lists_every_readable_source(env):
+    client, library_id, library = env
+    md_path, pdf_path, _ = seed_three_sources(client, library_id, library)
+    page = client.get(f"/page/libraries/{library_id}/sources")
+    assert page.status_code == 200, page.text
+    body = page.text
+
+    linked = {query_of(href)["path"] for href in hrefs(body) if "path" in query_of(href)}
+    assert {md_path, pdf_path, "raw/notes/2026-12-19-old.md"} <= linked
+    assert "过期" in body
+    assert "report.pdf" in body and "leave.md" in body
+
+    originals = [href for href in hrefs(body) if href.endswith("/original")]
+    assert len(originals) == 1
+    pdf_row = next(row for row in rows_of(body) if "/original" in row)
+    assert "report.pdf" in pdf_row and "papers" in pdf_row
+    for row in rows_of(body):
+        if "/original" in row:
+            continue
+        assert "/original" not in row
+
+
+def test_an_unreadable_source_is_left_out_and_warned(env):
+    client, library_id, library = env
+    seed_three_sources(client, library_id, library)
+    broken = "raw/notes/2026-12-18-broken.md"
+    write(library.path, broken, "---\ntitle: [unclosed\n---\n\n坏了的文件头。\n")
+    library.sync()
+    body = client.get(f"/page/libraries/{library_id}/sources").text
+    assert broken not in {query_of(href)["path"] for href in hrefs(body) if "path" in query_of(href)}
+    assert broken in body
+    assert "warnings" in body
+    assert "没列进来" in body
+
+
+def test_a_mistyped_status_is_left_out_and_warned(env):
+    client, library_id, library = env
+    seed_three_sources(client, library_id, library)
+    mistyped = "raw/notes/2026-12-17-mistyped.md"
+    write(
+        library.path,
+        mistyped,
+        raw_file("写坏的状态", "2026-12-17", ["状态不是三个值之一。"], {"lore_status": "archived"}),
+    )
+    library.sync()
+    body = client.get(f"/page/libraries/{library_id}/sources").text
+    assert mistyped not in {query_of(href)["path"] for href in hrefs(body) if "path" in query_of(href)}
+    assert mistyped in body
+
+
+def test_the_list_escapes_the_title(env):
+    client, library_id, library = env
+    write(
+        library.path,
+        "raw/articles/2026-12-20-evil.md",
+        raw_file("<img src=x onerror=alert(1)>", "2026-12-20", ["正文。"]),
+    )
+    library.sync()
+    body = client.get(f"/page/libraries/{library_id}/sources").text
+    assert "<img" not in body
+    assert "&lt;img src=x onerror=alert(1)&gt;" in body
+
+
+def test_the_pdf_original_is_downloaded_and_others_are_refused(env):
+    client, library_id, _ = env
+    md_path, _, pdf_data = seed_three_sources(client, library_id, env[2])
+    pdf_id = hashlib.sha256(pdf_data).hexdigest()
+    md_id = next(
+        item["id"]
+        for item in client.get(f"/v1/libraries/{library_id}/sources").json()["items"]
+        if item["path"] == md_path
+    )
+
+    original = client.get(f"/page/libraries/{library_id}/sources/{pdf_id}/original")
+    assert original.status_code == 200, original.text
+    assert original.headers["content-type"] == "application/pdf"
+    assert original.headers["content-disposition"].startswith("attachment;")
+    assert original.headers["content-disposition"] == f'attachment; filename="{pdf_id}.pdf"'
+    assert original.content == pdf_data
+
+    text_one = client.get(f"/page/libraries/{library_id}/sources/{md_id}/original")
+    assert text_one.status_code == 422
+    assert "invalid-input" in text_one.text
+
+    missing = client.get(f"/page/libraries/{library_id}/sources/{'ab' * 32}/original")
+    assert missing.status_code == 404
+    assert "source-not-found" in missing.text
+
+
+def test_the_library_page_links_the_sources_and_offers_the_type(env):
+    client, library_id, _ = env
+    body = client.get(f"/page/libraries/{library_id}").text
+    assert f'href="/page/libraries/{library_id}/sources"' in body
+    match = re.search(r'<select name="type">(.*?)</select>', body, re.S)
+    assert match, body
+    options = re.findall(r'<option value="([^"]*)">', match[1])
+    assert options == ["", "articles", "papers", "repos", "notes", "data"]
+    assert "按扩展名自动" in match[1]
+
+
+def test_the_upload_takes_the_directory_from_the_form(env):
+    client, library_id, _ = env
+    notes = upload_file(client, library_id, "leave.md", LEAVE.encode("utf-8"), "text/markdown", type="notes")
+    assert notes.status_code == 303, notes.text
+    assert path_of(notes).startswith("raw/notes/")
+
+    auto = upload_file(client, library_id, "second.md", "另一份内容不同的文件。\n".encode(), "text/markdown")
+    assert auto.status_code == 303, auto.text
+    assert path_of(auto).startswith("raw/articles/")
+
+    papers = upload_file(
+        client, library_id, "leave.md", LEAVE.encode("utf-8"), "text/markdown", type="papers"
+    )
+    assert papers.status_code == 422
+    assert "invalid-input" in papers.text
+
+    pdf_data = pdf(text((72, HELVETICA, ["Annual Report"])))
+    articles = upload_file(client, library_id, "report.pdf", pdf_data, "application/pdf", type="articles")
+    assert articles.status_code == 422
+    assert "invalid-input" in articles.text
+
+    bogus = upload_file(client, library_id, "leave.md", LEAVE.encode("utf-8"), "text/markdown", type="bogus")
+    assert bogus.status_code == 422
+    assert "invalid-input" in bogus.text
+
+
+def test_an_empty_library_says_so(env):
+    client, library_id, _ = env
+    body = client.get(f"/page/libraries/{library_id}/sources").text
+    assert "还没有来源" in body
+    assert f'href="/page/libraries/{library_id}"' in body
