@@ -424,6 +424,17 @@ def _holder(root, path, *, create=False):
     return _chain(root, *path.split("/")[:-1], create=create)
 
 
+def _within(path):
+    """The segments of a library-relative path. A path outside ``raw/``, ``wiki/`` or ``lore/``, or
+    one that would walk out of the library through ``..``, stands still on ``.`` or carries an
+    empty segment, is ``invalid-source-file``: a caller hands a path in, so it is checked here once
+    for every read that takes one."""
+    parts = path.split("/") if isinstance(path, str) else []
+    if len(parts) < 2 or parts[0] not in (RAW, WIKI, LORE) or any(part in ("", ".", "..") for part in parts):
+        raise LibraryError("invalid-source-file", str(path))
+    return parts
+
+
 def _load(root, path):
     """Bytes of the file at ``path`` below ``root``, or None when there is none."""
     try:
@@ -856,9 +867,7 @@ class DiskLibrary:
         """The bytes of any one file of the library below ``raw/``, ``wiki/`` or ``lore/``. A path
         outside them, or one there is no file at, is ``invalid-source-file``."""
         with self._lock:
-            parts = path.split("/") if isinstance(path, str) else []
-            if len(parts) < 2 or parts[0] not in (RAW, WIKI, LORE):
-                raise LibraryError("invalid-source-file", str(path))
+            _within(path)
             data = _load(self._root, path)
             if data is None:
                 raise LibraryError("invalid-source-file", path)
@@ -875,6 +884,7 @@ class DiskLibrary:
         named ``…-2.md`` keeps its map beside it, under ``lore/sources/<type>/``.
         """
         with self._lock:
+            _within(path)
             fields, _, _, _ = self._read_raw(path)
             pages = None
             if fields.get("lore_format") == "pdf":
@@ -888,17 +898,21 @@ class DiskLibrary:
         """The position map of the PDF whose raw file is at ``path``, or None when it has none. The
         original of the PDF is checked against the digest it is named by first."""
         digest = fields.get("lore_sha256")
-        original = f"{LORE}/originals/{digest}.pdf"
-        data = _load(self._root, original)
-        if not isinstance(digest, str) or data is None or _digest(data) != digest:
-            raise LibraryError("source-integrity-failure", original)
+        outside = f"{LORE}/originals/{digest}.pdf" if isinstance(digest, str) else None
+        data = _load(self._root, outside) if outside else None
+        if data is None or _digest(data) != digest:
+            raise LibraryError("source-integrity-failure", outside or f"{LORE}/originals/")
         name = path.rsplit("/", 1)[-1].removesuffix(".md")
         kind = path.split("/")[1]
         held = _load(self._root, f"{LORE}/sources/{kind}/{name}.json")
         if held is None:
             return None
         starts = json.loads(held.decode("utf-8"))["page_starts"]
-        return PageMap(starts, int(fields["lore_line_count"]))
+        count = fields.get("lore_line_count")
+        try:
+            return PageMap(starts, int(count))
+        except (TypeError, ValueError):
+            raise LibraryError("invalid-source-file", f"{path}: lore_line_count") from None
 
     def _path_of(self, source_id):
         unreadable = []
