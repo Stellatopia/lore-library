@@ -172,6 +172,9 @@ def library_page(title, name, overview, tree, *, library_id, uncommitted=0):
         f'<form method="post" action="{base}/sources" enctype="multipart/form-data" '
         'data-waiting="#upload-waiting">\n'
         '<input type="file" name="file" required>\n'
+        '<label>有效期从 <input type="date" name="valid_from"></label>\n'
+        '<label>有效期到（含当天） <input type="date" name="valid_until"></label>\n'
+        '<label>原因 <input type="text" name="reason" maxlength="500"></label>\n'
         '<button type="submit">上传</button>\n'
         '<span id="upload-waiting" class="waiting"></span>\n'
         "</form>\n"
@@ -227,6 +230,15 @@ def view_page(title, content_html, *, sidebar, back=None, status_text=None):
     return document(title, layout, status_text=status_text)
 
 
+def _meta_listing(rows):
+    """The definition list of a meta block: one ``dt`` and one ``dd`` per row that says something."""
+    return "".join(
+        f'<div class="meta-field"><dt>{escape(label)}</dt><dd>{escape(value)}</dd></div>'
+        for label, value in rows
+        if value not in ("", None)
+    )
+
+
 def article_meta(fields, *, needs_recompile=False):
     """The header of an article: title, category, updated, confidence, tags, rewrite flag."""
     tags = fields.get("tags", [])
@@ -243,12 +255,8 @@ def article_meta(fields, *, needs_recompile=False):
         ("置信度", fields.get("confidence", "")),
         ("标签", tag_text),
     ]
-    listing = "".join(
-        f'<div class="meta-field"><dt>{escape(label)}</dt><dd>{escape(value)}</dd></div>'
-        for label, value in rows
-        if value not in ("", None)
-    )
-    return f'<section class="article-meta">\n{badge}\n<dl class="meta">\n{listing}\n</dl>\n</section>'
+    meta = f'<dl class="meta">\n{_meta_listing(rows)}\n</dl>'
+    return f'<section class="article-meta">\n{badge}\n{meta}\n</section>'
 
 
 def citation_table(rows):
@@ -303,8 +311,32 @@ def markdown_page(head, body):
     return f'{frontmatter_details(head)}\n<div class="markdown">{render.markdown_html(body)}</div>'
 
 
-def source_page(head, body_html, *, title, status=None):
-    """The source page: the folded front matter and the numbered lines."""
+STATUS_TEXT = {"current": "现行", "expired": "过期", "superseded": "被取代"}
+
+
+def source_meta(fields, status):
+    """The state of a source, shown without opening the folded front matter: the status, the day it
+    was ingested and its id, the validity, and the reason when there is one. A field the front
+    matter does not name says so; the reason names no row of its own then."""
+    valid_from = fields.get("lore_valid_from")
+    valid_until = fields.get("lore_valid_until")
+    if valid_from and valid_until:
+        validity = f"{valid_from} 至 {valid_until}（含当天）"
+    else:
+        validity = valid_from or valid_until or "没填"
+    rows = [
+        ("状态", STATUS_TEXT.get(status or "current", status or "current")),
+        ("入库", fields.get("ingested") or "没填"),
+        ("编号", fields.get("lore_sha256") or "没填"),
+        ("有效期", validity),
+    ]
+    if fields.get("lore_reason"):
+        rows.append(("原因", str(fields["lore_reason"])))
+    return f'<section class="source-meta">\n<dl class="meta">\n{_meta_listing(rows)}\n</dl>\n</section>'
+
+
+def source_page(head, body_html, *, title, status=None, fields=None):
+    """The source page: the state of the source, the folded front matter and the numbered lines."""
     status_html = ""
     if status in ("expired", "superseded"):
         label = "过期" if status == "expired" else "被取代"
@@ -312,6 +344,7 @@ def source_page(head, body_html, *, title, status=None):
         status_html = f'<p class="badge {css}">{label}</p>'
     return (
         f"{status_html}\n"
+        f"{source_meta(fields or {}, status)}\n"
         f"{frontmatter_details(head)}\n"
         f'<div class="source" aria-label="{escape(title)}">\n{body_html}\n</div>'
     )
