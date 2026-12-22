@@ -33,7 +33,9 @@ ANSWERED = [
     ("library-inside-repository", "storage-failure", 503),
 ]
 # Reasons the modules raise that have no kind of their own: a read, a write or Git that went
-# wrong, a library that is not what it should be, or a reason whose Issue has not come yet.
+# wrong, or a library that is not what it should be. ``invalid-source-file`` and
+# ``source-not-found`` have kinds of their own now: a listed source that cannot be read is 422,
+# one no file is known by is 404.
 STORAGE_FAILURES = frozenset(
     {
         "article-not-found",
@@ -42,7 +44,6 @@ STORAGE_FAILURES = frozenset(
         "git-unavailable",
         "invalid-article-file",
         "invalid-revision",
-        "invalid-source-file",
         "io-failure",
         "library-not-created",
         "nested-repository",
@@ -51,7 +52,6 @@ STORAGE_FAILURES = frozenset(
         "not-a-regular-file",
         "path-missing",
         "recovery-failed",
-        "source-not-found",
         "symbolic-link",
     }
 )

@@ -1159,6 +1159,572 @@
           }
         }
       }
+    },
+    "/v1/libraries/{library_id}/sources": {
+      "parameters": [
+        {
+          "name": "library_id",
+          "in": "path",
+          "required": true,
+          "schema": {
+            "type": "string",
+            "pattern": "^[A-Za-z0-9][A-Za-z0-9._:-]{7,127}$",
+            "description": "The id of the library: the wiki_id of its config.md, as the entry of the library in wikis.json names it. An id that names no library, well-formed or not, is 404."
+          }
+        }
+      ],
+      "post": {
+        "operationId": "createSource",
+        "summary": "Ingest a text source",
+        "description": "The body is the raw bytes of one text file (Markdown, CSV or JSONL in UTF-8), sent as application/octet-stream. The name to keep is the query parameter filename. One commit of the library (ingest), so its revision grows by one; what others left uncommitted is committed by sync first. The file goes below raw/articles/ (.md) or raw/data/ (.csv, .jsonl). The id of the source is the 64 digits of the sha256 of the body. The same bytes the library holds already: 200, the source as it was answered the first time, and nothing is written. Only text is taken here; PDF, the type parameter and a larger limit for it come later.",
+        "parameters": [
+          {
+            "name": "filename",
+            "in": "query",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 255,
+              "description": "The name to keep for the source: no path separator, no control character."
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/octet-stream": {
+              "schema": {
+                "type": "string",
+                "format": "binary"
+              }
+            }
+          }
+        },
+        "responses": {
+          "201": {
+            "description": "Source ingested",
+            "headers": {
+              "Location": {
+                "description": "Source resource URI",
+                "schema": {
+                  "type": "string",
+                  "format": "uri-reference"
+                },
+                "example": "/v1/libraries/95c4f9df-1fbe-49d9-8275-f330287cc956/sources/9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08"
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Source"
+                },
+                "example": {
+                  "id": "9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08",
+                  "library_id": "95c4f9df-1fbe-49d9-8275-f330287cc956",
+                  "filename": "attendance-rules.md",
+                  "format": "md",
+                  "version": 2,
+                  "byte_size": 512,
+                  "sha256": "9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08",
+                  "created_at": "2026-12-22T00:00:00Z",
+                  "path": "raw/articles/2026-12-22-attendance-rules.md",
+                  "type": "articles",
+                  "line_count": 3,
+                  "status": "current"
+                }
+              }
+            }
+          },
+          "200": {
+            "description": "The library holds the same bytes already; nothing was written",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Source"
+                },
+                "example": {
+                  "id": "9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08",
+                  "library_id": "95c4f9df-1fbe-49d9-8275-f330287cc956",
+                  "filename": "attendance-rules.md",
+                  "format": "md",
+                  "version": 2,
+                  "byte_size": 512,
+                  "sha256": "9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08",
+                  "created_at": "2026-12-22T00:00:00Z",
+                  "path": "raw/articles/2026-12-22-attendance-rules.md",
+                  "type": "articles",
+                  "line_count": 3,
+                  "status": "current"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "No entry of wikis.json names the id",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                },
+                "examples": {
+                  "standard": {
+                    "value": {
+                      "type": "urn:lorelibrary:problem:library-not-found",
+                      "title": "Library not found",
+                      "status": 404,
+                      "detail": "library-not-found: 3f2504e0-4f89-41d3-9a0c-0305e82c3301"
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "The library is archived",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                },
+                "examples": {
+                  "standard": {
+                    "value": {
+                      "type": "urn:lorelibrary:problem:library-archived",
+                      "title": "Archived library metadata conflict",
+                      "status": 409,
+                      "detail": "library-archived: topics/.archive/attendance is archived; restore it first"
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "413": {
+            "description": "The body is larger than 1 MiB",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                },
+                "examples": {
+                  "standard": {
+                    "value": {
+                      "type": "urn:lorelibrary:problem:source-too-large",
+                      "title": "Source too large",
+                      "status": 413
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "415": {
+            "description": "The extension of filename is not .md, .csv or .jsonl, or the body is not application/octet-stream",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                },
+                "examples": {
+                  "standard": {
+                    "value": {
+                      "type": "urn:lorelibrary:problem:unsupported-media-type",
+                      "title": "Unsupported media type",
+                      "status": 415
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "The filename is not one well-formed name, or the body is not UTF-8, holds a NUL or a BOM, is empty or holds no text that says anything. No detail.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                },
+                "examples": {
+                  "standard": {
+                    "value": {
+                      "type": "urn:lorelibrary:problem:invalid-input",
+                      "title": "Invalid input",
+                      "status": 422
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "Unexpected internal failure",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                },
+                "examples": {
+                  "standard": {
+                    "value": {
+                      "type": "urn:lorelibrary:problem:internal-error",
+                      "title": "Unexpected internal failure",
+                      "status": 500
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "The library could not be written: a read, a write or Git went wrong and the library is as it was. The detail names the reason. Or the commit outcome is unknown.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                },
+                "examples": {
+                  "git": {
+                    "value": {
+                      "type": "urn:lorelibrary:problem:storage-failure",
+                      "title": "Storage failure",
+                      "status": 503,
+                      "detail": "git-failed: git add: injected failure"
+                    }
+                  },
+                  "unknown_commit": {
+                    "value": {
+                      "type": "urn:lorelibrary:problem:commit-outcome-unknown",
+                      "title": "Commit outcome unknown",
+                      "status": 503,
+                      "detail": "The library cannot be read or written until it is opened again"
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
+      },
+      "get": {
+        "operationId": "listSources",
+        "summary": "List the sources",
+        "description": "The raw files of the library that can be read, by the day each was ingested and then by name, a page as under postgres. A raw file whose front matter cannot be read costs its own place alone: it is left out, and its path is said in warnings. The reading commits nothing.",
+        "parameters": [
+          {
+            "name": "limit",
+            "in": "query",
+            "schema": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 100,
+              "default": 50
+            }
+          },
+          {
+            "name": "offset",
+            "in": "query",
+            "schema": {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 2147483647,
+              "default": 0
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Ordered page",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SourcePage"
+                },
+                "example": {
+                  "items": [
+                    {
+                      "id": "9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08",
+                      "library_id": "95c4f9df-1fbe-49d9-8275-f330287cc956",
+                      "filename": "attendance-rules.md",
+                      "format": "md",
+                      "version": 2,
+                      "byte_size": 512,
+                      "sha256": "9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08",
+                      "created_at": "2026-12-22T00:00:00Z",
+                      "path": "raw/articles/2026-12-22-attendance-rules.md",
+                      "type": "articles",
+                      "line_count": 3,
+                      "status": "current"
+                    }
+                  ],
+                  "next_offset": null,
+                  "warnings": ["raw/articles/2026-12-21-torn.md"]
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "No entry of wikis.json names the id",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                },
+                "examples": {
+                  "standard": {
+                    "value": {
+                      "type": "urn:lorelibrary:problem:library-not-found",
+                      "title": "Library not found",
+                      "status": 404,
+                      "detail": "library-not-found: 3f2504e0-4f89-41d3-9a0c-0305e82c3301"
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "The library is archived",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                },
+                "examples": {
+                  "standard": {
+                    "value": {
+                      "type": "urn:lorelibrary:problem:library-archived",
+                      "title": "Archived library metadata conflict",
+                      "status": 409,
+                      "detail": "library-archived: topics/.archive/attendance is archived; restore it first"
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "limit or offset is not one whole number within its bounds",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                },
+                "examples": {
+                  "standard": {
+                    "value": {
+                      "type": "urn:lorelibrary:problem:invalid-input",
+                      "title": "Invalid input",
+                      "status": 422
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "Unexpected internal failure",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                },
+                "examples": {
+                  "standard": {
+                    "value": {
+                      "type": "urn:lorelibrary:problem:internal-error",
+                      "title": "Unexpected internal failure",
+                      "status": 500
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "The library root or Git failed",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                },
+                "examples": {
+                  "standard": {
+                    "value": {
+                      "type": "urn:lorelibrary:problem:storage-failure",
+                      "title": "Storage failure",
+                      "status": 503,
+                      "detail": "hub-misconfigured: wikis.json is not JSON in UTF-8"
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/libraries/{library_id}/sources/{source_id}": {
+      "parameters": [
+        {
+          "name": "library_id",
+          "in": "path",
+          "required": true,
+          "schema": {
+            "type": "string",
+            "pattern": "^[A-Za-z0-9][A-Za-z0-9._:-]{7,127}$",
+            "description": "The id of the library: the wiki_id of its config.md, as the entry of the library in wikis.json names it. An id that names no library, well-formed or not, is 404."
+          }
+        },
+        {
+          "name": "source_id",
+          "in": "path",
+          "required": true,
+          "schema": {
+            "type": "string",
+            "pattern": "^[0-9a-f]{64}$",
+            "description": "The id of the source: the 64 digits of the sha256 of the upload, as the lore_sha256 of its raw file names it. An id no raw file of the library is known by is 404."
+          }
+        }
+      ],
+      "get": {
+        "operationId": "getSource",
+        "summary": "Read a source",
+        "description": "The source whose id is source_id. A raw file whose front matter cannot be read is answered 422 invalid-source-file, the reason said in detail. The reading commits nothing. The bytes of the body come with another operation later.",
+        "responses": {
+          "200": {
+            "description": "Source",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Source"
+                },
+                "example": {
+                  "id": "9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08",
+                  "library_id": "95c4f9df-1fbe-49d9-8275-f330287cc956",
+                  "filename": "attendance-rules.md",
+                  "format": "md",
+                  "version": 2,
+                  "byte_size": 512,
+                  "sha256": "9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08",
+                  "created_at": "2026-12-22T00:00:00Z",
+                  "path": "raw/articles/2026-12-22-attendance-rules.md",
+                  "type": "articles",
+                  "line_count": 3,
+                  "status": "current"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "No entry of wikis.json names the library id, or no raw file of the library is known by the source id",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                },
+                "examples": {
+                  "library": {
+                    "value": {
+                      "type": "urn:lorelibrary:problem:library-not-found",
+                      "title": "Library not found",
+                      "status": 404,
+                      "detail": "library-not-found: 3f2504e0-4f89-41d3-9a0c-0305e82c3301"
+                    }
+                  },
+                  "source": {
+                    "value": {
+                      "type": "urn:lorelibrary:problem:source-not-found",
+                      "title": "Source not found",
+                      "status": 404,
+                      "detail": "source-not-found: 2c26b46b68ffc68ff99b453c1d30413413422d706483bfa0f98a5e886266e7ae"
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "The library is archived",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                },
+                "examples": {
+                  "standard": {
+                    "value": {
+                      "type": "urn:lorelibrary:problem:library-archived",
+                      "title": "Archived library metadata conflict",
+                      "status": 409,
+                      "detail": "library-archived: topics/.archive/attendance is archived; restore it first"
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "The raw file the id names cannot be read",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                },
+                "examples": {
+                  "standard": {
+                    "value": {
+                      "type": "urn:lorelibrary:problem:invalid-source-file",
+                      "title": "Invalid source file",
+                      "status": 422,
+                      "detail": "invalid-source-file: raw/articles/2026-12-22-torn.md"
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "Unexpected internal failure",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                },
+                "examples": {
+                  "standard": {
+                    "value": {
+                      "type": "urn:lorelibrary:problem:internal-error",
+                      "title": "Unexpected internal failure",
+                      "status": 500
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "The library root or Git failed",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                },
+                "examples": {
+                  "standard": {
+                    "value": {
+                      "type": "urn:lorelibrary:problem:storage-failure",
+                      "title": "Storage failure",
+                      "status": 503,
+                      "detail": "hub-misconfigured: wikis.json is not JSON in UTF-8"
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
     }
   },
   "components": {
@@ -1327,6 +1893,137 @@
             "maxLength": 2000,
             "pattern": "^[^\\u0000]*$",
             "description": "Null or an empty string clears the description. Absent: it is left as it is."
+          }
+        }
+      },
+      "Source": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "id",
+          "library_id",
+          "filename",
+          "format",
+          "version",
+          "byte_size",
+          "sha256",
+          "created_at",
+          "path",
+          "type",
+          "line_count",
+          "status"
+        ],
+        "properties": {
+          "id": {
+            "type": "string",
+            "pattern": "^[0-9a-f]{64}$",
+            "readOnly": true,
+            "description": "The id of the source: the sha256 of the upload, the same as sha256. A file the library stored without lore_ fields is known by the sha256 of its body."
+          },
+          "library_id": {
+            "type": "string",
+            "pattern": "^[A-Za-z0-9][A-Za-z0-9._:-]{7,127}$",
+            "readOnly": true,
+            "description": "The id of the library the source is in."
+          },
+          "filename": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 255,
+            "description": "The name the upload was given, the same as lore_filename of the raw file. A file stored by hand names none: its own name stands in."
+          },
+          "format": {
+            "type": "string",
+            "enum": [
+              "md",
+              "csv",
+              "jsonl"
+            ],
+            "description": "The format of the upload, by its extension. pdf comes with PDF uploads later. A file stored by hand names none: its own extension stands in."
+          },
+          "version": {
+            "type": "integer",
+            "minimum": 1,
+            "description": "The revision of the library at the commit that added the raw file: not the fixed 1 of postgres, it moves with the history of the repository."
+          },
+          "byte_size": {
+            "type": "integer",
+            "minimum": 1,
+            "description": "The bytes of the raw file as it is on disk, front matter included: larger than the upload, whose bytes are at most 1 MiB."
+          },
+          "sha256": {
+            "type": "string",
+            "pattern": "^[0-9a-f]{64}$",
+            "description": "The sha256 of the upload, the same as id."
+          },
+          "created_at": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time",
+            "description": "The day the source says it was ingested, at midnight UTC. Only the day is exact; the time is not. Null for a file that names no day."
+          },
+          "path": {
+            "type": "string",
+            "pattern": "^raw/(articles|papers|repos|notes|data)/[^\r\n]+$",
+            "readOnly": true,
+            "description": "Where the raw file is, below the library directory."
+          },
+          "type": {
+            "type": "string",
+            "enum": [
+              "articles",
+              "papers",
+              "repos",
+              "notes",
+              "data"
+            ],
+            "readOnly": true,
+            "description": "The directory of raw/ the source is in. papers comes with PDF uploads later."
+          },
+          "line_count": {
+            "type": "integer",
+            "minimum": 0,
+            "description": "The lines of the body, the last one without a line feed at its end counted."
+          },
+          "status": {
+            "type": "string",
+            "enum": [
+              "current"
+            ],
+            "description": "current from the first ingestion on. The fields of validity and supersession come later."
+          }
+        }
+      },
+      "SourcePage": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "items",
+          "next_offset"
+        ],
+        "properties": {
+          "items": {
+            "type": "array",
+            "maxItems": 100,
+            "items": {
+              "$ref": "#/components/schemas/Source"
+            }
+          },
+          "next_offset": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "minimum": 0
+          },
+          "warnings": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "The paths of the raw files whose front matter cannot be read, left out of items. There when there is one, away when there is none."
           }
         }
       },
