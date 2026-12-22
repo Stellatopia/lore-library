@@ -260,6 +260,22 @@ body {
   margin-left: 0.4rem;
 }
 
+/* the irreversible operation stands apart from the version forms (LL-207) */
+.source-danger {
+  margin-top: 0.75rem;
+  padding-top: 0.5rem;
+  border-top: 1px dashed var(--line);
+}
+
+.danger-link {
+  color: var(--failed);
+}
+
+.remove-confirm .remove-warning {
+  color: var(--failed);
+  font-weight: 600;
+}
+
 .source-now,
 .affected-articles,
 .deleted-articles,
