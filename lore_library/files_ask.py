@@ -666,19 +666,21 @@ def _article_e_order(adraft: ADraft) -> list[EDraft]:
     return order
 
 
-def _render_user(date_line: str, blocks: list[str]) -> str:
+def _render_user(date_line: str, question_line: str, blocks: list[str]) -> str:
+    head = date_line + "\n" + question_line
     if not blocks:
-        return date_line
-    return date_line + "\n\n" + "\n\n".join(blocks)
+        return head
+    return head + "\n\n" + "\n\n".join(blocks)
 
 
 def _lay_out(
-    question: str, outcomes, materials: _Materials, raw_e_list: list[EDraft], evidence_chars: int, multi: bool
+    question: str, materials: _Materials, raw_e_list: list[EDraft], evidence_chars: int, multi: bool
 ):
     """Put the materials together under the character limit. Returns the prompt, the evidence, the
     materials skipped and the lookup tables by final number."""
     system = SYSTEM_PROMPT
     date_line = f"今天是 {today().isoformat()}。"
+    question_line = f"问题：{question}"
     budget = evidence_chars
     accepted: list[str] = []  # provisional blocks, for the length check
     skipped: list[str] = []
@@ -686,7 +688,7 @@ def _lay_out(
 
     def fits(block: str) -> bool:
         blocks = accepted + [block]
-        return len(system) + len(_render_user(date_line, blocks)) <= budget
+        return len(system) + len(_render_user(date_line, question_line, blocks)) <= budget
 
     def add(block: str, item_id: str | None) -> bool:
         if fits(block):
@@ -808,7 +810,7 @@ def _lay_out(
         )
     for relation, entries in relation_entries:
         blocks.append(_render_relation(relation, entries, final_number))
-    prompt = _render_user(date_line, blocks)
+    prompt = _render_user(date_line, question_line, blocks)
     return system, prompt, evidence, skipped, e_by_number, a_by_number
 
 
@@ -995,7 +997,7 @@ def _ask(
                 _add_raw(materials, library, library_id, name, title, hit, raw_e_list)
 
     system, prompt, evidence, skipped, e_by_number, a_by_number = _lay_out(
-        question, outcomes, materials, raw_e_list, evidence_chars, len(pairs) > 1
+        question, materials, raw_e_list, evidence_chars, len(pairs) > 1
     )
     if not evidence:
         response = _response(
