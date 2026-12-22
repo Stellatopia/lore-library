@@ -372,7 +372,22 @@ def _check_plan(plan, uncovered, forced, readable, records, limit, shown_chars):
     for slug in sorted(forced):
         if slug not in planned and slug not in dropped:
             errors.append({"path": "articles", "code": "flagged-article-missing", "detail": slug})
-    not_covered = {item.get("path") for item in plan["not_covered"] if isinstance(item, dict)}
+    not_covered = set()
+    for index, item in enumerate(plan["not_covered"]):
+        where = f"not_covered[{index}]"
+        if not isinstance(item, dict):
+            errors.append(
+                {"path": where, "code": "invalid-plan", "detail": f"an object, not {str(item)[:200]}"}
+            )
+            continue
+        path, reason = item.get("path"), item.get("reason")
+        fault = {"path": where, "code": "invalid-plan"}
+        if not isinstance(path, str) or not path.startswith(f"{RAW}/"):
+            errors.append({**fault, "detail": f"a string under {RAW}/, not {str(path)[:200]}"})
+        if not isinstance(reason, str):
+            errors.append({**fault, "detail": f"a string, not {str(reason)[:200]}"})
+        if isinstance(path, str):
+            not_covered.add(path)
     for path in uncovered:
         if path not in covered_by and path not in not_covered:
             errors.append({"path": "not_covered", "code": "uncovered-source-missing", "detail": path})
