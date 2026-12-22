@@ -73,8 +73,14 @@ def without_the_last_change(library):
 
 def as_archived(library):
     """The body of a library that was archived, as a listing gives it: no route opens an archived
-    library, so its revision, which only its repository gives, is null there."""
-    return {**library, "revision": None}
+    library, so created_at and updated_at are null, and the listing carries the revision, the one
+    restoring the library needs (LL-204, as the architecture session decided)."""
+    return {**library, "created_at": None, "updated_at": None}
+
+
+def restore_with_listed(client, library):
+    """Restore ``library`` with the revision the listing of the archived libraries gives."""
+    return moved(client, library, listed(client, status="archived")["items"][0]["revision"], "restore")
 
 
 def changed(client, library, revision, values):
@@ -577,6 +583,43 @@ def test_archiving_or_restoring_is_answered_without_a_new_listing(files_client, 
         assert listed(files_client, status="archived")["items"] == [as_archived(answered)]
     else:
         assert read(files_client, body) == answered
+
+
+def test_an_archived_library_is_restored_with_the_revision_the_listing_gives(files_client):
+    """After a restart no caller holds the revision archiving answered; the listing is where it
+    comes from now (LL-204). Until it did, restoring by it was impossible."""
+    body = made(files_client)
+    moved(files_client, body, 1, "archive")
+    response = restore_with_listed(files_client, body)
+    assert response.status_code == 200, response.text
+    assert response.headers["etag"] == '"3"'
+    assert read(files_client, body)["status"] == "active"
+
+
+def test_listing_archived_libraries_opens_no_library_object(files_client, monkeypatch):
+    """The revision of an archived library is read by one Git process on its repository, not by
+    opening the library: a library is held by one object in the service (LL-204)."""
+
+    def no_opening(owner, path, **options):
+        raise AssertionError(f"an archived library was opened at {path}")
+
+    body = made(files_client)
+    moved(files_client, body, 1, "archive")
+    monkeypatch.setattr(DiskLibrary, "open", classmethod(no_opening))
+    items = listed(files_client, status="archived")["items"]
+    assert items == [
+        {
+            **body,
+            "status": "archived",
+            "revision": 2,
+            "path": "topics/.archive/attendance",
+            "created_at": None,
+            "updated_at": None,
+        }
+    ]
+    monkeypatch.undo()
+    moved(files_client, body, 2, "restore")
+    assert read(files_client, body)["revision"] == 3
 
 
 def committed_by_hand(directory, when):
