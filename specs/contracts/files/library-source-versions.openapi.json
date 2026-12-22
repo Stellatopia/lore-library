@@ -1,0 +1,884 @@
+{
+  "openapi": "3.1.0",
+  "info": {
+    "title": "LoreLibrary on-disk library API, the versions of a source",
+    "version": "1.0.0"
+  },
+  "servers": [
+    {
+      "url": "http://127.0.0.1:8000"
+    }
+  ],
+  "paths": {
+    "/v1/libraries/{library_id}/sources/{source_id}/expire": {
+      "post": {
+        "operationId": "expireSource",
+        "summary": "Mark a source expired or superseded",
+        "description": "Mark a current raw source expired, or superseded by another current source (LL-L8a-1 #147), in one commit whose operation is expire. Only the front matter changes, never the body; articles citing the source get lore_needs_recompile. A source that is not current is 409 invalid-source-state; the replaced_by source not found is 404, not current is 409, equal to the source is 422.",
+        "parameters": [
+          {
+            "name": "library_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "source_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "pattern": "^[0-9a-f]{64}$"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": false,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/VersionChange"
+              },
+              "examples": {
+                "expired": {
+                  "value": {
+                    "valid_until": "2026-06-30",
+                    "reason": "换新规定"
+                  }
+                },
+                "superseded": {
+                  "value": {
+                    "replaced_by": "9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08",
+                    "valid_until": "2026-06-30"
+                  }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "The source after the change, in the revision of the commit",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/VersionResult"
+                },
+                "example": {
+                  "library_id": "95c4f9df-1fbe-49d9-8275-f330287cc956",
+                  "revision": 4,
+                  "source": {
+                    "id": "9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08",
+                    "library_id": "95c4f9df-1fbe-49d9-8275-f330287cc956",
+                    "filename": "attendance-rules.md",
+                    "format": "md",
+                    "version": 2,
+                    "byte_size": 512,
+                    "sha256": "9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08",
+                    "created_at": "2026-12-22T00:00:00Z",
+                    "path": "raw/articles/2026-12-22-attendance-rules.md",
+                    "type": "articles",
+                    "line_count": 3,
+                    "status": "expired",
+                    "valid_from": null,
+                    "valid_until": "2026-06-30",
+                    "reason": "换新规定",
+                    "supersedes": [],
+                    "superseded_by": null
+                  },
+                  "affected_articles": [
+                    "wiki/references/attendance-policy.md"
+                  ],
+                  "deleted_articles": [],
+                  "changed_sources": [],
+                  "warnings": []
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "The library or the source is not found",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                },
+                "example": {
+                  "type": "urn:lorelibrary:problem:source-not-found",
+                  "title": "Source not found",
+                  "status": 404,
+                  "detail": "source-not-found: 2c26b46b68ffc68ff99b453c1d30413413422d706483bfa0f98a5e886266e7ae"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "The library is archived, or a source is not in the state the operation needs",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                },
+                "example": {
+                  "type": "urn:lorelibrary:problem:invalid-source-state",
+                  "title": "Invalid source state",
+                  "status": 409,
+                  "detail": "expired"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "The input or the raw file is not valid",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                },
+                "example": {
+                  "type": "urn:lorelibrary:problem:invalid-input",
+                  "title": "Invalid input",
+                  "status": 422
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "A compile or ask is running, or the storage failed",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                },
+                "example": {
+                  "type": "urn:lorelibrary:problem:runtime-busy",
+                  "title": "Runtime busy",
+                  "status": 503,
+                  "detail": "一个编译或提问正在进行，等它结束再试"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/libraries/{library_id}/sources/{source_id}/reinstate": {
+      "post": {
+        "operationId": "reinstateSource",
+        "summary": "Bring a source back to current",
+        "description": "Bring an expired or superseded raw source back to current (LL-L8a-1 #147), in one commit whose operation is reinstate. Clearing superseded_by takes the source out of the lore_supersedes of the source that superseded it; a valid_until before today is cleared. A source that is already current is 409 invalid-source-state.",
+        "parameters": [
+          {
+            "name": "library_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "source_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "pattern": "^[0-9a-f]{64}$"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "The source after the change, in the revision of the commit",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/VersionResult"
+                },
+                "example": {
+                  "library_id": "95c4f9df-1fbe-49d9-8275-f330287cc956",
+                  "revision": 5,
+                  "source": {
+                    "id": "9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08",
+                    "library_id": "95c4f9df-1fbe-49d9-8275-f330287cc956",
+                    "filename": "attendance-rules.md",
+                    "format": "md",
+                    "version": 2,
+                    "byte_size": 512,
+                    "sha256": "9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08",
+                    "created_at": "2026-12-22T00:00:00Z",
+                    "path": "raw/articles/2026-12-22-attendance-rules.md",
+                    "type": "articles",
+                    "line_count": 3,
+                    "status": "current",
+                    "valid_from": null,
+                    "valid_until": null,
+                    "reason": null,
+                    "supersedes": [],
+                    "superseded_by": null
+                  },
+                  "affected_articles": [],
+                  "deleted_articles": [],
+                  "changed_sources": [],
+                  "warnings": []
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "The library or the source is not found",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                },
+                "example": {
+                  "type": "urn:lorelibrary:problem:source-not-found",
+                  "title": "Source not found",
+                  "status": 404
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "The library is archived, or the source is already current",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                },
+                "example": {
+                  "type": "urn:lorelibrary:problem:invalid-source-state",
+                  "title": "Invalid source state",
+                  "status": 409,
+                  "detail": "current"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "The input or the raw file is not valid",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                },
+                "example": {
+                  "type": "urn:lorelibrary:problem:invalid-source-file",
+                  "title": "Invalid source file",
+                  "status": 422
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "A compile or ask is running, or the storage failed",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                },
+                "example": {
+                  "type": "urn:lorelibrary:problem:runtime-busy",
+                  "title": "Runtime busy",
+                  "status": 503
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/libraries/{library_id}/history": {
+      "get": {
+        "operationId": "listHistory",
+        "summary": "List the commits that changed a file",
+        "description": "The commits that changed a path below the library, newest first (LL-L8a-1 #147). The path need not exist now. A missing or malformed path or limit is 422 invalid-input.",
+        "parameters": [
+          {
+            "name": "library_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "path",
+            "in": "query",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "maxLength": 1024
+            }
+          },
+          {
+            "name": "limit",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 500,
+              "default": 100
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "The commits of the path, newest first",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HistoryPage"
+                },
+                "example": {
+                  "library_id": "95c4f9df-1fbe-49d9-8275-f330287cc956",
+                  "path": "raw/articles/2026-07-01-leave.md",
+                  "exists": true,
+                  "revisions": 6,
+                  "commits": [
+                    {
+                      "revision": 6,
+                      "commit": "9f86d081884c7d659a2feaa0c55ad015a3bf4f1b",
+                      "committed_at": "2026-12-20T06:02:11+08:00",
+                      "operation": "expire",
+                      "summary": "raw/articles/2026-07-01-leave.md superseded by raw/articles/2026-07-30-leave.md"
+                    },
+                    {
+                      "revision": 3,
+                      "commit": "9f86d081884c7d659a2feaa0c55ad015a3bf4f1b",
+                      "committed_at": "2026-12-20T05:31:02+08:00",
+                      "operation": "ingest",
+                      "summary": "raw/articles/2026-07-01-leave.md (4 lines)"
+                    }
+                  ]
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "The library is not found",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                },
+                "example": {
+                  "type": "urn:lorelibrary:problem:library-not-found",
+                  "title": "Library not found",
+                  "status": 404
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "The library is archived",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                },
+                "example": {
+                  "type": "urn:lorelibrary:problem:library-archived",
+                  "title": "Archived library metadata conflict",
+                  "status": 409
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "The path or the limit is not valid",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                },
+                "example": {
+                  "type": "urn:lorelibrary:problem:invalid-input",
+                  "title": "Invalid input",
+                  "status": 422
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/libraries/{library_id}/history/{revision}": {
+      "get": {
+        "operationId": "readHistoryRevision",
+        "summary": "Read a file at one revision",
+        "description": "The file at one revision, given as a revision number or a 4 to 40 digit commit id (LL-L8a-1 #147). A missing revision is 404 revision-not-found, a path absent in it 404 path-not-found, a malformed revision 422. A file below lore/originals/ is answered as bytes; a file that is not UTF-8 is 422.",
+        "parameters": [
+          {
+            "name": "library_id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "revision",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "path",
+            "in": "query",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "maxLength": 1024
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "The file at the revision",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HistoryContent"
+                },
+                "example": {
+                  "library_id": "95c4f9df-1fbe-49d9-8275-f330287cc956",
+                  "path": "raw/articles/2026-07-01-leave.md",
+                  "revision": 3,
+                  "commit": "9f86d081884c7d659a2feaa0c55ad015a3bf4f1b",
+                  "committed_at": "2026-12-20T05:31:02+08:00",
+                  "content": "---\ntitle: \"Leave\"\n---\n\nfour lines\n"
+                }
+              },
+              "application/octet-stream": {
+                "schema": {
+                  "type": "string",
+                  "format": "binary"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "The library, revision or path is not found",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                },
+                "example": {
+                  "type": "urn:lorelibrary:problem:revision-not-found",
+                  "title": "Revision not found",
+                  "status": 404,
+                  "detail": "revision 99 for raw/articles/2026-07-01-leave.md"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "The library is archived",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                },
+                "example": {
+                  "type": "urn:lorelibrary:problem:library-archived",
+                  "title": "Archived library metadata conflict",
+                  "status": 409
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "The path, revision or file is not valid",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                },
+                "example": {
+                  "type": "urn:lorelibrary:problem:invalid-input",
+                  "title": "Invalid input",
+                  "status": 422
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  },
+  "components": {
+    "schemas": {
+      "VersionChange": {
+        "type": "object",
+        "additionalProperties": false,
+        "description": "The body of expire and PATCH. expire takes replaced_by, valid_until, reason (none required); PATCH takes valid_from, valid_until, reason, at least one. A null date or reason clears the field; a reason is 1 to 500 characters once trimmed; a date is YYYY-MM-DD and a real day.",
+        "properties": {
+          "replaced_by": {
+            "type": "string",
+            "pattern": "^[0-9a-f]{64}$"
+          },
+          "valid_from": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}$"
+          },
+          "valid_until": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}$"
+          },
+          "reason": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "maxLength": 500
+          }
+        }
+      },
+      "VersionResult": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "library_id",
+          "revision",
+          "source",
+          "affected_articles",
+          "deleted_articles",
+          "changed_sources",
+          "warnings"
+        ],
+        "properties": {
+          "library_id": {
+            "type": "string"
+          },
+          "revision": {
+            "type": "integer",
+            "minimum": 1
+          },
+          "source": {
+            "$ref": "#/components/schemas/Source"
+          },
+          "affected_articles": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "deleted_articles": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "changed_sources": {
+            "type": "array",
+            "items": {
+              "type": "object"
+            }
+          },
+          "warnings": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          }
+        }
+      },
+      "HistoryEntry": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "revision",
+          "commit",
+          "committed_at",
+          "operation",
+          "summary"
+        ],
+        "properties": {
+          "revision": {
+            "type": "integer",
+            "minimum": 1
+          },
+          "commit": {
+            "type": "string",
+            "pattern": "^[0-9a-f]{40}$"
+          },
+          "committed_at": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "operation": {
+            "type": "string"
+          },
+          "summary": {
+            "type": "string"
+          }
+        }
+      },
+      "HistoryPage": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "library_id",
+          "path",
+          "exists",
+          "revisions",
+          "commits"
+        ],
+        "properties": {
+          "library_id": {
+            "type": "string"
+          },
+          "path": {
+            "type": "string"
+          },
+          "exists": {
+            "type": "boolean"
+          },
+          "revisions": {
+            "type": "integer",
+            "minimum": 1
+          },
+          "commits": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/HistoryEntry"
+            }
+          }
+        }
+      },
+      "HistoryContent": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "library_id",
+          "path",
+          "revision",
+          "commit",
+          "committed_at",
+          "content"
+        ],
+        "properties": {
+          "library_id": {
+            "type": "string"
+          },
+          "path": {
+            "type": "string"
+          },
+          "revision": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "minimum": 1
+          },
+          "commit": {
+            "type": "string",
+            "pattern": "^[0-9a-f]{40}$"
+          },
+          "committed_at": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "content": {
+            "type": "string"
+          }
+        }
+      },
+      "Problem": {
+        "type": "object",
+        "required": [
+          "type",
+          "title",
+          "status"
+        ],
+        "properties": {
+          "type": {
+            "type": "string",
+            "format": "uri-reference"
+          },
+          "title": {
+            "type": "string"
+          },
+          "status": {
+            "type": "integer",
+            "minimum": 400,
+            "maximum": 599
+          },
+          "detail": {
+            "type": "string",
+            "description": "Why the library modules refused: their reason, what they say of it. A request that is not well formed carries none."
+          },
+          "instance": {
+            "type": "string",
+            "format": "uri-reference"
+          }
+        }
+      },
+      "Source": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "id",
+          "library_id",
+          "filename",
+          "format",
+          "version",
+          "byte_size",
+          "sha256",
+          "created_at",
+          "path",
+          "type",
+          "line_count",
+          "status",
+          "valid_from",
+          "valid_until",
+          "reason",
+          "supersedes",
+          "superseded_by"
+        ],
+        "properties": {
+          "id": {
+            "type": "string",
+            "pattern": "^[0-9a-f]{64}$",
+            "readOnly": true,
+            "description": "The id of the source: the sha256 of the upload, the same as sha256. A file the library stored without lore_ fields is known by the sha256 of its body."
+          },
+          "library_id": {
+            "type": "string",
+            "pattern": "^[A-Za-z0-9][A-Za-z0-9._:-]{7,127}$",
+            "readOnly": true,
+            "description": "The id of the library the source is in."
+          },
+          "filename": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 255,
+            "description": "The name the upload was given, the same as lore_filename of the raw file. A file stored by hand names none: its own name stands in."
+          },
+          "format": {
+            "type": "string",
+            "enum": [
+              "md",
+              "csv",
+              "jsonl",
+              "pdf"
+            ],
+            "description": "The format of the upload, by its extension. A file stored by hand names none: its own extension stands in."
+          },
+          "version": {
+            "type": "integer",
+            "minimum": 1,
+            "description": "The revision of the library at the commit that added the raw file: not the fixed 1 of postgres, it moves with the history of the repository."
+          },
+          "byte_size": {
+            "type": "integer",
+            "minimum": 1,
+            "description": "The bytes of the raw file as it is on disk, front matter included: larger than the upload, whose bytes are at most 1 MiB for a text upload and LORE_LIBRARY_MAX_UPLOAD_BYTES for a PDF."
+          },
+          "sha256": {
+            "type": "string",
+            "pattern": "^[0-9a-f]{64}$",
+            "description": "The sha256 of the upload, the same as id."
+          },
+          "created_at": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time",
+            "description": "The day the source says it was ingested, at midnight UTC. Only the day is exact; the time is not. Null for a file that names no day."
+          },
+          "path": {
+            "type": "string",
+            "pattern": "^raw/(articles|papers|repos|notes|data)/[^\r\n]+$",
+            "readOnly": true,
+            "description": "Where the raw file is, below the library directory."
+          },
+          "type": {
+            "type": "string",
+            "enum": [
+              "articles",
+              "papers",
+              "repos",
+              "notes",
+              "data"
+            ],
+            "readOnly": true,
+            "description": "The directory of raw/ the source is in: where its type parameter put it, else where its extension does."
+          },
+          "line_count": {
+            "type": "integer",
+            "minimum": 0,
+            "description": "The lines of the body, the last one without a line feed at its end counted."
+          },
+          "status": {
+            "type": "string",
+            "enum": [
+              "current",
+              "expired",
+              "superseded"
+            ],
+            "description": "lore_status of the raw file: current when the field is absent, expired or superseded after a version operation."
+          },
+          "page_count": {
+            "type": "integer",
+            "minimum": 1,
+            "description": "The pages of a PDF source. Away for a source of another format."
+          },
+          "valid_from": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date",
+            "description": "lore_valid_from of the raw file, YYYY-MM-DD, inclusive; null when absent."
+          },
+          "valid_until": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date",
+            "description": "lore_valid_until of the raw file, YYYY-MM-DD, inclusive; null when absent."
+          },
+          "reason": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "lore_reason of the raw file; null when absent."
+          },
+          "supersedes": {
+            "type": "array",
+            "items": {
+              "type": "string",
+              "pattern": "^[0-9a-f]{64}$"
+            },
+            "description": "lore_supersedes of the raw file: the source ids it supersedes; empty when absent."
+          },
+          "superseded_by": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "pattern": "^[0-9a-f]{64}$",
+            "description": "lore_superseded_by of the raw file: the source id that superseded it; null when absent."
+          }
+        }
+      }
+    }
+  }
+}
