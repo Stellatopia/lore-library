@@ -1053,7 +1053,7 @@ def verified(library, path, start, end, quote):
         "file_line_end": None,
         "page": None,
         "title": None,
-        "type": path.split("/")[1],
+        "type": None,
         "status": None,
     }
     try:
@@ -1074,6 +1074,7 @@ def verified(library, path, start, end, quote):
         page=source.page_of_line(start) if source.page_of_line is not None else None,
         title=source.title,
         status=source.status,
+        type=path.split("/")[1],  # only once the source is there: it is null on source_not_found
     )
     return answer
 
