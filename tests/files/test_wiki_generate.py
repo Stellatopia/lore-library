@@ -980,3 +980,127 @@ def test_a_dropped_article_has_its_links_taken_out_in_the_release(compiled):
     fields = frontmatter.load(frontmatter.split(kept)[0])
     assert fields["sources"] == [paths[0]]  # nothing of the dropped article is left in the header
     assert not (library.path / other).exists()  # the dropped article is gone
+
+
+# -- LL-187 #187: the compile answers 200 and a report whatever the error ------------------------
+
+
+def library_of(client, library_id):
+    return client.app.state.libraries.get(library_id)
+
+
+def test_generate_answers_failed_internal_error_when_schema_md_is_missing(compiled):
+    client, library_id, model, paths = compiled
+    library = library_of(client, library_id)
+    (library.path / "schema.md").rename(library.path / "schema.md.bak")
+
+    report = generate(client, library_id).json()
+
+    assert report["status"] == "failed"
+    assert report["published"] is False
+    assert report["failure_reason"] == "internal-error"
+    assert "schema.md" in report["failure_detail"]
+    assert report["run_id"]
+    assert client.get(f"/v1/runs/{report['run_id']}").status_code == 200
+
+
+def test_generate_answers_failed_internal_error_when_a_non_model_error_escapes(compiled, monkeypatch):
+    import lore_library.library_disk as library_disk
+
+    client, library_id, model, paths = compiled
+    model.replies = {"plan": plan_reply(paths), f"write:{SLUG}": write_reply(paths)}
+    real_sync = library_disk.DiskLibrary.sync
+    calls = []
+
+    def flaky(self):
+        calls.append(1)
+        if len(calls) == 2:
+            raise RuntimeError("sync exploded")
+        return real_sync(self)
+
+    monkeypatch.setattr(library_disk.DiskLibrary, "sync", flaky)
+
+    report = generate(client, library_id).json()
+
+    assert report["status"] == "failed"
+    assert report["published"] is False
+    assert report["failure_reason"] == "internal-error"
+    assert "RuntimeError" in report["failure_detail"]
+    assert report["run_id"]
+
+
+def test_compile_skips_the_unparsable_article_and_rebuilds_the_relations(compiled):
+    from test_relations import RELATION, compile_one, rows_of
+
+    client, library_id, model, paths = compiled
+    compile_one(client, library_id, model, paths, [RELATION])
+    made = client.post(
+        f"/v1/libraries/{library_id}/sources",
+        params={"filename": "leave.md"},
+        content="请假要提前一天申请。\n".encode(),
+        headers={"Content-Type": "application/octet-stream"},
+    )
+    assert made.status_code == 201
+    new_path = made.json()["path"]
+    model.replies = {
+        "plan": json.dumps(
+            {
+                "articles": [
+                    {
+                        "slug": "leave-policy",
+                        "action": "create",
+                        "title": "请假规定",
+                        "category": "reference",
+                        "sources": [new_path],
+                        "reason": "新来源",
+                    }
+                ],
+                "drop": [],
+                "not_covered": [],
+            },
+            ensure_ascii=False,
+        ),
+        "write:leave-policy": one_article_reply(new_path, "请假要提前一天申请。"),
+    }
+    assert generate(client, library_id).json()["published"] is True
+
+    # the hand edit: a plain footnote that parse_article refuses
+    library = library_of(client, library_id)
+    bad_path = f"wiki/references/{SLUG}.md"
+    text = library.read_bytes(bad_path).decode("utf-8")
+    library.apply({bad_path: (text + "\n手改的脚注[^1]\n").encode("utf-8")}, "ingest", "a hand edit")
+
+    model.replies = {
+        "plan": json.dumps(
+            {
+                "articles": [
+                    {
+                        "slug": "leave-policy",
+                        "action": "update",
+                        "title": "请假规定",
+                        "category": "reference",
+                        "sources": [new_path],
+                        "reason": "再看一遍",
+                    }
+                ],
+                "drop": [],
+                # the hand-broken article no longer counts as covering its sources
+                "not_covered": [
+                    {"path": paths[0], "reason": "没有文章了"},
+                    {"path": paths[1], "reason": "没有文章了"},
+                ],
+            },
+            ensure_ascii=False,
+        ),
+        "write:leave-policy": one_article_reply(new_path, "请假要提前一天申请。"),
+    }
+    report = generate(client, library_id).json()
+
+    assert report["status"] == "completed", report
+    assert report["published"] is True
+    assert any(
+        note["code"] == "relations-skipped" and bad_path in note["detail"] for note in report["notes"]
+    ), report["notes"]
+    rows = rows_of(library)
+    assert all(row.get("article") != bad_path for row in rows)
+    assert any(row.get("article") == "wiki/references/leave-policy.md" for row in rows)
