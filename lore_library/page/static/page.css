@@ -316,6 +316,33 @@ body {
   margin: 0.4rem 0;
 }
 
+.search-page,
+.search-result {
+  max-width: 60rem;
+}
+
+.hit {
+  border: 1px solid var(--line);
+  border-radius: 0.25rem;
+  margin: 0.75rem 0;
+  padding: 0.5rem 1rem;
+}
+
+.hit-head {
+  margin: 0.25rem 0;
+}
+
+.hit-layer,
+.hit-no-source {
+  color: var(--muted);
+}
+
+.hit-snippet,
+.hit-ref-text {
+  overflow-x: auto;
+  white-space: pre-wrap;
+}
+
 @media (max-width: 720px) {
   .two-columns {
     grid-template-columns: 1fr;
