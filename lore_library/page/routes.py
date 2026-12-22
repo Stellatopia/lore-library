@@ -39,10 +39,12 @@ from lore_library.files_index import status_of
 from lore_library.files_relations import list_relations
 from lore_library.files_versions import (
     _date,
+    _mark_articles,
     _reason,
     _source_id,
     expire_source_with,
     reinstate_source_with,
+    remove_source_with,
     update_source_validity_with,
 )
 from lore_library.frontmatter import FrontmatterError
@@ -674,6 +676,7 @@ def source_view(snapshot, library, library_id, path, start, end):
             if record["status"] == "current" and record["source_id"] != mine["source_id"]
         ]
         page += views.source_actions(library_id, mine["source_id"], mine["frontmatter"], others)
+        page += views.source_danger_zone(library_id, mine["source_id"])
     return title, page
 
 
@@ -733,6 +736,47 @@ async def validity_page(request: Request, library_id: str, source_id: str):
     )
     body["superseded_by_path"] = superseded_by_path(library, body)
     return html(views.source_result_page(library_id, "validity", body))
+
+
+@pages.get("/page/libraries/{library_id}/sources/{source_id}/remove")
+async def remove_confirm_page(request: Request, library_id: str, source_id: str):
+    """The page that asks before the removal (LL-207): what goes away, which articles change."""
+    library = request.app.state.libraries.get(library_id)
+    record = library.record(source_id)  # 404 / 422 as the error page
+    path = record["path"]
+    fields = record["frontmatter"]
+
+    def marked():
+        return _mark_articles(library, path)[1::]
+
+    affected, warnings = await run_in_threadpool(marked)
+    title = fields.get("title") or path.rsplit("/", 1)[-1].removesuffix(".md")
+    back = views.view_url(library_id, path)
+    return html(
+        views.remove_confirm_page(
+            library_id,
+            source_id,
+            title,
+            fields.get("lore_filename"),
+            fields.get("lore_format") == "pdf",
+            affected,
+            warnings,
+            back,
+        )
+    )
+
+
+@pages.post("/page/libraries/{library_id}/sources/{source_id}/remove")
+async def remove_page(request: Request, library_id: str, source_id: str):
+    """The removal itself, only from the confirm page: a checkbox and a reason before it goes."""
+    library = request.app.state.libraries.get(library_id)
+    form = await form_text(request)
+    if form.get("confirm") != "yes":
+        raise Problem("invalid-input", detail="要勾“我知道这一步撤不回”才能删除")
+    reason = _reason(form.get("reason"))
+    body = await run_in_threadpool(remove_source_with, request, library_id, source_id, library, reason=reason)
+    body["reason"] = reason
+    return html(views.source_result_page(library_id, "remove", body))
 
 
 def wiki_view(snapshot, library_id, path):
