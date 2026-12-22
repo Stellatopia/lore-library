@@ -2,6 +2,7 @@
 credential environment, and a command that fails leaves nothing of its output behind."""
 
 import os
+import sys
 import time
 import traceback
 from types import SimpleNamespace
@@ -58,7 +59,8 @@ def test_the_environment_given_is_the_one_read():
         (shell(f"echo {SENTINEL}; echo {SENTINEL} >&2; exit 3"), "credential command failed"),
         (shell("printf '  \\n '"), "credential command returned an empty key"),
         (shell(f"printf '%s\\n%s' {FAKE_KEY} {FAKE_KEY}"), "returned a key that is not one ASCII word"),
-        (shell("printf '\\xff'"), "returned a key that is not one ASCII word"),
+        # the interpreter, not the shell: which escapes printf knows differs between sh implementations
+        ([sys.executable, "-c", "import sys; sys.stdout.buffer.write(b'\\xff')"], "not one ASCII word"),
         (shell(f"printf '{FAKE_KEY}\\textra'"), "returned a key that is not one ASCII word"),
     ],
     ids=["missing", "none", "exit-3", "blank", "two-lines", "not-ascii", "inner-tab"],
