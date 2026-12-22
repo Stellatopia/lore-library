@@ -1128,6 +1128,178 @@ def test_generate_answers_failed_internal_error_when_a_non_model_error_escapes(c
     assert report["run_id"]
 
 
+def test_generate_says_in_chinese_what_broke_when_schema_md_is_missing(compiled):
+    client, library_id, model, paths = compiled
+    library = library_of(client, library_id)
+    (library.path / "schema.md").rename(library.path / "schema.md.bak")
+
+    report = generate(client, library_id).json()
+
+    assert report["status"] == "failed"
+    assert report["failure_reason"] == "internal-error"
+    detail = report["failure_detail"]
+    assert detail[0] >= "\u4e00"
+    assert "schema.md" in detail
+    assert "文件" in detail
+    assert "FileNotFoundError" in detail
+
+
+def test_generate_says_in_chinese_when_git_sync_fails(compiled, monkeypatch):
+    import lore_library.library_disk as library_disk
+    from lore_library.library_git import LibraryError
+
+    client, library_id, model, paths = compiled
+
+    def broken_sync(self):
+        raise LibraryError(
+            "git-failed", "git status: fatal: Unable to create '…/.git/index.lock': File exists."
+        )
+
+    monkeypatch.setattr(library_disk.DiskLibrary, "sync", broken_sync)
+
+    report = generate(client, library_id).json()
+
+    assert report["status"] == "failed"
+    assert report["failure_reason"] == "internal-error"
+    assert "Git" in report["failure_detail"]
+    assert "index.lock" in report["failure_detail"]
+
+
+def test_generate_says_in_chinese_when_the_library_directory_cannot_be_written(compiled, monkeypatch):
+    import lore_library.library_disk as library_disk
+    from lore_library.library_git import LibraryError
+
+    client, library_id, model, paths = compiled
+
+    def broken_sync(self):
+        raise LibraryError("io-failure", "No space left on device")
+
+    monkeypatch.setattr(library_disk.DiskLibrary, "sync", broken_sync)
+
+    report = generate(client, library_id).json()
+
+    assert report["status"] == "failed"
+    assert report["failure_reason"] == "internal-error"
+    assert "磁盘" in report["failure_detail"]
+
+
+def test_generate_answers_a_report_when_config_md_is_missing_after_the_open(compiled):
+    client, library_id, model, paths = compiled
+    library = library_of(client, library_id)
+    (library.path / "config.md").rename(library.path / "config.md.bak")
+
+    answer = generate(client, library_id)
+
+    assert answer.status_code == 200
+    report = answer.json()
+    assert report["status"] == "failed"
+    assert report["published"] is False
+    assert report["failure_reason"] == "internal-error"
+    assert "config.md" in report["failure_detail"]
+    assert report["library_id"] == library_id
+    assert report["run_id"]
+    assert client.get(f"/v1/runs/{report['run_id']}").status_code == 200
+
+
+def test_generate_answers_a_report_when_config_md_names_no_library(compiled):
+    client, library_id, model, paths = compiled
+    library = library_of(client, library_id)
+    (library.path / "config.md").write_text(
+        "---\nwiki_id: 'not a wiki id!'\n---\n\n# attendance\n\nA library of one.\n",
+        encoding="utf-8",
+    )
+
+    answer = generate(client, library_id)
+
+    assert answer.status_code == 200
+    report = answer.json()
+    assert report["status"] == "failed"
+    assert report["failure_reason"] == "internal-error"
+    assert "config.md" in report["failure_detail"]
+    assert report["library_id"] == library_id
+
+
+def test_generate_answers_commit_outcome_unknown_when_the_commit_outcome_is_not_known(compiled, monkeypatch):
+    import lore_library.library_disk as library_disk
+    from lore_library.library_git import LibraryError
+
+    client, library_id, model, paths = compiled
+    model.replies = {"plan": plan_reply(paths), f"write:{SLUG}": write_reply(paths)}
+
+    def broken_apply(self, changes, operation, summary):
+        raise LibraryError("commit-outcome-unknown", "git commit: the outcome cannot be recovered")
+
+    monkeypatch.setattr(library_disk.DiskLibrary, "apply", broken_apply)
+
+    answer = generate(client, library_id)
+
+    assert answer.status_code == 200
+    report = answer.json()
+    assert report["status"] == "failed"
+    assert report["published"] is False
+    assert report["failure_reason"] == "commit-outcome-unknown"
+    assert "重新打开" in report["failure_detail"]
+
+
+def test_generate_answers_library_changed_with_a_sentence_when_the_work_tree_is_dirty(compiled, monkeypatch):
+    import lore_library.library_disk as library_disk
+    from lore_library.library_git import LibraryError
+
+    client, library_id, model, paths = compiled
+    model.replies = {"plan": plan_reply(paths), f"write:{SLUG}": write_reply(paths)}
+
+    def broken_apply(self, changes, operation, summary):
+        raise LibraryError("dirty-tree", "the work tree has uncommitted changes: sync first")
+
+    monkeypatch.setattr(library_disk.DiskLibrary, "apply", broken_apply)
+
+    report = generate(client, library_id).json()
+
+    assert report["status"] == "failed"
+    assert report["failure_reason"] == "library-changed"
+    assert report["failure_detail"] is not None
+    assert "没提交的改动" in report["failure_detail"]
+
+
+def test_generate_answers_internal_error_when_the_release_fails_on_the_disk(compiled, monkeypatch):
+    import lore_library.library_disk as library_disk
+    from lore_library.library_git import LibraryError
+
+    client, library_id, model, paths = compiled
+    model.replies = {"plan": plan_reply(paths), f"write:{SLUG}": write_reply(paths)}
+
+    def broken_apply(self, changes, operation, summary):
+        raise LibraryError("io-failure", "No space left on device")
+
+    monkeypatch.setattr(library_disk.DiskLibrary, "apply", broken_apply)
+
+    report = generate(client, library_id).json()
+
+    assert report["status"] == "failed"
+    assert report["failure_reason"] == "internal-error"
+    assert "磁盘" in report["failure_detail"]
+
+
+def test_generate_answers_the_report_when_the_processing_record_cannot_be_written(compiled, monkeypatch):
+    import lore_library.runs as runs
+
+    client, library_id, model, paths = compiled
+    model.replies = {"plan": plan_reply(paths), f"write:{SLUG}": write_reply(paths)}
+
+    def broken_finish(self, fields):
+        raise OSError("No space left on device")
+
+    monkeypatch.setattr(runs.Run, "finish", broken_finish)
+
+    answer = generate(client, library_id)
+
+    assert answer.status_code == 200
+    report = answer.json()
+    assert report["status"] != "failed"
+    assert report["run_id"] is None
+    assert [note["code"] for note in report["notes"]] == ["run-record-failed"]
+
+
 def test_compile_skips_the_unparsable_article_and_rebuilds_the_relations(compiled):
     from test_relations import RELATION, compile_one, rows_of
 

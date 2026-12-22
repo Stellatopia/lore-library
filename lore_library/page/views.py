@@ -417,6 +417,131 @@ def source_page(head, body_html, *, title, status=None, fields=None):
     )
 
 
+STATUS_LABELS = {"current": "现行", "expired": "过期", "superseded": "被取代"}
+
+
+def _validity_line(valid_from, valid_until):
+    """The validity dates of a source for the result page: 没填 where a date is missing."""
+    return f"从 {escape(valid_from or '没填')} 到 {escape(valid_until or '没填')}（含当天）"
+
+
+def source_actions(library_id, source_id, fields, current_sources):
+    """The forms of the version operations for one source page, by the status it has now.
+
+    ``fields`` is the front matter of the source, ``current_sources`` the ``(source_id, title)``
+    of the other current sources of the library, for the supersede dropdown. No form of deletion:
+    that is LL-207.
+    """
+    base = f"/page/libraries/{escape(library_id)}/sources/{escape(source_id)}"
+    status = fields.get("lore_status", "current")
+    parts = ['<section class="source-actions">']
+    if status == "current":
+        options = ['<option value="">没有，只是过期</option>']
+        options += [
+            f'<option value="{escape(other_id)}">{escape(title)}</option>'
+            for other_id, title in current_sources
+        ]
+        parts += [
+            "<h2>过期或被取代</h2>",
+            f'<form method="post" action="{base}/expire" data-waiting="#{escape(source_id)}-expire-waiting">',
+            '<label>有效期到哪天 <input type="date" name="valid_until"></label>',
+            f'<label>被哪一份现行来源取代 <select name="replaced_by">{"".join(options)}</select></label>',
+            '<label>原因 <input type="text" name="reason"></label>',
+            '<button type="submit">标成过期或被取代</button>',
+            f'<span id="{escape(source_id)}-expire-waiting" class="waiting"></span>',
+            "</form>",
+        ]
+    else:
+        parts += [
+            "<h2>恢复成现行</h2>",
+            '<form method="post" '
+            f'action="{base}/reinstate" data-waiting="#{escape(source_id)}-reinstate-waiting">',
+            '<button type="submit">恢复成现行</button>',
+            f'<span id="{escape(source_id)}-reinstate-waiting" class="waiting"></span>',
+            "</form>",
+        ]
+    validity_from = escape(fields.get("lore_valid_from") or "")
+    validity_until = escape(fields.get("lore_valid_until") or "")
+    validity_reason = escape(fields.get("lore_reason") or "")
+    parts += [
+        "<h2>改有效期和原因</h2>",
+        f'<form method="post" action="{base}/validity" data-waiting="#{escape(source_id)}-validity-waiting">',
+        f'<label>有效期从 <input type="date" name="valid_from" value="{validity_from}"></label>',
+        f'<label>有效期到 <input type="date" name="valid_until" value="{validity_until}"></label>',
+        f'<label>原因 <input type="text" name="reason" value="{validity_reason}"></label>',
+        '<button type="submit">改有效期</button>',
+        f'<span id="{escape(source_id)}-validity-waiting" class="waiting"></span>',
+        "</form>",
+        "</section>",
+    ]
+    return "\n".join(parts)
+
+
+def source_result_page(library_id, action, body):
+    """The result of an expire, a reinstate or a validity change, as ``ask_result_page`` is.
+
+    ``body`` is the answer of the ``*_with`` function. ``body['superseded_by_path']``, which the
+    route adds when it can, links the source that superseded this one.
+    """
+    source = body.get("source") or {}
+    status = source.get("status") or ""
+    titles = {
+        "expire": "已过期" if status != "superseded" else "已被取代",
+        "reinstate": "已恢复成现行",
+        "validity": "已改有效期",
+    }
+    title = titles.get(action, "来源已更新")
+    parts = ['<section class="source-result">', f"<h1>{escape(title)}</h1>"]
+    validity_line = _validity_line(source.get("valid_from"), source.get("valid_until"))
+    parts.append("<h2>这份来源现在的情况</h2>")
+    parts.append(
+        '<ul class="source-now">'
+        f'<li class="source-file">文件：{escape(source.get("filename") or "")}</li>'
+        f'<li class="source-status">状态：{escape(STATUS_LABELS.get(status, status))}</li>'
+        f'<li class="source-validity">有效期：{validity_line}</li>'
+        f'<li class="source-reason">原因：{escape(source.get("reason") or "没填")}</li>'
+        "</ul>"
+    )
+    if status == "superseded" and source.get("superseded_by"):
+        superseded_by_path = body.get("superseded_by_path")
+        if superseded_by_path:
+            href = view_url(library_id, superseded_by_path)
+            parts.append(f'<p class="superseded-by">取代它的来源：{_link(superseded_by_path, href)}</p>')
+        else:
+            parts.append('<p class="superseded-by">取代它的来源已不在库里。</p>')
+    parts.append("<h2>受影响的文章</h2>")
+    affected = body.get("affected_articles") or []
+    if not affected:
+        parts.append('<p class="empty">没有文章引用它，不用重写。</p>')
+    else:
+        parts.append('<ul class="affected-articles">')
+        parts += [f"<li>{_link(path, view_url(library_id, path))}</li>" for path in affected]
+        parts.append("</ul>")
+    for heading, key, css in (
+        ("删掉的文章", "deleted_articles", "deleted-articles"),
+        ("连带改过的来源", "changed_sources", "changed-sources"),
+    ):
+        listed = body.get(key) or []
+        if not listed:
+            continue
+        parts.append(f"<h2>{heading}</h2>")
+        parts.append(f'<ul class="{css}">')
+        parts += [f"<li>{_link(path, view_url(library_id, path))}</li>" for path in listed]
+        parts.append("</ul>")
+    warnings = body.get("warnings") or []
+    if warnings:
+        parts.append('<ul class="warnings">')
+        parts += [f"<li>{escape(warning)}</li>" for warning in warnings]
+        parts.append("</ul>")
+    href = view_url(library_id, source.get("path") or "")
+    parts.append(f'<p class="revision">库现在是第 {escape(body.get("revision"))} 版</p>')
+    library_href = f"/page/libraries/{escape(library_id)}"
+    back_row = f"{_link('回到这份来源', href)}　{_link('回到库', library_href)}"
+    parts.append(f'<p class="back-row">{back_row}</p>')
+    parts.append("</section>")
+    return document(title, "\n".join(parts))
+
+
 ANSWER_STATUS = {
     "grounded": "有原文依据",
     "article_only": "只依据了 Wiki 文章，没有核到原文的行",
