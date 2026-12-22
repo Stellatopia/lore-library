@@ -514,7 +514,13 @@ async def expire_source(
     valid_until = _date(values["valid_until"]) if "valid_until" in values else None
     reason = _reason(values["reason"]) if "reason" in values else None
     return expire_source_with(
-        request, library_id, source_id, library, replaced_by=replaced_by, valid_until=valid_until, reason=reason
+        request,
+        library_id,
+        source_id,
+        library,
+        replaced_by=replaced_by,
+        valid_until=valid_until,
+        reason=reason,
     )
 
 

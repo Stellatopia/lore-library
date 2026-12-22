@@ -216,6 +216,33 @@ body {
   font-weight: 600;
 }
 
+.source-actions,
+.source-result {
+  max-width: 48rem;
+}
+
+.source-actions h2 {
+  font-size: 1rem;
+  margin: 1rem 0 0.4rem;
+}
+
+.source-actions label {
+  display: block;
+  margin: 0.4rem 0;
+}
+
+.source-actions input,
+.source-actions select {
+  margin-left: 0.4rem;
+}
+
+.source-now,
+.affected-articles,
+.deleted-articles,
+.changed-sources {
+  padding-left: 1.2rem;
+}
+
 @media (max-width: 720px) {
   .two-columns {
     grid-template-columns: 1fr;
