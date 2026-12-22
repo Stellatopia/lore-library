@@ -1,0 +1,117 @@
+{
+  "openapi": "3.1.0",
+  "info": {
+    "title": "LoreLibrary on-disk library API, the search and the ask",
+    "version": "1.0.0"
+  },
+  "servers": [
+    {"url": "http://127.0.0.1:8000"}
+  ],
+  "paths": {
+    "/v1/libraries/{library_id}/index": {
+      "get": {
+        "operationId": "getLibraryIndex",
+        "summary": "Say whether the search index of the library is current",
+        "description": "The state of the index without updating it (LL-L6a-1 #143): how the collections are registered, how many files each layer of the library holds, whether the Wiki holds uncommitted changes, and whether the four numbers of every layer are those of the last build or update. A library that is not there is 404, an archived one 409.",
+        "parameters": [
+          {
+            "name": "library_id",
+            "in": "path",
+            "required": true,
+            "schema": {"type": "string"}
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "The state of the index.",
+            "content": {
+              "application/json": {
+                "schema": {"$ref": "#/components/schemas/IndexStatus"}
+              }
+            }
+          },
+          "404": {"description": "Library not found, as a problem of the library contract."},
+          "409": {"description": "Archived library, as a problem of the library contract."},
+          "503": {"description": "Runtime unavailable, as a problem of the library contract."}
+        }
+      },
+      "post": {
+        "operationId": "refreshLibraryIndex",
+        "summary": "Bring the search index of the library current",
+        "description": "The state of the index after every layer of the library was brought current (LL-L6a-1 #143): a stale or unrecorded collection is updated first, then answered as ``GET`` answers it, with the seconds the whole took. A library that is not there is 404, an archived one 409; an update that fails is 503 and leaves nothing recorded.",
+        "parameters": [
+          {
+            "name": "library_id",
+            "in": "path",
+            "required": true,
+            "schema": {"type": "string"}
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "The state of the index, and how long the update took.",
+            "content": {
+              "application/json": {
+                "schema": {"$ref": "#/components/schemas/IndexRefresh"}
+              }
+            }
+          },
+          "404": {"description": "Library not found, as a problem of the library contract."},
+          "409": {"description": "Archived library, as a problem of the library contract."},
+          "503": {"description": "Runtime unavailable, as a problem of the library contract."}
+        }
+      }
+    }
+  },
+  "components": {
+    "schemas": {
+      "IndexStatus": {
+        "type": "object",
+        "description": "What the service says of the search index of one library. Unlike the index status of the database storage, it says no ``collection``, ``files_indexed`` or ``wiki_articles``: every layer of the library is one collection of its own.",
+        "properties": {
+          "engine": {"type": "string", "const": "qmd"},
+          "mode": {"type": "string", "const": "bm25"},
+          "collections": {
+            "type": "object",
+            "properties": {
+              "wiki": {"type": "string"},
+              "raw": {"type": ["string", "null"], "description": "None when the library holds no raw/ directory: it has no layer of the sources."}
+            },
+            "required": ["wiki", "raw"],
+            "additionalProperties": false
+          },
+          "wiki_files": {"type": "integer", "description": "The .md files below wiki/ of the work tree; directories that begin with a dot are not counted."},
+          "raw_files": {"type": ["integer", "null"], "description": "The same below raw/; None when the library holds no raw/."},
+          "dirty": {"type": "boolean", "description": "Whether the work tree holds uncommitted changes below wiki/."},
+          "current": {"type": "boolean", "description": "Whether every layer that is there is registered and its four numbers are those of the last build or update. A library without raw/ is judged on wiki/ alone."}
+        },
+        "required": ["engine", "mode", "collections", "wiki_files", "raw_files", "dirty", "current"],
+        "additionalProperties": false
+      },
+      "IndexRefresh": {
+        "type": "object",
+        "description": "The state of the index as ``IndexStatus`` says it, after every layer was brought current, with the seconds the whole took.",
+        "properties": {
+          "engine": {"type": "string", "const": "qmd"},
+          "mode": {"type": "string", "const": "bm25"},
+          "collections": {
+            "type": "object",
+            "properties": {
+              "wiki": {"type": "string"},
+              "raw": {"type": ["string", "null"], "description": "None when the library holds no raw/ directory: it has no layer of the sources."}
+            },
+            "required": ["wiki", "raw"],
+            "additionalProperties": false
+          },
+          "wiki_files": {"type": "integer"},
+          "raw_files": {"type": ["integer", "null"]},
+          "dirty": {"type": "boolean"},
+          "current": {"type": "boolean"},
+          "duration_s": {"type": "number", "description": "The seconds the refresh took, updating included."}
+        },
+        "required": ["engine", "mode", "collections", "wiki_files", "raw_files", "dirty", "current", "duration_s"],
+        "additionalProperties": false
+      }
+    }
+  }
+}
