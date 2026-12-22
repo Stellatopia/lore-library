@@ -41,7 +41,7 @@ from lore_library.library_disk import DiskLibrary, raw_file
 from lore_library.library_git import LibraryError
 from lore_library.library_hub import HUB, STATUSES, TOPICS, LibraryHub
 from lore_library.problems import Problem
-from lore_library.sources import MAX_BYTES, validate_upload
+from lore_library.sources import FORMATS, MAX_BYTES, validate_upload
 
 LIBRARY_CONTRACT = "library-and-sources.openapi.json"
 REFUSED = "Service startup refused: "
@@ -534,7 +534,6 @@ def restore_library(request: Request, library_id: str):
 SOURCE_COLLECTION = ITEM + "/sources"
 SOURCE_ITEM = SOURCE_COLLECTION + "/{source_id}"
 UPLOAD_DEADLINE = 15  # seconds for receiving one upload body, counted from request admission
-FORMATS = {".md": "md", ".csv": "csv", ".jsonl": "jsonl"}  # the suffix of a text upload, its format
 
 
 async def upload_body(request: Request):
@@ -653,7 +652,7 @@ def create_source(
         library.sync()
         library.apply({path: content}, "ingest", filename)
         record = held_source(library, digest)  # the commit carries the file: it is there now
-        created, location = True, {"Location": f"{SOURCE_COLLECTION}/{digest}"}
+        created, location = True, {"Location": f"{SOURCE_COLLECTION.format(library_id=library_id)}/{digest}"}
     else:
         created, location = False, {}
     return JSONResponse(

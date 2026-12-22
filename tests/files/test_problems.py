@@ -28,6 +28,8 @@ ANSWERED = [
     ("library-archived", "library-archived", 409),
     ("library-exists", "duplicate-library-name", 409),
     ("stale-revision", "stale-revision", 412),
+    ("invalid-source-file", "invalid-source-file", 422),
+    ("source-not-found", "source-not-found", 404),
     ("hub-unavailable", "storage-failure", 503),
     ("hub-misconfigured", "storage-failure", 503),
     ("library-inside-repository", "storage-failure", 503),
