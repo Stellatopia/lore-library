@@ -7,6 +7,7 @@ directories, no database, as in ``test_library_hub.py``, whose fixtures are repe
 
 import hashlib
 import json
+import shutil
 
 import pytest
 from library_files import DAY
@@ -66,6 +67,16 @@ def wiki(root, name="attendance", *, wiki_id=WIKI_ID, gitignore=None, readme=Non
 
 def entry_of(root, name="attendance"):
     return json.loads((root / "wikis.json").read_text(encoding="utf-8"))["wikis"][name]
+
+
+def registry_of(root, data):
+    """A registry that llm-wiki wrote, with the entries of ``data`` beside the hub."""
+    hub_entry = {"path": "<HUB>", "description": "Global knowledge base"}
+    (root / "wikis.json").write_text(
+        json.dumps({"default": "<HUB>", "wikis": {"hub": hub_entry, **data}, "local_wikis": []}, indent=2)
+        + "\n",
+        encoding="utf-8",
+    )
 
 
 def body_sha():
@@ -132,6 +143,19 @@ def test_adopting_keeps_the_gitignore_and_the_readme_of_kover(root, hub):
     assert (path / ".gitignore").read_text(encoding="utf-8") == theirs + ".lore/\n"
 
 
+def test_adopting_a_config_md_written_with_the_line_feeds_of_windows_is_refused(root, hub):
+    """``config.md`` is read as bytes, and nothing is written into a front matter that the lines
+    of Windows would hide from the reader of the fields: the adoption is refused, the file keeping
+    its bytes."""
+    path = wiki(root, wiki_id=None)
+    theirs = (path / "config.md").read_bytes().replace(b"\n", b"\r\n")
+    (path / "config.md").write_bytes(theirs)
+    with pytest.raises(LibraryError) as refused:
+        hub.adopt(name="attendance")
+    assert refused.value.reason == "invalid-library"
+    assert (path / "config.md").read_bytes() == theirs
+
+
 def test_adopting_a_library_without_a_wiki_id_is_given_one_in_one_commit(root, hub):
     path = wiki(root, wiki_id=None)
     library = hub.adopt(name="attendance")
@@ -141,9 +165,64 @@ def test_adopting_a_library_without_a_wiki_id_is_given_one_in_one_commit(root, h
         assert entry_of(root)["id"] == identity
         assert library.log()[-1]["operation"] == "identity"
         assert "assigned stable wiki identity" in library.log()[-1]["description"]
+        # the line of the identity names the commit it started from, the commit of the content
+        assert library.log()[-1]["previous"] == git("rev-parse", "HEAD~1", cwd=path).strip()
         assert git("log", "-1", "--format=%s", cwd=path).strip().startswith("identity: ")
     finally:
         library.close()
+
+
+def test_adopting_a_library_that_the_registry_names_alone_is_given_that_id(root, hub):
+    """A library of llm-wiki has no ``wiki_id`` of its own: the id of its entry in the registry is
+    filled into ``config.md``, and the registry keeps it."""
+    wiki(root, wiki_id=None)
+    registry_of(root, {"attendance": {"path": "topics/attendance", "id": WIKI_ID}})
+    library = hub.adopt(name="attendance")
+    try:
+        assert library.config()["wiki_id"] == WIKI_ID == entry_of(root)["id"]
+        assert library.revision() == 2  # the content, then the identity
+        assert library.log()[-1]["operation"] == "identity"
+    finally:
+        library.close()
+
+
+def test_adopting_a_repository_with_uncommitted_changes_to_config_md_or_log_md_is_refused(root, hub):
+    """Whatever Kover left uncommitted stays for ``sync``; a change to a file the adoption itself
+    commits is refused, the commit taking it in otherwise."""
+    path = wiki(root, wiki_id=None)
+    repository_of(path)
+    with (path / "log.md").open("a", encoding="utf-8") as handle:  # a line that lint --fix left
+        handle.write("\n## [2026-12-21] lint | fixed\n")
+    with pytest.raises(LibraryError) as refused:
+        hub.adopt(name="attendance")
+    assert refused.value.reason == "invalid-library" and "log.md" in str(refused.value)
+    assert "log.md" in git("status", "--porcelain", cwd=path)  # nothing was committed
+    registered = json.loads((root / "wikis.json").read_text(encoding="utf-8"))["wikis"]
+    assert "attendance" not in registered  # and nothing was registered
+
+
+def test_adopting_a_repository_with_uncommitted_changes_to_the_gitignore_is_refused(root, hub):
+    path = wiki(root, gitignore="target/\n")
+    repository_of(path)
+    with (path / ".gitignore").open("a", encoding="utf-8") as handle:
+        handle.write("*.pyc\n")
+    with pytest.raises(LibraryError) as refused:
+        hub.adopt(name="attendance")
+    assert refused.value.reason == "invalid-library" and ".gitignore" in str(refused.value)
+    assert ".gitignore" in git("status", "--porcelain", cwd=path)
+    assert (path / ".gitignore").read_bytes() == b"target/\n*.pyc\n"  # the bytes are as they were
+
+
+def test_adopting_a_repository_keeps_the_bytes_of_the_gitignore_of_kover(root, hub):
+    """``.gitignore`` is appended to as bytes: a byte that is no text and a line feed of Windows
+    survive, only ``.lore/`` being added."""
+    path = wiki(root)
+    (path / ".gitignore").write_bytes(b"# caf\xe9\ntarget/\r\n")
+    repository_of(path)
+    library = hub.adopt(name="attendance")
+    library.close()
+    assert (path / ".gitignore").read_bytes() == b"# caf\xe9\ntarget/\r\n.lore/\n"
+    assert git("status", "--porcelain", cwd=path).strip() == ""  # nothing was left over
 
 
 def test_adopting_a_repository_with_commits_keeps_them_and_the_changes_of_kover(root, hub):
@@ -222,6 +301,50 @@ def test_adopting_a_library_that_belongs_to_another_repository_is_refused(root, 
     with pytest.raises(LibraryError) as refused:
         hub.adopt(name="attendance")
     assert refused.value.reason == "invalid-library" and "another repository" in str(refused.value)
+
+
+def test_adopting_a_library_below_a_topics_that_is_a_repository_is_refused(root, hub):
+    """A library of another repository is refused before anything is changed: no repository is
+    begun, and the registry, the log and the index of the root hold nothing of it."""
+    path = wiki(root)
+    git("init", "--quiet", cwd=root / "topics")
+    with pytest.raises(LibraryError) as refused:
+        hub.adopt(name="attendance")
+    assert refused.value.reason == "invalid-library" and "another repository" in str(refused.value)
+    assert not (path / ".git").exists()
+    assert not (root / "wikis.json").exists() and not (root / "log.md").exists()
+    records, warnings = hub.libraries()
+    assert records == [] and warnings == []
+
+
+def test_adopting_a_library_whose_wiki_id_is_malformed_is_refused(root, hub):
+    path = wiki(root, wiki_id="short")  # fewer characters than an id of llm-wiki has
+    with pytest.raises(LibraryError) as refused:
+        hub.adopt(name="attendance")
+    assert refused.value.reason == "invalid-library"
+    assert not (path / ".git").exists() and not (root / "wikis.json").exists()
+    assert hub.libraries() == ([], [])
+
+
+def test_adopting_a_library_whose_registry_id_is_malformed_is_refused(root, hub):
+    path = wiki(root, wiki_id=None)
+    registry_of(root, {"attendance": {"path": "topics/attendance", "id": "short"}})
+    with pytest.raises(LibraryError) as refused:
+        hub.adopt(name="attendance")
+    assert refused.value.reason == "invalid-library" and "short" in str(refused.value)
+    assert not (path / ".git").exists()
+    assert entry_of(root)["id"] == "short"  # the registry is as it was
+
+
+def test_adopting_a_directory_with_a_file_where_a_directory_belongs_is_refused(root, hub):
+    path = wiki(root)
+    shutil.rmtree(path / "raw")
+    (path / "raw").write_text("not a directory\n", encoding="utf-8")
+    with pytest.raises(LibraryError) as refused:
+        hub.adopt(name="attendance")
+    assert refused.value.reason == "invalid-library"
+    assert "raw/_index.md" in str(refused.value) and "raw" in str(refused.value)
+    assert not (path / ".git").exists()  # nothing was begun
 
 
 def test_adopting_a_library_that_is_registered_already_is_refused(root, hub):

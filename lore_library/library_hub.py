@@ -100,7 +100,16 @@ UPDATED = re.compile(r"^Last updated: .*$", re.MULTILINE)  # the line of the ind
 def _is_file(parent, name):
     try:
         return stat.S_ISREG(os.stat(name, dir_fd=parent, follow_symlinks=False).st_mode)
-    except FileNotFoundError:
+    except (FileNotFoundError, NotADirectoryError):
+        return False
+
+
+def _there_or_below(parent, path, check):
+    """``check`` of a path of several levels: a level of it being a file counts as the path not
+    being there, as ``os.stat`` refuses to look behind one with ``NotADirectoryError``."""
+    try:
+        return check(parent, path)
+    except NotADirectoryError:
         return False
 
 
@@ -148,6 +157,18 @@ def _blank():
     """The registry of a library root that holds no library: what the registry of llm-wiki starts
     with."""
     return {"default": DEFAULT, "wikis": {HUB: dict(HUB_ENTRY)}, "local_wikis": []}
+
+
+def _registry_maybe(root):
+    """What ``wikis.json`` below ``root`` says while a root that holds no library is being made
+    whole: blank when there is none yet. A root that holds ``topics/`` alone is one of those; one
+    that holds anything else is a mistake of the configuration, as ``_kind`` says."""
+    if _exists(root, REGISTRY):
+        return _read_registry(root)
+    others = [name for name in os.listdir(root) if not name.startswith(".") and name != TOPICS]
+    if others or not _is_directory(root, TOPICS):
+        _kind(root)
+    return _blank()
 
 
 def _topics(data):
@@ -226,6 +247,15 @@ def _directories(root, name):
     return tuple(_directory_there(root, _place(name, archived)) for archived in (False, True))
 
 
+def _nested(path):
+    """Whether ``path`` stands in a repository of another, which the first phase does not adopt:
+    refused as ``invalid-library``, before anything of the library is changed."""
+    try:
+        refuse_inside_repository(path)
+    except LibraryError as error:
+        raise LibraryError("invalid-library", f"{path} belongs to another repository ({error})") from None
+
+
 def _unprepared(holder):
     """What a directory that is to be adopted lacks of the layout llm-wiki checks: the three files
     of a library, ``raw/`` and its five type directories, ``wiki/`` and its four category
@@ -248,8 +278,8 @@ def _unprepared(holder):
         *(f"{WIKI}/{kind}" for kind in WIKI_DIRECTORIES),
     ]
     return sorted(
-        [path for path in files if not _is_file(holder, path)]
-        + [path for path in directories if not _is_directory(holder, path)]
+        [path for path in files if not _there_or_below(holder, path, _is_file)]
+        + [path for path in directories if not _there_or_below(holder, path, _is_directory)]
     )
 
 
@@ -482,7 +512,9 @@ class LibraryHub:
             return self._listed(status)
 
     def _listed(self, status):
-        found, warnings = _present(self._root, _read_registry(self._root), status)
+        # ``_registry_maybe``: a root whose first library was refused before it was made whole
+        # holds ``topics/`` and no registry yet, and lists nothing rather than being misconfigured.
+        found, warnings = _present(self._root, _registry_maybe(self._root), status)
         records = [
             {
                 "id": entry.get("id"),
@@ -571,7 +603,10 @@ class LibraryHub:
         commit, is begun here and its content is committed once (``init: <name>``, the line
         ``adopt | adopted by LoreLibrary`` included); a repository with commits is kept as it is,
         its local configuration gaining ``maintenance.auto=false`` and ``gc.auto=0``, and whatever
-        Kover left uncommitted stays uncommitted. ``.gitignore`` of such a repository gains
+        Kover left uncommitted stays uncommitted — a change of Kover's to a file the adoption
+        itself commits (``config.md``, ``log.md``, ``.gitignore``) is refused, such a commit
+        taking it in otherwise, and the adoption is asked for again once it is committed.
+        ``.gitignore`` of such a repository gains
         ``.lore/`` in one commit of that file alone when it does not ignore it. A ``.git`` that is
         not a directory, a library of another repository, is refused: the first phase adopts
         libraries that stand alone. The identity of the library is the ``wiki_id`` of its
@@ -583,15 +618,18 @@ class LibraryHub:
         ``invalid-library``: the name cannot name a library, the directory is not there, it is not
         laid out as llm-wiki lays a wiki out (the detail says what is missing, and to run
         ``llm-wiki lint --fix`` first), its ``config.md`` cannot be read, it belongs to another
-        repository, or its two ids differ or one of them is malformed. ``library-exists``: a
-        library is registered under the name already.
+        repository, or its two ids differ or one of them is malformed. Every one of these is told
+        before anything of the library or of the root is changed, as are the two checks the
+        opening of the library would make besides: a repository above it, and the form of the
+        ``wiki_id`` of its ``config.md``. ``library-exists``: a library is registered under the
+        name already. The entry in ``wikis.json``, the line in the log of the root and the index
+        of the root are written last, once the library stands open: an adoption that stops leaves
+        the registry as it was.
         """
         if not valid_name(name):
             raise LibraryError("invalid-library", "a name is lower-case letters, digits and hyphens")
         with self._lock:
-            if not _exists(self._root, REGISTRY):
-                self._complete()  # a root that held nothing yet, as ``create`` makes it whole
-            data = _read_registry(self._root)
+            data = _registry_maybe(self._root)
             place = _place(name, False)
             holder = _there(os.dup(self._root), place)
             if holder is None:
@@ -616,27 +654,45 @@ class LibraryHub:
                     f"{place}: its .git is not a directory, so the library belongs to another "
                     "repository, which the first phase does not adopt",
                 )
+            # The checks that the opening of the library would make at the end are made here, so
+            # that a refusal leaves the directory and the registry as they are.
+            _nested((self.path / place).absolute().parent)
             entry = data["wikis"].get(name)
             declared = str(entry.get("id")) if entry and entry.get("id") else None
-            if declared is not None and fields.get("wiki_id") == declared:
+            found = fields.get("wiki_id")
+            if found and not WIKI_ID.fullmatch(str(found)):
+                raise LibraryError("invalid-library", f"{CONFIG} names {found}, no id a library can have")
+            if declared is not None and not WIKI_ID.fullmatch(declared):
+                detail = f"{REGISTRY} names {declared}, no id a library can have"
+                raise LibraryError("invalid-library", detail)
+            if declared is not None and found == declared:
                 # both names say the same library: it was adopted already
                 raise LibraryError("library-exists", f"a library named {name} is registered already")
-            if declared is not None and fields.get("wiki_id"):
-                detail = f"{CONFIG} names library {fields['wiki_id']}, {REGISTRY} names {declared}"
+            if declared is not None and found:
+                detail = f"{CONFIG} names library {found}, {REGISTRY} names {declared}"
                 raise LibraryError("invalid-library", detail)
             path = self.path / place
+            if not _exists(self._root, REGISTRY):
+                self._complete()  # a root that held nothing yet, as ``create`` makes it whole
             self._readied(path, name)
-            identity = self._identified(path, data["wikis"].get(name), fields)
-            self._enroll(name, fields, identity)
-            return DiskLibrary.open(path, clock=self.clock)
+            identity = self._identified(path, entry, fields)
+            library = DiskLibrary.open(path, clock=self.clock)
+            try:
+                self._enroll(name, fields, identity)
+            except BaseException:
+                library.close()
+                raise
+            return library
 
     def _identified(self, path, entry, fields):
         """The id the adopted library is known by, with ``config.md`` holding it: the one it names
         when it does, else the one the registry entry names when there is one and it is well
         formed, else a fresh UUID; the entry of the registry is answered for by ``_enroll``. Where
         ``config.md`` named none it is changed, and the line ``identity`` is added to ``log.md``:
-        one commit of the two files, which a work tree that is not clean does not stand in the way
-        of, Kover's changes being left for ``sync``."""
+        one commit of the two files, which starts from the commit the work tree is at, and which a
+        work tree that is not clean does not stand in the way of, Kover's changes being left for
+        ``sync`` — unless they are on these two files themselves, which the commit would take in:
+        the adoption is refused, and Kover commits them first."""
         declared = str(entry.get("id")) if entry and entry.get("id") else None
         found = fields.get("wiki_id")
         if found and declared and found != declared:
@@ -648,18 +704,44 @@ class LibraryHub:
             raise LibraryError("invalid-library", f"{REGISTRY} names {declared}, no id a library can have")
         identity = declared or str(uuid4())
         summary = f"assigned stable wiki identity {identity}"
+        git = LibraryGit(path, self.clock)
+        previous = self._untouched(git, (CONFIG, LOG))
         try:
-            text = (path / CONFIG).read_text(encoding="utf-8")
+            text = (path / CONFIG).read_bytes().decode("utf-8")
+            if "\r\n" in text:
+                # ``frontmatter.replace`` reads lines apart at the line feed alone: a front matter
+                # written with the line feeds of Windows would not be known for one, and another
+                # would be written before it. Nothing is changed instead.
+                detail = (
+                    f"{CONFIG} of {path.name} is written with the line feeds of Windows; "
+                    "the identity cannot be written into it as it is"
+                )
+                raise LibraryError("invalid-library", detail)
             changed = frontmatter.replace(text, {"wiki_id": identity})
             (path / CONFIG).write_bytes(changed.encode("utf-8"))
             log = path / LOG
-            log.write_bytes(log.read_bytes() + log_entry(today(), "identity", summary).encode("utf-8"))
+            log.write_bytes(
+                log.read_bytes() + log_entry(today(), "identity", summary, previous).encode("utf-8")
+            )
         except (UnicodeDecodeError, FrontmatterError, OSError):
             detail = f"{CONFIG} or {LOG} of {path.name} cannot be read"
             raise LibraryError("invalid-library", detail) from None
-        git = LibraryGit(path, self.clock)
         git.commit(write_message("identity", summary, str(uuid4())), [CONFIG, LOG], _instant(self.clock))
         return identity
+
+    def _untouched(self, git, paths):
+        """The commit the next commit of the adoption starts from, ``paths`` being unmodified in
+        the work tree: whatever Kover left uncommitted stays out of the commits of the adoption.
+        A change to one of ``paths`` is refused, for a commit that names the path would take the
+        change in; Kover commits it, and the adoption is asked for again."""
+        listing = git.run("status", "--porcelain", "--", *[str(path) for path in paths])
+        if listing.strip():
+            detail = (
+                f"{', '.join(str(path) for path in paths)} carries changes that are not committed; "
+                "a commit of the adoption would take them in. Commit them first, then ask again"
+            )
+            raise LibraryError("invalid-library", detail)
+        return git.head()
 
     def _readied(self, path, name):
         """Make the directory the repository of a library: its own configuration carries
@@ -690,32 +772,33 @@ class LibraryHub:
     def _starters(self, path):
         """``.gitignore`` and ``README.md`` of a library that is begun: written when there is none,
         kept as it is when Kover wrote one, and gained ``.lore/`` when ``.gitignore`` ignores it
-        not."""
+        not. The bytes of one that Kover wrote are kept as they are: only ``.lore/`` is appended."""
         ignore = path / ".gitignore"
         if not ignore.exists():
             ignore.write_bytes(GITIGNORE)
         else:
-            text = ignore.read_text(errors="replace")
-            if not any(line.strip().rstrip("/") == ".lore" for line in text.splitlines()):
-                with ignore.open("a", encoding="utf-8") as handle:
-                    handle.write(".lore/\n" if text.endswith("\n") else "\n.lore/\n")
+            data = ignore.read_bytes()
+            if not any(
+                line.strip().rstrip("/") == ".lore" for line in data.decode("utf-8", "replace").splitlines()
+            ):
+                ignore.write_bytes(data + (b"" if data.endswith(b"\n") else b"\n") + b".lore/\n")
         readme = path / README
         if not readme.exists():
             readme.write_bytes(README_TEXT.format(name=path.name).encode("utf-8"))
 
     def _ignore_state(self, path, git):
         """``.gitignore`` of a repository with commits: it gains ``.lore/``, in one commit of that
-        file alone, when it does not ignore it already."""
+        file alone, when it does not ignore it already. The bytes are kept as they are; a change
+        of Kover's to the file is not committed, the adoption being refused instead."""
         ignore = path / ".gitignore"
-        text = ignore.read_text(errors="replace") if ignore.exists() else None
-        if text is not None and any(line.strip().rstrip("/") == ".lore" for line in text.splitlines()):
+        data = ignore.read_bytes() if ignore.exists() else None
+        if data is not None and any(
+            line.strip().rstrip("/") == ".lore" for line in data.decode("utf-8", "replace").splitlines()
+        ):
             return
-        data = (
-            GITIGNORE
-            if text is None
-            else (text.encode("utf-8") + (b"" if text.endswith("\n") else b"\n") + b".lore/\n")
-        )
-        ignore.write_bytes(data)
+        self._untouched(git, (".gitignore",))
+        added = GITIGNORE if data is None else data + (b"" if data.endswith(b"\n") else b"\n") + b".lore/\n"
+        ignore.write_bytes(added)
         message = write_message("adopt", "ignore .lore/", str(uuid4()))
         git.commit(message, [".gitignore"], _instant(self.clock))
 

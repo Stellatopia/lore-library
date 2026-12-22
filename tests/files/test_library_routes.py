@@ -756,7 +756,13 @@ def test_adopting_a_directory_that_is_not_a_library_of_llm_wiki_is_refused(files
     body = problem(response, 422, "invalid-input")
     assert "is missing" in body["detail"] and "llm-wiki lint --fix" in body["detail"]
     assert not (path / ".git").exists()
-    assert "attendance" not in json.loads((hub.path / "wikis.json").read_text(encoding="utf-8"))["wikis"]
+    # a refusal writes nothing: the registry of a root that held nothing is not there yet
+    registered = (
+        json.loads((hub.path / "wikis.json").read_text(encoding="utf-8"))["wikis"]
+        if (hub.path / "wikis.json").exists()
+        else {}
+    )
+    assert "attendance" not in registered
 
 
 def test_adopting_a_name_that_cannot_name_a_library_is_refused(files_client):
