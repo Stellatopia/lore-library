@@ -129,18 +129,24 @@ def create_app(
     storage=None,
     library_root=None,
     runtime_dir=None,
+    max_upload_bytes=None,
     connect=None,
     knowledge=None,
     libraries=None,
+    model=None,
+    hooks=None,
 ):
     """The application of one storage.
 
     ``storage``: None reads ``LORE_LIBRARY_STORAGE``; a test passes ``"files"`` or ``"postgres"``.
-    ``library_root`` and ``runtime_dir``: None reads ``LORE_LIBRARY_ROOT`` and
-    ``LORE_LIBRARY_RUNTIME_DIR``; a test passes temporary directories (``files`` only).
+    ``library_root``, ``runtime_dir`` and ``max_upload_bytes``: None reads ``LORE_LIBRARY_ROOT``,
+    ``LORE_LIBRARY_RUNTIME_DIR`` and ``LORE_LIBRARY_MAX_UPLOAD_BYTES``; a test passes temporary
+    directories and a limit (``files`` only).
     ``knowledge``: None reads the runtime settings from the environment, False disables them.
     ``connect``: the connection factory of the repository (``postgres`` only).
     ``libraries``: what routes take an open library from (``files`` only); None makes one.
+    ``model`` and ``hooks``: what the compile calls and calls back (``files`` only); None makes
+    them, the model from the environment, the hooks empty (LL-L4b-2 #141).
     Parameters replace the environment, so that a test changes no variable.
     """
     storage = configured_storage(storage)
@@ -150,7 +156,15 @@ def create_app(
     @asynccontextmanager
     async def lifespan(app):
         if files:
-            with files_started(app, root=library_root, runtime_dir=runtime_dir, libraries=libraries):
+            with files_started(
+                app,
+                root=library_root,
+                runtime_dir=runtime_dir,
+                libraries=libraries,
+                max_upload_bytes=max_upload_bytes,
+                model=model,
+                hooks=hooks,
+            ):
                 yield
             return
         settings = Settings.from_env()

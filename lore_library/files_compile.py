@@ -1,0 +1,1171 @@
+"""The compile of a Wiki from raw sources, over the ``files`` storage (LL-L4b-2, #141).
+
+``generate`` walks the main path of the design: survey (no model), plan (one call, at most one
+again), one call per article, the check of every citation against the lines it quotes, one round
+of repair, and one commit that publishes what passed. An article that never passes is left out;
+the others are published all the same. The answer of ``POST
+/v1/libraries/{library_id}/wiki/generate`` is the report; the same report with ``kind``,
+``run_id``, ``started_at``, ``ended_at`` and ``calls`` added is the processing record (the record
+module of [L4b-1] #140 replaces the ``Run`` here).
+"""
+
+import hashlib
+import json
+import os
+import posixpath
+import re
+import time
+import uuid
+from collections.abc import Collection, Mapping
+from datetime import UTC, datetime
+from typing import Protocol
+
+from fastapi import APIRouter, Depends, Request
+from starlette.concurrency import run_in_threadpool
+
+from lore_library import frontmatter
+from lore_library.citations import (
+    CitationError,
+    make_citation,
+    parse_article,
+    render_definition,
+    verify_article,
+)
+from lore_library.clock import today
+from lore_library.files_api import opened_library
+from lore_library.files_relations import check_relations, vocabulary_of
+from lore_library.frontmatter import FrontmatterError
+from lore_library.knowledge.llm import ModelError, ModelRequest
+from lore_library.library_disk import RAW, WIKI, DiskLibrary
+from lore_library.library_git import LibraryError
+from lore_library.problems import Problem
+from lore_library.runtime_locks import try_acquire
+
+ITEM = "/v1/libraries/{library_id}"
+GENERATE = ITEM + "/wiki/generate"
+CATEGORY_DIRS = {"concept": "concepts", "topic": "topics", "reference": "references"}
+CONFIDENCE = ("high", "medium-high", "medium", "medium-low", "low")
+VOLATILITY = ("hot", "warm", "cold")
+SLUG = re.compile(r"[a-z][a-z0-9-]{0,59}")
+WRITE_ATTEMPTS = 2  # one write and one repair, no more
+USAGE_KEYS = ("input_tokens", "output_tokens", "reasoning_tokens", "cached_tokens")
+SYSTEM = "You compile the Wiki of a knowledge library. Answer with one JSON object and nothing else."
+
+
+def input_chars_limit(env=None):
+    """The most characters of the sources one article may be written from, counted the way
+    ``len()`` counts a prompt."""
+    raw = (env if env is not None else os.environ).get("LORE_LIBRARY_COMPILE_INPUT_CHARS", "")
+    return int(raw) if raw.isdigit() and int(raw) > 0 else 80000
+
+
+# -- the hooks ----------------------------------------------------------------------------------
+
+
+class CompileHooks(Protocol):
+    def relations_bytes(self, library, changes: Mapping[str, bytes | None]) -> bytes | None: ...
+    def refresh_search_index(self, library) -> None: ...
+
+
+class DefaultCompileHooks:
+    """What the compile does while the relations and the search index have no Issues of their own
+    in yet: nothing. [L4d] #142 replaces ``relations_bytes``, [L6a-1] #143 the other one."""
+
+    def relations_bytes(self, library, changes):
+        return None
+
+    def refresh_search_index(self, library):
+        pass
+
+
+# -- the processing record (a stand-in for ``runs.py`` of [L4b-1] #140) -------------------------
+
+
+def _moment():
+    return datetime.now(UTC).replace(microsecond=0).isoformat().replace("+00:00", "Z")
+
+
+class Run:
+    """One processing record, written once, at the end, into the runtime directory.
+
+    TODO(主路径外): the retention of 500 records per kind, a replaceable clock and the
+    ``GET /v1/runs/{run_id}`` route are [L4b-1] #140's; this stand-in only writes the file.
+    """
+
+    def __init__(self, kind, library_id, directory=None):
+        self.kind = kind
+        self.library_id = library_id
+        self.directory = directory
+        self.run_id = str(uuid.uuid4())
+        self.started_at = _moment()
+        self.calls = []
+
+    def add_call(self, record):
+        self.calls.append(record)
+
+    def finish(self, fields):
+        record = {
+            **fields,
+            "kind": self.kind,
+            "run_id": self.run_id,
+            "started_at": self.started_at,
+            "ended_at": _moment(),
+            "calls": self.calls,
+        }
+        if self.directory is not None:
+            self.directory.mkdir(parents=True, exist_ok=True)
+            path = self.directory / f"{self.kind}-{self.run_id}.json"
+            body = json.dumps(record, indent=2, ensure_ascii=False) + "\n"
+            temporary = path.with_name(path.name + ".part")
+            temporary.write_text(body, encoding="utf-8")
+            os.replace(temporary, path)
+        return record
+
+
+# -- the report ---------------------------------------------------------------------------------
+
+
+def empty_report(library_id, scope):
+    """The report before anything ran; every field the design names is there."""
+    return {
+        "run_id": None,
+        "library_id": library_id,
+        "status": "completed",
+        "published": False,
+        "scope": scope,
+        "survey": {"uncovered": 0, "flagged": 0, "stale": 0},
+        "planned_count": 0,
+        "articles": [],
+        "not_accepted": [],
+        "skipped": [],
+        "dropped": [],
+        "not_covered": [],
+        "vocabulary_deviations": [],
+        "notes": [],
+        "model": None,
+        "model_calls": 0,
+        "usage": None,
+        "duration_s": None,
+        "failure_reason": None,
+        "failure_detail": None,
+        "errors": [],
+        "index_error": None,
+        "revision": None,
+        "commit": None,
+    }
+
+
+def usage_of(responses):
+    """The usage keys of every call added up. A call that reported none of a key puts ``null``
+    there; no call at all is ``null``."""
+    if not responses:
+        return None
+    totals = {}
+    for key in USAGE_KEYS:
+        values = [(response.usage or {}).get(key) for response in responses]
+        totals[key] = None if any(value is None for value in values) else sum(values)
+    totals["source"] = "provider"
+    return totals
+
+
+# -- the survey ---------------------------------------------------------------------------------
+
+
+def _read_root(library, path):
+    """The text of a file of the library root itself (``config.md``, ``schema.md``).
+    TODO(主路径外): [L2d-2] #138 exposes no reader for the root files; this reads the path
+    directly."""
+    return (library.path / path).read_text(encoding="utf-8")
+
+
+def _schema_state(library, report):
+    """``schema.md`` in full, and its state. A state of ``strict`` is treated as ``advisory`` in
+    the first issue, and a note says so."""
+    schema = _read_root(library, "schema.md")
+    try:
+        head, _ = frontmatter.split(schema)
+        state = frontmatter.load(head).get("schema_state", "advisory")
+    except FrontmatterError:
+        state = "advisory"
+    if state == "strict":
+        report["notes"].append(
+            {"code": "schema-state-strict", "detail": "schema_state is strict and is treated as advisory"}
+        )
+    return schema
+
+
+def _stale_of(article, records):
+    """The sources this article cites that are expired or superseded now, by path."""
+    return {
+        path
+        for path in article.sources_section
+        if path in records and records[path]["status"] in ("expired", "superseded")
+    }
+
+
+def _survey(library, scope, warnings):
+    """The three lists of step 1, after one ``sync``: the sources no article covers, the articles
+    flagged ``lore_needs_recompile``, and the articles whose ``lore_stale_sources`` no longer
+    matches what it would be now. A file that cannot be read as an article, or that holds no
+    citation at all, is no article: it enters no list, and its path is said in ``warnings``."""
+    library.sync()
+    records = {record["path"]: record for record in library.sources()}
+    covered, flagged, stale, readable = set(), set(), set(), {}
+    for record in library.articles():
+        path, fields = record["path"], record["frontmatter"]
+        try:
+            article = parse_article(
+                (library.path / path).read_text(encoding="utf-8"), posixpath.dirname(path)
+            )
+        except (CitationError, FrontmatterError, UnicodeDecodeError):
+            warnings.append(path)
+            continue
+        if not article.citations:  # llm-wiki ``lint --fix`` can leave a file like this
+            warnings.append(path)
+            continue
+        readable[record["slug"]] = {"path": path, "fields": fields, "article": article}
+        header_sources = fields.get("sources")
+        covered.update(header_sources if isinstance(header_sources, list) else article.sources_section)
+        if str(fields.get("lore_needs_recompile", "")) == "true":
+            flagged.add(record["slug"])
+        held = fields.get("lore_stale_sources", [])
+        if set(held if isinstance(held, list) else []) != _stale_of(article, records):
+            stale.add(record["slug"])
+    uncovered = [
+        record["path"]
+        for record in records.values()
+        if record["status"] in ("current", "") and record["path"] not in covered
+    ]
+    if scope == "all":  # the whole Wiki is rewritten: every current source, every article
+        uncovered = [path for path in records if records[path]["status"] == "current"]
+        flagged = set(readable)
+        stale = set(readable)
+    return uncovered, flagged, stale, readable, records
+
+
+def _shown_text(library, path):
+    """``(text, lines)`` of a raw file the way it goes into a prompt: ``L<n>|<line>``, one per
+    line, ``n`` the line of the body, from 1."""
+    source = library.read_source(path)
+    lines = source.body.split("\n")
+    if lines and lines[-1] == "":
+        lines.pop()
+    return "".join(f"L{number}|{line}\n" for number, line in enumerate(lines, start=1)), len(lines)
+
+
+def _source_head(record):
+    """The validity and the succession of a raw file, said on the line that names it in a prompt,
+    the way the design writes it. A field the file does not name is not said."""
+    fields = record["frontmatter"]
+    said = ""
+    if fields.get("lore_valid_from"):
+        said += f"，有效从 {fields['lore_valid_from']} 起"
+    if fields.get("lore_valid_until"):
+        said += f"，有效到 {fields['lore_valid_until']}（含当天）"
+    if fields.get("lore_reason"):
+        said += f"，原因：{fields['lore_reason']}"
+    if fields.get("lore_supersedes"):
+        said += f"，取代 {fields['lore_supersedes']}"
+    if fields.get("lore_superseded_by"):
+        said += f"，被 {fields['lore_superseded_by']} 取代"
+    return said
+
+
+# -- the model's replies ------------------------------------------------------------------------
+
+
+def _json_object(text):
+    """The object between the first ``{`` and the last ``}``, or ``(None, why)`` when there is
+    none to read. The model likes a word of explanation or a fence around its answer."""
+    start, end = text.find("{"), text.rfind("}")
+    if start < 0 or end <= start:
+        return None, "the reply holds no JSON object"
+    try:
+        value = json.loads(text[start : end + 1])
+    except ValueError as error:
+        return None, str(error)
+    if not isinstance(value, dict):
+        return None, "the reply is not a JSON object"
+    return value, None
+
+
+# -- the plan -----------------------------------------------------------------------------------
+
+
+def plan_prompt(config, schema, uncovered, forced, readable, records):
+    """The prompt of the plan: the two root files in full, one line per item of the three lists,
+    and the articles of the library as they are."""
+    lines = [config, "", schema, "", "# 未被覆盖的来源"]
+    for path in uncovered:
+        record = records[path]
+        lines.append(
+            f"- {path}，{record['title']}，{record['type']}，{record['line_count']} 行，{record['status']}"
+        )
+    lines.append("# 被标记或过时的文章")
+    for slug in sorted(forced):
+        held = readable[slug]
+        lines.append(f"- {held['path']}，{held['fields'].get('title')}，{held['fields'].get('category')}")
+    lines.append("# 库里现有的文章")
+    for slug, held in readable.items():
+        lines.append(
+            f"- {slug}，{held['fields'].get('title')}，{held['fields'].get('category')}，"
+            f"{str(held['fields'].get('summary') or '')[:80]}"
+        )
+    lines.append(
+        "# 任务\n按上面的材料回一个 JSON 对象：articles 是一个列表，每项有 slug、action（create 或 "
+        "update）、title、category（concept、topic 或 reference）、sources（raw/ 下的路径）、reason；"
+        "drop 是一个列表，每项有 slug、reason；not_covered 是一个列表，每项有 path、reason。"
+        "每一份未覆盖的来源要么在某篇文章的 sources 里，要么在 not_covered 里。"
+        "被标记或过时的文章要么以 action=update 出现在 articles 里，要么在 drop 里。"
+    )
+    return "\n".join(lines)
+
+
+def _check_plan(plan, uncovered, forced, readable, records, limit, shown_chars):
+    """Every rule of a plan the design names, one entry per fault: ``path``, ``code``, ``detail``."""
+    errors = []
+    if not isinstance(plan, dict) or any(
+        not isinstance(plan.get(key), list) for key in ("articles", "drop", "not_covered")
+    ):
+        return [{"path": "", "code": "invalid-plan", "detail": "articles, drop, not_covered must be lists"}]
+    slugs, planned, covered_by = set(), set(), set()
+    for index, item in enumerate(plan["articles"]):
+        where = f"articles[{index}]"
+        if not isinstance(item, dict):
+            errors.append({"path": where, "code": "invalid-plan", "detail": "an article is an object"})
+            continue
+        slug, action = item.get("slug"), item.get("action")
+        category, sources = item.get("category"), item.get("sources")
+        if not isinstance(slug, str) or not SLUG.fullmatch(slug):
+            errors.append({"path": f"{where}.slug", "code": "invalid-slug", "detail": str(slug)})
+            continue
+        if slug in slugs:
+            errors.append({"path": f"{where}.slug", "code": "duplicate-slug", "detail": slug})
+        slugs.add(slug)
+        if action == "create":
+            if slug in readable:
+                errors.append({"path": f"{where}.slug", "code": "slug-exists", "detail": slug})
+        elif action == "update":
+            if slug not in readable:
+                errors.append({"path": f"{where}.slug", "code": "slug-not-found", "detail": slug})
+        else:
+            errors.append({"path": f"{where}.action", "code": "invalid-plan", "detail": str(action)})
+        if category not in CATEGORY_DIRS:
+            errors.append({"path": f"{where}.category", "code": "invalid-category", "detail": str(category)})
+        if not isinstance(sources, list) or not sources:
+            errors.append({"path": f"{where}.sources", "code": "empty-sources", "detail": ""})
+            continue
+        total = 0
+        for path in sources:
+            if not isinstance(path, str) or not path.startswith(f"{RAW}/"):
+                errors.append({"path": f"{where}.sources", "code": "source-outside-raw", "detail": str(path)})
+            elif path not in records:
+                errors.append({"path": f"{where}.sources", "code": "source-not-found", "detail": path})
+            else:
+                total += shown_chars.get(path, 0)
+        if total > limit:
+            errors.append(
+                {
+                    "path": f"{where}.sources",
+                    "code": "input-too-large",
+                    "detail": f"{slug}: {total} characters",
+                }
+            )
+        covered_by.update(path for path in sources if isinstance(path, str))
+        planned.add(slug)
+    dropped = {
+        item.get("slug")
+        for item in plan["drop"]
+        if isinstance(item, dict) and isinstance(item.get("slug"), str)
+    }
+    for slug in sorted(forced):
+        if slug not in planned and slug not in dropped:
+            errors.append({"path": "articles", "code": "flagged-article-missing", "detail": slug})
+    not_covered = {item.get("path") for item in plan["not_covered"] if isinstance(item, dict)}
+    for path in uncovered:
+        if path not in covered_by and path not in not_covered:
+            errors.append({"path": "not_covered", "code": "uncovered-source-missing", "detail": path})
+    return errors
+
+
+# -- the write of one article -------------------------------------------------------------------
+
+
+def write_prompt(config, schema, planned, readable, records, shown, existing_text):
+    """The prompt of one article: the two root files, the article to write (an update carries the
+    existing article in full), the articles of the library, and every source of it in full, one
+    ``L<n>|`` line at a time. The model may only cite the lines it is shown."""
+    slug = planned["slug"]
+    lines = [config, "", schema, "", "# 要写的文章"]
+    lines.append(
+        f"slug={slug}\ntitle={planned.get('title', slug)}\ncategory={planned['category']}\n"
+        f"reason={planned.get('reason', '')}"
+    )
+    if existing_text is not None:
+        lines.append("# 现有文章的全文")
+        lines.append(existing_text)
+    lines.append("# 库里现有的文章")
+    for held_slug, held in readable.items():
+        if held_slug != slug:
+            lines.append(f"- {held_slug}，{held['fields'].get('title')}，{held['fields'].get('category')}")
+    for path in planned["sources"]:
+        record = records[path]
+        lines.append(
+            f"<来源：{path}，{record['title']}，{record['status']}，共 {record['line_count']} 行"
+            f"{_source_head(record)}>"
+        )
+        lines.append(shown[path][0].rstrip("\n"))
+    lines.append(
+        "# 任务\n综合着写，解释、串起来，不照抄；来源说法不一致时把分歧写出来，不替人选边。"
+        "每个事实句的句末带一个或几个引用，形如 [^k1]；citations 里的 quote 从给出的行里照抄，"
+        "start_line、end_line 是这几行。只引用给过的行。来源的状态和有效期照实写；"
+        "一份来源被另一份取代的，写明旧的规定到哪天为止、新的从哪天起，新旧都引用。"
+        "引用别的文章写 [[slug|名字]]。文章的语言跟着来源走。语气是知识库，不是博客。"
+        "回一个 JSON 对象：title、summary、body、citations（key、path、start_line、end_line、quote）、"
+        "tags、aliases、confidence（high、medium-high、medium、medium-low、low 之一）、"
+        "volatility（hot、warm、cold 之一）、see_also（slug、note、back_note）、"
+        "source_notes（path、note）、relations。不要写 ## See Also 和 ## Sources 两节，程序自己生成。"
+    )
+    return "\n".join(lines)
+
+
+def _strip_sections(body):
+    """The ``## See Also`` and ``## Sources`` sections a model may have written are taken out; the
+    program writes them itself."""
+    kept, skipping = [], False
+    for line in body.split("\n"):
+        stripped = line.strip()
+        if re.fullmatch(r"## (See Also|Sources)\s*", stripped):
+            skipping = True
+            continue
+        if skipping and re.fullmatch(r"## .+", stripped):
+            skipping = False
+        if not skipping:
+            kept.append(line)
+    return "\n".join(kept)
+
+
+def _wikilinks(body, category, categories_of):
+    """``[[slug|名字]]`` becomes the double link llm-wiki reads, the target's category being the
+    one its article holds, or the one of the article being written."""
+
+    def replace(match):
+        slug, name = match[1], match[2]
+        directory = CATEGORY_DIRS.get(categories_of.get(slug, category), "references")
+        return f"[[{slug}|{name}]] ([{name}](../{directory}/{slug}.md))"
+
+    return re.sub(r"\[\[([a-z0-9-]+)\|([^\]]+)\]\]", replace, body)
+
+
+def _citations_of(given):
+    """A ``Citation`` per entry of the list the model handed back, and one error per entry that
+    cannot be read."""
+    citations, errors = [], []
+    if not isinstance(given, list):
+        return [], [{"key": None, "code": "invalid_output", "detail": "citations must be a list"}]
+    for entry in given:
+        if not isinstance(entry, dict):
+            errors.append(
+                {"key": None, "code": "invalid_output", "detail": "an entry of citations is an object"}
+            )
+            continue
+        try:
+            citations.append(
+                make_citation(
+                    entry.get("key", ""),
+                    entry.get("path", ""),
+                    entry.get("start_line"),
+                    entry.get("end_line"),
+                    entry.get("quote", ""),
+                    "",
+                )
+            )
+        except CitationError as error:
+            errors.append({"key": entry.get("key"), "code": "invalid_output", "detail": error.detail})
+    return citations, errors
+
+
+def _load_for(library):
+    def load(path):
+        try:
+            return library.raw_source(path)
+        except Exception:
+            return None  # rule 2 of the check: a file that is not there
+
+    return load
+
+
+def article_text(head, body, citations, article_dir, sources_of, titles, see_also_lines):
+    """The whole file of one article: the front matter ``head`` (without the ``---`` lines), the
+    body, one footnote definition per line, ``## See Also``, ``## Sources``, as the design writes
+    them."""
+    parts = [frontmatter.DELIMITER, head, frontmatter.DELIMITER, "", body.rstrip("\n")]
+    if citations:
+        parts += [
+            "",
+            *(
+                render_definition(citation, titles.get(citation.path, citation.path), article_dir)
+                for citation in citations
+            ),
+        ]
+    if see_also_lines:
+        parts += ["", "## See Also", "", *see_also_lines]
+    sources_lines = [
+        f"- [{titles.get(path, path)}]({posixpath.relpath(path, article_dir)}) — {note}".rstrip(" —")
+        for path, note in sources_of
+    ]
+    if sources_lines:
+        parts += ["", "## Sources", "", *sources_lines]
+    return "\n".join(parts) + "\n"
+
+
+def _check_article(library, text, article_dir, shown):
+    """``(article, errors)`` of a generated file: the eight rules of the citations, the values of
+    ``confidence`` and ``volatility``, a title and a summary."""
+    errors = []
+    try:
+        article = parse_article(text, article_dir)
+    except (CitationError, FrontmatterError) as error:
+        return None, [{"key": None, "code": "invalid_output", "detail": str(error)}]
+    check = verify_article(article, _load_for(library), shown=shown)
+    for failure in check.errors:
+        errors.append({"key": failure.key, "code": failure.code, "detail": failure.detail})
+    for failure in check.checks:
+        if not failure.ok:
+            errors.append(
+                {"key": failure.citation.key, "code": failure.code, "detail": failure.detail or failure.code}
+            )
+    fields = article.frontmatter
+    if fields.get("confidence") not in CONFIDENCE:
+        errors.append(
+            {"key": None, "code": "invalid_output", "detail": "confidence is not one of the allowed values"}
+        )
+    if fields.get("volatility", "warm") not in VOLATILITY:
+        errors.append(
+            {"key": None, "code": "invalid_output", "detail": "volatility is not one of the allowed values"}
+        )
+    if not str(fields.get("title") or "").strip():
+        errors.append({"key": None, "code": "invalid_output", "detail": "the title is empty"})
+    if not str(fields.get("summary") or "").strip():
+        errors.append({"key": None, "code": "invalid_output", "detail": "the summary is empty"})
+    return article, errors
+
+
+def _assemble(library, planned, given, existing_text, readable, records, shown, categories_of, vocabulary):
+    """The file of one article made of what the model gave, checked as a whole.
+
+    ``((text, article), errors)``; the first is ``None`` when the check refused the article, and
+    the errors say why. The targets of ``see_also`` that are not in the library are taken out, and
+    one note per one of them goes into ``report['notes']`` through ``_assemble.notes``. A relation
+    that does not pass the rules refuses the article the same way, and the relations that passed go
+    into the front matter; a verb or a type outside the vocabulary is no fault, and comes back as a
+    deviation for the report."""
+    slug, category = planned["slug"], planned["category"]
+    article_dir = f"{WIKI}/{CATEGORY_DIRS[category]}"
+    body = _wikilinks(_strip_sections(str(given.get("body") or "")), category, categories_of)
+    citations, errors = _citations_of(given.get("citations"))
+    header_relations, relation_errors, deviations = check_relations(
+        given.get("relations"), {citation.key for citation in citations}, vocabulary
+    )
+    errors = [*errors, *relation_errors]
+    if relation_errors:
+        return None, errors  # a relation that does not pass refuses the article, the same repair
+    titles = {path: records[path]["title"] for path in planned["sources"] if path in records}
+    notes = {
+        note.get("path"): str(note.get("note") or "")
+        for note in (given.get("source_notes") or [])
+        if isinstance(note, dict)
+    }
+    cited = []
+    for citation in citations:
+        if citation.path not in cited:
+            cited.append(citation.path)
+    sources_of = [(path, notes.get(path, "")) for path in cited]
+    see_also_lines, see_also_entries = [], []
+    for entry in given.get("see_also") or []:
+        if not isinstance(entry, dict) or entry.get("slug") not in categories_of:
+            _assemble.notes.append({"code": "see-also-missing", "detail": str(entry), "slug": slug})
+            continue
+        target = entry["slug"]
+        name = str(entry.get("note") or target)
+        target_dir = CATEGORY_DIRS.get(categories_of.get(target, category), "references")
+        line = f"- [[{target}|{name}]] ([{name}](../{target_dir}/{target}.md))"
+        if entry.get("back_note"):
+            line += f" — {entry['back_note']}"
+        see_also_lines.append(line)
+        see_also_entries.append(
+            {"slug": target, "name": name, "back_note": str(entry.get("back_note") or "")}
+        )
+    stale = sorted(
+        {
+            path
+            for path in planned["sources"]
+            if path in records and records[path]["status"] in ("expired", "superseded")
+        }
+    )
+    confidence = given.get("confidence")
+    volatility = given.get("volatility") or "warm"
+    if not isinstance(volatility, str) or volatility not in VOLATILITY:
+        volatility = "warm" if given.get("volatility") is None else given.get("volatility")
+        # what is not a string stays what it is: the check refuses it and the repair asks again
+    if existing_text is None:  # a new article: the front matter is made whole
+        fields = {
+            "title": str(given.get("title") or slug),
+            "category": category,
+            "sources": cited,
+            "created": str(today()),
+            "updated": str(today()),
+            "tags": [str(tag) for tag in (given.get("tags") or [])],
+            "aliases": [str(alias) for alias in (given.get("aliases") or [])],
+            "volatility": volatility,
+            "summary": str(given.get("summary") or ""),
+        }
+        if header_relations:
+            fields["lore_relations"] = header_relations
+        if isinstance(confidence, str):
+            fields["confidence"] = confidence
+        if stale:
+            fields["lore_stale_sources"] = stale
+        head = frontmatter.dump(fields)
+    else:  # an update: the fields of the design change, whatever a hand added stays
+        updates = {
+            "title": str(given.get("title") or slug),
+            "category": category,
+            "sources": cited,
+            "updated": str(today()),
+            "tags": [str(tag) for tag in (given.get("tags") or [])],
+            "aliases": [str(alias) for alias in (given.get("aliases") or [])],
+            "volatility": volatility,
+            "summary": str(given.get("summary") or ""),
+            "lore_needs_recompile": None,
+            "verified": None,
+            "lore_stale_sources": stale or None,
+            "lore_relations": header_relations or None,
+        }
+        if isinstance(confidence, str):
+            updates["confidence"] = confidence
+        head = frontmatter.split(frontmatter.replace(existing_text, updates))[0]
+    text = article_text(head, body, citations, article_dir, sources_of, titles, see_also_lines)
+    # Every source was given to the model in full, so rule 8 has the whole body as the range shown.
+    shown_ranges = {path: ((1, shown[path][1]),) for path in planned["sources"] if path in shown}
+    article, check_errors = _check_article(library, text, article_dir, shown_ranges)
+    if article is not None and not check_errors:
+        return (
+            {
+                "text": text,
+                "article": article,
+                "see_also": see_also_entries,
+                "relations": len(header_relations),
+                "deviations": deviations,
+            },
+            None,
+        )
+    return None, check_errors
+
+
+_assemble.notes = []  # reset by the compile, read by the report
+
+
+# -- links to deleted articles ------------------------------------------------------------------
+
+
+def remove_links_to_deleted(text: str, deleted: Collection[str]) -> str:
+    """``text`` with every link to a deleted article taken out. A line of ``## See Also`` per
+    deleted slug, the title of the section with it when nothing is left; in the body a double link
+    becomes its name, a bare ``[[slug]]`` its slug, and a link ``[文字](…into a deleted one…)`` its
+    文字. The front matter and the footnote definitions are left as they are."""
+    kept, section, header_at = [], False, None
+    for line in text.split("\n"):
+        stripped = line.strip()
+        if stripped == "## See Also":
+            section, header_at = True, len(kept)
+            kept.append(line)  # the title stays for now, and goes if nothing is left in the section
+            continue
+        if section and re.fullmatch(r"## .+", stripped):
+            section = False
+            kept.append(line)
+            continue
+        if section:
+            slugs = re.findall(r"\[\[([a-z0-9-]+)", stripped)
+            if slugs and all(slug in deleted for slug in slugs):
+                continue
+            if stripped:
+                header_at = None  # a line of the section is left, so its title stays
+            kept.append(line)
+            continue
+        kept.append(line)
+    if header_at is not None:  # the section ended with nothing left in it
+        kept = kept[:header_at]
+    while kept and kept[-1].strip() == "":
+        kept.pop()
+    body = "\n".join(kept)
+
+    def double(match):
+        return match[2] if match[1] in deleted else match[0]
+
+    # The double link llm-wiki writes, with the plain link beside it, becomes the name alone.
+    body = re.sub(r"\[\[([a-z0-9-]+)\|([^\]]+)\]\] \(\[[^\]]+\]\(<?[^)]*>?\)\)", double, body)
+    body = re.sub(r"\[\[([a-z0-9-]+)\|([^\]]+)\]\]", double, body)
+    body = re.sub(r"\[\[([a-z0-9-]+)\]\]", lambda m: m[1] if m[1] in deleted else m[0], body)
+    lines = []
+    for line in body.split("\n"):
+        if re.match(r"\s*\[\^", line):  # a footnote definition is not touched
+            lines.append(line)
+            continue
+        lines.append(
+            re.sub(
+                r"\[([^\]]+)\]\(<?[^)]*>?\)",
+                lambda m: m[1] if any(slug in m[0] for slug in deleted) else m[0],
+                line,
+            )
+        )
+    while lines and lines[-1].strip() == "":
+        lines.pop()
+    return "\n".join(lines) + "\n" if lines else ""
+
+
+# -- the compile --------------------------------------------------------------------------------
+
+
+def generate(library, model, hooks, scope, run=None, env=None):
+    """The compile of the Wiki of ``library``, the whole path at once, the report the answer.
+
+    ``model`` is anything with ``complete(ModelRequest)``; ``hooks`` the two calls of the release;
+    ``scope`` ``incremental`` or ``all``. A ``ModelError`` stops the compile where it is: nothing
+    is published, and the report says the code and the one sentence of the model module."""
+    started = time.monotonic()
+    report = empty_report(str(library.config().get("wiki_id")), scope)
+    responses = []
+
+    def call(label, system, prompt):
+        response = model.complete(
+            ModelRequest(system=system, prompt=prompt, max_output_tokens=16000, label=label)
+        )
+        responses.append(response)
+        if run is not None:
+            run.add_call(response.record)
+        return response.text
+
+    try:
+        _compile(library, hooks, scope, report, call, env)
+    except ModelError as error:
+        report.update(
+            status="failed", published=False, failure_reason=error.code, failure_detail=error.detail
+        )
+    report.update(
+        model_calls=len(responses),
+        usage=usage_of(responses),
+        duration_s=round(time.monotonic() - started, 1),
+        revision=library.revision(),
+        commit=library.git.head(),
+        model=getattr(getattr(model, "settings", None), "model", None),
+    )
+    if run is not None:
+        run.finish(report)
+        report["run_id"] = run.run_id
+    return report
+
+
+def _compile(library, hooks, scope, report, call, env):
+    """Steps 0 to 4. ``report`` is filled in as far as each step gets."""
+    _assemble.notes = []
+    limit = input_chars_limit(env)
+    config = _read_root(library, "config.md")  # step 0
+    schema = _schema_state(library, report)
+    warnings = []
+    uncovered, flagged, stale, readable, records = _survey(library, scope, warnings)
+    report["survey"] = {"uncovered": len(uncovered), "flagged": len(flagged), "stale": len(stale - flagged)}
+    if not uncovered and not flagged and not stale:
+        return  # nothing to do: no model call, no commit
+    shown, shown_chars = {}, {}
+    for path in records:
+        shown[path] = _shown_text(library, path)
+        shown_chars[path] = len(shown[path][0])
+
+    # -- step 2: the plan ----------------------------------------------------------------------
+    prompt = plan_prompt(config, schema, uncovered, flagged | stale, readable, records)
+    reply = call("plan", SYSTEM, prompt)
+    plan, why = _json_object(reply)
+    if plan is None:
+        reply = call(
+            "plan:retry",
+            SYSTEM,
+            prompt + f"\n\n# 上一次的回复\n{reply}\n\n上一次不是一个 JSON 对象：{why}。只回一个 JSON 对象。",
+        )
+        plan, why = _json_object(reply)
+    errors = (
+        _check_plan(plan, uncovered, flagged | stale, readable, records, limit, shown_chars) if plan else []
+    )
+    if not plan or errors:
+        report.update(status="failed", failure_reason="compile-plan-invalid", errors=errors)
+        return
+    report["planned_count"] = len(plan["articles"])
+    report["not_covered"] = plan["not_covered"]
+    report["notes"].extend(_assemble.notes)
+
+    categories_of = {slug: held["fields"].get("category") for slug, held in readable.items()}
+    for item in plan["articles"]:
+        categories_of[item["slug"]] = item["category"]
+
+    # -- step 3: one article at a time ---------------------------------------------------------
+    accepted, not_accepted = [], []
+    vocabulary = vocabulary_of(schema)
+    for item in plan["articles"]:
+        result = _write_article(
+            library, item, readable, records, shown, categories_of, call, config, schema, vocabulary
+        )
+        if result["ok"]:
+            accepted.append(result)
+            report["notes"].extend(result["notes"])
+        else:
+            not_accepted.append(
+                {
+                    "slug": result["slug"],
+                    "action": result["action"],
+                    "attempts": result["attempts"],
+                    "errors": result["errors"],
+                }
+            )
+            report["notes"].extend(result["notes"])
+    drops = [
+        {
+            "slug": item["slug"],
+            "path": readable[item["slug"]]["path"] if item["slug"] in readable else None,
+            "reason": str(item.get("reason") or ""),
+        }
+        for item in plan["drop"]
+        if isinstance(item, dict) and isinstance(item.get("slug"), str)
+    ]
+
+    report["not_accepted"] = not_accepted
+    # -- step 4: publish -----------------------------------------------------------------------
+    _publish(library, hooks, report, accepted, not_accepted, drops, readable, records, categories_of)
+
+
+def _write_article(
+    library, planned, readable, records, shown, categories_of, call, config, schema, vocabulary
+):
+    """One article, written and checked, at most two calls. ``ok`` says whether it passed; the
+    text it produced and what the model said of the others is kept for the release."""
+    slug = planned["slug"]
+    existing = None
+    if planned["action"] == "update":
+        held = readable.get(slug)
+        existing = (library.path / held["path"]).read_text(encoding="utf-8") if held else None
+    prompt = write_prompt(config, schema, planned, readable, records, shown, existing)
+    _assemble.notes = []
+    reply = call(f"write:{slug}", SYSTEM, prompt)
+    given, why = _json_object(reply)
+    if given is None:
+        reply = call(
+            f"write:{slug}:repair",
+            SYSTEM,
+            prompt + f"\n\n# 上一次的回复\n{reply}\n\n上一次不是一个 JSON 对象：{why}。只回一个 JSON 对象。",
+        )
+        given, why = _json_object(reply)
+        if given is None:
+            return _refused(
+                planned,
+                2,
+                [{"key": None, "code": "invalid_output", "detail": why or "not a JSON object"}],
+                [],
+            )
+    attempts, notes = 1, list(_assemble.notes)
+    while attempts <= WRITE_ATTEMPTS:
+        assembled, errors = _assemble(
+            library, planned, given, existing, readable, records, shown, categories_of, vocabulary
+        )
+        notes.extend(_assemble.notes)
+        if assembled is not None:
+            return {
+                "slug": slug,
+                "action": planned["action"],
+                "category": planned["category"],
+                "ok": True,
+                "attempts": attempts,
+                "text": assembled["text"],
+                "article": assembled["article"],
+                "see_also": assembled["see_also"],
+                "relations": assembled["relations"],
+                "deviations": assembled["deviations"],
+                "notes": notes,
+                "errors": [],
+            }
+        attempts += 1
+        if attempts > WRITE_ATTEMPTS:
+            break
+        detail = "\n".join(f"{error['key'] or '-'}: {error['code']}，{error['detail']}" for error in errors)
+        last = f"\n\n# 上一次的回复\n{json.dumps(given, ensure_ascii=False)}"
+        reply = call(
+            f"write:{slug}:repair",
+            SYSTEM,
+            prompt + last + f"\n\n# 错误清单\n{detail}\n把每一个错误改掉，再回一个 JSON 对象。",
+        )
+        given, why = _json_object(reply)
+        if given is None:
+            break
+    return _refused(planned, attempts, errors, notes)
+
+
+def _refused(planned, attempts, errors, notes):
+    return {
+        "slug": planned["slug"],
+        "action": planned["action"],
+        "category": planned["category"],
+        "ok": False,
+        "attempts": attempts,
+        "notes": notes,
+        "errors": errors,
+    }
+
+
+# -- the release --------------------------------------------------------------------------------
+
+
+def _digest_of(library, path):
+    try:
+        return hashlib.sha256(library.read_bytes(path)).hexdigest()
+    except Exception:
+        return None
+
+
+def _path_of(result, readable):
+    """The path the article of ``result`` is written to. An update keeps the path it has; a create
+    takes the one its category and slug name."""
+    held = readable.get(result["slug"])
+    if result["action"] == "update" and held:
+        return held["path"]
+    return f"{WIKI}/{CATEGORY_DIRS[result['category']]}/{result['slug']}.md"
+
+
+def _publish(library, hooks, report, accepted, not_accepted, drops, readable, records, categories_of):
+    """One commit with everything that passed, one ``apply``. What changed while the compile ran
+    is not touched: it is said in ``skipped``, and the rest is published all the same."""
+    library.sync()  # the second sync; what moved since the survey is left out below
+    before = {
+        path: _digest_of(library, path)
+        for path in (
+            *(held["path"] for held in readable.values()),
+            *(citation.path for result in accepted for citation in result["article"].citations),
+        )
+    }
+
+    def moved(path):
+        return path in before and before[path] != _digest_of(library, path)
+
+    written = {result["slug"]: result for result in accepted}
+    deleted = {drop["slug"] for drop in drops}
+
+    # -- what moved during the compile is left out ---------------------------------------------
+    kept, backlink_targets = [], set()
+    for result in accepted:
+        conflict = None
+        if result["action"] == "update":
+            held = readable.get(result["slug"])
+            if held and moved(held["path"]):
+                conflict = held["path"]
+        else:
+            target = _path_of(result, readable)
+            if _digest_of(library, target) is not None:
+                conflict = target  # a create onto a file that is there now
+        if conflict is None:
+            for citation in result["article"].citations:
+                if moved(citation.path):
+                    conflict = citation.path
+                    break
+        if conflict is not None:
+            report["skipped"].append(
+                {"slug": result["slug"], "code": "changed-during-compile", "path": conflict}
+            )
+            written.pop(result["slug"], None)
+        else:
+            kept.append(result)
+            for entry in result["see_also"]:
+                if entry["slug"] not in deleted:
+                    backlink_targets.add(entry["slug"])
+    for slug in sorted(backlink_targets):
+        if slug in readable and slug not in written and moved(readable[slug]["path"]):
+            backlink_targets.discard(slug)  # its See Also is not touched: it changed while we ran
+    if not kept:
+        report.update(status="failed", failure_reason="none-accepted")
+        return
+
+    # -- the changes ----------------------------------------------------------------------------
+    changes = {}
+    for drop in drops:
+        if drop["path"]:
+            changes[drop["path"]] = None
+    for result in kept:
+        changes[_path_of(result, readable)] = result["text"].encode("utf-8")
+    backlinks = _backlinks(kept, written, readable, deleted, categories_of)
+    for slug, entries in backlinks.items():
+        path = _path_of(written[slug], readable) if slug in written else readable[slug]["path"]
+        text = written[slug]["text"] if slug in written else (library.path / path).read_text(encoding="utf-8")
+        changes[path] = _with_backlinks(text, entries).encode("utf-8")
+
+    # TODO(主路径外): theses/ 下的文章指向已删文章的，记一条 dangling-see-also 的 note。
+    try:
+        relations = hooks.relations_bytes(library, changes)
+    except Exception as error:  # a failed hook of the relations never fails the release
+        relations, note = None, {"code": "relations-hook", "detail": str(error)}
+        report["notes"].append(note)
+    if relations is not None:
+        changes["lore/relations.jsonl"] = relations
+
+    sources = {citation.path for result in kept for citation in result["article"].citations}
+    created = sum(1 for result in kept if result["action"] == "create")
+    summary = (
+        f"{len(sources)} sources -> {created} new, {len(kept) - created} updated, "
+        f"{len(not_accepted) + len(report['skipped'])} not accepted"
+    )
+    try:
+        library.apply(changes, "compile", summary)
+    except LibraryError:  # the work tree was not clean even after the sync: the library changed
+        report.update(status="failed", failure_reason="library-changed")
+        return
+    report["published"] = True
+    for result in kept:
+        report["articles"].append(
+            {
+                "slug": result["slug"],
+                "action": result["action"],
+                "path": _path_of(result, readable),
+                "attempts": result["attempts"],
+                "citations": len(result["article"].citations),
+                "relations": result["relations"],
+            }
+        )
+        report["vocabulary_deviations"].extend(
+            {"article": _path_of(result, readable), **deviation} for deviation in result["deviations"]
+        )
+    report["dropped"] = [drop for drop in drops if drop["path"]]
+    try:
+        hooks.refresh_search_index(library)
+    except Exception as error:  # a failed index never fails the release
+        report["index_error"] = str(error)
+    if not_accepted or report["skipped"]:
+        report["status"] = "partial"
+
+
+def _backlinks(kept, written, readable, deleted, categories_of):
+    """The See Also entries that have to go into articles that do not name them yet: A names B,
+    so B names A back, says the design. ``{slug: [line]}`` for the articles that need one."""
+    entries = {}
+    for result in kept:
+        origin = result["slug"]
+        for entry in result["see_also"]:
+            target = entry["slug"]
+            if target in deleted or target == origin or target not in readable and target not in written:
+                continue
+            seen = (
+                _see_also_of_text(written[target]["text"])
+                if target in written
+                else readable[target]["article"].see_also
+            )
+            if origin in seen:
+                continue
+            name = entry["back_note"] or result["slug"]
+            directory = CATEGORY_DIRS.get(categories_of.get(origin, "reference"), "references")
+            line = f"- [[{origin}|{name}]] ([{name}](../{directory}/{origin}.md))"
+            if entry["back_note"]:
+                line += f" — {entry['back_note']}"
+            entries.setdefault(target, []).append(line)
+    return entries
+
+
+def _see_also_of_text(text):
+    """The slugs of the ``## See Also`` of a text."""
+    slugs, section = [], False
+    for line in text.split("\n"):
+        stripped = line.strip()
+        if stripped == "## See Also":
+            section = True
+            continue
+        if section and re.fullmatch(r"## .+", stripped):
+            break
+        if section:
+            slugs += re.findall(r"\[\[([a-z0-9-]+)", stripped)
+    return slugs
+
+
+def _with_backlinks(text, lines):
+    """``text`` of an article with one line per entry of ``lines`` added to its ``See Also``, or
+    the section made for them at the end. ``updated`` is not touched: the body does not change."""
+    lines_of_text = text.split("\n")
+    section_at, section_end = None, len(lines_of_text)
+    for number, line in enumerate(lines_of_text):
+        stripped = line.strip()
+        if stripped == "## See Also":
+            section_at = number
+        elif section_at is not None and re.fullmatch(r"## .+", stripped):
+            section_end = number
+            break
+        elif section_at is not None and stripped:
+            section_end = number + 1
+    if section_at is None:
+        return "\n".join([*lines_of_text, "", "## See Also", "", *lines]) + "\n"
+    return "\n".join([*lines_of_text[:section_end], *lines, *lines_of_text[section_end:]])
+
+
+# -- the route ----------------------------------------------------------------------------------
+
+
+compile_router = APIRouter()
+
+
+@compile_router.post(GENERATE, operation_id="generateWiki")
+async def generate_wiki(
+    request: Request,
+    library_id: str,
+    library: DiskLibrary = Depends(opened_library),  # noqa: B008 - as the design writes it
+):
+    """The compile of the Wiki of the library, synchronous: the answer is the report, 200 whatever
+    became of it. A ``scope`` that is not one of the two is 422; a library that is not there or is
+    archived is 404 or 409 before anything runs; a compile or an ask already running is 503
+    ``runtime-busy``, and no processing record is written for it."""
+    values = await _scope_of(request)
+    scope = values.get("scope", "incremental")
+    try:
+        with try_acquire("model"):
+            model = _model_of(request.app)
+            run = Run(
+                "compile",
+                str(library.config().get("wiki_id")),
+                request.app.state.settings.runtime_dir / "runs",
+            )
+            return await run_in_threadpool(generate, library, model, request.app.state.hooks, scope, run)
+    except ModelError as error:  # the model was never configured: the report says so all the same
+        report = empty_report(str(library.config().get("wiki_id")), scope)
+        report.update(status="failed", failure_reason=error.code, failure_detail=error.detail)
+        run = Run("compile", report["library_id"], request.app.state.settings.runtime_dir / "runs")
+        run.finish(report)
+        report["run_id"] = run.run_id
+        return report
+
+
+async def _scope_of(request):
+    """``{"scope": …}`` of the body, or the empty object of a body there is none of. Anything else
+    in the way of a field, or a scope that is not one of the two, is 422."""
+    raw = await request.body()
+    if not raw:
+        return {}
+    try:
+        values = json.loads(raw.decode("utf-8"))
+    except (ValueError, UnicodeDecodeError):
+        raise Problem("malformed-json") from None
+    if not isinstance(values, dict) or set(values) - {"scope"}:
+        raise Problem("invalid-input")
+    if values.get("scope", "incremental") not in ("incremental", "all"):
+        raise Problem("invalid-input")
+    return values
+
+
+def _model_of(app):
+    """The model of the service: the one the application was made with, or ``HttpModel.from_env``
+    the first time a compile needs one, and that one ever after."""
+    model = app.state.model
+    if model is None:
+        from lore_library.knowledge.llm import HttpModel
+
+        model = app.state.model = HttpModel.from_env()
+    return model

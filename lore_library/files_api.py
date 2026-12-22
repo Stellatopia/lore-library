@@ -31,17 +31,21 @@ from datetime import UTC, datetime
 from typing import Annotated
 
 from fastapi import APIRouter, Depends, Request
-from fastapi.responses import JSONResponse
+from fastapi.responses import JSONResponse, PlainTextResponse
+from starlette.concurrency import run_in_threadpool
 from starlette.requests import ClientDisconnect
 
 from lore_library import contracts
+from lore_library.citations import check_citation, make_citation
 from lore_library.clock import today
 from lore_library.config import FILES, Settings
-from lore_library.library_disk import DiskLibrary, raw_file
+from lore_library.library_disk import LORE, RAW, RAW_TYPES, DiskLibrary, raw_file
 from lore_library.library_git import LibraryError
 from lore_library.library_hub import HUB, STATUSES, TOPICS, LibraryHub
+from lore_library.pdf_extract import PDF_MAGIC, PdfRejected, extract_pdf
 from lore_library.problems import Problem
-from lore_library.sources import FORMATS, MAX_BYTES, validate_upload
+from lore_library.source_view import read_lines
+from lore_library.sources import FORMATS, MAX_BYTES, check_text, count_lines, validate_name
 
 LIBRARY_CONTRACT = "library-and-sources.openapi.json"
 REFUSED = "Service startup refused: "
@@ -101,27 +105,42 @@ def locked(runtime_dir, root):
 
 
 @contextmanager
-def started(app, *, root, runtime_dir, libraries):
+def started(app, *, root, runtime_dir, libraries, max_upload_bytes=None, model=None, hooks=None):
     """Have the service hold, while it runs, what every route under ``files`` needs. It is what
     ``lifespan`` runs, in order:
 
-    1. the configuration: the library root and the runtime directory, both given and absolute;
+    1. the configuration: the library root and the runtime directory, both given and absolute, and
+       the limit of one PDF upload, at least 1 MiB;
     2. and 4. the library root, checked and opened by one call, kept as ``app.state.hub``;
     3. the lock of the root, so that one root is used by one service process.
 
     ``libraries`` is what routes take an open library from (``app.state.libraries``): the one given,
-    or one made here. All of it is closed when the service stops.
+    or one made here. The settings are kept as ``app.state.settings``; the upload route takes the
+    limit of a PDF from them. ``model`` is what the compile calls (``app.state.model``; ``None``
+    makes one from the environment the first time one is needed) and ``hooks`` what it calls back
+    (``app.state.hooks``; ``None`` is two empty implementations). All of it is closed when the
+    service stops.
 
-    ``root`` and ``runtime_dir`` replace what the environment says, for a test.
+    ``root``, ``runtime_dir`` and ``max_upload_bytes`` replace what the environment says, for a
+    test.
     """
     try:
-        settings = Settings.from_env(storage=FILES, root=root, runtime_dir=runtime_dir)
+        settings = Settings.from_env(
+            storage=FILES, root=root, runtime_dir=runtime_dir, max_upload_bytes=max_upload_bytes
+        )
     except ValueError as error:
         refuse(str(error))
     hub = opened_root(settings.root)
     with locked(settings.runtime_dir, hub.path):
         app.state.hub = hub
+        app.state.settings = settings
         app.state.libraries = OpenLibraries(hub) if libraries is None else libraries
+        app.state.model = model
+        if hooks is None:
+            from lore_library.files_relations import CompileHooks
+
+            hooks = CompileHooks()  # [L4d] #142: the rebuild of lore/relations.jsonl is real
+        app.state.hooks = hooks
         try:
             yield
         finally:
@@ -191,6 +210,8 @@ KINDS = {
     "stale-revision": "stale-revision",
     "invalid-source-file": "invalid-source-file",
     "source-not-found": "source-not-found",
+    "article-not-found": "wiki-not-found",
+    "source-integrity-failure": "source-integrity-failure",
     "hub-unavailable": "storage-failure",
     "hub-misconfigured": "storage-failure",
     "library-inside-repository": "storage-failure",
@@ -533,22 +554,47 @@ def restore_library(request: Request, library_id: str):
 
 SOURCE_COLLECTION = ITEM + "/sources"
 SOURCE_ITEM = SOURCE_COLLECTION + "/{source_id}"
+SOURCE_CONTENT = SOURCE_ITEM + "/content"
+SOURCE_RESOLVE = SOURCE_COLLECTION + "/resolve"
+CITATIONS = ITEM + "/citations/verify"
 UPLOAD_DEADLINE = 15  # seconds for receiving one upload body, counted from request admission
+UPLOAD_FORMATS = {**FORMATS, ".pdf": "pdf"}  # the suffix of an upload, its format
+LINE_MOST = 400  # lines of a body one request to the lines of a source reads
+CONTEXT_MOST = 20  # lines of context around a range a resolve gives, as under ``postgres``
+KEY = "k1"  # the key of the one citation a resolve or a verify makes of the request
 
 
-async def upload_body(request: Request):
-    """The bytes of the body, at most ``MAX_BYTES`` of them within ``UPLOAD_DEADLINE`` seconds.
+async def upload_request(request: Request):
+    """``(filename, type, data)`` of one upload: the name and the optional type from the query, the
+    bytes of the body, at most the limit of its extension of them within ``UPLOAD_DEADLINE``
+    seconds. A PDF takes ``LORE_LIBRARY_MAX_UPLOAD_BYTES``, a text upload 1 MiB.
 
-    Not ``application/octet-stream``, or encoded another way than identity, is 415. A longer or
-    stalled body is rejected with 413 or 408 and its connection closed: the rest of the request is
-    neither read nor buffered.
+    A second ``filename``, an unknown query parameter, a ``type`` that is not one of the five, or
+    two of them, is 422. Not ``application/octet-stream``, or encoded another way than identity, is
+    415. A longer or stalled body is rejected with 413 or 408 and its connection closed: the rest
+    of the request is neither read nor buffered.
     """
+    names = request.query_params.getlist("filename")
+    kinds = request.query_params.getlist("type")
+    if len(names) != 1 or set(request.query_params) - {"filename", "type"} or len(kinds) > 1:
+        raise invalid()
+    if kinds and kinds[0] not in RAW_TYPES:
+        raise invalid()
+    filename = names[0]
+    suffix = suffix_of(filename)
+    limit = request.app.state.settings.max_upload_bytes if suffix == ".pdf" else MAX_BYTES
+    data = await receive(request, limit)
+    return filename, kinds[0] if kinds else None, data
+
+
+async def receive(request: Request, limit: int):
+    """The bytes of the body, at most ``limit`` of them within ``UPLOAD_DEADLINE`` seconds."""
     encoding = request.headers.get("content-encoding", "identity").strip().lower()
     media = request.headers.get("content-type", "").split(";", 1)[0].strip().lower()
     if media != "application/octet-stream" or encoding not in ("", "identity"):
         raise Problem("unsupported-media-type")
     declared = request.headers.get("content-length")
-    if declared and (not declared.isdigit() or int(declared) > MAX_BYTES):
+    if declared and (not declared.isdigit() or int(declared) > limit):
         raise Problem("source-too-large", close=True)
     loop = asyncio.get_running_loop()
     deadline = loop.time() + UPLOAD_DEADLINE
@@ -559,7 +605,7 @@ async def upload_body(request: Request):
                 if loop.time() > deadline:
                     raise Problem("upload-timeout", close=True)
                 received += len(chunk)
-                if received > MAX_BYTES:
+                if received > limit:
                     raise Problem("source-too-large", close=True)
                 chunks.append(chunk)
     except (TimeoutError, ClientDisconnect):
@@ -567,15 +613,78 @@ async def upload_body(request: Request):
     return b"".join(chunks)
 
 
-async def filename_parameter(request: Request):
-    values = request.query_params.getlist("filename")
-    if len(values) != 1 or set(request.query_params) - {"filename"}:
-        raise invalid()
-    return values[0]
+def suffix_of(filename):
+    """The lower-cased extension of ``filename``, with the dot; none when it names none."""
+    return "." + filename.rsplit(".", 1)[1].lower() if "." in filename else ""
 
 
-Body = Annotated[bytes, Depends(upload_body)]
-Filename = Annotated[str, Depends(filename_parameter)]
+Upload = Annotated[tuple, Depends(upload_request)]
+
+
+def check_upload(filename, kind, data):
+    """One upload as the library takes it: the name is well formed, the extension is one it takes,
+    the bytes fit the limit of the extension, and they are what the format asks. A text upload is
+    UTF-8, without a BOM or a NUL, and says something; a PDF begins with ``%PDF-``. A PDF of
+    another ``type`` than ``papers`` is 422: the type says where the file goes, and a PDF goes
+    below ``raw/papers/``."""
+    validate_name(filename)
+    suffix = suffix_of(filename)
+    if suffix not in UPLOAD_FORMATS:
+        raise Problem("unsupported-media-type")
+    if suffix == ".pdf":
+        if kind is not None and kind != "papers":
+            raise invalid()
+        if not data.startswith(PDF_MAGIC):
+            raise Problem("unsupported-media-type")
+    elif kind == "papers":
+        raise invalid()  # papers is the directory of PDFs: a text upload takes none of it
+    else:
+        check_text(data)
+
+
+def pdf_changes(filename, data, kind, taken):
+    """The three files one PDF upload adds to the library, by path: the original as it was sent,
+    below ``lore/originals/``; the raw file, whose body is the text that was extracted; and the
+    position map of its pages, below ``lore/sources/``.
+
+    A PDF the extraction refuses raises 415, the reason of the refusal in ``detail``; nothing is
+    written. ``taken`` are the names the directory below ``raw/`` holds already. What comes back is
+    the path of the raw file, the three files, and how many lines the body of the raw file has.
+    """
+    try:
+        extracted = extract_pdf(data)
+    except PdfRejected as rejected:
+        raise Problem("unsupported-media-type", detail=str(rejected)) from None
+    path, content = raw_file(
+        filename,
+        data,
+        ingested=today(),
+        kind=kind,
+        taken=taken,
+        body=extracted.text.encode("utf-8"),
+        more={
+            "content_format": "pdf",
+            "page_count": extracted.page_count,
+            "extraction_tool": extracted.tool,
+            "extraction_status": "ok",
+        },
+    )
+    name = path.rsplit("/", 1)[-1].removesuffix(".md")
+    positions = f"{LORE}/sources/{path.split('/')[1]}/{name}.json"
+    body = extracted.text.encode("utf-8")
+    page_map = {
+        "body_sha256": hashlib.sha256(body).hexdigest(),
+        "page_count": extracted.page_count,
+        "page_starts": list(extracted.page_starts),
+        "tool": extracted.tool,
+        "control_chars_replaced": extracted.control_chars_replaced,
+    }
+    changes = {
+        f"{LORE}/originals/{hashlib.sha256(data).hexdigest()}.pdf": data,
+        path: content,
+        positions: (json.dumps(page_map, ensure_ascii=False) + "\n").encode("utf-8"),
+    }
+    return path, changes, count_lines(body)
 
 
 # -- the sources: what a response says ---------------------------------------------------------
@@ -601,7 +710,7 @@ def source_body(library_id, record, versions, revision):
     name = path.rsplit("/", 1)[-1]
     suffix = name.rsplit(".", 1)[1].lower() if "." in name else ""
     ingested = record["ingested"]
-    return {
+    said = {
         "id": record["source_id"],
         "library_id": library_id,
         "filename": record["filename"] or name,
@@ -615,6 +724,9 @@ def source_body(library_id, record, versions, revision):
         "line_count": record["line_count"],
         "status": record["status"],
     }
+    if said["format"] == "pdf" and "page_count" in record["frontmatter"]:
+        said["page_count"] = int(record["frontmatter"]["page_count"])  # a PDF says the pages it has
+    return said
 
 
 def said(library, library_id, record):
@@ -630,28 +742,34 @@ sources = APIRouter()
 @sources.post(SOURCE_COLLECTION, status_code=201, operation_id="createSource")
 def create_source(
     library_id: str,
-    data: Body,
-    filename: Filename,
+    upload: Upload,
     library: DiskLibrary = Depends(opened_library),  # noqa: B008 - as the design writes it
 ):
-    """One upload, one commit of the library (``ingest``), the bytes the body of its raw file.
+    """One upload, one commit of the library (``ingest``).
 
-    The name and the bytes are checked as ``postgres`` checks them: an extension it does not take
-    is 415, more than ``MAX_BYTES`` 413, bytes that are not text without a BOM or a NUL, or no
-    bytes at all, 422. The bytes the library holds already are answered 200, as they were answered
-    the first time, and nothing is written. A new upload goes where the extension of the name puts
-    it (``.md`` below ``raw/articles/``, ``.csv`` and ``.jsonl`` below ``raw/data/``): what others
-    left uncommitted is committed by ``sync`` first, then ``apply`` swaps the file in and commits
-    it, under the lock of the library.
+    The name and the bytes are checked first: an extension the library does not take is 415, more
+    than the limit of the extension is 413, bytes that are not what the format asks are 422. The
+    bytes the library holds already are answered 200, as they were answered the first time, and
+    nothing is written. A new upload goes where its ``type`` puts it, else where its extension
+    does (``.md`` below ``raw/articles/``, ``.csv`` and ``.jsonl`` below ``raw/data/``, ``.pdf``
+    below ``raw/papers/``): what others left uncommitted is committed by ``sync`` first, then
+    ``apply`` swaps the files in and commits them once, under the lock of the library. A PDF adds
+    three files in that one commit: its original, its raw file and its position map.
     """
-    validate_upload(filename, data)  # the format it gives names nothing here: the file name does
+    filename, kind, data = upload
+    check_upload(filename, kind, data)
     digest = hashlib.sha256(data).hexdigest()
     if (record := held_source(library, digest)) is None:
         taken = [other["path"].rsplit("/", 1)[-1] for other in library.sources()]
-        path, content = raw_file(filename, data, ingested=today(), taken=taken)
+        if suffix_of(filename) == ".pdf":
+            path, changes, lines = pdf_changes(filename, data, kind, taken)
+            summary = f"{path} ({lines} lines)"  # the ingest of a PDF names its raw file and its lines
+        else:
+            path, content = raw_file(filename, data, ingested=today(), taken=taken, kind=kind)
+            changes, summary = {path: content}, filename
         library.sync()
-        library.apply({path: content}, "ingest", filename)
-        record = held_source(library, digest)  # the commit carries the file: it is there now
+        library.apply(changes, "ingest", summary)
+        record = held_source(library, digest)  # the commit carries the files: they are there now
         created, location = True, {"Location": f"{SOURCE_COLLECTION.format(library_id=library_id)}/{digest}"}
     else:
         created, location = False, {}
@@ -694,6 +812,281 @@ def get_source(
     return said(library, library_id, library.record(source_id))
 
 
+# -- the lines of a source, its resolution, the check of one citation ----------------------------
+
+
+async def json_body(request: Request, allowed: set[str], required: set[str]):
+    """The JSON object of the body: every field of ``required`` there, none outside ``allowed``.
+    Not JSON, not an object, a field missing or one the route does not take, is 422."""
+    if request.headers.get("content-type", "").split(";", 1)[0].strip().lower() not in (
+        "",
+        "application/json",
+    ):
+        raise invalid()
+    try:
+        values = json.loads((await request.body()).decode("utf-8"))
+    except (ValueError, UnicodeDecodeError):
+        raise Problem("malformed-json") from None
+    if not isinstance(values, dict) or not required <= set(values) or set(values) - allowed:
+        raise invalid()
+    return values
+
+
+def whole(value):
+    """Whether ``value`` is one whole number of JSON, and not one of the booleans."""
+    return isinstance(value, int) and not isinstance(value, bool)
+
+
+def line_of(line):
+    """One line of a body as a response says it: its number, the one an editor shows, its page and
+    its text."""
+    return {"line": line.line, "file_line": line.file_line, "page": line.page, "text": line.text}
+
+
+@sources.get(SOURCE_CONTENT, operation_id="readSourceContent")
+def read_content(
+    request: Request,
+    library_id: str,
+    source_id: str,
+    library: DiskLibrary = Depends(opened_library),  # noqa: B008 - as the design writes it
+):
+    """A source: the bytes it is of, or, with ``start_line`` and ``end_line``, the lines of its
+    body as JSON. The body of a text source is the upload as it was; of a PDF it is the original
+    below ``lore/originals/``, as ``application/pdf``, checked against the digest its name carries.
+
+    Lines are counted in the body, from 1. A range that is not within the body, or one that spans
+    more than ``LINE_MOST`` lines, one parameter alone, or one that is not a whole number, is 422.
+    Reading checks no digest of the body: what the body is now is what is read.
+    """
+    record = library.record(source_id)
+    start, end = integer_query(request, "start_line"), integer_query(request, "end_line")
+    if (start is None) != (end is None):
+        raise invalid()
+    if start is None:
+        return original_bytes(library, record)
+    if not 1 <= start <= end <= record["line_count"] or end - start + 1 > LINE_MOST:
+        raise invalid()
+    lines = read_lines(library.read_source(record["path"]), start, end)
+    return {
+        "source_id": record["source_id"],
+        "path": record["path"],
+        "start_line": start,
+        "end_line": end,
+        "content_sha256": record["content_sha256"],  # the body as it is on disk, not as it was stored
+        "lines": [line_of(line) for line in lines],
+    }
+
+
+def integer_query(request, name):
+    """One whole number from the query, or None when the query names it not; anything else is 422."""
+    raw = request.query_params.get(name)
+    if raw is None:
+        return None
+    if not re.fullmatch(r"[0-9]+", raw):
+        raise invalid()
+    return int(raw)
+
+
+def original_bytes(library, record):
+    """The bytes of a source: the body of a text one, the original of a PDF, checked against the
+    digest its name carries."""
+    if record["format"] == "pdf":
+        path = f"{LORE}/originals/{record['source_id']}.pdf"
+        data = library.read_bytes(path)
+        if hashlib.sha256(data).hexdigest() != record["source_id"]:
+            raise LibraryError("source-integrity-failure", path)
+        return PlainTextResponse(data, media_type="application/pdf")
+    return PlainTextResponse(library.source(record["source_id"]), media_type="application/octet-stream")
+
+
+REF_FIELDS = {"source_id", "start_line", "end_line", "version", "filename", "content_sha256", "library_id"}
+
+
+@sources.post(SOURCE_RESOLVE, operation_id="resolveSource")
+async def resolve_source(
+    request: Request,
+    library_id: str,
+    library: DiskLibrary = Depends(opened_library),  # noqa: B008 - as the design writes it
+):
+    """The lines of the source a reference names, and, with a ``quote``, whether it is in them.
+
+    The reference carries ``source_id``, ``start_line`` and ``end_line``; a ``library_id``,
+    ``version`` or ``filename`` it may carry is not looked at, the library being the one of the
+    path. A ``content_sha256`` is checked against the body as it is on disk — of a PDF that is the
+    digest of the extracted text, not of the original. A reference that is well formed but no
+    evidence here is 200 ``failed``, the reason in ``error``: no source, no such range, a range of
+    more than ``LINE_MOST`` lines, another content. Anything else is 422.
+    """
+    values = await json_body(request, {"source_ref", "context_lines", "quote"}, {"source_ref"})
+    context = values.get("context_lines", 0)
+    if not whole(context) or not 0 <= context <= CONTEXT_MOST:
+        raise invalid()
+    quote = values.get("quote")
+    if quote is not None and not isinstance(quote, str):
+        raise invalid()
+    return await run_in_threadpool(resolved, library, library_id, values["source_ref"], context, quote)
+
+
+def resolved(library, library_id, ref, context_lines, quote):
+    """The answer of one resolve: ``failed`` with the reason, or the lines, the context asked for
+    and the check of the quote."""
+    failure = {"status": "failed", "content_hash_verified": False, "library_id": library_id}
+    if not isinstance(ref, dict) or set(ref) - REF_FIELDS or not isinstance(ref.get("source_id"), str):
+        raise invalid()
+    start, end = ref.get("start_line"), ref.get("end_line")
+    digest = ref.get("content_sha256")
+    if not whole(start) or not whole(end) or (digest is not None and not isinstance(digest, str)):
+        raise invalid()
+    try:
+        record = library.record(ref["source_id"])
+    except LibraryError as error:
+        if error.reason == "source-not-found":
+            return {
+                **failure,
+                "error": "source_not_found",
+                "message": "no source of this library matches the reference",
+            }
+        raise
+    if start < 1 or start > end:
+        return {**failure, "error": "invalid_line_range", "message": "need 1 <= start_line <= end_line"}
+    if end > record["line_count"]:
+        return {
+            **failure,
+            "error": "line_range_out_of_bounds",
+            "message": f"L{start}-L{end} is outside the source (1-{record['line_count']} lines)",
+        }
+    if end - start + 1 > LINE_MOST:
+        return {
+            **failure,
+            "error": "range_too_large",
+            "message": f"a reference spans at most {LINE_MOST} lines",
+        }
+    held = record["content_sha256"]  # the body as it is on disk now
+    if digest is not None and digest != held:
+        return {
+            **failure,
+            "error": "content_hash_mismatch",
+            "message": "the reference expects another content; the locator is stale",
+        }
+    source = library.read_source(record["path"])
+    # The body as it is now against the digest the raw file recorded: a body a hand changed before
+    # the next sync is no evidence yet, with a quote asked for or without. A file that recorded no
+    # digest, as a hand-stored one, is not checked here.
+    if (
+        source.body_sha256 is not None
+        and hashlib.sha256(source.body.encode("utf-8")).hexdigest() != source.body_sha256
+    ):
+        return {
+            **failure,
+            "error": "content_hash_mismatch",
+            "message": "the body of the raw file is not the body that was stored",
+        }
+    lines = read_lines(source, start, end)
+    result = {
+        "status": "resolved",
+        "library_id": library_id,
+        "source_id": record["source_id"],
+        "version": library.revision(),
+        "path": record["path"],
+        "filename": record["filename"] or record["path"].rsplit("/", 1)[-1],
+        "start_line": start,
+        "end_line": end,
+        "line_count": record["line_count"],
+        "content_sha256": held,
+        "content_hash_verified": True,
+        "text": "\n".join(line.text for line in lines),
+        "lines": [line_of(line) for line in lines],
+    }
+    if context_lines:
+        first, last = max(1, start - context_lines), min(record["line_count"], end + context_lines)
+        around = read_lines(source, first, last)
+        result.update(
+            context="\n".join(line.text for line in around),
+            context_start_line=first,
+            context_end_line=last,
+        )
+    if quote is not None:
+        # The path is the one the source is at, the key one this answer alone carries: neither can
+        # be written wrong here, so no CitationError leaves this function.
+        check = check_citation(make_citation(KEY, record["path"], start, end, quote, ""), source)
+        result["citation"] = (
+            {"ok": True} if check.ok else {"ok": False, "code": check.code, "detail": check.detail}
+        )
+    return result
+
+
+@sources.post(CITATIONS, operation_id="verifyCitation")
+async def verify_citation(
+    request: Request,
+    library_id: str,
+    library: DiskLibrary = Depends(opened_library),  # noqa: B008 - as the design writes it
+):
+    """Whether a quote is in the lines of a raw file of this library, for a program that names the
+    file by its path below the library.
+
+    A quote that is found or one that is not are both 200: the reason is in ``code``, the eight
+    codes of ``citations``. A raw file that is not there is one of them (``source_not_found``),
+    its place, page, title and status left out. A path outside ``raw/``, a field that is missing,
+    or lines that are not whole numbers, is 422.
+    """
+    values = await json_body(
+        request, {"path", "start_line", "end_line", "quote"}, {"path", "start_line", "end_line", "quote"}
+    )
+    path = values["path"]
+    if (
+        not isinstance(path, str)
+        or not path.startswith(f"{RAW}/")
+        or not whole(values["start_line"])
+        or not whole(values["end_line"])
+        or not isinstance(values["quote"], str)
+    ):
+        raise invalid()
+    return await run_in_threadpool(
+        verified, library, path, values["start_line"], values["end_line"], values["quote"]
+    )
+
+
+def verified(library, path, start, end, quote):
+    """The answer of one check: the eight codes of ``citations``, and where the lines are in the
+    file for whoever jumps to them. The ``file_line`` numbers are counted for every source that is
+    there, a check that failed included: the route knows the file and where its body begins."""
+    answer = {
+        "path": path,
+        "start_line": start,
+        "end_line": end,
+        "quote": quote,
+        "ok": False,
+        "code": "source_not_found",
+        "detail": "the raw file does not exist in this library",
+        "file_line_start": None,
+        "file_line_end": None,
+        "page": None,
+        "title": None,
+        "type": path.split("/")[1],
+        "status": None,
+    }
+    try:
+        source = library.read_source(path)
+    except LibraryError as error:
+        if error.reason == "source-not-found":  # the one answer that says no source: 200 all the same
+            return answer
+        raise
+    # The path is the one that was asked for and the key one this answer carries: no CitationError
+    # leaves this function.
+    check = check_citation(make_citation(KEY, path, start, end, quote, ""), source)
+    answer.update(
+        ok=check.ok,
+        code=check.code,
+        detail=check.detail or None,
+        file_line_start=start + source.line_offset,
+        file_line_end=end + source.line_offset,
+        page=source.page_of_line(start) if source.page_of_line is not None else None,
+        title=source.title,
+        status=source.status,
+    )
+    return answer
+
+
 # -- the application -------------------------------------------------------------------------
 
 
@@ -710,3 +1103,9 @@ def register(app):
     app.add_exception_handler(LibraryError, library_problem)
     app.include_router(libraries)
     app.include_router(sources)
+    from lore_library.files_compile import compile_router  # the compile hangs here, one line
+
+    app.include_router(compile_router)
+    from lore_library.files_relations import relations_router  # the relations, one line more
+
+    app.include_router(relations_router)

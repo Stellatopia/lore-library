@@ -1,0 +1,112 @@
+"""The lines of a raw source (LL-L2d-2): a raw file as the checking of citations reads it, and the
+few lines of one that a caller asked for.
+
+Pure computation on bytes that were read elsewhere: no files, no database, no service, no model.
+Reading the bytes and the position map of a PDF is ``DiskLibrary.read_source``; the routes of the
+``files`` storage call that and then the two functions of this module. Retrieval, asking and the
+network of issues read lines the same way.
+
+A ``Line`` gives a line four numbers: ``line``, counted in the body from 1; ``file_line``, the
+line an editor shows, which is the line of the body plus the front matter and the empty line after
+it; ``page``, the page of a PDF the position map names, ``None`` for a source without pages; and
+``text``, the line as it is.
+"""
+
+from bisect import bisect_right
+from collections.abc import Mapping
+from dataclasses import dataclass
+
+from lore_library import frontmatter
+from lore_library.citations import RawSource, split_lines
+from lore_library.frontmatter import FrontmatterError
+from lore_library.sources import count_lines
+
+
+class SourceFileError(Exception):
+    """The bytes are not a raw file this module can read: the front matter cannot be read, or the
+    line count it recorded is not the count of the body as it is now. The message names the file."""
+
+
+@dataclass(frozen=True)
+class Line:
+    line: int  # counted in the body, from 1
+    file_line: int  # the line an editor shows: the line of the body plus the front matter
+    page: int | None  # the page of a PDF; None for a source without pages
+    text: str
+
+
+class PageMap(Mapping):
+    """The page of every body line of one PDF, from the ``page_starts`` of its position map: the
+    last page whose first line is not after the line. Lines outside the body have none."""
+
+    def __init__(self, starts, last_line):
+        self._starts = tuple(starts)
+        self._last = last_line
+
+    def __getitem__(self, line):
+        if not isinstance(line, int) or isinstance(line, bool) or not 1 <= line <= self._last:
+            raise KeyError(line)
+        return bisect_right(self._starts, line)
+
+    def __iter__(self):
+        return iter(range(1, self._last + 1))
+
+    def __len__(self):
+        return self._last
+
+
+def make_raw_source(path: str, data: bytes, pages: Mapping[int, int] | None = None) -> RawSource:
+    """The raw file at ``path``, whose bytes are ``data``, as ``citations`` checks it.
+
+    ``pages`` is the position map of a PDF, a body line to its page; a source without pages takes
+    none. The line an editor shows is counted from the front matter and the empty line after it. A
+    file that recorded no digest of its body is checked without rule 5, and one that recorded no
+    line count is counted as it is: what llm-wiki or a hand stored without the ``lore_`` fields.
+
+    Raises ``SourceFileError`` when the front matter cannot be read, or when the line count it
+    recorded is not the count of the body as it is on disk now.
+    """
+    try:
+        text = data.decode("utf-8")
+        head, body = frontmatter.split(text)
+        fields = frontmatter.load(head)
+    except (AttributeError, UnicodeDecodeError, FrontmatterError):
+        raise SourceFileError(path) from None
+    counted = count_lines(body.encode("utf-8"))
+    recorded = fields.get("lore_line_count")
+    if recorded is not None and str(recorded) != str(counted):
+        raise SourceFileError(f"{path}: lore_line_count says {recorded}, the body has {counted} lines")
+    digest = fields.get("lore_body_sha256")
+    page_of_line = (lambda line: pages.get(line)) if pages is not None else None  # noqa: E731 - what a lambda is for
+    return RawSource(
+        path,
+        body,
+        digest if isinstance(digest, str) else None,
+        fields.get("lore_status", "current"),
+        fields.get("title", ""),
+        text.count("\n", 0, len(text) - len(body)),
+        page_of_line,
+    )
+
+
+def read_lines(source: RawSource, start_line: int, end_line: int) -> list[Line]:
+    """Lines ``start_line`` to ``end_line`` of the body of ``source``, counted from 1.
+
+    A range that is not within the body raises ``ValueError``: the caller answers 422.
+    """
+    lines = split_lines(source.body)
+    if not isinstance(start_line, int) or not isinstance(end_line, int):
+        raise ValueError("the lines of a range are integers")
+    if isinstance(start_line, bool) or isinstance(end_line, bool):
+        raise ValueError("the lines of a range are integers")
+    if not 1 <= start_line <= end_line <= len(lines):
+        raise ValueError(f"lines {start_line}-{end_line} are not within the {len(lines)} lines")
+    return [
+        Line(
+            number,
+            number + source.line_offset,
+            source.page_of_line(number) if source.page_of_line is not None else None,
+            lines[number - 1],
+        )
+        for number in range(start_line, end_line + 1)
+    ]

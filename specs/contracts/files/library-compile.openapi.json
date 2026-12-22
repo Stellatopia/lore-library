@@ -1,0 +1,181 @@
+{
+  "openapi": "3.1.0",
+  "info": {
+    "title": "LoreLibrary on-disk library API, the compile of the Wiki",
+    "version": "1.0.0"
+  },
+  "servers": [
+    {"url": "http://127.0.0.1:8000"}
+  ],
+  "paths": {
+    "/v1/libraries/{library_id}/relations": {
+      "get": {
+        "operationId": "listRelations",
+        "summary": "List the relations of the library",
+        "description": "The lines of lore/relations.jsonl (LL-L4d #142), in the order the file holds them: the article-cites-source, article-see-also, concept-relation and source-supersedes rows of the last compile. A kind that is not one of the four is 422; a library that is not there is 404, an archived one 409; the file that is not there yet is an empty list.",
+        "parameters": [
+          {
+            "name": "library_id",
+            "in": "path",
+            "required": true,
+            "schema": {"type": "string"}
+          },
+          {
+            "name": "kind",
+            "in": "query",
+            "schema": {
+              "type": "string",
+              "enum": ["article-cites-source", "article-see-also", "concept-relation", "source-supersedes"]
+            },
+            "description": "Only the rows of this kind, when it is given."
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "The rows, in the order of the file, all of them or only those of kind.",
+            "content": {
+              "application/json": {
+                "schema": {"$ref": "#/components/schemas/RelationsPage"},
+                "example": {
+                  "relations": [
+                    {"kind": "concept-relation", "article": "wiki/references/msft-fy2024.md", "n": 0,
+                     "subject": "微软", "subject_type": "organization", "verb": "reports",
+                     "object": "营业利润", "object_type": "metric",
+                     "value": "109433", "unit": "百万美元", "qualifiers": {"报告期": "2024 财年"},
+                     "note": "按年报的口径",
+                     "evidence": [{"key": "k5", "path": "raw/papers/2026-07-30-10k-excerpt.md",
+                                   "start_line": 40, "end_line": 40,
+                                   "quote": "营业利润为 109,433 百万美元。",
+                                   "source_id": "3b5d52f1e1d4ef2b0a9c1e8f6a2d7c4b9e0f3a6d8c1b4e7f0a3d6c9b2e5f8a1d",
+                                   "source_status": "current"}]}
+                  ]
+                }
+              }
+            }
+          },
+          "404": {"description": "Library not found, as a problem of the library contract."},
+          "409": {"description": "Archived library, as a problem of the library contract."},
+          "422": {"description": "A kind that is not one of the four, as a problem of the library contract."}
+        }
+      }
+    },
+    "/v1/libraries/{library_id}/wiki/generate": {
+      "post": {
+        "operationId": "generateWiki",
+        "summary": "Compile the Wiki of the library",
+        "description": "The main path of the compile (LL-L4b-2 #141): survey, plan, one call per article, the check of every citation, one round of repair, and one commit that publishes what passed. Synchronous: the answer, always 200, is the report; a compile that failed says so in its status and its failure_reason. A scope that is not one of the two is 422, a library that is not there is 404, an archived one 409, and a compile or an ask already running is 503 runtime-busy, with no processing record for it.",
+        "parameters": [
+          {
+            "name": "library_id",
+            "in": "path",
+            "required": true,
+            "schema": {"type": "string"}
+          }
+        ],
+        "requestBody": {
+          "required": false,
+          "content": {
+            "application/json": {
+              "schema": {"$ref": "#/components/schemas/GenerateWiki"},
+              "examples": {
+                "incremental": {"value": {"scope": "incremental"}},
+                "all": {"value": {"scope": "all"}}
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "The report of the compile, whatever became of it.",
+            "content": {
+              "application/json": {
+                "schema": {"$ref": "#/components/schemas/CompileReport"}
+              }
+            }
+          },
+          "404": {"description": "Library not found, as a problem of the library contract."},
+          "409": {"description": "Archived library, as a problem of the library contract."},
+          "422": {"description": "Invalid input, as a problem of the library contract."},
+          "503": {"description": "Runtime busy, as a problem of the library contract."}
+        }
+      }
+    }
+  },
+  "components": {
+    "schemas": {
+      "GenerateWiki": {
+        "type": "object",
+        "properties": {
+          "scope": {
+            "type": "string",
+            "enum": ["incremental", "all"],
+            "default": "incremental",
+            "description": "incremental rewrites what the survey asks for; all rewrites the whole Wiki."
+          }
+        },
+        "additionalProperties": false
+      },
+      "CompileReport": {
+        "type": "object",
+        "description": "What one compile did. The same object, with kind, run_id, started_at, ended_at and calls added, is the processing record.",
+        "properties": {
+          "status": {"type": "string", "enum": ["completed", "partial", "failed"]},
+          "published": {"type": "boolean"},
+          "scope": {"type": "string", "enum": ["incremental", "all"]},
+          "survey": {
+            "type": "object",
+            "properties": {
+              "uncovered": {"type": "integer"},
+              "flagged": {"type": "integer"},
+              "stale": {"type": "integer"}
+            }
+          },
+          "planned_count": {"type": "integer"},
+          "articles": {"type": "array", "items": {"$ref": "#/components/schemas/CompiledArticle"}},
+          "not_accepted": {"type": "array", "items": {"type": "object"}},
+          "skipped": {"type": "array", "items": {"type": "object"}},
+          "dropped": {"type": "array", "items": {"type": "object"}},
+          "not_covered": {"type": "array", "items": {"type": "object"}},
+          "vocabulary_deviations": {"type": "array", "items": {"type": "object"}},
+          "notes": {"type": "array", "items": {"type": "object"}},
+          "model": {"type": ["string", "null"]},
+          "model_calls": {"type": "integer"},
+          "usage": {"type": ["object", "null"]},
+          "duration_s": {"type": ["number", "null"]},
+          "failure_reason": {"type": ["string", "null"]},
+          "failure_detail": {"type": ["string", "null"]},
+          "errors": {"type": "array", "items": {"type": "object"}},
+          "index_error": {"type": ["string", "null"]},
+          "revision": {"type": ["integer", "null"]},
+          "commit": {"type": ["string", "null"]}
+        },
+        "required": [
+          "status", "published", "scope", "survey", "planned_count", "articles", "not_accepted",
+          "skipped", "dropped", "not_covered", "vocabulary_deviations", "notes", "model",
+          "model_calls", "usage", "duration_s", "failure_reason", "failure_detail", "errors",
+          "index_error", "revision", "commit"
+        ]
+      },
+      "RelationsPage": {
+        "type": "object",
+        "description": "The rows of lore/relations.jsonl, all of them or only those of one kind.",
+        "properties": {
+          "relations": {"type": "array", "items": {"type": "object"}}
+        },
+        "required": ["relations"]
+      },
+      "CompiledArticle": {
+        "type": "object",
+        "properties": {
+          "slug": {"type": "string"},
+          "action": {"type": "string", "enum": ["create", "update"]},
+          "path": {"type": "string"},
+          "attempts": {"type": "integer"},
+          "citations": {"type": "integer"},
+          "relations": {"type": "integer"}
+        },
+        "required": ["slug", "action", "path", "attempts", "citations", "relations"]
+      }
+    }
+  }
+}
