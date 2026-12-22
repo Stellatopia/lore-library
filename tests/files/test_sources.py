@@ -33,6 +33,11 @@ FIELDS = {
     "type",
     "line_count",
     "status",
+    "valid_from",
+    "valid_until",
+    "reason",
+    "supersedes",
+    "superseded_by",
 }
 OCTET_STREAM = {"Content-Type": "application/octet-stream"}
 NOBODY = "3f2504e0-4f89-41d3-9a0c-0305e82c3301"  # a well-formed id, that of no library of the tests
@@ -149,6 +154,11 @@ def test_an_upload_is_one_commit_and_is_listed_and_read(files_client):
         "type": "articles",
         "line_count": 2,
         "status": "current",
+        "valid_from": None,
+        "valid_until": None,
+        "reason": None,
+        "supersedes": [],
+        "superseded_by": None,
     }
     assert source["path"].startswith(f"raw/articles/{source['created_at'][:10]}-rules.md")
     assert source["created_at"].endswith("T00:00:00Z")

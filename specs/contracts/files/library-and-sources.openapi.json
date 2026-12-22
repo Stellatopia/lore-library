@@ -1421,7 +1421,12 @@
                   "path": "raw/articles/2026-12-22-attendance-rules.md",
                   "type": "articles",
                   "line_count": 3,
-                  "status": "current"
+                  "status": "current",
+                  "valid_from": null,
+                  "valid_until": null,
+                  "reason": null,
+                  "supersedes": [],
+                  "superseded_by": null
                 },
                 "examples": {
                   "text": {
@@ -1437,7 +1442,12 @@
                       "path": "raw/articles/2026-12-22-attendance-rules.md",
                       "type": "articles",
                       "line_count": 3,
-                      "status": "current"
+                      "status": "current",
+                      "valid_from": null,
+                      "valid_until": null,
+                      "reason": null,
+                      "supersedes": [],
+                      "superseded_by": null
                     }
                   },
                   "pdf": {
@@ -1454,7 +1464,12 @@
                       "type": "papers",
                       "line_count": 4096,
                       "status": "current",
-                      "page_count": 187
+                      "page_count": 187,
+                      "valid_from": null,
+                      "valid_until": null,
+                      "reason": null,
+                      "supersedes": [],
+                      "superseded_by": null
                     }
                   }
                 }
@@ -1480,7 +1495,12 @@
                   "path": "raw/articles/2026-12-22-attendance-rules.md",
                   "type": "articles",
                   "line_count": 3,
-                  "status": "current"
+                  "status": "current",
+                  "valid_from": null,
+                  "valid_until": null,
+                  "reason": null,
+                  "supersedes": [],
+                  "superseded_by": null
                 }
               }
             }
@@ -1698,11 +1718,18 @@
                       "path": "raw/articles/2026-12-22-attendance-rules.md",
                       "type": "articles",
                       "line_count": 3,
-                      "status": "current"
+                      "status": "current",
+                      "valid_from": null,
+                      "valid_until": null,
+                      "reason": null,
+                      "supersedes": [],
+                      "superseded_by": null
                     }
                   ],
                   "next_offset": null,
-                  "warnings": ["raw/articles/2026-12-21-torn.md"]
+                  "warnings": [
+                    "raw/articles/2026-12-21-torn.md"
+                  ]
                 }
               }
             }
@@ -2500,7 +2527,12 @@
                   "path": "raw/articles/2026-12-22-attendance-rules.md",
                   "type": "articles",
                   "line_count": 3,
-                  "status": "current"
+                  "status": "current",
+                  "valid_from": null,
+                  "valid_until": null,
+                  "reason": null,
+                  "supersedes": [],
+                  "superseded_by": null
                 }
               }
             }
@@ -2609,6 +2641,115 @@
                     }
                   }
                 }
+              }
+            }
+          }
+        }
+      },
+      "patch": {
+        "operationId": "updateSourceValidity",
+        "summary": "Change the validity and the reason of a source",
+        "description": "Change valid_from, valid_until and reason of a raw source in any state (LL-L8a-1 #147), in one commit whose operation is validity. A field given as null is cleared; at least one field is required; valid_from after valid_until is 422, and a current source whose valid_until is before today is 422. A change that leaves the front matter as it was commits nothing.",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "additionalProperties": false,
+                "minProperties": 1,
+                "properties": {
+                  "valid_from": {"type": ["string", "null"], "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}$"},
+                  "valid_until": {"type": ["string", "null"], "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}$"},
+                  "reason": {"type": ["string", "null"], "maxLength": 500}
+                }
+              },
+              "example": {"valid_from": "2026-07-01", "valid_until": null, "reason": "新的有效期"}
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "The source after the change, in the revision of the commit or the revision it was at",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "required": ["library_id", "revision", "source", "affected_articles", "deleted_articles", "changed_sources", "warnings"],
+                  "properties": {
+                    "library_id": {"type": "string"},
+                    "revision": {"type": "integer", "minimum": 1},
+                    "source": {"$ref": "#/components/schemas/Source"},
+                    "affected_articles": {"type": "array", "items": {"type": "string"}},
+                    "deleted_articles": {"type": "array", "items": {"type": "string"}},
+                    "changed_sources": {"type": "array", "items": {"type": "object"}},
+                    "warnings": {"type": "array", "items": {"type": "string"}}
+                  }
+                },
+                "example": {
+                  "library_id": "95c4f9df-1fbe-49d9-8275-f330287cc956",
+                  "revision": 4,
+                  "source": {
+                    "id": "9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08",
+                    "library_id": "95c4f9df-1fbe-49d9-8275-f330287cc956",
+                    "filename": "attendance-rules.md",
+                    "format": "md",
+                    "version": 2,
+                    "byte_size": 512,
+                    "sha256": "9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08",
+                    "created_at": "2026-12-22T00:00:00Z",
+                    "path": "raw/articles/2026-12-22-attendance-rules.md",
+                    "type": "articles",
+                    "line_count": 3,
+                    "status": "current",
+                    "valid_from": "2026-07-01",
+                    "valid_until": null,
+                    "reason": "新的有效期",
+                    "supersedes": [],
+                    "superseded_by": null
+                  },
+                  "affected_articles": ["wiki/references/attendance-policy.md"],
+                  "deleted_articles": [],
+                  "changed_sources": [],
+                  "warnings": []
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "The library or the source is not found",
+            "content": {
+              "application/problem+json": {
+                "schema": {"$ref": "#/components/schemas/Problem"},
+                "example": {"type": "urn:lorelibrary:problem:source-not-found", "title": "Source not found", "status": 404}
+              }
+            }
+          },
+          "409": {
+            "description": "The library is archived",
+            "content": {
+              "application/problem+json": {
+                "schema": {"$ref": "#/components/schemas/Problem"},
+                "example": {"type": "urn:lorelibrary:problem:library-archived", "title": "Archived library metadata conflict", "status": 409}
+              }
+            }
+          },
+          "422": {
+            "description": "The input or the raw file is not valid",
+            "content": {
+              "application/problem+json": {
+                "schema": {"$ref": "#/components/schemas/Problem"},
+                "example": {"type": "urn:lorelibrary:problem:invalid-input", "title": "Invalid input", "status": 422}
+              }
+            }
+          },
+          "503": {
+            "description": "A compile or ask is running, or the storage failed",
+            "content": {
+              "application/problem+json": {
+                "schema": {"$ref": "#/components/schemas/Problem"},
+                "example": {"type": "urn:lorelibrary:problem:runtime-busy", "title": "Runtime busy", "status": 503}
               }
             }
           }
@@ -2814,7 +2955,12 @@
           "path",
           "type",
           "line_count",
-          "status"
+          "status",
+          "valid_from",
+          "valid_until",
+          "reason",
+          "supersedes",
+          "superseded_by"
         ],
         "properties": {
           "id": {
@@ -2894,14 +3040,55 @@
           "status": {
             "type": "string",
             "enum": [
-              "current"
+              "current",
+              "expired",
+              "superseded"
             ],
-            "description": "current from the first ingestion on. The fields of validity and supersession come later."
+            "description": "lore_status of the raw file: current when the field is absent, expired or superseded after a version operation."
           },
           "page_count": {
             "type": "integer",
             "minimum": 1,
             "description": "The pages of a PDF source. Away for a source of another format."
+          },
+          "valid_from": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date",
+            "description": "lore_valid_from of the raw file, YYYY-MM-DD, inclusive; null when absent."
+          },
+          "valid_until": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date",
+            "description": "lore_valid_until of the raw file, YYYY-MM-DD, inclusive; null when absent."
+          },
+          "reason": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "lore_reason of the raw file; null when absent."
+          },
+          "supersedes": {
+            "type": "array",
+            "items": {
+              "type": "string",
+              "pattern": "^[0-9a-f]{64}$"
+            },
+            "description": "lore_supersedes of the raw file: the source ids it supersedes; empty when absent."
+          },
+          "superseded_by": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "pattern": "^[0-9a-f]{64}$",
+            "description": "lore_superseded_by of the raw file: the source id that superseded it; null when absent."
           }
         }
       },
