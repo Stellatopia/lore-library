@@ -599,6 +599,7 @@ def test_an_archived_library_is_restored_with_the_revision_the_listing_gives(fil
 def test_listing_archived_libraries_opens_no_library_object(files_client, monkeypatch):
     """The revision of an archived library is read by one Git process on its repository, not by
     opening the library: a library is held by one object in the service (LL-204)."""
+
     def no_opening(owner, path, **options):
         raise AssertionError(f"an archived library was opened at {path}")
 
