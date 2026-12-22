@@ -21,11 +21,17 @@ from starlette.datastructures import UploadFile
 
 from lore_library import frontmatter
 from lore_library.citations import CitationError, parse_article, split_lines, verify_article
-from lore_library.files_api import CHANGES, create_library, create_source, problem_for
+from lore_library.files_api import (
+    CHANGES,
+    create_library,
+    create_source,
+    original_bytes,
+    problem_for,
+)
 from lore_library.files_ask import ask_route
 from lore_library.files_compile import generate_wiki, needs_recompile
 from lore_library.frontmatter import FrontmatterError
-from lore_library.library_disk import ARTICLE_CATEGORIES
+from lore_library.library_disk import ARTICLE_CATEGORIES, RAW_TYPES
 from lore_library.library_git import LibraryError
 from lore_library.page import render, views
 from lore_library.problems import Problem
@@ -338,6 +344,49 @@ async def create_library_page(request: Request):
     return RedirectResponse(f"/page/libraries/{record['id']}", status_code=303)
 
 
+def mistyped_sentence(record):
+    """The sentence about a source whose ``lore_status`` is none of the three values, as the
+    interface says it (``list_sources``): it is left off the backlog."""
+    return (
+        f"{record['path']}：文件头里 lore_status 写的是 “{record['status']}”，"
+        "不是 current、expired、superseded 之一；这份来源不在待办的任何一张单子里。"
+        "把它改成三个值之一。"
+    )
+
+
+@pages.get("/page/libraries/{library_id}/sources")
+async def sources_page(request: Request, library_id: str):
+    """The list of the sources of the library, every readable one of them, as the library itself
+    lists them: no paging, no fields of the interface. A raw file whose front matter cannot be
+    read, or whose ``lore_status`` is none of the three values, costs no row and is said above
+    the table."""
+    library = request.app.state.libraries.get(library_id)
+    unreadable, mistyped = [], []
+
+    def read_sources():
+        records = library.sources(unreadable=unreadable, mistyped=mistyped)
+        return records, list(unreadable), list(mistyped)
+
+    records, unreadable, mistyped = await run_in_threadpool(read_sources)
+    left_out = set(mistyped)
+    items = [record for record in records if record["path"] not in left_out]
+    warnings = unreadable + [mistyped_sentence(record) for record in records if record["path"] in left_out]
+    return html(views.sources_page(library_id, items, warnings, unreadable_count=len(unreadable)))
+
+
+@pages.get("/page/libraries/{library_id}/sources/{source_id}/original")
+async def original_page(request: Request, library_id: str, source_id: str):
+    """The original of a PDF source as it was uploaded, checked against the digest its name
+    carries, as an attachment named by the digest. A text source has no original: 422."""
+    library = request.app.state.libraries.get(library_id)
+    record = library.record(source_id)
+    if record["format"] != "pdf":
+        raise Problem("invalid-input", detail="这份来源不是 PDF，没有原件可下")
+    response = await run_in_threadpool(original_bytes, library, record)
+    response.headers["Content-Disposition"] = f'attachment; filename="{source_id}.pdf"'
+    return secure(response)
+
+
 @pages.post("/page/libraries/{library_id}/sources")
 async def upload_page(request: Request, library_id: str):
     library = request.app.state.libraries.get(library_id)
@@ -346,6 +395,9 @@ async def upload_page(request: Request, library_id: str):
     if not isinstance(upload, UploadFile) or not upload.filename:
         raise Problem("invalid-input")
     data = await upload.read()
+    kind = form.get("type") or None
+    if kind is not None and (not isinstance(kind, str) or kind not in RAW_TYPES):
+        raise Problem("invalid-input")
 
     def given(name):
         value = form.get(name)
@@ -360,7 +412,7 @@ async def upload_page(request: Request, library_id: str):
         "reason": given("reason"),
     }
     response = await run_in_threadpool(
-        create_source, library_id, (upload.filename, None, data, given_fields), library
+        create_source, library_id, (upload.filename, kind, data, given_fields), library
     )
     record = json.loads(response.body)
     return RedirectResponse(views.view_url(library_id, record["path"]), status_code=303)

@@ -923,18 +923,30 @@ def list_sources(
 ):
     """The sources of the library, by the day each was ingested and then by name, a page as under
     ``postgres``. A raw file whose front matter cannot be read costs its own place alone: it is
-    left out of the page, and its path is said in ``warnings``."""
+    left out of the page, and its path is said in ``warnings``. A file whose ``lore_status`` is
+    none of the three values costs no place either — the contract holds no fourth status — and a
+    sentence of its own says it in ``warnings``.
+    """
     limit = integer(request, "limit", *LIMIT)
     offset = integer(request, "offset", 0, 0, OFFSET_MOST)
-    unreadable = []
-    records = library.sources(unreadable=unreadable)
-    items = [said(library, library_id, record) for record in records[offset : offset + limit]]
+    unreadable, mistyped = [], []
+    records = library.sources(unreadable=unreadable, mistyped=mistyped)
+    mistyped_paths = set(mistyped)
+    listed = [record for record in records if record["path"] not in mistyped_paths]
+    items = [said(library, library_id, record) for record in listed[offset : offset + limit]]
     page = {
         "items": items,
-        "next_offset": offset + limit if len(records) > offset + limit else None,
+        "next_offset": offset + limit if len(listed) > offset + limit else None,
     }
-    if unreadable:
-        page["warnings"] = unreadable
+    warnings = unreadable + [
+        f"{record['path']}：文件头里 lore_status 写的是 “{record['status']}”，"
+        "不是 current、expired、superseded 之一；这份来源不在待办的任何一张单子里。"
+        "把它改成三个值之一。"
+        for record in records
+        if record["path"] in mistyped_paths
+    ]
+    if warnings:
+        page["warnings"] = warnings
     return page
 
 
