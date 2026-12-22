@@ -17,7 +17,16 @@ from library_files import DAY, changed_in, hand, loose, manifest_of, names, obje
 from library_tools import clock, git, sha256, state
 
 from lore_library import citations, frontmatter, library_disk
-from lore_library.library_disk import RAW_TYPES, WIKI_DIRECTORIES, DiskLibrary, raw_file
+from lore_library.library_disk import (
+    LORE,
+    RAW_TYPES,
+    WIKI,
+    WIKI_DIRECTORIES,
+    DiskLibrary,
+    _chain,
+    _directory,
+    raw_file,
+)
 from lore_library.library_git import LibraryError
 
 FIRST = b"first line\nsecond line\n"
@@ -880,3 +889,183 @@ def test_a_clone_is_opened_read_synced_and_written_to_without_leaving_anything_o
                 library.apply({"raw/articles/none/deeper/file.md": None}, "remove-source", "x")
             library.sources()
     assert opened() == before
+
+
+# ---- the summary of an upload keeps no character YAML cannot read (LL-186-2) --------------
+
+
+def test_the_summary_of_an_upload_keeps_no_control_character():
+    path, content = raw_file("notes.md", b"\x1b[31mred text\nbody\n", ingested=DAY)
+    fields = frontmatter.load(frontmatter.split(content.decode("utf-8"))[0])
+    assert "\x1b" not in fields["summary"]  # the ESC of an ANSI color code is not kept
+    assert fields["summary"] == "[31mred text"
+
+
+def test_a_raw_file_that_cannot_read_back_is_refused(monkeypatch):
+    monkeypatch.setattr(library_disk, "_summary", lambda body, title: "\x1bbad")
+    with pytest.raises(LibraryError) as refused:
+        raw_file("notes.md", b"body\n", ingested=DAY)
+    assert refused.value.reason == "invalid-source-file"
+
+
+# ---- a library that was closed refuses everything (LL-186-3) ------------------------------
+
+
+def test_a_closed_library_refuses_every_method_and_reads_no_file(library, tmp_path, monkeypatch):
+    stored(library, "rules.md", FIRST)
+    fake = tmp_path / "fake"
+    fake.mkdir()
+    (fake / "config.md").write_bytes(
+        b'---\ntitle: "Fake"\nwiki_id: "fake"\n---\n\nwhat a closed library must not read\n'
+    )
+    monkeypatch.chdir(fake)
+    library.close()
+    calls = {
+        "sources": lambda: library.sources(),
+        "articles": lambda: library.articles(),
+        "config": lambda: library.config(),
+        "log": lambda: library.log(),
+        "record": lambda: library.record("no-such-id"),
+        "read_bytes": lambda: library.read_bytes("raw/articles/2026-12-20-rules.md"),
+        "read_source": lambda: library.read_source("raw/articles/2026-12-20-rules.md"),
+        "sync": lambda: library.sync(),
+        "apply": lambda: library.apply({}, "ingest", "x"),
+        "revision": lambda: library.revision(),
+    }
+    for name, call in calls.items():
+        with pytest.raises(LibraryError) as refused:
+            call()
+        assert refused.value.reason == "library-closed", name
+    library.close()  # closing again is still nothing
+
+
+# ---- raw_source checks the path as read_source does (LL-186-4) ----------------------------
+
+
+def test_raw_source_refuses_what_read_source_refuses(library, tmp_path):
+    stored(library, "rules.md", FIRST)
+    (library.path / "raw/articles/link.md").symlink_to(tmp_path / "outside.md")
+    (tmp_path / "outside.md").write_bytes(b"outside the library\n")
+    for bad in ("../outside.md", "raw/../../outside.md", "raw/articles/link.md"):
+        with pytest.raises(LibraryError) as raw_error:
+            library.raw_source(bad)
+        with pytest.raises(LibraryError) as read_error:
+            library.read_source(bad)
+        assert raw_error.value.reason == read_error.value.reason
+    assert (tmp_path / "outside.md").read_bytes() == b"outside the library\n"  # not one byte read
+
+
+# ---- a position map that cannot be read is invalid-source-file (LL-186-5) -----------------
+
+
+def kept_pdf(library):
+    """A raw PDF file, its original and its position map, the way an upload leaves them."""
+    original = b"%PDF-1.4 by hand\n"
+    body = b"page one line\npage two line\n"
+    digest = library_disk._digest(original)
+    path, content = raw_file("doc.pdf", original, body=body, ingested=DAY, more={"lore_sha256": digest})
+    name = path.rsplit("/", 1)[-1].removesuffix(".md")
+    positions = f"{LORE}/sources/papers/{name}.json"
+    mapping = {"body_sha256": library_disk._digest(body), "page_count": 2, "page_starts": [1, 2]}
+    library.apply(
+        {
+            f"{LORE}/originals/{digest}.pdf": original,
+            path: content,
+            positions: json.dumps(mapping).encode("utf-8"),
+        },
+        "ingest",
+        "doc.pdf",
+    )
+    return path, positions
+
+
+def test_a_position_map_that_is_not_json_is_invalid_source_file(library):
+    path, positions = kept_pdf(library)
+    library.apply({positions: b"not json\n"}, "ingest", "the map is broken")
+    with pytest.raises(LibraryError) as refused:
+        library.read_source(path)
+    assert refused.value.reason == "invalid-source-file" and positions in str(refused.value)
+
+
+def test_a_position_map_without_page_starts_is_invalid_source_file(library):
+    path, positions = kept_pdf(library)
+    library.apply({positions: b'{"body_sha256": "abc"}\n'}, "ingest", "the map has no page_starts")
+    with pytest.raises(LibraryError) as refused:
+        library.read_source(path)
+    assert refused.value.reason == "invalid-source-file" and positions in str(refused.value)
+
+
+def test_a_stale_position_map_is_invalid_source_file(library):
+    path, positions = kept_pdf(library)
+    mapping = {"body_sha256": "0" * 64, "page_count": 2, "page_starts": [1, 2]}
+    library.apply({positions: json.dumps(mapping).encode("utf-8")}, "ingest", "the map is stale")
+    with pytest.raises(LibraryError) as refused:
+        library.read_source(path)
+    assert refused.value.reason == "invalid-source-file"
+    assert "stale" in str(refused.value)
+
+
+def test_a_library_without_a_position_map_reads_its_pdf_without_pages(library):
+    path, positions = kept_pdf(library)
+    library.apply({positions: None}, "ingest", "the map is gone")
+    source = library.read_source(path)  # no map: no pages, and no error
+    assert source is not None
+
+
+# ---- the names of a raw directory hold the unreadable too (LL-186-6) ----------------------
+
+
+def test_the_names_of_a_raw_directory_hold_the_unreadable_too(library):
+    stored(library, "rules.md", FIRST)
+    hand(library, "raw/articles/2026-12-20-x.md", b"---\ntitle: [\n---\n\nbroken\n")
+    assert library.raw_names("articles") == ["2026-12-20-rules.md", "2026-12-20-x.md"]
+    with pytest.raises(ValueError):
+        library.raw_names("nowhere")
+
+
+# ---- a new directory is persisted (LL-186-7) ----------------------------------------------
+
+
+def test_making_a_directory_fsyncs_the_one_above_but_an_existing_one_is_left(library, monkeypatch):
+    synced = []
+    original_fsync = os.fsync
+    monkeypatch.setattr(os, "fsync", lambda fd: (synced.append(fd), original_fsync(fd))[1])
+    root = library._root_fd()
+    wiki = _chain(root, WIKI)
+    try:
+        count = len(synced)
+        directory = _directory(wiki, "new", create=True)
+        os.close(directory)
+        assert synced[count:] == [wiki]  # the directory above was fsynced once
+        _directory(wiki, "new", create=True)  # it is there now
+        assert synced[count:] == [wiki]  # nothing more
+    finally:
+        os.close(wiki)
+
+
+def test_creating_a_library_fsyncs_its_entries(tmp_path, monkeypatch):
+    opened = {}
+    synced = []
+    original_open, original_close, original_fsync = os.open, os.close, os.fsync
+
+    def recording_open(path, flags, *arguments, **keywords):
+        descriptor = original_open(path, flags, *arguments, **keywords)
+        opened[descriptor] = str(path)
+        return descriptor
+
+    def recording_close(descriptor):
+        opened.pop(descriptor, None)
+        return original_close(descriptor)
+
+    def recording_fsync(descriptor):
+        synced.append(opened.get(descriptor))
+        return original_fsync(descriptor)
+
+    monkeypatch.setattr(os, "open", recording_open)
+    monkeypatch.setattr(os, "close", recording_close)
+    monkeypatch.setattr(os, "fsync", recording_fsync)
+    library = DiskLibrary.create(tmp_path / "notes", name="notes", clock=clock())
+    try:
+        assert str(library.path) in synced  # the layer of topics/ was fsynced
+    finally:
+        library.close()

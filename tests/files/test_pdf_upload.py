@@ -65,6 +65,28 @@ def body_of(raw_path):
     return raw_path.read_bytes().split(b"\n---\n\n", 1)[1].decode("utf-8")
 
 
+def positions_of(client, library, source):
+    """The position map file of one uploaded PDF, beside its raw file."""
+    name = source["path"].rsplit("/", 1)[-1].removesuffix(".md")
+    return where(client, library) / "lore" / "sources" / "papers" / f"{name}.json"
+
+
+# ---- a position map that cannot be read is invalid-source-file, not 500 (LL-186-5) ---------
+
+
+def test_a_position_map_that_is_not_json_is_answered_422(files_client):
+    library = made(files_client)
+    data = pdf(FIRST, SECOND)
+    source = ingested(files_client, library["id"], "annual-report.pdf", data)
+    positions_of(files_client, library, source).write_bytes(b"not json\n")
+    response = files_client.get(
+        CONTENT.format(library_id=library["id"], source_id=source["id"]),
+        params={"start_line": 1, "end_line": 1},
+    )
+    assert response.status_code == 422, response.text
+    assert response.json()["type"] == "urn:lorelibrary:problem:invalid-source-file"
+
+
 # ---- the main path: one upload, three files, one commit -----------------------------------------
 
 

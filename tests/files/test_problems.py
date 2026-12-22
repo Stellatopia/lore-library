@@ -33,6 +33,7 @@ ANSWERED = [
     ("hub-unavailable", "storage-failure", 503),
     ("hub-misconfigured", "storage-failure", 503),
     ("library-inside-repository", "storage-failure", 503),
+    ("library-closed", "storage-failure", 503),
 ]
 # Reasons the modules raise that have no kind of their own: a read, a write or Git that went
 # wrong, or a library that is not what it should be. ``invalid-source-file`` and
@@ -47,6 +48,7 @@ STORAGE_FAILURES = frozenset(
         "invalid-article-file",
         "invalid-revision",
         "io-failure",
+        "library-closed",
         "library-not-created",
         "nested-repository",
         "not-a-directory",

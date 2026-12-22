@@ -52,6 +52,7 @@ import secrets
 import shutil
 import stat
 import threading
+import unicodedata
 from collections.abc import Mapping
 from contextlib import contextmanager, suppress
 from datetime import UTC
@@ -276,7 +277,15 @@ def raw_file(filename, data, *, ingested, kind=None, body=None, taken=(), more=N
         "lore_status": "current",
     }
     fields.update(more or {})
-    return f"{RAW}/{kind}/{_raw_name(ingested, title, data, taken)}", _file(fields, body)
+    path = f"{RAW}/{kind}/{_raw_name(ingested, title, data, taken)}"
+    content = _file(fields, body)
+    # Nothing is written here, so the check costs nothing to undo: a front matter that cannot be
+    # read back is refused before the upload is staged.
+    try:
+        frontmatter.load(frontmatter.split(content.decode("utf-8"))[0])
+    except (AttributeError, UnicodeDecodeError, FrontmatterError) as error:
+        raise LibraryError("invalid-source-file", f"{path}: {error}") from None
+    return path, content
 
 
 def _file(fields, body):
@@ -311,7 +320,12 @@ def _summary(body, title):
             continue
         stripped = line.strip()
         if stripped and not stripped.startswith("#"):
-            return stripped[:SUMMARY]
+            # As ``pdf_extract._clean``: a character YAML cannot read (a control character, a line
+            # or paragraph separator) becomes a space, so the front matter reads back.
+            clean = "".join(
+                " " if unicodedata.category(char) in ("Cc", "Zl", "Zp") else char for char in stripped
+            )
+            return clean.strip()[:SUMMARY]
     return title
 
 
@@ -319,6 +333,8 @@ def _summary(body, title):
 
 
 def _exists(parent, name):
+    if parent is None:  # a library that was closed: nothing is read, not even by way of cwd
+        raise LibraryError("library-closed", name)
     try:
         os.stat(name, dir_fd=parent, follow_symlinks=False)
         return True
@@ -345,6 +361,8 @@ def _directory(parent, name, *, create=False):
             os.mkdir(name, 0o700, dir_fd=parent)
         except FileExistsError:
             pass
+        else:
+            os.fsync(parent)  # the entry of the new directory is persisted with the one above it
     try:
         return os.open(name, source_store.DIR_FLAGS, dir_fd=parent)
     except OSError:
@@ -361,6 +379,8 @@ def _chain(parent, *names, create=False):
     ordinary outcome (a file that is not there is None), so one left open is leaked many times.
     """
     for name in names:
+        if parent is None:  # a library that was closed
+            raise LibraryError("library-closed", name)
         try:
             following = _directory(parent, name, create=create)
         except BaseException:
@@ -373,6 +393,8 @@ def _chain(parent, *names, create=False):
 
 def _read(parent, name):
     """Bytes of the regular file ``name`` below ``parent``."""
+    if parent is None:  # a library that was closed
+        raise LibraryError("library-closed", name)
     try:
         descriptor = os.open(name, source_store.FILE_FLAGS, dir_fd=parent)
     except OSError:
@@ -387,6 +409,8 @@ def _read(parent, name):
 
 def _write(parent, name, data):
     """Make the regular file ``name`` below ``parent`` hold exactly ``data``; readers see old or new."""
+    if parent is None:  # a library that was closed
+        raise LibraryError("library-closed", name)
     temporary = f".{secrets.token_hex(8)}.part"
     descriptor = os.open(temporary, source_store.TEMP_FLAGS, 0o600, dir_fd=parent)
     try:
@@ -437,6 +461,8 @@ def _within(path):
 
 def _load(root, path):
     """Bytes of the file at ``path`` below ``root``, or None when there is none."""
+    if root is None:  # a library that was closed: nothing is opened, not even by way of cwd
+        raise LibraryError("library-closed", path)
     try:
         holder = _holder(os.dup(root), path)
     except LibraryError as error:
@@ -452,6 +478,8 @@ def _load(root, path):
 
 def _store(root, path, data):
     """Make the file at ``path`` below ``root`` hold ``data``; the directories on the way are made."""
+    if root is None:  # a library that was closed
+        raise LibraryError("library-closed", path)
     holder = _holder(os.dup(root), path, create=True)
     try:
         _write(holder, path.rsplit("/", 1)[-1], data)
@@ -603,6 +631,17 @@ class DiskLibrary:
             os.close(self._root)
             self._root = None
 
+    def _usable(self):
+        """That this object still holds its library: after ``close`` every method is refused, and
+        no file is opened, not one by way of the working directory of the process."""
+        if self._root is None:
+            raise LibraryError("library-closed", str(self.path))
+
+    def _root_fd(self):
+        """A copy of the descriptor of the library, for a helper that consumes it."""
+        self._usable()
+        return os.dup(self._root)
+
     @contextmanager
     def locked(self):
         """The lock of this library, held while the block runs.
@@ -642,6 +681,7 @@ class DiskLibrary:
                     _store(root, relative, data)
                 for directory in ("inbox/.processed", LORE, STATE):
                     os.close(_chain(os.dup(root), *directory.split("/"), create=True))
+                os.fsync(root)  # the entries of the library itself: topics/ and the rest stand
             finally:
                 os.close(root)
             # The commit names the library; the line of log.md says that the wiki was initialized.
@@ -696,6 +736,7 @@ class DiskLibrary:
 
     def config(self):
         """The front matter of ``config.md``: title, description, created, wiki_id, whatever was added."""
+        self._usable()
         with self._lock:
             return self._config()
 
@@ -724,6 +765,7 @@ class DiskLibrary:
 
         Counted once per HEAD: Kover's own commits move HEAD and are counted the same way.
         """
+        self._usable()
         head = self.git.head()
         if head != self._counted:
             self._revision = int(self.git.run("rev-list", "--count", "HEAD"))
@@ -740,8 +782,9 @@ class DiskLibrary:
         A file without ``lore_`` fields, as llm-wiki stores one, is read the same way: its id and its
         digest are the digest of its body, and it counts as current.
         """
+        self._usable()
         with self._lock:
-            raw = _chain(os.dup(self._root), RAW)
+            raw = _chain(self._root_fd(), RAW)
             try:
                 records = []
                 for kind in RAW_TYPES:
@@ -763,6 +806,27 @@ class DiskLibrary:
                 os.close(raw)
         return sorted(records, key=lambda record: (record["ingested"], record["path"]))
 
+    def raw_names(self, kind):
+        """Every name below ``raw/<kind>/`` that ends in ``.md``, the index left out: readable or
+        not. ``sources`` leaves the unreadable out; a new upload must not take the name of one.
+        ``kind`` None takes every type below ``raw/``, a superset that serves as well."""
+        if kind is not None and kind not in RAW_TYPES:
+            raise ValueError(f"the type of a source is one of {', '.join(RAW_TYPES)}: {kind!r}")
+        self._usable()
+        with self._lock:
+            raw = _chain(self._root_fd(), RAW)
+            try:
+                found = []
+                for one in RAW_TYPES if kind is None else (kind,):
+                    directory = _directory(raw, one)
+                    try:
+                        found.extend(_documents(directory))
+                    finally:
+                        os.close(directory)
+                return sorted(found)
+            finally:
+                os.close(raw)
+
     def source_versions(self):
         """The revision of the commit that added each raw file, by its path below the library.
 
@@ -771,6 +835,7 @@ class DiskLibrary:
         commit cannot be told, as one that was there before the history began, has none here: the
         caller answers the revision the library is at now for it.
         """
+        self._usable()
         with self._lock:
             head = self.git.head()
             if head != self._versions_head:
@@ -793,6 +858,7 @@ class DiskLibrary:
     def _read_raw(self, path):
         """The front matter, the body and the size on disk of the raw file at ``path``, and by how
         many lines the file is ahead of its body."""
+        _within(path)  # every read that takes a path checks it here, as its docstring says
         data = _load(self._root, path)
         if data is None:
             raise LibraryError("source-not-found", path)
@@ -855,6 +921,7 @@ class DiskLibrary:
         """A raw file as ``citations`` checks it. A file that recorded no digest of its body is
         checked without rule 5."""
         with self._lock:
+            _within(path)
             fields, body, line_offset, _ = self._read_raw(path)
         recorded = fields.get("lore_body_sha256")
         return RawSource(
@@ -907,10 +974,20 @@ class DiskLibrary:
             raise LibraryError("source-integrity-failure", outside or f"{LORE}/originals/")
         name = path.rsplit("/", 1)[-1].removesuffix(".md")
         kind = path.split("/")[1]
-        held = _load(self._root, f"{LORE}/sources/{kind}/{name}.json")
+        where = f"{LORE}/sources/{kind}/{name}.json"
+        held = _load(self._root, where)
         if held is None:
             return None
-        starts = json.loads(held.decode("utf-8"))["page_starts"]
+        try:
+            mapping = json.loads(held.decode("utf-8"))
+            starts = mapping["page_starts"]
+        except (ValueError, KeyError, UnicodeDecodeError, TypeError):
+            raise LibraryError("invalid-source-file", f"{where}: the position map cannot be read") from None
+        # The map carries the digest of the body it was written for: one that is another is stale.
+        if mapping.get("body_sha256") != fields.get("lore_body_sha256"):
+            raise LibraryError(
+                "invalid-source-file", f"{where}: the position map is stale: the body of {path} changed"
+            )
         count = fields.get("lore_line_count")
         try:
             return PageMap(starts, int(count))
@@ -957,7 +1034,7 @@ class DiskLibrary:
         ``sources`` does. Read on its own, that article raises ``invalid-article-file``.
         """
         with self._lock:
-            wiki = _chain(os.dup(self._root), WIKI)
+            wiki = _chain(self._root_fd(), WIKI)
             try:
                 articles = []
                 for category in ARTICLE_CATEGORIES:
@@ -1068,6 +1145,7 @@ class DiskLibrary:
         before anything is touched. So does nothing of ``config.md``: one that is deleted, that
         cannot be read, that names no library or that names another one raises ``not-a-library``.
         """
+        self._usable()
         changes = _checked(changes)
         if not isinstance(operation, str) or not re.fullmatch(r"[a-z-]+", operation):
             raise ValueError("an operation is lower-case letters and hyphens")
@@ -1184,7 +1262,7 @@ class DiskLibrary:
         name = path.rsplit("/", 1)[-1]
         source = _holder(os.dup(state), staged)
         try:
-            target = _holder(os.dup(self._root), path, create=True)
+            target = _holder(self._root_fd(), path, create=True)
             try:
                 os.rename(name, name, src_dir_fd=source, dst_dir_fd=target)
                 os.fsync(target)
@@ -1220,6 +1298,7 @@ class DiskLibrary:
         one, stops ``sync`` before anything is touched, as it does with ``apply``. Nothing of
         ``config.md`` is written here, so the file as it is now is the file the write would leave.
         """
+        self._usable()
         with self._lock:
             return self._sync()
 
@@ -1356,7 +1435,7 @@ class DiskLibrary:
     def _sources(self, directory):
         """How many raw documents are below ``directory``, at any depth, the indexes left out: the
         number llm-wiki counts for the index of ``raw/``."""
-        holder = _chain(os.dup(self._root), *directory.split("/"))
+        holder = _chain(self._root_fd(), *directory.split("/"))
         try:
             names = _entries(holder)
             total = sum(name.endswith(".md") and name != INDEX for name in names)
@@ -1369,7 +1448,7 @@ class DiskLibrary:
 
     def _indexes_below(self, directory):
         """One row for each directory in ``directory`` that has an index of its own."""
-        holder = _chain(os.dup(self._root), *directory.split("/"))
+        holder = _chain(self._root_fd(), *directory.split("/"))
         try:
             return [
                 (f"{name}/{INDEX}", None)
@@ -1404,7 +1483,7 @@ class DiskLibrary:
         """What the index of ``directory`` lists: every ``.md`` file but the index itself, by name,
         with its front matter or with None when that cannot be read."""
         try:
-            holder = _chain(os.dup(self._root), *directory.split("/"))
+            holder = _chain(self._root_fd(), *directory.split("/"))
         except LibraryError as error:
             if error.reason == "path-missing":
                 return []  # a category directory of a clone that holds nothing yet

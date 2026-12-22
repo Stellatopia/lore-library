@@ -800,7 +800,7 @@ def create_source(
     check_upload(filename, kind, data)
     digest = hashlib.sha256(data).hexdigest()
     if (record := held_source(library, digest)) is None:
-        taken = [other["path"].rsplit("/", 1)[-1] for other in library.sources()]
+        taken = library.raw_names(kind)  # every name of the directory, readable or not
         if suffix_of(filename) == ".pdf":
             path, changes, lines = pdf_changes(filename, data, kind, taken)
             summary = f"{path} ({lines} lines)"  # the ingest of a PDF names its raw file and its lines
