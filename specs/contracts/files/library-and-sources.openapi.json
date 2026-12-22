@@ -1349,8 +1349,8 @@
       ],
       "post": {
         "operationId": "createSource",
-        "summary": "Ingest a text source",
-        "description": "The body is the raw bytes of one text file (Markdown, CSV or JSONL in UTF-8), sent as application/octet-stream. The name to keep is the query parameter filename. One commit of the library (ingest), so its revision grows by one; what others left uncommitted is committed by sync first. The file goes below raw/articles/ (.md) or raw/data/ (.csv, .jsonl). The id of the source is the 64 digits of the sha256 of the body. The same bytes the library holds already: 200, the source as it was answered the first time, and nothing is written. Only text is taken here; PDF, the type parameter and a larger limit for it come later.",
+        "summary": "Ingest a source",
+        "description": "The body is the raw bytes of one file (Markdown, CSV or JSONL in UTF-8, or a PDF with a text layer), sent as application/octet-stream. The name to keep is the query parameter filename; the directory below raw/ is the query parameter type, else the one the extension puts the file in (.md articles, .csv and .jsonl data, .pdf papers). One commit of the library (ingest), so its revision grows by one; what others left uncommitted is committed by sync first. A PDF adds three files in that one commit: the original below lore/originals/, the raw file whose body is the text that was extracted below raw/papers/, and the position map of its pages below lore/sources/papers/. A PDF the extraction refuses is 415, the reason in detail, nothing written. The id of the source is the 64 digits of the sha256 of the upload, the original bytes. The same bytes the library holds already: 200, the source as it was answered the first time, and nothing is written. A text upload is at most 1 MiB, a PDF at most LORE_LIBRARY_MAX_UPLOAD_BYTES.",
         "parameters": [
           {
             "name": "filename",
@@ -1361,6 +1361,21 @@
               "minLength": 1,
               "maxLength": 255,
               "description": "The name to keep for the source: no path separator, no control character."
+            }
+          },
+          {
+            "name": "type",
+            "in": "query",
+            "schema": {
+              "type": "string",
+              "enum": [
+                "articles",
+                "papers",
+                "repos",
+                "notes",
+                "data"
+              ],
+              "description": "The directory of raw/ the source goes below. Absent: the one its extension names. A PDF takes only papers, another value is 422."
             }
           }
         ],
@@ -1407,6 +1422,41 @@
                   "type": "articles",
                   "line_count": 3,
                   "status": "current"
+                },
+                "examples": {
+                  "text": {
+                    "value": {
+                      "id": "9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08",
+                      "library_id": "95c4f9df-1fbe-49d9-8275-f330287cc956",
+                      "filename": "attendance-rules.md",
+                      "format": "md",
+                      "version": 2,
+                      "byte_size": 512,
+                      "sha256": "9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08",
+                      "created_at": "2026-12-22T00:00:00Z",
+                      "path": "raw/articles/2026-12-22-attendance-rules.md",
+                      "type": "articles",
+                      "line_count": 3,
+                      "status": "current"
+                    }
+                  },
+                  "pdf": {
+                    "value": {
+                      "id": "8f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08",
+                      "library_id": "95c4f9df-1fbe-49d9-8275-f330287cc956",
+                      "filename": "annual-report.pdf",
+                      "format": "pdf",
+                      "version": 2,
+                      "byte_size": 1048576,
+                      "sha256": "8f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08",
+                      "created_at": "2026-12-22T00:00:00Z",
+                      "path": "raw/papers/2026-12-22-annual-report.md",
+                      "type": "papers",
+                      "line_count": 4096,
+                      "status": "current",
+                      "page_count": 187
+                    }
+                  }
                 }
               }
             }
@@ -1514,7 +1564,7 @@
             }
           },
           "415": {
-            "description": "The extension of filename is not .md, .csv or .jsonl, or the body is not application/octet-stream",
+            "description": "The extension of filename is not .md, .pdf, .csv or .jsonl; the body of a PDF does not begin with %PDF- or its text layer was refused; or the body is not application/octet-stream",
             "content": {
               "application/problem+json": {
                 "schema": {
@@ -1729,6 +1779,651 @@
                       "type": "urn:lorelibrary:problem:internal-error",
                       "title": "Unexpected internal failure",
                       "status": 500
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "The library root or Git failed",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                },
+                "examples": {
+                  "standard": {
+                    "value": {
+                      "type": "urn:lorelibrary:problem:storage-failure",
+                      "title": "Storage failure",
+                      "status": 503,
+                      "detail": "hub-misconfigured: wikis.json is not JSON in UTF-8"
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/libraries/{library_id}/sources/{source_id}/content": {
+      "parameters": [
+        {
+          "name": "library_id",
+          "in": "path",
+          "required": true,
+          "schema": {
+            "type": "string",
+            "pattern": "^[A-Za-z0-9][A-Za-z0-9._:-]{7,127}$",
+            "description": "The id of the library: the wiki_id of its config.md, as the entry of the library in wikis.json names it. An id that names no library, well-formed or not, is 404."
+          }
+        },
+        {
+          "name": "source_id",
+          "in": "path",
+          "required": true,
+          "schema": {
+            "type": "string",
+            "pattern": "^[0-9a-f]{64}$",
+            "description": "The id of the source: the 64 digits of the sha256 of the upload, as the lore_sha256 of its raw file names it. An id no raw file of the library is known by is 404."
+          }
+        },
+        {
+          "name": "start_line",
+          "in": "query",
+          "schema": {
+            "type": "integer",
+            "minimum": 1
+          },
+          "description": "The first line of the body to read. Given alone, or with an end_line that is not one whole number, 422."
+        },
+        {
+          "name": "end_line",
+          "in": "query",
+          "schema": {
+            "type": "integer",
+            "minimum": 1
+          },
+          "description": "The last line of the body to read. At most the line_count of the source, and at most 400 lines with start_line."
+        }
+      ],
+      "get": {
+        "operationId": "readSourceContent",
+        "summary": "Read the bytes of a source, or the lines of its body",
+        "description": "Without start_line and end_line: the bytes of the source. A text source answers the body it was uploaded as, as application/octet-stream; a PDF answers its original below lore/originals/, as application/pdf, checked against the sha256 its name carries first. With both: the lines of the body as JSON, counted from 1, at most 400 of them, the page of each line of a PDF named. Reading checks no digest of the body: what the body is now is what is read, so a body changed by hand before the next sync reads as it is. A raw file whose front matter cannot be read is answered 422 invalid-source-file. The reading commits nothing.",
+        "responses": {
+          "200": {
+            "description": "The bytes of the source, or the lines of its body",
+            "content": {
+              "application/octet-stream": {
+                "schema": {
+                  "type": "string",
+                  "format": "binary",
+                  "description": "The body of a text source, as it was uploaded."
+                }
+              },
+              "application/pdf": {
+                "schema": {
+                  "type": "string",
+                  "format": "binary",
+                  "description": "The original of a PDF source, as it was uploaded."
+                }
+              },
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SourceLines"
+                },
+                "example": {
+                  "source_id": "9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08",
+                  "path": "raw/articles/2026-12-22-attendance.md",
+                  "start_line": 3,
+                  "end_line": 3,
+                  "content_sha256": "2c26b46b68ffc68ff99b453c1d30413413422d706483bfa0f98a5e886266e7ae",
+                  "lines": [
+                    {
+                      "line": 3,
+                      "file_line": 18,
+                      "page": null,
+                      "text": "全职员工每个工作日工作八小时。"
+                    }
+                  ]
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "No entry of wikis.json names the library id, or no raw file of the library is known by the source id",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                },
+                "examples": {
+                  "library": {
+                    "value": {
+                      "type": "urn:lorelibrary:problem:library-not-found",
+                      "title": "Library not found",
+                      "status": 404,
+                      "detail": "library-not-found: 3f2504e0-4f89-41d3-9a0c-0305e82c3301"
+                    }
+                  },
+                  "source": {
+                    "value": {
+                      "type": "urn:lorelibrary:problem:source-not-found",
+                      "title": "Source not found",
+                      "status": 404,
+                      "detail": "source-not-found: 2c26b46b68ffc68ff99b453c1d30413413422d706483bfa0f98a5e886266e7ae"
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "The library is archived",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                },
+                "examples": {
+                  "standard": {
+                    "value": {
+                      "type": "urn:lorelibrary:problem:library-archived",
+                      "title": "Archived library metadata conflict",
+                      "status": 409,
+                      "detail": "library-archived: topics/.archive/attendance is archived; restore it first"
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "One line parameter without the other, one that is not one whole number, a range that is not within the body, or one of more than 400 lines; or the raw file cannot be read",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                },
+                "examples": {
+                  "input": {
+                    "value": {
+                      "type": "urn:lorelibrary:problem:invalid-input",
+                      "title": "Invalid input",
+                      "status": 422
+                    }
+                  },
+                  "file": {
+                    "value": {
+                      "type": "urn:lorelibrary:problem:invalid-source-file",
+                      "title": "Invalid source file",
+                      "status": 422,
+                      "detail": "invalid-source-file: raw/articles/2026-12-22-torn.md"
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "The original of a PDF no longer matches the digest it is named by; or an unexpected internal failure",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                },
+                "examples": {
+                  "integrity": {
+                    "value": {
+                      "type": "urn:lorelibrary:problem:source-integrity-failure",
+                      "title": "Source integrity failure",
+                      "status": 500,
+                      "detail": "source-integrity-failure: lore/originals/9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08.pdf"
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "The library root or Git failed",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                },
+                "examples": {
+                  "standard": {
+                    "value": {
+                      "type": "urn:lorelibrary:problem:storage-failure",
+                      "title": "Storage failure",
+                      "status": 503,
+                      "detail": "hub-misconfigured: wikis.json is not JSON in UTF-8"
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/libraries/{library_id}/sources/resolve": {
+      "parameters": [
+        {
+          "name": "library_id",
+          "in": "path",
+          "required": true,
+          "schema": {
+            "type": "string",
+            "pattern": "^[A-Za-z0-9][A-Za-z0-9._:-]{7,127}$",
+            "description": "The id of the library the reference is resolved in. A library_id in the reference is not looked at."
+          }
+        }
+      ],
+      "post": {
+        "operationId": "resolveSource",
+        "summary": "Resolve a reference to the lines of a source",
+        "description": "The lines the reference names, the context asked for around them, and, with a quote, whether the quote is in the cited lines (citation, given only when the request carried one). A reference that is well formed but is no evidence of this library is 200 failed: no source by the id, a range that is not one, one outside the body, one of more than 400 lines, or a content_sha256 that is not the digest of the body as it is on disk — of a PDF that is the digest of the extracted text, not of the original. The version and the filename of a reference are not looked at. Reading checks no digest of the body.",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ResolveRequest"
+              },
+              "examples": {
+                "plain": {
+                  "value": {
+                    "source_ref": {
+                      "source_id": "9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08",
+                      "start_line": 3,
+                      "end_line": 3
+                    }
+                  }
+                },
+                "quoted": {
+                  "value": {
+                    "source_ref": {
+                      "source_id": "9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08",
+                      "start_line": 3,
+                      "end_line": 3,
+                      "content_sha256": "2c26b46b68ffc68ff99b453c1d30413413422d706483bfa0f98a5e886266e7ae"
+                    },
+                    "context_lines": 2,
+                    "quote": "全职员工每个工作日工作八小时。"
+                  }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "The lines, or the reason the reference is no evidence",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ResolveResult"
+                },
+                "examples": {
+                  "resolved": {
+                    "value": {
+                      "status": "resolved",
+                      "library_id": "95c4f9df-1fbe-49d9-8275-f330287cc956",
+                      "source_id": "9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08",
+                      "version": 7,
+                      "path": "raw/articles/2026-12-22-attendance.md",
+                      "filename": "attendance.md",
+                      "start_line": 3,
+                      "end_line": 3,
+                      "line_count": 3,
+                      "content_sha256": "2c26b46b68ffc68ff99b453c1d30413413422d706483bfa0f98a5e886266e7ae",
+                      "content_hash_verified": true,
+                      "text": "全职员工每个工作日工作八小时。",
+                      "lines": [
+                        {
+                          "line": 3,
+                          "file_line": 18,
+                          "page": null,
+                          "text": "全职员工每个工作日工作八小时。"
+                        }
+                      ],
+                      "citation": {
+                        "ok": true
+                      }
+                    }
+                  },
+                  "failed": {
+                    "value": {
+                      "status": "failed",
+                      "library_id": "95c4f9df-1fbe-49d9-8275-f330287cc956",
+                      "content_hash_verified": false,
+                      "error": "content_hash_mismatch",
+                      "message": "the reference expects another content; the locator is stale"
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "The body is not JSON in UTF-8",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                },
+                "examples": {
+                  "standard": {
+                    "value": {
+                      "type": "urn:lorelibrary:problem:malformed-json",
+                      "title": "Malformed JSON",
+                      "status": 400
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "No entry of wikis.json names the id",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                },
+                "examples": {
+                  "standard": {
+                    "value": {
+                      "type": "urn:lorelibrary:problem:library-not-found",
+                      "title": "Library not found",
+                      "status": 404,
+                      "detail": "library-not-found: 3f2504e0-4f89-41d3-9a0c-0305e82c3301"
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "The library is archived",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                },
+                "examples": {
+                  "standard": {
+                    "value": {
+                      "type": "urn:lorelibrary:problem:library-archived",
+                      "title": "Archived library metadata conflict",
+                      "status": 409,
+                      "detail": "library-archived: topics/.archive/attendance is archived; restore it first"
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "The body is not an object of the allowed fields, the reference is missing a field or names another one, a line is not a whole number, context_lines is below 0 or above 20, or the quote is not text. No detail.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                },
+                "examples": {
+                  "standard": {
+                    "value": {
+                      "type": "urn:lorelibrary:problem:invalid-input",
+                      "title": "Invalid input",
+                      "status": 422
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "The original of a PDF no longer matches the digest it is named by; or an unexpected internal failure",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                },
+                "examples": {
+                  "integrity": {
+                    "value": {
+                      "type": "urn:lorelibrary:problem:source-integrity-failure",
+                      "title": "Source integrity failure",
+                      "status": 500,
+                      "detail": "source-integrity-failure: lore/originals/9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08.pdf"
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "The library root or Git failed",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                },
+                "examples": {
+                  "standard": {
+                    "value": {
+                      "type": "urn:lorelibrary:problem:storage-failure",
+                      "title": "Storage failure",
+                      "status": 503,
+                      "detail": "hub-misconfigured: wikis.json is not JSON in UTF-8"
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/libraries/{library_id}/citations/verify": {
+      "parameters": [
+        {
+          "name": "library_id",
+          "in": "path",
+          "required": true,
+          "schema": {
+            "type": "string",
+            "pattern": "^[A-Za-z0-9][A-Za-z0-9._:-]{7,127}$",
+            "description": "The id of the library the raw file and the lines are of."
+          }
+        }
+      ],
+      "post": {
+        "operationId": "verifyCitation",
+        "summary": "Check a quote against the lines of a raw file",
+        "description": "For a program that holds a path below the library, a range of its body and a quote: the eight codes of the citation rules, a check that failed and the one that passed both answered 200. The place of the lines in the file, the page, the title, the type and the status are of the raw file, given whenever it is there, a failed check included; left out (null) when no raw file of the library is at the path. A path outside raw/, a missing field, lines that are not whole numbers: 422.",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/VerifyRequest"
+              },
+              "examples": {
+                "standard": {
+                  "value": {
+                    "path": "raw/articles/2026-12-22-attendance.md",
+                    "start_line": 3,
+                    "end_line": 3,
+                    "quote": "全职员工每个工作日工作八小时。"
+                  }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "The check, whatever it came to",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/VerifyResult"
+                },
+                "examples": {
+                  "passed": {
+                    "value": {
+                      "path": "raw/articles/2026-12-22-attendance.md",
+                      "start_line": 3,
+                      "end_line": 3,
+                      "quote": "全职员工每个工作日工作八小时。",
+                      "ok": true,
+                      "code": null,
+                      "detail": null,
+                      "file_line_start": 18,
+                      "file_line_end": 18,
+                      "page": null,
+                      "title": "attendance",
+                      "type": "articles",
+                      "status": "current"
+                    }
+                  },
+                  "not_found_quote": {
+                    "value": {
+                      "path": "raw/articles/2026-12-22-attendance.md",
+                      "start_line": 3,
+                      "end_line": 3,
+                      "quote": "全职员工每个工作日工作八小时。",
+                      "ok": false,
+                      "code": "quote_not_found",
+                      "detail": "the quote is not in the cited lines",
+                      "file_line_start": 18,
+                      "file_line_end": 18,
+                      "page": null,
+                      "title": "attendance",
+                      "type": "articles",
+                      "status": "current"
+                    }
+                  },
+                  "no_source": {
+                    "value": {
+                      "path": "raw/notes/2026-12-01-gone.md",
+                      "start_line": 1,
+                      "end_line": 1,
+                      "quote": "全职员工每个工作日工作八小时。",
+                      "ok": false,
+                      "code": "source_not_found",
+                      "detail": "the raw file does not exist in this library",
+                      "file_line_start": null,
+                      "file_line_end": null,
+                      "page": null,
+                      "title": null,
+                      "type": "notes",
+                      "status": null
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "The body is not JSON in UTF-8",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                },
+                "examples": {
+                  "standard": {
+                    "value": {
+                      "type": "urn:lorelibrary:problem:malformed-json",
+                      "title": "Malformed JSON",
+                      "status": 400
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "No entry of wikis.json names the id",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                },
+                "examples": {
+                  "standard": {
+                    "value": {
+                      "type": "urn:lorelibrary:problem:library-not-found",
+                      "title": "Library not found",
+                      "status": 404,
+                      "detail": "library-not-found: 3f2504e0-4f89-41d3-9a0c-0305e82c3301"
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "The library is archived",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                },
+                "examples": {
+                  "standard": {
+                    "value": {
+                      "type": "urn:lorelibrary:problem:library-archived",
+                      "title": "Archived library metadata conflict",
+                      "status": 409,
+                      "detail": "library-archived: topics/.archive/attendance is archived; restore it first"
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "The body is not an object of the four fields, the path does not lead below raw/, a line is not a whole number, or the quote is not text. No detail.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                },
+                "examples": {
+                  "standard": {
+                    "value": {
+                      "type": "urn:lorelibrary:problem:invalid-input",
+                      "title": "Invalid input",
+                      "status": 422
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "The original of a PDF no longer matches the digest it is named by; or an unexpected internal failure",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                },
+                "examples": {
+                  "integrity": {
+                    "value": {
+                      "type": "urn:lorelibrary:problem:source-integrity-failure",
+                      "title": "Source integrity failure",
+                      "status": 500,
+                      "detail": "source-integrity-failure: lore/originals/9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08.pdf"
                     }
                   }
                 }
@@ -2145,9 +2840,10 @@
             "enum": [
               "md",
               "csv",
-              "jsonl"
+              "jsonl",
+              "pdf"
             ],
-            "description": "The format of the upload, by its extension. pdf comes with PDF uploads later. A file stored by hand names none: its own extension stands in."
+            "description": "The format of the upload, by its extension. A file stored by hand names none: its own extension stands in."
           },
           "version": {
             "type": "integer",
@@ -2157,7 +2853,7 @@
           "byte_size": {
             "type": "integer",
             "minimum": 1,
-            "description": "The bytes of the raw file as it is on disk, front matter included: larger than the upload, whose bytes are at most 1 MiB."
+            "description": "The bytes of the raw file as it is on disk, front matter included: larger than the upload, whose bytes are at most 1 MiB for a text upload and LORE_LIBRARY_MAX_UPLOAD_BYTES for a PDF."
           },
           "sha256": {
             "type": "string",
@@ -2188,7 +2884,7 @@
               "data"
             ],
             "readOnly": true,
-            "description": "The directory of raw/ the source is in. papers comes with PDF uploads later."
+            "description": "The directory of raw/ the source is in: where its type parameter put it, else where its extension does."
           },
           "line_count": {
             "type": "integer",
@@ -2201,6 +2897,11 @@
               "current"
             ],
             "description": "current from the first ingestion on. The fields of validity and supersession come later."
+          },
+          "page_count": {
+            "type": "integer",
+            "minimum": 1,
+            "description": "The pages of a PDF source. Away for a source of another format."
           }
         }
       },
@@ -2232,6 +2933,438 @@
               "type": "string"
             },
             "description": "The paths of the raw files whose front matter cannot be read, left out of items. There when there is one, away when there is none."
+          }
+        }
+      },
+      "SourceLine": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "line",
+          "file_line",
+          "page",
+          "text"
+        ],
+        "properties": {
+          "line": {
+            "type": "integer",
+            "minimum": 1,
+            "description": "The line in the body of the source, counted from 1."
+          },
+          "file_line": {
+            "type": "integer",
+            "minimum": 1,
+            "description": "The line an editor shows: the line of the body plus the front matter of the raw file and the empty line after it."
+          },
+          "page": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "minimum": 1,
+            "description": "The page of the PDF the line is on. Null for a source without pages."
+          },
+          "text": {
+            "type": "string",
+            "description": "The line, as it is."
+          }
+        }
+      },
+      "SourceLines": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "source_id",
+          "path",
+          "start_line",
+          "end_line",
+          "content_sha256",
+          "lines"
+        ],
+        "properties": {
+          "source_id": {
+            "type": "string",
+            "pattern": "^[0-9a-f]{64}$",
+            "description": "The id of the source: the sha256 of the original bytes."
+          },
+          "path": {
+            "type": "string",
+            "description": "Where the raw file of the source is, below the library."
+          },
+          "start_line": {
+            "type": "integer",
+            "minimum": 1
+          },
+          "end_line": {
+            "type": "integer",
+            "minimum": 1
+          },
+          "content_sha256": {
+            "type": "string",
+            "pattern": "^[0-9a-f]{64}$",
+            "description": "The sha256 of the body as it is on disk now. Of a text source it is the source id; of a PDF it is the digest of the extracted text."
+          },
+          "lines": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/SourceLine"
+            }
+          }
+        }
+      },
+      "SourceRef": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "source_id",
+          "start_line",
+          "end_line"
+        ],
+        "properties": {
+          "source_id": {
+            "type": "string",
+            "pattern": "^[0-9a-f]{64}$"
+          },
+          "start_line": {
+            "type": "integer",
+            "minimum": 1
+          },
+          "end_line": {
+            "type": "integer",
+            "minimum": 1
+          },
+          "library_id": {
+            "type": "string",
+            "description": "Given but not looked at: the library is the one of the path."
+          },
+          "version": {
+            "type": "integer",
+            "description": "Given but not looked at."
+          },
+          "filename": {
+            "type": "string",
+            "description": "Given but not looked at."
+          },
+          "content_sha256": {
+            "type": "string",
+            "pattern": "^[0-9a-f]{64}$",
+            "description": "When given, the digest of the body as it is on disk: of a PDF the extracted text, not the original. Another digest is 200 failed, content_hash_mismatch."
+          }
+        }
+      },
+      "ResolveRequest": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "source_ref"
+        ],
+        "properties": {
+          "source_ref": {
+            "$ref": "#/components/schemas/SourceRef"
+          },
+          "context_lines": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 20,
+            "default": 0,
+            "description": "Lines of context around the range, as under postgres."
+          },
+          "quote": {
+            "type": "string",
+            "description": "When given, the answer says whether it is in the cited lines."
+          }
+        }
+      },
+      "ResolveResult": {
+        "oneOf": [
+          {
+            "$ref": "#/components/schemas/ResolvedSource"
+          },
+          {
+            "$ref": "#/components/schemas/FailedResolve"
+          }
+        ]
+      },
+      "ResolvedSource": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "status",
+          "library_id",
+          "source_id",
+          "version",
+          "path",
+          "filename",
+          "start_line",
+          "end_line",
+          "line_count",
+          "content_sha256",
+          "content_hash_verified",
+          "text",
+          "lines"
+        ],
+        "properties": {
+          "status": {
+            "type": "string",
+            "enum": [
+              "resolved"
+            ]
+          },
+          "library_id": {
+            "type": "string"
+          },
+          "source_id": {
+            "type": "string",
+            "pattern": "^[0-9a-f]{64}$"
+          },
+          "version": {
+            "type": "integer",
+            "minimum": 1,
+            "description": "The revision of the library now."
+          },
+          "path": {
+            "type": "string",
+            "description": "Where the raw file of the source is, below the library."
+          },
+          "filename": {
+            "type": "string",
+            "description": "The name the upload was given; a file stored by hand answers its own."
+          },
+          "start_line": {
+            "type": "integer",
+            "minimum": 1
+          },
+          "end_line": {
+            "type": "integer",
+            "minimum": 1
+          },
+          "line_count": {
+            "type": "integer",
+            "minimum": 1
+          },
+          "content_sha256": {
+            "type": "string",
+            "pattern": "^[0-9a-f]{64}$",
+            "description": "The sha256 of the body as it is on disk now."
+          },
+          "content_hash_verified": {
+            "type": "boolean",
+            "description": "True, and false only where FailedResolve says it."
+          },
+          "text": {
+            "type": "string",
+            "description": "The cited lines, joined with line feeds."
+          },
+          "lines": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/SourceLine"
+            }
+          },
+          "context": {
+            "type": "string",
+            "description": "The context asked for, joined with line feeds. There when the request gave context_lines above 0."
+          },
+          "context_start_line": {
+            "type": "integer",
+            "minimum": 1
+          },
+          "context_end_line": {
+            "type": "integer",
+            "minimum": 1
+          },
+          "citation": {
+            "type": "object",
+            "description": "There when the request carried a quote. The eight codes of the citation rules: a range of more than 50 lines is one a quote cannot cover, the lines being given all the same.",
+            "required": [
+              "ok"
+            ],
+            "properties": {
+              "ok": {
+                "type": "boolean"
+              },
+              "code": {
+                "type": [
+                  "string",
+                  "null"
+                ],
+                "description": "Null when ok; else one of the codes: invalid_line_range, source_not_found, line_range_out_of_bounds, range_too_large, content_hash_mismatch, quote_too_short, quote_not_found, lines_not_shown."
+              },
+              "detail": {
+                "type": [
+                  "string",
+                  "null"
+                ],
+                "description": "One English sentence. Null when ok."
+              }
+            }
+          }
+        }
+      },
+      "FailedResolve": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "status",
+          "library_id",
+          "content_hash_verified",
+          "error",
+          "message"
+        ],
+        "properties": {
+          "status": {
+            "type": "string",
+            "enum": [
+              "failed"
+            ]
+          },
+          "library_id": {
+            "type": "string"
+          },
+          "content_hash_verified": {
+            "type": "boolean",
+            "enum": [
+              false
+            ]
+          },
+          "error": {
+            "type": "string",
+            "enum": [
+              "source_not_found",
+              "invalid_line_range",
+              "line_range_out_of_bounds",
+              "range_too_large",
+              "content_hash_mismatch"
+            ]
+          },
+          "message": {
+            "type": "string"
+          }
+        }
+      },
+      "VerifyRequest": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "path",
+          "start_line",
+          "end_line",
+          "quote"
+        ],
+        "properties": {
+          "path": {
+            "type": "string",
+            "pattern": "^raw/[^\\r\\n]+$",
+            "description": "The raw file of the library the quote is checked against."
+          },
+          "start_line": {
+            "type": "integer",
+            "minimum": 1
+          },
+          "end_line": {
+            "type": "integer",
+            "minimum": 1
+          },
+          "quote": {
+            "type": "string"
+          }
+        }
+      },
+      "VerifyResult": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "path",
+          "start_line",
+          "end_line",
+          "quote",
+          "ok",
+          "code",
+          "detail",
+          "file_line_start",
+          "file_line_end",
+          "page",
+          "title",
+          "type",
+          "status"
+        ],
+        "properties": {
+          "path": {
+            "type": "string"
+          },
+          "start_line": {
+            "type": "integer",
+            "minimum": 1
+          },
+          "end_line": {
+            "type": "integer",
+            "minimum": 1
+          },
+          "quote": {
+            "type": "string",
+            "description": "The quote as the request gave it."
+          },
+          "ok": {
+            "type": "boolean"
+          },
+          "code": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Null when ok; else one of the codes: invalid_line_range, source_not_found, line_range_out_of_bounds, range_too_large, content_hash_mismatch, quote_too_short, quote_not_found, lines_not_shown."
+          },
+          "detail": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "One English sentence. Null when ok."
+          },
+          "file_line_start": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "minimum": 1,
+            "description": "The line an editor shows, for whoever jumps to it. Null when no raw file of the library is at the path."
+          },
+          "file_line_end": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "minimum": 1,
+            "description": "Null when no raw file of the library is at the path."
+          },
+          "page": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "minimum": 1,
+            "description": "The page of the PDF the first cited line is on. Null for a source without pages, or when no raw file is at the path."
+          },
+          "title": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The title of the raw file. Null when no raw file is at the path."
+          },
+          "type": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The directory of raw/ the path names."
+          },
+          "status": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "current, superseded or expired. Null when no raw file is at the path."
           }
         }
       },

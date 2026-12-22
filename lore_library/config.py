@@ -6,6 +6,7 @@ library below ``LORE_LIBRARY_ROOT``. Under ``files`` no database is configured o
 """
 
 import os
+import re
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -19,6 +20,9 @@ STATEMENT_TIMEOUT = 5000
 POSTGRES = "postgres"
 FILES = "files"
 STORAGES = (POSTGRES, FILES)
+UPLOAD_VARIABLE = "LORE_LIBRARY_MAX_UPLOAD_BYTES"  # the limit of one PDF upload, in bytes
+DEFAULT_UPLOAD_BYTES = 20_971_520
+LEAST_UPLOAD_BYTES = 1_048_576  # the limit of a text upload, which no setting moves
 
 
 def configured_storage(given=None):
@@ -41,6 +45,20 @@ def _given_path(variable, value):
     return Path(text)
 
 
+def upload_limit(given=None):
+    """The limit of one PDF upload, in bytes: what ``LORE_LIBRARY_MAX_UPLOAD_BYTES`` says, else
+    ``DEFAULT_UPLOAD_BYTES``. ``given`` is what a test passes instead. Not one whole number, or
+    less than ``LEAST_UPLOAD_BYTES``: the service does not start."""
+    text = os.environ.get(UPLOAD_VARIABLE, "") if given is None else str(given)
+    if not text:
+        return DEFAULT_UPLOAD_BYTES
+    if not re.fullmatch(r"[0-9]+", text):
+        raise ValueError(f"{UPLOAD_VARIABLE} is a number of bytes")
+    if int(text) < LEAST_UPLOAD_BYTES:
+        raise ValueError(f"{UPLOAD_VARIABLE} is at least {LEAST_UPLOAD_BYTES}")
+    return int(text)
+
+
 @dataclass(frozen=True)
 class Settings:
     storage: str
@@ -50,6 +68,7 @@ class Settings:
     source_root: SourceStore | None
     root: Path | None  # the library root, under ``files``
     runtime_dir: Path | None  # under ``files``: the lock of the library root is kept below it
+    max_upload_bytes: int = DEFAULT_UPLOAD_BYTES  # under ``files``: the limit of one PDF upload
 
     @classmethod
     def from_env(cls, **given):
@@ -71,7 +90,16 @@ class Settings:
         if storage == FILES:
             root = _given_path("LORE_LIBRARY_ROOT", given.get("root"))
             runtime_dir = _given_path("LORE_LIBRARY_RUNTIME_DIR", given.get("runtime_dir"))
-            return cls(storage, "", host, port, None, root, runtime_dir.resolve())
+            return cls(
+                storage,
+                "",
+                host,
+                port,
+                None,
+                root,
+                runtime_dir.resolve(),
+                upload_limit(given.get("max_upload_bytes")),
+            )
         return cls(
             storage,
             url,
