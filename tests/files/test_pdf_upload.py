@@ -13,7 +13,7 @@ from library_tools import git
 from test_pdf_extract import HELVETICA, encrypted, pdf, text
 
 from files.files_tools import files_client, service  # noqa: F401 - the fixture, imported for pytest
-from lore_library.config import DEFAULT_UPLOAD_BYTES, LEAST_UPLOAD_BYTES, Settings, upload_limit
+from lore_library.config import DEFAULT_UPLOAD_BYTES, LEAST_UPLOAD_BYTES, Settings, configured_upload_bytes
 from lore_library.files_api import StartupRefused, check_upload
 from lore_library.pdf_extract import extract_pdf
 from lore_library.problems import Problem
@@ -265,7 +265,7 @@ def test_a_limit_that_is_not_a_number_of_bytes_refuses_the_start(monkeypatch, tm
 
 def test_the_default_limit_is_20_mib(monkeypatch):
     monkeypatch.delenv("LORE_LIBRARY_MAX_UPLOAD_BYTES", raising=False)
-    assert upload_limit() == DEFAULT_UPLOAD_BYTES == 20_971_520
+    assert configured_upload_bytes() == DEFAULT_UPLOAD_BYTES == 20_971_520
     settings = Settings.from_env(
         storage="files", root="/tmp/lore-library-root", runtime_dir="/tmp/lore-library-runtime"
     )
