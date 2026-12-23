@@ -116,3 +116,44 @@ they refuse to guess; leave it unset for deterministic runs.
 Run `uv run ruff check .`, `uv run ruff format --check .`, and `uv run pytest`.
 Missing inputs or unexecuted required tests do not establish acceptance. Preserve actual
 Red/Green and regression evidence against the approved protected test baseline.
+
+## Selecting tests for a change
+
+The full non-model suite is for the final acceptance of `feature/library-on-disk` merging into
+`main`, triggered by a person through the `workflow_dispatch` entry of the CI workflow. Pull
+requests, synchronize pushes and main pushes run only the tests selected for the change.
+
+`tools/test-selection.toml` maps source paths to test files, lists the paths that explicitly
+select every non-model test, declares documentation-only changes and their doc checks, and
+holds the fixed smoke set for upload -> compile -> relations -> search -> ask.
+
+Select and run the tests of a commit range (the right side is `HEAD` or the given commit):
+
+```sh
+uv run python tools/select_tests.py origin/feature/library-on-disk...HEAD
+uv run python tools/select_tests.py origin/feature/library-on-disk...HEAD --run
+uv run python tools/select_tests.py --smoke --run
+```
+
+The selected set is the union of the tests mapped to the changed files (including direct
+`lore_library/` callers and test modules importing a changed test helper), the acceptance-item
+tests named in the pull request body, and the smoke set with `--smoke`. Name acceptance-item
+tests in the pull request body between these markers, one pytest node id or test path per line:
+
+```markdown
+<!-- lorelibrary-acceptance-tests
+tests/files/test_sources.py::test_the_shortest_way_from_making_a_library_to_reading_a_source
+-->
+```
+
+Pass the body with `--pr-body-file FILE` or `--pr-body-env VAR` (CI passes the pull request
+body through `PR_BODY`). Documentation files and Python files whose code is unchanged outside
+docstrings and comments select no tests: the doc checks in the map run with `--run`, and the
+reason is printed. Real-model tests are never selected.
+
+Exit codes: `0` a valid selection was produced (with `--run`, tests or doc checks passed),
+`1` the selected tests or doc checks failed, `2` usage/map/git error, `3` some changed file has
+no corresponding test in the map (the files are listed), `4` no changes in the range or nothing
+was selected. Codes `3` and `4` are never a pass. `--only-under PREFIX` keeps only selected
+tests below that prefix (used by the files-storage job); an empty filtered subset is skipped.
+`--list-file FILE` writes the selected tests one per line for CI.
