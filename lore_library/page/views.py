@@ -731,7 +731,7 @@ def remove_confirm_page(library_id, source_id, title, filename, is_pdf, affected
         parts.append("</ul>")
     parts += [
         '<p class="form-note">打开这一页的时候是上面这样；提交前库可能又变了。</p>',
-        f'<form method="post" action="{base}">',
+        f'<form method="post" action="{base}/remove">',
         '<label><input type="checkbox" name="confirm" value="yes" required> 我知道这一步撤不回</label>',
         "<label>原因（写进提交说明，以后在历史里看得到） "
         '<input type="text" name="reason" required maxlength="500"></label>',
