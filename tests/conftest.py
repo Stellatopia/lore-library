@@ -125,6 +125,12 @@ class Service:
                 except httpx.HTTPError:
                     time.sleep(0.05)
                     continue
+                if r.status_code == 503:
+                    # uvicorn binds the port before the lifespan finishes: on this machine the
+                    # first probe lands there, startup is still running — keep waiting (anchor
+                    # #199; CI's Linux timing never showed it).
+                    time.sleep(0.1)
+                    continue
                 if r.status_code != 200:
                     self.stop()
                     raise RuntimeError(f"service not ready: {r.status_code} {r.text}")
