@@ -535,6 +535,7 @@
           "end_line": {"type": "integer"},
           "file_line_start": {"type": "integer", "description": "The first line as an editor shows it."},
           "page": {"type": ["integer", "null"], "description": "The page of the first line of a PDF; null otherwise."},
+          "source_line": {"type": ["integer", "null"], "minimum": 1, "description": "The line of the original HTML source of the first line; absent for other sources."},
           "text": {"type": "string", "description": "The lines, joined by line breaks."},
           "content_sha256": {"type": "string", "description": "The sha256 of the body of the raw file."},
           "cited_by": {
@@ -672,6 +673,14 @@
               "null"
             ],
             "description": "The page of the first line of a PDF; null otherwise."
+          },
+          "source_line": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "minimum": 1,
+            "description": "The line of the original HTML source of the first line; absent for other sources."
           },
           "text": {
             "type": "string",

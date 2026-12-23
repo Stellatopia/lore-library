@@ -1350,7 +1350,7 @@
       "post": {
         "operationId": "createSource",
         "summary": "Ingest a source",
-        "description": "The body is the raw bytes of one file (Markdown, CSV or JSONL in UTF-8, or a PDF with a text layer), sent as application/octet-stream. The name to keep is the query parameter filename; the directory below raw/ is the query parameter type, else the one the extension puts the file in (.md articles, .csv and .jsonl data, .pdf papers). The validity the source is given is written into the front matter of its raw file (lore_valid_from, lore_valid_until, lore_status, lore_reason), what was given only; it can be changed later by updateSourceValidity. A bad day (not YYYY-MM-DD, or no day of the calendar), a valid_from after the valid_until, a current source already past its valid_until, a status other than current and expired, or a reason of more than 500 characters or none once trimmed, is 422. The same bytes the library holds already: 200, the source as it was answered the first time, and nothing is written, the validity of that upload not looked at. One commit of the library (ingest), so its revision grows by one; what others left uncommitted is committed by sync first. A PDF adds three files in that one commit: the original below lore/originals/, the raw file whose body is the text that was extracted below raw/papers/, and the position map of its pages below lore/sources/papers/. A PDF the extraction refuses is 415, the reason in detail, nothing written: refused is one where no page holds a line of text, a scanned document that needs OCR first, which this service does not do; a PDF with some pages of text is taken, its pages without text recorded in textless_pages. The id of the source is the 64 digits of the sha256 of the upload, the original bytes. A text upload is at most 1 MiB, a PDF at most LORE_LIBRARY_MAX_UPLOAD_BYTES.",
+        "description": "The body is the raw bytes of one file (Markdown, CSV or JSONL in UTF-8, or a PDF with a text layer), sent as application/octet-stream. The name to keep is the query parameter filename; the directory below raw/ is the query parameter type, else the one the extension puts the file in (.md and .html articles, .csv and .jsonl data, .pdf papers). The validity the source is given is written into the front matter of its raw file (lore_valid_from, lore_valid_until, lore_status, lore_reason), what was given only; it can be changed later by updateSourceValidity. A bad day (not YYYY-MM-DD, or no day of the calendar), a valid_from after the valid_until, a current source already past its valid_until, a status other than current and expired, or a reason of more than 500 characters or none once trimmed, is 422. The same bytes the library holds already: 200, the source as it was answered the first time, and nothing is written, the validity of that upload not looked at. One commit of the library (ingest), so its revision grows by one; what others left uncommitted is committed by sync first. A PDF adds three files in that one commit: the original below lore/originals/, the raw file whose body is the text that was extracted below raw/papers/, and the position map of its pages below lore/sources/papers/. An HTML upload does the same below raw/articles/ or the type it was given: the original below lore/originals/, the raw file whose body is the extracted Markdown-like text, and the position map of its lines below lore/sources/. A PDF or HTML the extraction refuses is 415, the reason in detail, nothing written: a PDF where no page holds a line of text (a scanned document that needs OCR first, which this service does not do), or an HTML file without an HTML element or without visible text. A PDF with some pages of text is taken, its pages without text recorded in textless_pages. The id of the source is the 64 digits of the sha256 of the upload, the original bytes. A text upload, HTML included, is at most 1 MiB; a PDF at most LORE_LIBRARY_MAX_UPLOAD_BYTES.",
         "parameters": [
           {
             "name": "filename",
@@ -1629,7 +1629,7 @@
             }
           },
           "415": {
-            "description": "The extension of filename is not .md, .pdf, .csv or .jsonl; the body of a PDF does not begin with %PDF- or its text layer was refused; or the body is not application/octet-stream",
+            "description": "The extension of filename is not .md, .pdf, .html, .csv or .jsonl; the body of a PDF does not begin with %PDF- or its text layer was refused; an HTML file has no HTML element or no visible text; or the body is not application/octet-stream",
             "content": {
               "application/problem+json": {
                 "schema": {
@@ -1944,7 +1944,7 @@
       "get": {
         "operationId": "readSourceContent",
         "summary": "Read the bytes of a source, or the lines of its body",
-        "description": "Without start_line and end_line: the bytes of the source. A text source answers the body it was uploaded as, as application/octet-stream; a PDF answers its original below lore/originals/, as application/pdf, checked against the sha256 its name carries first. With both: the lines of the body as JSON, counted from 1, at most 400 of them, the page of each line of a PDF named. Reading checks no digest of the body: what the body is now is what is read, so a body changed by hand before the next sync reads as it is. A raw file whose front matter cannot be read is answered 422 invalid-source-file. The reading commits nothing.",
+        "description": "Without start_line and end_line: the bytes of the source. A text source answers the body it was uploaded as, as application/octet-stream; a PDF answers its original below lore/originals/, as application/pdf, and an HTML source its original as text/html, both checked against the sha256 their name carries first. With both: the lines of the body as JSON, counted from 1, at most 400 of them, the page of each line of a PDF and the source line of each line of an HTML source named. Reading checks no digest of the body: what the body is now is what is read, so a body changed by hand before the next sync reads as it is. A raw file whose front matter cannot be read is answered 422 invalid-source-file. The reading commits nothing.",
         "responses": {
           "200": {
             "description": "The bytes of the source, or the lines of its body",
@@ -1961,6 +1961,13 @@
                   "type": "string",
                   "format": "binary",
                   "description": "The original of a PDF source, as it was uploaded."
+                }
+              },
+              "text/html": {
+                "schema": {
+                  "type": "string",
+                  "format": "binary",
+                  "description": "The original of an HTML source, as it was uploaded."
                 }
               },
               "application/json": {
@@ -2400,7 +2407,7 @@
       "post": {
         "operationId": "verifyCitation",
         "summary": "Check a quote against the lines of a raw file",
-        "description": "For a program that holds a path below the library, a range of its body and a quote: the eight codes of the citation rules, a check that failed and the one that passed both answered 200. The place of the lines in the file, the page, the title, the type and the status are of the raw file, given whenever it is there, a failed check included; left out (null) when no raw file of the library is at the path. A path outside raw/, a missing field, lines that are not whole numbers: 422.",
+        "description": "For a program that holds a path below the library, a range of its body and a quote: the eight codes of the citation rules, a check that failed and the one that passed both answered 200. The place of the lines in the file, the page, the title, the type and the status are of the raw file, given whenever it is there, a failed check included; for an HTML source the line of the original source is given as source_line; left out (null) when no raw file of the library is at the path. A path outside raw/, a missing field, lines that are not whole numbers: 422.",
         "requestBody": {
           "required": true,
           "content": {
@@ -3113,7 +3120,8 @@
               "md",
               "csv",
               "jsonl",
-              "pdf"
+              "pdf",
+              "html"
             ],
             "description": "The format of the upload, by its extension. A file stored by hand names none: its own extension stands in."
           },
@@ -3284,6 +3292,14 @@
             ],
             "minimum": 1,
             "description": "The page of the PDF the line is on. Null for a source without pages."
+          },
+          "source_line": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "minimum": 1,
+            "description": "The line of the original HTML source the line comes from. Absent for sources without one."
           },
           "text": {
             "type": "string",
@@ -3735,6 +3751,14 @@
             ],
             "minimum": 1,
             "description": "The page of the PDF the first cited line is on. Null for a source without pages, or when no raw file is at the path."
+          },
+          "source_line": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "minimum": 1,
+            "description": "The line of the original HTML source the first cited line comes from. Absent for other sources."
           },
           "title": {
             "type": [

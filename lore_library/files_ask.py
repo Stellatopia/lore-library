@@ -235,7 +235,7 @@ def _excerpt_from_source(
     library_id: str, record: dict, source, start_line: int, end_line: int, file_line_start, page, cited_by
 ) -> dict:
     lines = read_lines(source, start_line, end_line)
-    return {
+    excerpt = {
         "library_id": library_id,
         "source_id": record["source_id"],
         "version": record.get("version"),
@@ -251,6 +251,9 @@ def _excerpt_from_source(
         "content_sha256": hashlib.sha256(source.body.encode("utf-8")).hexdigest(),
         "cited_by": [dict(item) for item in cited_by],
     }
+    if lines and lines[0].source_line is not None:
+        excerpt["source_line"] = lines[0].source_line
+    return excerpt
 
 
 def _replacement_of(
@@ -303,6 +306,8 @@ def _replacement_of(
         "content_sha256": hashlib.sha256(source.body.encode("utf-8")).hexdigest(),
         "cited_by": [],
     }
+    if lines and lines[0].source_line is not None:
+        excerpt["source_line"] = lines[0].source_line
     replacement = EDraft(
         provisional=materials.next_e(),
         origin=original.origin,
