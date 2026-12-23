@@ -315,7 +315,7 @@ def _raw_source(library, path, cache):
 
 def _excerpt(library_id, record, source, citation, check, cited_by, revision):
     lines = read_lines(source, citation.start_line, citation.end_line)
-    return {
+    excerpt = {
         "library_id": library_id,
         "source_id": record["source_id"],
         "version": revision,
@@ -331,6 +331,9 @@ def _excerpt(library_id, record, source, citation, check, cited_by, revision):
         "content_sha256": hashlib.sha256(source.body.encode("utf-8")).hexdigest(),
         "cited_by": cited_by,
     }
+    if lines and lines[0].source_line is not None:
+        excerpt["source_line"] = lines[0].source_line
+    return excerpt
 
 
 def _marker_lines(article, key):
@@ -516,6 +519,8 @@ def _map_raw_hit(hit, library, wiki_id, library_name, library_title, revision, r
         "content_sha256": hashlib.sha256(source.body.encode("utf-8")).hexdigest(),
         "cited_by": [],
     }
+    if lines and lines[0].source_line is not None:
+        excerpt["source_line"] = lines[0].source_line
     return {
         "layer": "raw",
         "original_rank": hit["original_rank"],
