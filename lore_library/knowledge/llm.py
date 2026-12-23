@@ -38,8 +38,8 @@ TOO_LARGE = "model-input-too-large"
 
 VARIANTS = ("", "low")  # the reasoning effort a request or the environment may ask for
 LOW = "low"
-DEFAULT_OUTPUT_LIMIT = 16000
-OUTPUT_CEILING = 32000
+DEFAULT_OUTPUT_LIMIT = 16384
+OUTPUT_CEILING = 32768
 DEFAULT_TIMEOUT = 900  # seconds, for one attempt from the start of the connection
 TIMEOUT_DIGITS = 9  # digits accepted in LORE_LIBRARY_MODEL_TIMEOUT_S
 INPUT_LIMIT = 200_000  # characters of system and prompt together; more is not sent

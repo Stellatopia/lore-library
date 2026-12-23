@@ -120,8 +120,10 @@ Red/Green and regression evidence against the approved protected test baseline.
 ## Selecting tests for a change
 
 The full non-model suite is for the final acceptance of `feature/library-on-disk` merging into
-`main`, triggered by a person through the `workflow_dispatch` entry of the CI workflow. Pull
-requests, synchronize pushes and main pushes run only the tests selected for the change.
+`main`. CI runs it for a pull request whose target branch is `main` and through the manual
+`workflow_dispatch` entry; pull requests to other branches and main pushes run only the tests
+selected for the change. A person can also run the full non-model suite locally with
+`tools/local_acceptance.py`; see [Local full acceptance](#local-full-acceptance).
 
 `tools/test-selection.toml` maps source paths to test files, lists the paths that explicitly
 select every non-model test, declares documentation-only changes and their doc checks, and
@@ -137,7 +139,10 @@ uv run python tools/select_tests.py --smoke --run
 
 The selected set is the union of the tests mapped to the changed files (including direct
 `lore_library/` callers and test modules importing a changed test helper), the acceptance-item
-tests named in the pull request body, and the smoke set with `--smoke`. Name acceptance-item
+tests named in the pull request body, and the smoke set with `--smoke`. A deleted file is
+still a change: it is matched by its old path, and the direct callers of a deleted
+`lore_library/` module and the test modules importing a deleted test module are read from
+the old side of the range; only existing test modules can be selected. Name acceptance-item
 tests in the pull request body between these markers, one pytest node id or test path per line:
 
 ```markdown
@@ -157,3 +162,45 @@ no corresponding test in the map (the files are listed), `4` no changes in the r
 was selected. Codes `3` and `4` are never a pass. `--only-under PREFIX` keeps only selected
 tests below that prefix (used by the files-storage job); an empty filtered subset is skipped.
 `--list-file FILE` writes the selected tests one per line for CI.
+
+## Local full acceptance
+
+Run the full non-model suite locally from a clean worktree checked out at the candidate commit:
+
+```sh
+python3 tools/local_acceptance.py
+```
+
+The script takes no arguments. It mirrors the workflow's full non-model steps in this checkout:
+`uv sync --frozen`, `uv run ruff check .` and `uv run ruff format --check .`, then the whole
+`tests/files` suite with `uv run pytest -q tests/files`. All `LORE_LIBRARY_*` and
+`LORELIBRARY_TEST_*` variables are removed from those steps, so no model opt-in or service
+setting reaches them.
+
+The database suite runs only when an explicit local test database is configured:
+
+- `LORELIBRARY_TEST_DATABASE_URL`: loopback PostgreSQL URL for the `lore_library_test` database
+  with the `lore_library_test` login.
+- `LORELIBRARY_TEST_ADMIN_URL`: Unix-socket libpq conninfo for the `postgres` migration
+  authority, or the same authority on this machine's loopback (for a local container).
+- `LORELIBRARY_TEST_CLUSTER_ID`: decimal `pg_control_system().system_identifier` of that
+  private cluster.
+
+When all three are present and valid, the script migrates the test database from the admin URL
+and runs the full `tests` suite with only those test settings; model and production variables
+stay absent. When any of the three is missing, the database suite is listed under 「没跑」 with
+the missing names and the script still runs the other steps to the end. A present value that
+does not name the loopback test database, the test login, the Unix-socket or loopback
+`postgres` authority or a numeric cluster ID is refused with exit code `2` before any command
+runs; production variables are never read as test database settings.
+
+The final summary always prints the candidate commit and separately lists 「通过」, 「没跑」 and
+「失败」. Exit codes: `0` every step ran and passed, `1` a step failed, `2` configuration or usage
+error, `3` every step that ran passed but the database suite was not run. Code `3` is
+incomplete, not a pass.
+
+Record the candidate commit as the full SHA printed by the script (`候选提交: <sha>`) together
+with the worktree state (`工作区干净`). Run it on a separate clean checkout or detached worktree
+of the candidate commit, for example `git worktree add --detach /tmp/lore-acceptance <sha>`;
+a dirty worktree is marked as not corresponding to the candidate commit. Keep the summary and
+exit code with that SHA in the final acceptance record or pull request comment.

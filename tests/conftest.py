@@ -14,6 +14,7 @@ Tests use synthetic records only and never reset the shared database. Known run-
 are removed at session teardown. Unattributed new rows are reported, never deleted.
 """
 
+import ipaddress
 import json
 import os
 import pathlib
@@ -123,6 +124,12 @@ class Service:
                     r = client.get("/v1/libraries", params={"limit": 1})
                 except httpx.HTTPError:
                     time.sleep(0.05)
+                    continue
+                if r.status_code == 503:
+                    # uvicorn binds the port before the lifespan finishes: on this machine the
+                    # first probe lands there, startup is still running — keep waiting (anchor
+                    # #199; CI's Linux timing never showed it).
+                    time.sleep(0.1)
                     continue
                 if r.status_code != 200:
                     self.stop()
@@ -331,29 +338,54 @@ def libraries(client, db):
     harness.cleanup()
 
 
+def _local_admin_host(host):
+    """The migration authority may reach the cluster over the local Unix socket or over the
+    loopback of the machine (a local container; macOS Docker cannot mount a socket, anchor
+    #199). Anything off the machine is out."""
+    return bool(host) and (host.startswith("/") or host in ("127.0.0.1", "::1", "localhost"))
+
+
+def _local_server_addr(addr):
+    """The server side of the same rule: a socket answers None; a local container answers the
+    address of its own interface on the Docker bridge (172.17.x.x et al., private). The admin
+    connection itself is still made from this machine only — the published port is bound to
+    127.0.0.1 — so a remote machine never gets this far."""
+    if addr is None:
+        return True
+    try:
+        return ipaddress.ip_address(addr).is_private
+    except ValueError:
+        return False
+
+
 @pytest.fixture(scope="session")
 def admin_url():
-    """The migration authority as a libpq conninfo or URL; it must be the local-socket superuser."""
+    """The migration authority as a libpq conninfo or URL; the local-socket superuser, or the
+    same authority over the loopback (a local container, anchor #199)."""
     value = env("LORELIBRARY_TEST_ADMIN_URL")
     if not value:
         pytest.skip("LORELIBRARY_TEST_ADMIN_URL is not set")
     parameters = conninfo_to_dict(value)
     host = parameters.get("host", "")
     assert parameters.get("user") == "postgres", "migration authority must be the postgres login"
-    assert host.startswith("/") and "," not in host and not parameters.get("hostaddr"), (
-        "migration authority must use the local Unix socket directory"
+    assert "," not in host and not parameters.get("hostaddr"), "one host, no hostaddr override"
+    assert _local_admin_host(host), (
+        "migration authority must be the local Unix socket or the loopback of this machine"
     )
-    assert not parameters.get("password"), "socket authority must not carry a password"
+    if host.startswith("/"):
+        assert not parameters.get("password"), "socket authority must not carry a password"
     return make_conninfo(**parameters)
 
 
 @pytest.fixture(scope="session")
 def admin(admin_url):
     with psycopg.connect(f"{admin_url} dbname=postgres", autocommit=True) as conn:
-        assert conn.execute(
-            "SELECT current_database(), current_user, inet_server_addr() IS NULL, rolsuper "
+        row = conn.execute(
+            "SELECT current_database(), current_user, inet_server_addr(), rolsuper "
             "FROM pg_roles WHERE rolname = current_user"
-        ).fetchone() == ("postgres", "postgres", True, True), "Unexpected migration authority"
+        ).fetchone()
+        assert row[:2] == ("postgres", "postgres") and row[3] is True, "Unexpected migration authority"
+        assert _local_server_addr(row[2]), "the migration authority must be local"
         yield conn
 
 
@@ -584,11 +616,13 @@ def purge_content(conn, library_ids):
 
 
 def cluster_identity(conn):
-    """(database, login, cluster system identifier, local socket, superuser) of one connection."""
+    """(database, login, cluster system identifier, server address, superuser) of one connection.
+
+    The address is None over the socket; a loopback container answers its own address."""
     return conn.execute(
         "SELECT current_database(), current_user, "
         "(SELECT system_identifier FROM pg_control_system()), "
-        "inet_server_addr() IS NULL, rolsuper FROM pg_roles WHERE rolname = current_user"
+        "host(inet_server_addr()), rolsuper FROM pg_roles WHERE rolname = current_user"
     ).fetchone()
 
 
@@ -614,8 +648,8 @@ def verified_cleanup_connection(run_dsn, db):
     parameters = conninfo_to_dict(value)
     host = parameters.get("host", "")
     assert parameters.get("user") == "postgres", "migration authority must be the postgres login"
-    assert host.startswith("/") and "," not in host and not parameters.get("hostaddr"), (
-        "migration authority must use the local Unix socket directory"
+    assert "," not in host and not parameters.get("hostaddr") and _local_admin_host(host), (
+        "migration authority must be the local Unix socket or the loopback of this machine"
     )
     assert not parameters.get("password"), "socket authority must not carry a password"
     ambient = env("LORE_LIBRARY_DATABASE_URL")
@@ -627,9 +661,8 @@ def verified_cleanup_connection(run_dsn, db):
     try:
         authority = cluster_identity(conn)
         assert authority[0] == runtime[0], "Cleanup authority is not on the runtime login's database"
-        assert authority[1] == "postgres" and authority[3] is True and authority[4] is True, (
-            "Unexpected cleanup authority"
-        )
+        assert authority[1] == "postgres" and authority[4] is True, "Unexpected cleanup authority"
+        assert _local_server_addr(authority[3]), "the cleanup authority must be local"
         assert authority[2] == runtime[2] == int(expected_cluster), (
             "Admin and runtime logins are not both on the identified private cluster"
         )

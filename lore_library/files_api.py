@@ -1198,7 +1198,7 @@ def resolved(library, library_id, ref, context_lines, quote, context_pages=None)
     if not whole(start) or not whole(end) or (digest is not None and not isinstance(digest, str)):
         raise invalid()
     try:
-        record = library.record(ref["source_id"])
+        record, data, fields = library.record_and_bytes(ref["source_id"])
     except LibraryError as error:
         if error.reason == "source-not-found":
             return {
@@ -1228,7 +1228,7 @@ def resolved(library, library_id, ref, context_lines, quote, context_pages=None)
             "error": "content_hash_mismatch",
             "message": "the reference expects another content; the locator is stale",
         }
-    source = library.read_source(record["path"])
+    source = library.source_view(record["path"], data, fields)
     # The body as it is now against the digest the raw file recorded: a body a hand changed before
     # the next sync is no evidence yet, with a quote asked for or without. A file that recorded no
     # digest, as a hand-stored one, is not checked here.

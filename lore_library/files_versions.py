@@ -496,6 +496,20 @@ def remove_source_from_article(text: str, source_path: str) -> str:
 
 # -- the routes: expire, reinstate, PATCH --------------------------------------------------------
 
+
+@contextmanager
+def _locked_source(library, source_id):
+    """Yield ``(record, data, fields)`` of ``source_id`` with the model lock held and the library
+    synced. The read before the lock answers 404/422 before it is taken; it is reused when
+    ``sync`` commits nothing, and read once more only when ``sync`` changed the revision."""
+    seen = library.revision()
+    read = library.record_and_bytes(source_id)
+    with _model_lock():
+        if library.sync() != seen:
+            read = library.record_and_bytes(source_id)
+        yield read
+
+
 versions_router = APIRouter()
 
 
@@ -528,11 +542,8 @@ def expire_source_with(
     request, library_id, source_id, library, *, replaced_by=None, valid_until=None, reason=None
 ) -> dict:
     """Expire or supersede the source, from values that are already checked."""
-    record = library.record(source_id)  # 404 / 422 before the lock is taken
-    with _model_lock():
-        library.sync()
-        record = library.record(source_id)
-        path, fields = record["path"], record["frontmatter"]
+    with _locked_source(library, source_id) as (record, data, fields):
+        path = record["path"]
         status = record["status"]
         if status != "current":
             raise Problem("invalid-source-state", detail=status)
@@ -540,13 +551,13 @@ def expire_source_with(
         if replaced_by is not None:
             if replaced_by == source_id:
                 raise invalid()
-            target = library.record(replaced_by)
+            target, target_data, _ = library.record_and_bytes(replaced_by)
             if target["status"] != "current":
                 raise Problem("invalid-source-state", detail=target["status"])
         valid_from = fields.get("lore_valid_from")
         if valid_until is not None and isinstance(valid_from, str) and valid_until < valid_from:
             raise invalid()
-        text = _text_of(library, path)
+        text = data.decode("utf-8")
         updates = {"lore_status": "superseded" if replaced_by else "expired"}
         if replaced_by:
             updates["lore_superseded_by"] = replaced_by
@@ -556,10 +567,10 @@ def expire_source_with(
             updates["lore_reason"] = reason
         changes = {path: frontmatter.replace(text, updates).encode("utf-8")}
         if target is not None:
-            target_text = _text_of(library, target["path"])
             supersedes = _supersedes_of(target["frontmatter"])
             if source_id not in supersedes:
                 supersedes.append(source_id)
+                target_text = target_data.decode("utf-8")
                 changes[target["path"]] = frontmatter.replace(
                     target_text, {"lore_supersedes": supersedes}
                 ).encode("utf-8")
@@ -572,7 +583,9 @@ def expire_source_with(
         if clean_reason is not None:
             summary += f": {clean_reason}"
         library.apply(_with_relations(request, library, changes, warnings), "expire", summary)
-        return _answer(library, library_id, library.record(source_id), affected, warnings)
+        return _answer(
+            library, library_id, library.record_from_bytes(path, changes[path]), affected, warnings
+        )
 
 
 @versions_router.post(REINSTATE, operation_id="reinstateSource")
@@ -591,15 +604,12 @@ async def reinstate_source(
 
 def reinstate_source_with(request, library_id, source_id, library) -> dict:
     """Bring the source back to current, from values that are already checked."""
-    library.record(source_id)  # 404 / 422 before the lock is taken
-    with _model_lock():
-        library.sync()
-        record = library.record(source_id)
-        path, fields = record["path"], record["frontmatter"]
+    with _locked_source(library, source_id) as (record, data, fields):
+        path = record["path"]
         status = record["status"]
         if status == "current":
             raise Problem("invalid-source-state", detail=status)
-        text = _text_of(library, path)
+        text = data.decode("utf-8")
         updates = {"lore_status": "current", "lore_superseded_by": None, "lore_reason": None}
         valid_until = fields.get("lore_valid_until")
         if isinstance(valid_until, str) and valid_until < today().isoformat():
@@ -609,7 +619,7 @@ def reinstate_source_with(request, library_id, source_id, library) -> dict:
         superseded_by = fields.get("lore_superseded_by")
         if status == "superseded" and isinstance(superseded_by, str):
             try:
-                target = library.record(superseded_by)
+                target, target_data, _ = library.record_and_bytes(superseded_by)
             except LibraryError as error:
                 if error.reason != "source-not-found":
                     raise
@@ -618,7 +628,7 @@ def reinstate_source_with(request, library_id, source_id, library) -> dict:
                 supersedes = _supersedes_of(target["frontmatter"])
                 if source_id in supersedes:
                     supersedes = [item for item in supersedes if item != source_id]
-                    target_text = _text_of(library, target["path"])
+                    target_text = target_data.decode("utf-8")
                     changes[target["path"]] = frontmatter.replace(
                         target_text, {"lore_supersedes": supersedes}
                     ).encode("utf-8")
@@ -626,7 +636,9 @@ def reinstate_source_with(request, library_id, source_id, library) -> dict:
         changes.update(marked)
         warnings += article_warnings
         library.apply(_with_relations(request, library, changes, warnings), "reinstate", f"{path} reinstated")
-        return _answer(library, library_id, library.record(source_id), affected, warnings)
+        return _answer(
+            library, library_id, library.record_from_bytes(path, changes[path]), affected, warnings
+        )
 
 
 @versions_router.patch(SOURCE_ITEM, operation_id="updateSourceValidity")
@@ -656,11 +668,8 @@ def update_source_validity_with(request, library_id, source_id, library, parsed:
     422, as an empty request body is."""
     if not parsed:
         raise invalid()
-    record = library.record(source_id)  # 404 / 422 before the lock is taken
-    with _model_lock():
-        library.sync()
-        record = library.record(source_id)
-        path, fields = record["path"], record["frontmatter"]
+    with _locked_source(library, source_id) as (record, data, fields):
+        path = record["path"]
         old = {
             "valid_from": fields.get("lore_valid_from") or None,
             "valid_until": fields.get("lore_valid_until") or None,
@@ -677,8 +686,8 @@ def update_source_validity_with(request, library_id, source_id, library, parsed:
             raise Problem("invalid-input", detail=CURRENT_PAST_DETAIL)
         if final == old:
             warnings = []
-            return _answer(library, library_id, library.record(source_id), [], warnings)
-        text = _text_of(library, path)
+            return _answer(library, library_id, record, [], warnings)
+        text = data.decode("utf-8")
         keys = {"valid_from": "lore_valid_from", "valid_until": "lore_valid_until", "reason": "lore_reason"}
         updates = {keys[name]: value for name, value in parsed.items()}
         changes = {path: frontmatter.replace(text, updates).encode("utf-8")}
@@ -692,7 +701,9 @@ def update_source_validity_with(request, library_id, source_id, library, parsed:
             f"valid_until {final['valid_until'] or 'none'}, reason {shown_reason}"
         )
         library.apply(_with_relations(request, library, changes, warnings), "validity", summary)
-        return _answer(library, library_id, library.record(source_id), affected, warnings)
+        return _answer(
+            library, library_id, library.record_from_bytes(path, changes[path]), affected, warnings
+        )
 
 
 # -- the route: remove (LL-L8a-2 #148) ----------------------------------------------------------
@@ -973,11 +984,8 @@ async def remove_source(
 
 def remove_source_with(request, library_id, source_id, library, *, reason=None) -> dict:
     """Remove the source, from values that are already checked."""
-    library.record(source_id)  # 404 / 422 before the lock is taken
-    with _model_lock():
-        library.sync()
-        record = library.record(source_id)
-        path, fields = record["path"], record["frontmatter"]
+    with _locked_source(library, source_id) as (record, _data, fields):
+        path = record["path"]
         changes, affected, deleted, warnings = _remove_articles(library, path)
         source_changes, changed_sources = _supersession_changes(
             library, record["source_id"], fields, warnings
