@@ -2155,7 +2155,7 @@
       "post": {
         "operationId": "resolveSource",
         "summary": "Resolve a reference to the lines of a source",
-        "description": "The lines the reference names, the context asked for around them, and, with a quote, whether the quote is in the cited lines (citation, given only when the request carried one). A reference that is well formed but is no evidence of this library is 200 failed: no source by the id, a range that is not one, one outside the body, one of more than 400 lines, or a content_sha256 that is not the digest of the body as it is on disk — of a PDF that is the digest of the extracted text, not of the original. The version and the filename of a reference are not looked at. Reading checks no digest of the body.",
+        "description": "The lines the reference names, the context asked for around them, and, with a quote, whether the quote is in the cited lines (citation, given only when the request carried one). A reference that is well formed but is no evidence of this library is 200 failed: no source by the id, a range that is not one, one outside the body, one of more than 400 lines, or a content_sha256 that is not the digest of the body as it is on disk — of a PDF or HTML source that is the digest of the extracted text, not of the original. The version and the filename of a reference are not looked at. Reading checks no digest of the body.",
         "requestBody": {
           "required": true,
           "content": {
@@ -3357,7 +3357,7 @@
           "content_sha256": {
             "type": "string",
             "pattern": "^[0-9a-f]{64}$",
-            "description": "The sha256 of the body as it is on disk now. Of a text source it is the source id; of a PDF it is the digest of the extracted text."
+            "description": "The sha256 of the body as it is on disk now. Of a text source it is the source id; of a PDF or HTML source it is the digest of the extracted text."
           },
           "lines": {
             "type": "array",
