@@ -171,6 +171,21 @@ def test_the_content_read_of_one_page_answers_the_lines_of_that_page(files_clien
     assert "context" not in said and "context_pages" not in said
 
 
+def test_a_page_alone_reads_that_page(files_client):
+    """A ``page`` of 1 with no other parameter is a read of the first page, not of the bytes: the
+    architect settled it under the PR (LL-212)."""
+    library = made(files_client)
+    source = ingested(files_client, library["id"], "annual-report.pdf", FIVE_PAGES)
+    response = content(files_client, library, source["id"], page=1)
+    assert response.status_code == 200, response.text
+    said = response.json()
+    by_the_contract(files_client, said, "SourceLines")
+    assert said["start_line"] == 1 and said["end_line"] == 4
+    assert [line["text"] for line in said["lines"]] == ["## Page 1", "one", "two", "three"]
+    assert [line["page"] for line in said["lines"]] == [1, 1, 1, 1]
+    assert "context" not in said and "context_pages" not in said
+
+
 def test_a_page_read_with_context_pages_answers_the_pages_around(files_client):
     library = made(files_client)
     source = ingested(files_client, library["id"], "annual-report.pdf", FIVE_PAGES)
@@ -186,8 +201,14 @@ def test_a_page_read_with_context_pages_answers_the_pages_around(files_client):
 
 @pytest.mark.parametrize(
     "parameters",
-    [{"page": 6}, {"page": 0}, {"page": 2, "start_line": 5}, {"page": "x"}],
-    ids=["beyond", "zero", "with-a-range", "not-a-number"],
+    [
+        {"page": 6},
+        {"page": 0},
+        {"page": 2, "start_line": 5},
+        {"page": "x"},
+        {"start_line": 6, "end_line": 7, "context_pages": "x"},
+    ],
+    ids=["beyond", "zero", "with-a-range", "not-a-number", "context-pages-not-a-number"],
 )
 def test_a_page_the_source_does_not_have_is_422(files_client, parameters):
     library = made(files_client)
@@ -197,9 +218,9 @@ def test_a_page_the_source_does_not_have_is_422(files_client, parameters):
 
 
 def test_context_pages_without_a_range_is_422(files_client):
-    """Reading the bytes of the original takes no context. A ``page`` alone is a page read, not a
-    read of the bytes: the Issue's spec names it 422 there and a page read elsewhere; the page
-    read stands, as the acceptance item says (LL-212, asked under the Issue)."""
+    """Reading the bytes of the original takes no context: ``context_pages`` without ``page`` or a
+    line range is refused. A ``page`` alone is a page read, not a read of the bytes, as the
+    architect settled under the PR (LL-212)."""
     library = made(files_client)
     source = ingested(files_client, library["id"], "annual-report.pdf", FIVE_PAGES)
     problem(content(files_client, library, source["id"], context_pages=1), 422, "invalid-input")
