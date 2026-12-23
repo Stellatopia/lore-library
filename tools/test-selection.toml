@@ -13,6 +13,14 @@
 
 # -- HTTP layer, service assembly and library persistence (PostgreSQL) -------------
 
+"scripts/e2e-smoke.sh" = [
+  "tests/test_e2e_scripts.py",
+]
+
+"scripts/e2e/" = [
+  "tests/test_e2e_scripts.py",
+]
+
 "lore_library/app.py" = [
   "tests/test_f18_sources.py",
   "tests/test_t08_failures.py",
