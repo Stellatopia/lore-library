@@ -80,7 +80,8 @@
 `SourceExcerpt` 字段：`library_id`、`source_id`、`version`（读取原文时的库修订号，即提交计数）、`path`（相对库根目录）、
 `title`、`type`（`raw/` 下的目录名）、`status`（`current`/`expired`/`superseded` 等来源状态）、`start_line`、`end_line`
 （原文正文内的行号，从 1 开始）、`file_line_start`（按编辑器计数的首行号，含 front matter）、`page`（PDF 页码或 `null`）、
-`text`（片段正文）、`content_sha256`（原文正文的 SHA-256）、`cited_by`（引用它的 `{path, key}` 列表）。
+`source_line`（可选，仅原始 HTML 来源出现：片段首行在原始 HTML 中的行号）、`text`（片段正文）、`content_sha256`（原文正文的 SHA-256）、
+`cited_by`（引用它的 `{path, key}` 列表）。
 
 ### 错误码
 
@@ -204,7 +205,8 @@
   `回答没有生成：模型调用出错，或者给出的出处核对不过。`，`references` 和 `articles` 为空，`run_ok` 为 `false`。
 
 `Reference` 字段：`evidence_id`（`E<n>`，对应提示中的记号）、`library_id`、`source_id`、`version`（库修订号）、`path`、`title`、`type`、
-`status`（来源状态）、`start_line`、`end_line`（原文正文行号）、`file_line_start`、`page`、`text`、`content_sha256`、`cited_by`。
+`status`（来源状态）、`start_line`、`end_line`（原文正文行号）、`file_line_start`、`page`、`source_line`（可选，仅原始 HTML 来源出现：片段首行在原始 HTML 中的行号）、
+`text`、`content_sha256`、`cited_by`。
 
 `ArticleRef` 字段：`library_id`、`path`、`title`、`start_line`、`end_line`。
 
