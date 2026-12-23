@@ -475,6 +475,10 @@
   "tests/test_select_tests.py",
 ]
 
+"tools/local_acceptance.py" = [
+  "tests/test_local_acceptance.py",
+]
+
 # -- files that affect the whole non-model suite ----------------------------------
 # Declared explicitly: the selector reports this full selection with the reason.
 # Real-model tests stay out (see `exclude`).

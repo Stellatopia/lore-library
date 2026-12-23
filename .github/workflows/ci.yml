@@ -1,11 +1,11 @@
 name: CI
 
 # Trigger rules for tests:
-# - pull_request (opened, synchronize, reopened, re-run) and a push to main run
-#   only the tests selected for the change (tools/select_tests.py).
-# - workflow_dispatch is the only entry for the full non-model suite. It is for
-#   the final acceptance of feature/library-on-disk merging into main and is
-#   triggered by a person; no push or pull_request event runs the full suite.
+# - pull_request and a push to main run only the tests selected for the change
+#   (tools/select_tests.py). A pull request whose base branch is main runs the
+#   full non-model suite instead, for accepting feature/library-on-disk into main.
+# - workflow_dispatch is the manual entry for the full non-model suite, for the
+#   final acceptance of feature/library-on-disk merging into main.
 on:
   pull_request:
   push:
@@ -80,7 +80,7 @@ jobs:
       - name: Sync locked dependencies
         run: uv sync --frozen
       - name: Select tests for this change
-        if: github.event_name != 'workflow_dispatch'
+        if: github.event_name != 'workflow_dispatch' && !(github.event_name == 'pull_request' && github.base_ref == 'main')
         env:
           PR_BODY: ${{ github.event.pull_request.body }}
           BASE_REF: ${{ github.base_ref }}
@@ -105,7 +105,7 @@ jobs:
           LORE_LIBRARY_MIGRATION_URL: host=/var/run/postgresql user=postgres dbname=lore_library_test
         run: uv run python -m lore_library.migrate
       - name: Test the selected tests
-        if: github.event_name != 'workflow_dispatch'
+        if: github.event_name != 'workflow_dispatch' && !(github.event_name == 'pull_request' && github.base_ref == 'main')
         env:
           LORELIBRARY_TEST_DATABASE_URL: postgresql://lore_library_test:ci@127.0.0.1:5432/lore_library_test
           LORELIBRARY_TEST_ADMIN_URL: host=/var/run/postgresql user=postgres
@@ -124,8 +124,8 @@ jobs:
           exec su --preserve-environment postgres -c "$PWD/.venv/bin/python -m pytest -q \
             -p no:cacheprovider --rootdir='$PWD' -c '$PWD/pyproject.toml' \
             -m 'not llm and not llm_basic and not llm_integration' \$(tr '\n' ' ' < /tmp/selected-tests.txt)"
-      - name: Test the full suite (feature/library-on-disk -> main acceptance, manual)
-        if: github.event_name == 'workflow_dispatch'
+      - name: Test the full suite (feature/library-on-disk -> main acceptance, manual or main-targeted PR)
+        if: github.event_name == 'workflow_dispatch' || (github.event_name == 'pull_request' && github.base_ref == 'main')
         env:
           LORELIBRARY_TEST_DATABASE_URL: postgresql://lore_library_test:ci@127.0.0.1:5432/lore_library_test
           LORELIBRARY_TEST_ADMIN_URL: host=/var/run/postgresql user=postgres
@@ -153,7 +153,7 @@ jobs:
       - name: Sync locked dependencies
         run: uv sync --frozen
       - name: Select tests for this change
-        if: github.event_name != 'workflow_dispatch'
+        if: github.event_name != 'workflow_dispatch' && !(github.event_name == 'pull_request' && github.base_ref == 'main')
         env:
           PR_BODY: ${{ github.event.pull_request.body }}
           BASE_REF: ${{ github.base_ref }}
@@ -170,7 +170,7 @@ jobs:
           fi
           uv run python tools/select_tests.py "$@" --only-under tests/files --list-file /tmp/selected-files.txt
       - name: Test the selected files-storage tests
-        if: github.event_name != 'workflow_dispatch'
+        if: github.event_name != 'workflow_dispatch' && !(github.event_name == 'pull_request' && github.base_ref == 'main')
         run: |
           if [ ! -s /tmp/selected-files.txt ]; then
             echo "本次改动没有落在 tests/files 下的选中用例；跳过。"
@@ -179,6 +179,6 @@ jobs:
           exec uv run python -m pytest -q -p no:cacheprovider --rootdir "$PWD" -c "$PWD/pyproject.toml" \
             -m 'not llm and not llm_basic and not llm_integration' \
             $(tr '\n' ' ' < /tmp/selected-files.txt)
-      - name: Test the full files storage (feature/library-on-disk -> main acceptance, manual)
-        if: github.event_name == 'workflow_dispatch'
+      - name: Test the full files storage (feature/library-on-disk -> main acceptance, manual or main-targeted PR)
+        if: github.event_name == 'workflow_dispatch' || (github.event_name == 'pull_request' && github.base_ref == 'main')
         run: uv run pytest -q tests/files
