@@ -87,16 +87,15 @@ jobs:
           BEFORE_SHA: ${{ github.event.before }}
           AFTER_SHA: ${{ github.event.after }}
         run: |
-          args=()
           if [ "$GITHUB_EVENT_NAME" = "pull_request" ]; then
             git fetch --no-tags origin "$BASE_REF"
-            args+=("origin/$BASE_REF...HEAD" --pr-body-env PR_BODY)
+            set -- "origin/$BASE_REF...HEAD" --pr-body-env PR_BODY
           elif [ "$BEFORE_SHA" = "0000000000000000000000000000000000000000" ]; then
-            args+=("HEAD~1...HEAD")
+            set -- "HEAD~1...HEAD"
           else
-            args+=("$BEFORE_SHA...$AFTER_SHA")
+            set -- "$BEFORE_SHA...$AFTER_SHA"
           fi
-          uv run python tools/select_tests.py "${args[@]}" --list-file /tmp/selected-tests.txt
+          uv run python tools/select_tests.py "$@" --list-file /tmp/selected-tests.txt
       - name: Lint
         run: |
           uv run ruff check .
@@ -115,18 +114,16 @@ jobs:
             echo "本次改动没有选中的用例（只有文档改动等）；只跑了 Lint。"
             exit 0
           fi
-          mapfile -t selected < /tmp/selected-tests.txt
           # Use the identity of the isolated PostgreSQL instance provisioned by this job.
           cluster_id=$(su postgres -c "psql -h /var/run/postgresql -d lore_library_test -At -v ON_ERROR_STOP=1 -c 'SELECT system_identifier FROM pg_control_system()'")
           case "$cluster_id" in ''|*[!0-9]*) echo 'Invalid test cluster identity' >&2; exit 1;; esac
           export LORELIBRARY_TEST_CLUSTER_ID="$cluster_id"
           unset LORE_LIBRARY_TEST_LLM
-          quoted=$(printf '%q ' "${selected[@]}")
           # Permission-based refusals (an unwritable source root) are real only for a user that is
           # not root, so the tests run as the image's unprivileged PostgreSQL user.
           exec su --preserve-environment postgres -c "$PWD/.venv/bin/python -m pytest -q \
             -p no:cacheprovider --rootdir='$PWD' -c '$PWD/pyproject.toml' \
-            -m 'not llm and not llm_basic and not llm_integration' $quoted"
+            -m 'not llm and not llm_basic and not llm_integration' \$(tr '\n' ' ' < /tmp/selected-tests.txt)"
       - name: Test the full suite (feature/library-on-disk -> main acceptance, manual)
         if: github.event_name == 'workflow_dispatch'
         env:
@@ -163,16 +160,15 @@ jobs:
           BEFORE_SHA: ${{ github.event.before }}
           AFTER_SHA: ${{ github.event.after }}
         run: |
-          args=()
           if [ "$GITHUB_EVENT_NAME" = "pull_request" ]; then
             git fetch --no-tags origin "$BASE_REF"
-            args+=("origin/$BASE_REF...HEAD" --pr-body-env PR_BODY)
+            set -- "origin/$BASE_REF...HEAD" --pr-body-env PR_BODY
           elif [ "$BEFORE_SHA" = "0000000000000000000000000000000000000000" ]; then
-            args+=("HEAD~1...HEAD")
+            set -- "HEAD~1...HEAD"
           else
-            args+=("$BEFORE_SHA...$AFTER_SHA")
+            set -- "$BEFORE_SHA...$AFTER_SHA"
           fi
-          uv run python tools/select_tests.py "${args[@]}" --only-under tests/files --list-file /tmp/selected-files.txt
+          uv run python tools/select_tests.py "$@" --only-under tests/files --list-file /tmp/selected-files.txt
       - name: Test the selected files-storage tests
         if: github.event_name != 'workflow_dispatch'
         run: |
@@ -180,9 +176,9 @@ jobs:
             echo "本次改动没有落在 tests/files 下的选中用例；跳过。"
             exit 0
           fi
-          mapfile -t selected < /tmp/selected-files.txt
-          uv run python -m pytest -q -p no:cacheprovider --rootdir "$PWD" -c "$PWD/pyproject.toml" \
-            -m 'not llm and not llm_basic and not llm_integration' "${selected[@]}"
+          exec uv run python -m pytest -q -p no:cacheprovider --rootdir "$PWD" -c "$PWD/pyproject.toml" \
+            -m 'not llm and not llm_basic and not llm_integration' \
+            $(tr '\n' ' ' < /tmp/selected-files.txt)
       - name: Test the full files storage (feature/library-on-disk -> main acceptance, manual)
         if: github.event_name == 'workflow_dispatch'
         run: uv run pytest -q tests/files
