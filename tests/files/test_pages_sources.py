@@ -9,9 +9,14 @@ import hashlib
 import re
 
 import pytest
+from starlette.datastructures import UploadFile
 from test_pages import hrefs, query_of, raw_file, write
 from test_pages_actions import LEAVE, make_client, post
 from test_pdf_extract import HELVETICA, pdf, text
+
+from lore_library.config import LEAST_UPLOAD_BYTES
+from lore_library.page import views
+from lore_library.sources import MAX_BYTES
 
 
 @pytest.fixture
@@ -188,3 +193,123 @@ def test_an_empty_library_says_so(env):
     body = client.get(f"/page/libraries/{library_id}/sources").text
     assert "还没有来源" in body
     assert f'href="/page/libraries/{library_id}"' in body
+
+
+# ---- the upload limit on both entries ---------------------------------------------------------
+
+
+def pdf_of_size(size):
+    """A valid PDF of exactly ``size`` bytes: reportlab's document and a trailing PDF comment."""
+    base = pdf(text((72, HELVETICA, ["Annual Report", "Fiscal Year 2026"])))
+    assert len(base) + 2 <= size
+    return base + b"\n%" + b"x" * (size - len(base) - 2)
+
+
+def source_items(client, library_id):
+    return client.get(f"/v1/libraries/{library_id}/sources").json()["items"]
+
+
+@pytest.mark.parametrize("entry", ["interface", "page"])
+@pytest.mark.parametrize("delta, accepted", [(-1, True), (0, True), (1, False)])
+def test_the_same_pdf_limit_holds_on_the_interface_and_the_page(
+    tmp_path, monkeypatch, entry, delta, accepted
+):
+    limit = LEAST_UPLOAD_BYTES
+    reads = []
+    original_read = UploadFile.read
+
+    async def recording_read(self, size=-1):
+        chunk = await original_read(self, size)
+        reads.append((size, len(chunk)))
+        return chunk
+
+    monkeypatch.setattr(UploadFile, "read", recording_read)
+    with make_client(tmp_path, monkeypatch, max_upload_bytes=limit) as client:
+        library_id = client.post("/v1/libraries", json={"name": "handbook"}).json()["id"]
+        library = client.app.state.libraries.get(library_id)
+        before = library.revision()
+        data = pdf_of_size(limit + delta)
+        if entry == "interface":
+            response = client.post(
+                f"/v1/libraries/{library_id}/sources",
+                params={"filename": "report.pdf"},
+                content=data,
+                headers={"Content-Type": "application/octet-stream"},
+            )
+        else:
+            response = upload_file(client, library_id, "report.pdf", data, "application/pdf")
+        if accepted:
+            assert response.status_code in (201, 303), response.text
+            assert library.revision() == before + 1
+            assert len(source_items(client, library_id)) == 1
+        else:
+            assert response.status_code == 413, response.text
+            assert "source-too-large" in response.text
+            assert library.revision() == before
+            assert source_items(client, library_id) == []
+            digest = hashlib.sha256(data).hexdigest()
+            assert not (library.path / "lore" / "originals" / f"{digest}.pdf").exists()
+            assert not (library.path / "lore" / "sources" / "papers").exists()
+        if entry == "page":
+            assert reads and all(size > 0 for size, _ in reads)
+            assert sum(got for _, got in reads) <= limit + 1
+
+
+def test_the_page_upload_stops_reading_once_the_limit_is_passed(tmp_path, monkeypatch):
+    limit = LEAST_UPLOAD_BYTES
+    data = pdf_of_size(limit + 2 * 1024 * 1024)
+    reads = []
+    original_read = UploadFile.read
+
+    async def recording_read(self, size=-1):
+        chunk = await original_read(self, size)
+        reads.append((size, len(chunk)))
+        return chunk
+
+    monkeypatch.setattr(UploadFile, "read", recording_read)
+    with make_client(tmp_path, monkeypatch, max_upload_bytes=limit) as client:
+        library_id = client.post("/v1/libraries", json={"name": "handbook"}).json()["id"]
+        library = client.app.state.libraries.get(library_id)
+        before = library.revision()
+        response = upload_file(client, library_id, "large.pdf", data, "application/pdf")
+        assert response.status_code == 413, response.text
+        assert "source-too-large" in response.text
+        assert reads and all(size > 0 for size, _ in reads)
+        assert sum(got for _, got in reads) == limit + 1  # the rest of the upload stays unread
+        assert library.revision() == before and source_items(client, library_id) == []
+
+
+def test_the_page_refuses_a_text_upload_over_one_mib(tmp_path, monkeypatch):
+    with make_client(tmp_path, monkeypatch) as client:
+        library_id = client.post("/v1/libraries", json={"name": "handbook"}).json()["id"]
+        library = client.app.state.libraries.get(library_id)
+        before = library.revision()
+        response = upload_file(client, library_id, "big.md", b"x" * (MAX_BYTES + 1), "text/markdown")
+        assert response.status_code == 413, response.text
+        assert "source-too-large" in response.text
+        assert library.revision() == before and source_items(client, library_id) == []
+
+
+# ---- a missing status is not shown as current (#217) ------------------------------------------
+
+
+@pytest.mark.parametrize("status", [None, ""], ids=["missing", "empty"])
+def test_a_source_without_a_status_is_not_shown_as_current(status):
+    record = {
+        "path": "raw/articles/2026-12-20-plain.md",
+        "status": status,
+        "type": "articles",
+        "ingested": "2026-12-20",
+        "format": "md",
+        "title": "没有状态的来源",
+        "filename": "plain.md",
+    }
+    page = views.sources_page("handbook", [record])
+    assert "现行" not in page
+    assert "没填" in page
+
+
+def test_a_source_meta_without_a_status_is_not_shown_as_current():
+    meta = views.source_meta({}, None)
+    assert "现行" not in meta
+    assert "没填" in meta

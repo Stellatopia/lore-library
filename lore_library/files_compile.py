@@ -96,7 +96,7 @@ class CompileHooks(Protocol):
     def relations_bytes(
         self, library, changes: Mapping[str, bytes | None], skipped: list | None = None
     ) -> bytes | None: ...
-    def refresh_search_index(self, library) -> None: ...
+    def refresh_search_index(self, library) -> str: ...
 
 
 class DefaultCompileHooks:
@@ -107,7 +107,7 @@ class DefaultCompileHooks:
         return None
 
     def refresh_search_index(self, library):
-        pass
+        return "not-run"
 
 
 CompileScope = Literal["incremental", "all"]
@@ -164,6 +164,7 @@ def empty_report(library_id, scope):
         "failure_reason": None,
         "failure_detail": None,
         "errors": [],
+        "index_status": "not-run",
         "index_error": None,
         "revision": None,
         "commit": None,
@@ -1366,9 +1367,12 @@ def _publish(
         )
     report["dropped"] = [drop for drop in drops if drop["path"]]
     try:
-        hooks.refresh_search_index(library)
+        outcome = hooks.refresh_search_index(library)
     except Exception as error:  # a failed index never fails the release
         report["index_error"] = str(error)
+        report["index_status"] = "failed"
+    else:
+        report["index_status"] = "updated" if outcome == "updated" else "not-run"
     if not_accepted or report["skipped"]:
         report["status"] = "partial"
 
