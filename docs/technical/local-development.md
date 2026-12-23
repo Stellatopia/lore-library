@@ -139,7 +139,10 @@ uv run python tools/select_tests.py --smoke --run
 
 The selected set is the union of the tests mapped to the changed files (including direct
 `lore_library/` callers and test modules importing a changed test helper), the acceptance-item
-tests named in the pull request body, and the smoke set with `--smoke`. Name acceptance-item
+tests named in the pull request body, and the smoke set with `--smoke`. A deleted file is
+still a change: it is matched by its old path, and the direct callers of a deleted
+`lore_library/` module and the test modules importing a deleted test module are read from
+the old side of the range; only existing test modules can be selected. Name acceptance-item
 tests in the pull request body between these markers, one pytest node id or test path per line:
 
 ```markdown
