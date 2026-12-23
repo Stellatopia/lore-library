@@ -474,12 +474,32 @@
   "tests/test_ci_workflow.py",
 ]
 
-"tools/" = [
+"tools/select_tests.py" = [
+  "tests/test_select_tests.py",
+]
+
+"tools/test-selection.toml" = [
   "tests/test_select_tests.py",
 ]
 
 "tools/local_acceptance.py" = [
   "tests/test_local_acceptance.py",
+]
+
+"tools/operator_common.py" = [
+  "tests/test_local_scripts.py",
+]
+
+"tools/start_local.py" = [
+  "tests/test_local_scripts.py",
+]
+
+"tools/check_config.py" = [
+  "tests/test_local_scripts.py",
+]
+
+"tools/backup_library.py" = [
+  "tests/test_local_scripts.py",
 ]
 
 # -- files that affect the whole non-model suite ----------------------------------
