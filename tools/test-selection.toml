@@ -491,6 +491,10 @@
   "tests/test_local_acceptance.py",
 ]
 
+"tools/freeze_snapshot.py" = [
+  "tests/test_freeze_snapshot.py",
+]
+
 "tools/operator_common.py" = [
   "tests/test_local_scripts.py",
 ]
