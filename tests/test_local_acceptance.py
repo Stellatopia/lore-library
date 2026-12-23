@@ -93,6 +93,21 @@ def test_only_an_explicit_loopback_test_database_is_detected():
     assert database.migration_url == "host=/var/run/postgresql user=postgres dbname=lore_library_test"
 
 
+def test_a_loopback_admin_authority_for_a_local_container_is_detected():
+    env = {
+        **VALID_TEST_ENV,
+        "LORELIBRARY_TEST_ADMIN_URL": "host=127.0.0.1 port=5432 user=postgres password=local",
+    }
+
+    database, reason = detect_test_database(env)
+
+    assert reason == ""
+    assert database is not None
+    assert database.migration_url == (
+        "host=127.0.0.1 user=postgres dbname=lore_library_test port=5432 password=local"
+    )
+
+
 def test_production_database_variables_do_not_count_as_a_test_database():
     env = {
         "LORE_LIBRARY_DATABASE_URL": "postgresql://prod@db.example.com/lore",

@@ -101,12 +101,18 @@ def _parse_admin_url(value: str) -> dict[str, str]:
         if key in params:
             raise AcceptanceError(f"LORELIBRARY_TEST_ADMIN_URL 有重复的键：{key}")
         params[key] = item
-    unexpected = sorted(set(params) - {"host", "port", "user", "dbname"})
+    unexpected = sorted(set(params) - {"host", "port", "user", "dbname", "password"})
     if unexpected:
         raise AcceptanceError(f"LORELIBRARY_TEST_ADMIN_URL 含不支持的键：{', '.join(unexpected)}")
     host = params.get("host", "")
-    if not host.startswith("/") or "," in host or any(char.isspace() for char in host):
-        raise AcceptanceError("LORELIBRARY_TEST_ADMIN_URL 必须通过本机 Unix socket 连接")
+    if (
+        "," in host
+        or any(char.isspace() for char in host)
+        or not (host.startswith("/") or host in LOOPBACK_HOSTS)
+    ):
+        raise AcceptanceError("LORELIBRARY_TEST_ADMIN_URL 必须连接本机 Unix socket 或本机回环地址")
+    if host.startswith("/") and "password" in params:
+        raise AcceptanceError("LORELIBRARY_TEST_ADMIN_URL 的 Unix socket 连接不带 password")
     if params.get("user") != "postgres":
         raise AcceptanceError("LORELIBRARY_TEST_ADMIN_URL 必须使用 postgres")
     if "dbname" in params and params["dbname"] != TEST_DATABASE_NAME:
@@ -114,6 +120,12 @@ def _parse_admin_url(value: str) -> dict[str, str]:
     if "port" in params and not re.fullmatch(r"\d+", params["port"]):
         raise AcceptanceError("LORELIBRARY_TEST_ADMIN_URL 的 port 必须是数字")
     return params
+
+
+def _conninfo_value(value: str) -> str:
+    if any(char.isspace() or char in "'\\" for char in value):
+        return "'" + value.replace("\\", "\\\\").replace("'", "\\'") + "'"
+    return value
 
 
 def _migration_url(admin_params: dict[str, str]) -> str:
@@ -124,7 +136,9 @@ def _migration_url(admin_params: dict[str, str]) -> str:
     }
     if "port" in admin_params:
         values["port"] = admin_params["port"]
-    return " ".join(f"{key}={value}" for key, value in values.items())
+    if "password" in admin_params:
+        values["password"] = admin_params["password"]
+    return " ".join(f"{key}={_conninfo_value(value)}" for key, value in values.items())
 
 
 def detect_test_database(env: dict[str, str]) -> tuple[TestDatabase | None, str]:

@@ -182,7 +182,7 @@ The database suite runs only when an explicit local test database is configured:
 - `LORELIBRARY_TEST_DATABASE_URL`: loopback PostgreSQL URL for the `lore_library_test` database
   with the `lore_library_test` login.
 - `LORELIBRARY_TEST_ADMIN_URL`: Unix-socket libpq conninfo for the `postgres` migration
-  authority.
+  authority, or the same authority on this machine's loopback (for a local container).
 - `LORELIBRARY_TEST_CLUSTER_ID`: decimal `pg_control_system().system_identifier` of that
   private cluster.
 
@@ -190,9 +190,9 @@ When all three are present and valid, the script migrates the test database from
 and runs the full `tests` suite with only those test settings; model and production variables
 stay absent. When any of the three is missing, the database suite is listed under 「没跑」 with
 the missing names and the script still runs the other steps to the end. A present value that
-does not name the loopback test database, the test login, the Unix-socket `postgres` authority
-or a numeric cluster ID is refused with exit code `2` before any command runs; production
-variables are never read as test database settings.
+does not name the loopback test database, the test login, the Unix-socket or loopback
+`postgres` authority or a numeric cluster ID is refused with exit code `2` before any command
+runs; production variables are never read as test database settings.
 
 The final summary always prints the candidate commit and separately lists 「通过」, 「没跑」 and
 「失败」. Exit codes: `0` every step ran and passed, `1` a step failed, `2` configuration or usage
