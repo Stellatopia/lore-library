@@ -921,7 +921,7 @@ def _usage(responses):
             "cached_tokens": None,
             "source": "provider",
         }
-    return usage_of(responses)
+    return usage_of([response.usage for response in responses])
 
 
 def _response(
