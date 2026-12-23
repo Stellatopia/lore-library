@@ -691,8 +691,8 @@ async def backlog_page(request: Request, library_id: str):
         report = _latest_compile_report(request.app.state.runtime_dir, library)
         return survey(library), _compile_reasons(report)
 
-    survey_of, reasons = await run_in_threadpool(read)
-    return html(views.backlog_page(library_id, survey_of, reasons))
+    survey_results, reasons = await run_in_threadpool(read)
+    return html(views.backlog_page(library_id, survey_results, reasons))
 
 
 @pages.get("/page/libraries/{library_id}/relations")
