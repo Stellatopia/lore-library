@@ -560,7 +560,7 @@
       "get": {
         "operationId": "readHistoryRevision",
         "summary": "Read a file at one revision",
-        "description": "The file at one revision, given as a revision number or a 4 to 40 digit commit id (LL-L8a-1 #147). A missing revision is 404 revision-not-found, a path absent in it 404 path-not-found, a malformed revision 422. A file below lore/originals/ is answered as bytes; a file that is not UTF-8 is 422.",
+        "description": "The file at one revision, given as a revision number or a 4 to 40 hex-digit commit id (LL-L8a-1 #147). A token of only decimal digits is a revision number when the library has one numbered so; otherwise it is tried as a commit id. A missing revision is 404 revision-not-found, a path absent in it 404 path-not-found, a malformed revision 422. A file below lore/originals/ is answered as bytes; a file that is not UTF-8 is 422.",
         "parameters": [
           {
             "name": "library_id",
