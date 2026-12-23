@@ -95,6 +95,7 @@ class RawSource:
     line_offset: int = 0  # the line in the editor is the line of the body plus this
     page_of_line: Callable[[int], int | None] | None = None
     page_starts: tuple[int, ...] | None = None  # of a PDF: the first line of every page
+    source_line_of_line: Callable[[int], int | None] | None = None  # of an HTML source
 
 
 @dataclass(frozen=True)
@@ -112,9 +113,10 @@ class Check:
     ok: bool
     code: str | None  # when not ok, one of the rules above; None when ok
     detail: str = ""  # one English sentence, without anything from the source
-    file_line_start: int | None = None  # the three below are given only when ok
+    file_line_start: int | None = None  # the four below are given only when ok
     file_line_end: int | None = None
     page: int | None = None  # None when the source has no pages
+    source_line: int | None = None  # the line of the original HTML source; None otherwise
 
 
 @dataclass(frozen=True)
@@ -295,6 +297,9 @@ def check_citation(
     if failure is not None:
         return Check(citation, False, *failure)
     page = source.page_of_line(citation.start_line) if source.page_of_line is not None else None
+    source_line = (
+        source.source_line_of_line(citation.start_line) if source.source_line_of_line is not None else None
+    )
     return Check(
         citation,
         True,
@@ -303,6 +308,7 @@ def check_citation(
         citation.start_line + source.line_offset,
         citation.end_line + source.line_offset,
         page,
+        source_line,
     )
 
 

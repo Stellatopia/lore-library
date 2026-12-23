@@ -1607,7 +1607,7 @@ def check_of(citation, library):
     """One citation of an article as the route answers it: the lines it names in the body of the
     raw file, and where they are in the file an editor shows, with the page."""
     check = check_citation(citation, load_source(library)(citation.path))
-    return {
+    said = {
         "key": citation.key,
         "path": citation.path,
         "start_line": citation.start_line,
@@ -1620,6 +1620,9 @@ def check_of(citation, library):
         "file_line_end": check.file_line_end,
         "page": check.page,
     }
+    if check.source_line is not None:
+        said["source_line"] = check.source_line
+    return said
 
 
 def said_article(item, library):

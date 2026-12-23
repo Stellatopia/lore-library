@@ -320,7 +320,7 @@
       "post": {
         "operationId": "removeSource",
         "summary": "Remove a source from the library",
-        "description": "Remove a raw source (LL-L8a-2 #148) in one commit whose operation is remove-source: its raw file, the original and position map of a PDF, the blocks of articles that cite it, footnote definitions and sources entries, and the articles whose sources become empty. Sources the removed source superseded are given to the current source that supersedes it, or become expired. Articles that survive get lore_needs_recompile. An article that cannot be rewritten or whose check gets worse blocks the whole removal with 409 remove-blocked, and nothing is committed. The reason is kept in the commit message only.",
+        "description": "Remove a raw source (LL-L8a-2 #148) in one commit whose operation is remove-source: its raw file, the original and position map of a PDF or HTML source, the blocks of articles that cite it, footnote definitions and sources entries, and the articles whose sources become empty. Sources the removed source superseded are given to the current source that supersedes it, or become expired. Articles that survive get lore_needs_recompile. An article that cannot be rewritten or whose check gets worse blocks the whole removal with 409 remove-blocked, and nothing is committed. The reason is kept in the commit message only.",
         "parameters": [
           {
             "name": "library_id",
@@ -980,7 +980,8 @@
               "md",
               "csv",
               "jsonl",
-              "pdf"
+              "pdf",
+              "html"
             ],
             "description": "The format of the upload, by its extension. A file stored by hand names none: its own extension stands in."
           },

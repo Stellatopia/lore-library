@@ -143,10 +143,6 @@ async def read_upload(upload, limit):
     return b"".join(chunks)
 
 
-async def empty_receive():
-    return {"type": "http.request", "body": b"", "more_body": False}
-
-
 class PageRoute(APIRoute):
     """The route of a page: the loopback host, the security header and the errors as pages."""
 
