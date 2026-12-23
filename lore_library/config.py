@@ -23,6 +23,9 @@ STORAGES = (POSTGRES, FILES)
 UPLOAD_VARIABLE = "LORE_LIBRARY_MAX_UPLOAD_BYTES"  # the limit of one PDF upload, in bytes
 DEFAULT_UPLOAD_BYTES = 20_971_520
 LEAST_UPLOAD_BYTES = 1_048_576  # the limit of a text upload, which no setting moves
+PAGE_CONTEXT_VARIABLE = "LORE_LIBRARY_PAGE_CONTEXT_PAGES"  # the pages of context one read brings
+DEFAULT_PAGE_CONTEXT_PAGES = 1
+MOST_PAGE_CONTEXT_PAGES = 5
 
 
 def configured_storage(given=None):
@@ -59,6 +62,21 @@ def upload_limit(given=None):
     return int(text)
 
 
+def page_context_limit(given=None):
+    """The pages of context one read of a PDF brings by default, around the lines asked for: what
+    ``LORE_LIBRARY_PAGE_CONTEXT_PAGES`` says, else ``DEFAULT_PAGE_CONTEXT_PAGES``. ``given`` is
+    what a test passes instead. Anything but one whole number from 0 to 5: the service does not
+    start."""
+    text = os.environ.get(PAGE_CONTEXT_VARIABLE, "") if given is None else str(given)
+    if not text:
+        return DEFAULT_PAGE_CONTEXT_PAGES
+    if not re.fullmatch(r"[0-9]+", text):
+        raise ValueError(f"{PAGE_CONTEXT_VARIABLE} is one whole number from 0 to {MOST_PAGE_CONTEXT_PAGES}")
+    if not 0 <= int(text) <= MOST_PAGE_CONTEXT_PAGES:
+        raise ValueError(f"{PAGE_CONTEXT_VARIABLE} is one whole number from 0 to {MOST_PAGE_CONTEXT_PAGES}")
+    return int(text)
+
+
 @dataclass(frozen=True)
 class Settings:
     storage: str
@@ -69,6 +87,7 @@ class Settings:
     root: Path | None  # the library root, under ``files``
     runtime_dir: Path | None  # under ``files``: the lock of the library root is kept below it
     max_upload_bytes: int = DEFAULT_UPLOAD_BYTES  # under ``files``: the limit of one PDF upload
+    page_context_pages: int = DEFAULT_PAGE_CONTEXT_PAGES  # under ``files``: pages around, by default
 
     @classmethod
     def from_env(cls, **given):
@@ -99,6 +118,7 @@ class Settings:
                 root,
                 runtime_dir.resolve(),
                 upload_limit(given.get("max_upload_bytes")),
+                page_context_limit(given.get("page_context_pages")),
             )
         return cls(
             storage,

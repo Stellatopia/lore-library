@@ -94,6 +94,7 @@ class RawSource:
     title: str = ""
     line_offset: int = 0  # the line in the editor is the line of the body plus this
     page_of_line: Callable[[int], int | None] | None = None
+    page_starts: tuple[int, ...] | None = None  # of a PDF: the first line of every page
 
 
 @dataclass(frozen=True)

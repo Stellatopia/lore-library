@@ -54,8 +54,15 @@ class PageMap(Mapping):
     def __len__(self):
         return self._last
 
+    @property
+    def starts(self):
+        """The first line of every page, as the position map recorded them."""
+        return self._starts
 
-def make_raw_source(path: str, data: bytes, pages: Mapping[int, int] | None = None) -> RawSource:
+
+def make_raw_source(
+    path: str, data: bytes, pages: Mapping[int, int] | None = None, page_starts: tuple[int, ...] | None = None
+) -> RawSource:
     """The raw file at ``path``, whose bytes are ``data``, as ``citations`` checks it.
 
     ``pages`` is the position map of a PDF, a body line to its page; a source without pages takes
@@ -86,6 +93,7 @@ def make_raw_source(path: str, data: bytes, pages: Mapping[int, int] | None = No
         fields.get("title", ""),
         text.count("\n", 0, len(text) - len(body)),
         page_of_line,
+        tuple(page_starts) if page_starts is not None else None,
     )
 
 
@@ -110,3 +118,24 @@ def read_lines(source: RawSource, start_line: int, end_line: int) -> list[Line]:
         )
         for number in range(start_line, end_line + 1)
     ]
+
+
+def page_around(source: RawSource, start_line: int, end_line: int, context_pages: int):
+    """The pages around a range of lines: ``(page, first_page, last_page, first_line, last_line)``,
+    or ``None`` when the source has no pages.
+
+    ``page`` is the page ``start_line`` is on, ``first_page`` and ``last_page`` that page and
+    ``context_pages`` pages on both sides of the range, kept within the pages there are. The lines
+    run from the first line of ``first_page`` to the last line of ``last_page``, which is the last
+    line of the body when ``last_page`` is the last page.
+    """
+    starts = source.page_starts
+    if starts is None:
+        return None
+    pages = len(starts)
+    page = bisect_right(starts, start_line)
+    first_page = max(1, page - context_pages)
+    last_page = min(pages, bisect_right(starts, end_line) + context_pages)
+    first_line = starts[first_page - 1]
+    last_line = starts[last_page] - 1 if last_page < pages else len(split_lines(source.body))
+    return page, first_page, last_page, first_line, last_line

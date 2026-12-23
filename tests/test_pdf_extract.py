@@ -20,7 +20,13 @@ from reportlab.pdfbase.cidfonts import UnicodeCIDFont
 from reportlab.pdfgen import canvas
 from reportlab.platypus import Table, TableStyle
 
-from lore_library.pdf_extract import AES_WITHOUT_CRYPTOGRAPHY, PdfRejected, extract_pdf, page_of
+from lore_library.pdf_extract import (
+    AES_WITHOUT_CRYPTOGRAPHY,
+    TEXTLESS_PAGE,
+    PdfRejected,
+    extract_pdf,
+    page_of,
+)
 
 WIDTH, HEIGHT = A4
 HELVETICA = "Helvetica"
@@ -249,26 +255,42 @@ def test_a_pdf_without_a_single_page_is_refused_and_no_page_is_named():
     assert "no pages" in refused.detail
 
 
-def test_a_blank_page_in_the_middle_is_refused_and_named():
-    refused = refusal_of(pdf(text((72, HELVETICA, [MARKER])), blank, text((72, HELVETICA, ["third page"]))))
+def test_a_blank_page_in_the_middle_is_kept_with_a_note():
+    pages = [text((72, HELVETICA, [MARKER])), blank, text((72, HELVETICA, ["third page"]))]
 
-    assert (refused.reason, refused.pages) == ("no-text-layer", (2,))
-    assert MARKER not in refused.detail
+    extracted = extract_pdf(pdf(*pages))
 
-
-def test_a_last_page_holding_only_an_image_is_refused_and_named():
-    refused = refusal_of(pdf(text((72, HELVETICA, [MARKER])), picture()))
-
-    assert (refused.reason, refused.pages) == ("no-text-layer", (2,))
-    assert MARKER not in refused.detail
+    body = "## Page 1\n" + MARKER + "\n## Page 2\n" + TEXTLESS_PAGE + "\n## Page 3\nthird page"
+    assert extracted.text == body
+    assert extracted.page_starts == (1, 3, 5)
+    assert extracted.textless_pages == (2,)
+    assert page_of(extracted, 4) == 2  # the note is a line of page 2
 
 
-def test_every_page_without_text_is_named():
+def test_a_last_page_holding_only_an_image_is_kept_with_a_note():
+    extracted = extract_pdf(pdf(text((72, HELVETICA, [MARKER])), picture()))
+
+    assert extracted.textless_pages == (2,)
+    assert extracted.text.split("\n")[-1] == TEXTLESS_PAGE
+
+
+def test_every_page_without_text_is_recorded():
     pages = [text((72, HELVETICA, [MARKER])), blank, text((72, HELVETICA, ["third"])), picture(), blank]
 
-    refused = refusal_of(pdf(*pages))
+    extracted = extract_pdf(pdf(*pages))
 
-    assert (refused.reason, refused.pages) == ("no-text-layer", (2, 4, 5))
+    assert extracted.textless_pages == (2, 4, 5)
+    assert extracted.page_count == 5
+    assert extracted.page_starts == (1, 3, 5, 7, 9)
+
+
+def test_a_whole_pdf_without_a_single_line_of_text_is_refused_and_named():
+    for data in (pdf(blank, blank), pdf(picture(), picture())):
+        refused = refusal_of(data)
+
+        assert (refused.reason, refused.pages) == ("no-text-layer", (1, 2))
+        assert "OCR" in refused.detail
+        assert MARKER not in refused.detail
 
 
 def test_a_damaged_pdf_is_refused():
@@ -310,10 +332,24 @@ def test_control_characters_become_one_space_each_and_are_counted(monkeypatch):
     assert extracted.control_chars_replaced == 5
 
 
-def test_a_page_holding_only_control_characters_has_no_text_layer(monkeypatch):
+def test_a_page_holding_only_control_characters_is_kept_with_a_note(monkeypatch):
     texts = iter(["readable", "\x00\x07"])
     monkeypatch.setattr(pypdf.PageObject, "extract_text", lambda self: next(texts))
 
-    refused = refusal_of(pdf(text((72, HELVETICA, ["x"])), text((72, HELVETICA, ["y"]))))
+    extracted = extract_pdf(pdf(text((72, HELVETICA, ["x"])), text((72, HELVETICA, ["y"]))))
 
-    assert (refused.reason, refused.pages) == ("no-text-layer", (2,))
+    assert extracted.textless_pages == (2,)
+    assert extracted.text.split("\n")[2:4] == ["## Page 2", TEXTLESS_PAGE]
+
+
+def test_a_page_with_text_records_no_textless_pages_and_no_note():
+    extracted = extract_pdf(pdf(text((72, HELVETICA, ["one"])), text((72, HELVETICA, ["two"]))))
+
+    assert extracted.textless_pages == ()
+    assert TEXTLESS_PAGE not in extracted.text
+
+
+def test_the_note_is_written_once_per_textless_page():
+    extracted = extract_pdf(pdf(text((72, HELVETICA, ["first"])), blank, text((72, HELVETICA, ["third"]))))
+
+    assert extracted.text.count(TEXTLESS_PAGE) == 1

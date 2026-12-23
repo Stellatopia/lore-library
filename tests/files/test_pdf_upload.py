@@ -119,6 +119,27 @@ def test_a_pdf_upload_lays_three_files_down_in_one_commit(files_client):
     assert listed["page_count"] == 2
 
 
+def test_a_pdf_upload_that_carries_validity_writes_it_in_the_front_matter(files_client):
+    library = made(files_client)
+    data = pdf(FIRST, SECOND)
+    source = ingested(
+        files_client,
+        library["id"],
+        "annual-report.pdf",
+        data,
+        valid_until="2026-12-31",
+        reason="年报，年底换版",
+    )
+    assert source["valid_until"] == "2026-12-31" and source["reason"] == "年报，年底换版"
+    raw = where(files_client, library) / source["path"]
+    opening, body = raw.read_bytes().split(b"\n---\n\n", 1)
+    head = opening.decode("utf-8")
+    assert 'lore_valid_until: "2026-12-31"' in head
+    assert 'lore_reason: "年报，年底换版"' in head
+    assert "page_count: 2" in head  # the fields only a PDF has are still there
+    assert body.decode("utf-8") == extract_pdf(data).text
+
+
 def test_the_lines_of_a_pdf_carry_their_page(files_client):
     library = made(files_client)
     data = pdf(FIRST, SECOND)

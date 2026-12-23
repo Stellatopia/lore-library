@@ -6,8 +6,11 @@ from a library, the registry or a request is escaped.
 
 from urllib.parse import urlencode
 
+from lore_library import frontmatter
+from lore_library.frontmatter import FrontmatterError
 from lore_library.library_disk import RAW_TYPES
 from lore_library.page import render
+from lore_library.source_view import SourceFileError, make_raw_source
 
 escape = render.escape  # text of HTML, in text and in an attribute, whatever the value was
 
@@ -77,8 +80,10 @@ def unsupported_page(path):
     return document(path, unsupported_body(path))
 
 
-def libraries_page(items, warnings=()):
-    """The list of libraries: name, description, source count and article count."""
+def libraries_page(items, warnings=(), archived=(), archived_warnings=()):
+    """The list of libraries: name, description, source count and article count; the libraries
+    archived, each with its restore form; the form of a new library and the link to the page that
+    adopts a directory of llm-wiki (LL-204)."""
     rows = []
     for item in items:
         href = f"/page/libraries/{item['id']}"
@@ -102,14 +107,58 @@ def libraries_page(items, warnings=()):
         '<label>标题 <input type="text" name="title"></label>\n'
         '<label>描述 <input type="text" name="description"></label>\n'
         '<button type="submit">新建库</button>\n'
-        "</form>\n</section>"
+        "</form>\n"
+        f'<p class="adopt-link">{_link("接管 topics/ 下现成的目录", "/page/libraries/adopt")}</p>\n'
+        "</section>"
     )
     warning_html = ""
     if warnings:
         warning_html = (
             '<ul class="warnings">' + "".join(f"<li>{escape(warning)}</li>" for warning in warnings) + "</ul>"
         )
-    return document("知识库", f"<h1>知识库</h1>\n{listing}\n{warning_html}\n{create_form}")
+    return document(
+        "知识库",
+        f"<h1>知识库</h1>\n{listing}\n{warning_html}\n"
+        f"{archived_section(archived, archived_warnings)}\n{create_form}",
+    )
+
+
+def archived_section(archived, warnings):
+    """The section of the archived libraries (LL-204): one row each, with its restore form. A
+    library whose revision cannot be read is listed without the form, and the section says why."""
+    if not archived:
+        return ""
+    parts = ['<section class="archived">\n<h2>已归档的库</h2>']
+    if any(item["revision"] is None for item in archived) or warnings:
+        parts.append(
+            '<p class="warning-note">有的库读不到它的版本号，现在恢复不了；等服务下一次能读到再恢复。</p>'
+        )
+    if warnings:
+        parts.append('<ul class="warnings">')
+        parts += [f"<li>{escape(warning)}</li>" for warning in warnings]
+        parts.append("</ul>")
+    rows = []
+    for item in archived:
+        parts_of_row = [
+            "<li>",
+            f"<h3>{escape(item['title'] or item['name'])}</h3>",
+            f'<p class="library-name">{escape(item["name"])}</p>',
+            f'<p class="description">{escape(item["description"])}</p>',
+        ]
+        if item["revision"] is None:
+            parts_of_row.append('<p class="warning-note">读不到它的版本号，现在恢复不了。</p>')
+        else:
+            parts_of_row.append(
+                f'<form method="post" action="/page/libraries/{escape(item["id"])}/restore">\n'
+                f'<input type="hidden" name="revision" value="{escape(item["revision"])}">\n'
+                '<button type="submit">恢复</button>\n'
+                "</form>"
+            )
+        parts_of_row.append("</li>")
+        rows.append("\n".join(parts_of_row))
+    parts.append('<ul class="archived-libraries">\n' + "\n".join(rows) + "\n</ul>")
+    parts.append("</section>")
+    return "\n".join(parts)
 
 
 def build_tree(paths):
@@ -160,13 +209,45 @@ def sidebar_html(library_id, paths, marks=None):
     )
 
 
-def library_page(title, name, overview, tree, *, library_id, uncommitted=0):
-    """The page of one library: the tree on the left, the overview on the right."""
+def _search_form(action, waiting_id, query=None):
+    """The form of a search: the words, at most how many hits, the waiting marker."""
+    value = f' value="{escape(query)}"' if query else ""
+    options = "".join(
+        f'<option value="{number}"{" selected" if number == 5 else ""}>{number}</option>'
+        for number in (5, 10, 20)
+    )
+    return (
+        f'<form method="post" action="{escape(action)}" data-waiting="#{escape(waiting_id)}">\n'
+        f'<label>检索词 <input type="text" name="query" required{value}></label>\n'
+        f'<label>最多几条 <select name="top_k">\n{options}\n</select></label>\n'
+        '<button type="submit">检索</button>\n'
+        f'<span id="{escape(waiting_id)}" class="waiting"></span>\n'
+        "</form>"
+    )
+
+
+def library_page(title, name, overview, tree, *, library_id, uncommitted=0, revision=None, description=""):
+    """The page of one library: the tree on the left, the overview on the right, the form that
+    changes the title and the description (LL-204) and the link to the archive confirmation."""
     notice = ""
     if uncommitted:
         notice = f'<p class="notice uncommitted">库里有 {uncommitted} 个没提交的改动</p>'
     compile_time = overview["last_compile"] or "还没有编译过"
     base = f"/page/libraries/{escape(library_id)}"
+    settings = (
+        '<section class="settings">\n'
+        "<h2>改标题和描述</h2>\n"
+        f'<form method="post" action="{base}/settings">\n'
+        f'<label>标题 <input type="text" name="title" value="{escape(title or name)}"></label>\n'
+        f'<label>描述 <input type="text" name="description" value="{escape(description)}"></label>\n'
+        f'<input type="hidden" name="revision" value="{escape(revision)}">\n'
+        '<button type="submit">保存</button>\n'
+        "</form>\n"
+        "</section>"
+    )
+    reads = _link("积压清单", f"{base}/backlog")
+    reads += f"　{_link('关系', f'{base}/relations')}"
+    reads += f"　{_link('索引状态', f'{base}/index')}"
     actions = (
         '<section class="actions">\n'
         "<h2>上传来源</h2>\n"
@@ -177,6 +258,9 @@ def library_page(title, name, overview, tree, *, library_id, uncommitted=0):
         '<option value="">按扩展名自动</option>\n'
         + "".join(f'<option value="{escape(kind)}">{escape(kind)}</option>' for kind in RAW_TYPES)
         + "\n</select></label>\n"
+        '<label>有效期从 <input type="date" name="valid_from"></label>\n'
+        '<label>有效期到（含当天） <input type="date" name="valid_until"></label>\n'
+        '<label>原因 <input type="text" name="reason" maxlength="500"></label>\n'
         '<button type="submit">上传</button>\n'
         '<span id="upload-waiting" class="waiting"></span>\n'
         "</form>\n"
@@ -185,12 +269,26 @@ def library_page(title, name, overview, tree, *, library_id, uncommitted=0):
         '<button type="submit">编译</button>\n'
         '<span id="compile-waiting" class="waiting"></span>\n'
         "</form>\n"
+        f'<form method="post" action="{base}/compile" data-waiting="#compile-all-waiting">\n'
+        '<input type="hidden" name="scope" value="all">\n'
+        '<button type="submit">全量编译</button>\n'
+        '<span id="compile-all-waiting" class="waiting"></span>\n'
+        "</form>\n"
+        '<p class="form-note">全量编译把每份来源都当作没覆盖、每篇文章都当作待重写，比平时慢得多。</p>\n'
+        "<h2>索引</h2>\n"
+        f'<form method="post" action="{base}/index" data-waiting="#index-rebuild-waiting">\n'
+        '<button type="submit">重建索引</button>\n'
+        '<span id="index-rebuild-waiting" class="waiting"></span>\n'
+        "</form>\n"
         "<h2>提问</h2>\n"
         f'<form method="post" action="{base}/ask" data-waiting="#ask-waiting">\n'
         '<label>问题 <input type="text" name="question" required></label>\n'
         '<button type="submit">提问</button>\n'
         '<span id="ask-waiting" class="waiting"></span>\n'
         "</form>\n"
+        "<h2>检索</h2>\n"
+        f"{_search_form(f'{base}/search', 'library-search-waiting')}\n"
+        '<p class="form-note">在原文和文章里找词，不让模型回答。</p>\n'
         "</section>"
     )
     main = (
@@ -204,7 +302,10 @@ def library_page(title, name, overview, tree, *, library_id, uncommitted=0):
         f'<p class="count articles">文章：{overview["articles"]} 篇</p>\n'
         f'<p class="count needs-recompile">待重写的文章：{overview["needs_recompile"]} 篇</p>\n'
         f'<p class="last-compile">上次编译：{escape(compile_time)}</p>\n'
+        f'<p class="reads">{reads}</p>\n'
+        f'<p class="archive-link">{_link("归档这个库", f"{base}/archive")}</p>\n'
         "</section>\n"
+        f"{settings}\n"
         f"{actions}"
     )
     layout = (
@@ -233,6 +334,119 @@ def view_page(title, content_html, *, sidebar, back=None, status_text=None):
     return document(title, layout, status_text=status_text)
 
 
+def history_link(library_id, path, back=None):
+    """The 历史 line shown above the body of a source or an article: one link to its history.
+
+    ``back`` is the address the history page returns to: the file as it is now.
+    """
+    query = {"path": path}
+    if back:
+        query["back"] = back
+    href = f"/page/libraries/{library_id}/history?{urlencode(query)}"
+    return f'<p class="history-link">{_link("历史", href)}</p>'
+
+
+def history_page(library_id, path, back, listing):
+    """The list of the commits of one file, newest first, one row per commit.
+
+    ``listing`` is the answer of ``history_listing``: whether the file exists now, how many
+    revisions the library has, and the commits that changed the file.
+    """
+    filename = path.rsplit("/", 1)[-1]
+    base = f"/page/libraries/{escape(library_id)}"
+    parts = ['<section class="history">', f"<h1>历史：{escape(filename)}</h1>"]
+    commits = listing.get("commits") or []
+    if listing.get("exists"):
+        parts.append(
+            f'<p class="history-summary">库现在一共第 {escape(listing.get("revisions"))} 版，'
+            f"这个文件改过 {len(commits)} 次</p>"
+        )
+    else:
+        parts.append('<p class="history-summary">这个文件现在不在库里了，下面是它还在的时候的记录</p>')
+    if not commits:
+        parts.append('<p class="empty">没有记录</p>')
+    else:
+        rows = []
+        for entry in commits:
+            query = {"path": path, "revision": entry.get("revision")}
+            if back:
+                query["back"] = back
+            href = f"/page/libraries/{library_id}/history/view?{urlencode(query)}"
+            rows.append(
+                '<tr class="history-row">'
+                f'<td class="history-revision">{_link(entry.get("revision"), href)}</td>'
+                f'<td class="history-time">{escape(entry.get("committed_at") or "")}</td>'
+                f'<td class="history-operation">{escape(entry.get("operation") or "")}</td>'
+                f'<td class="history-summary">{escape(entry.get("summary") or "")}</td>'
+                "</tr>"
+            )
+        parts.append(
+            '<table class="history-table">\n<thead><tr>'
+            "<th>版本</th><th>时间</th><th>操作</th><th>说明</th>"
+            "</tr></thead>\n<tbody>\n" + "\n".join(rows) + "\n</tbody>\n</table>"
+        )
+    backs = []
+    if listing.get("exists") and back:
+        backs.append(_link("回到这份文件", back))
+    backs.append(_link("回到库", base))
+    parts.append(f'<p class="back-row">{"　".join(backs)}</p>')
+    parts.append("</section>")
+    return document(f"历史：{filename}", "\n".join(parts))
+
+
+def revision_body(answer):
+    """The content of one revision of a file, shown the way that kind of file is shown now.
+
+    ``answer`` is the answer of ``history_content`` without its bytes: a raw source gets the
+    folded front matter and the numbered lines, another Markdown file the rendered body, any
+    other file its text in a ``pre``. A raw file that cannot be read as one falls back to the
+    Markdown and then the ``pre`` rendering.
+    """
+    path = answer.get("path") or ""
+    content = answer.get("content") or ""
+    if path.startswith("raw/") and path.endswith(".md"):
+        try:
+            source = make_raw_source(path, content.encode("utf-8"))
+        except (SourceFileError, FrontmatterError):
+            pass
+        else:
+            head, _ = frontmatter.split(content)
+            body_html = render.source_body_html(source.body, line_offset=source.line_offset)
+            return (
+                f"{frontmatter_details(head)}\n"
+                f'<div class="source" aria-label="{escape(path)}">\n{body_html}\n</div>'
+            )
+    if path.endswith(".md"):
+        head, body = frontmatter.split(content)
+        try:
+            frontmatter.load(head)
+            return markdown_page(head, body)
+        except FrontmatterError:
+            pass
+    return f'<pre class="revision-text">{escape(content)}</pre>'
+
+
+def revision_page(library_id, path, back, answer, sidebar):
+    """One revision of a file, on the right of the tree, said not to be the current content."""
+    filename = path.rsplit("/", 1)[-1]
+    revision = answer.get("revision")
+    commit = (answer.get("commit") or "")[:7]
+    label = f"第 {revision} 版" if revision is not None else commit
+    title = f"{label}：{filename}"
+    status = f"这是 {answer.get('committed_at') or ''} 的 {label}，不是现在的内容"
+    content = revision_body(answer)
+    return view_page(title, content, sidebar=sidebar, back=back, status_text=status)
+
+
+def _meta_listing(rows):
+    """The definition list of a meta block: one ``dt`` and one ``dd`` per row that says something."""
+    return "".join(
+        f'<div class="meta-field"><dt>{escape(label)}</dt><dd>{escape(value)}</dd></div>'
+        for label, value in rows
+        if value not in ("", None)
+    )
+
+
 def article_meta(fields, *, needs_recompile=False):
     """The header of an article: title, category, updated, confidence, tags, rewrite flag."""
     tags = fields.get("tags", [])
@@ -249,12 +463,8 @@ def article_meta(fields, *, needs_recompile=False):
         ("置信度", fields.get("confidence", "")),
         ("标签", tag_text),
     ]
-    listing = "".join(
-        f'<div class="meta-field"><dt>{escape(label)}</dt><dd>{escape(value)}</dd></div>'
-        for label, value in rows
-        if value not in ("", None)
-    )
-    return f'<section class="article-meta">\n{badge}\n<dl class="meta">\n{listing}\n</dl>\n</section>'
+    meta = f'<dl class="meta">\n{_meta_listing(rows)}\n</dl>'
+    return f'<section class="article-meta">\n{badge}\n{meta}\n</section>'
 
 
 def citation_table(rows):
@@ -370,8 +580,32 @@ def markdown_page(head, body):
     return f'{frontmatter_details(head)}\n<div class="markdown">{render.markdown_html(body)}</div>'
 
 
-def source_page(head, body_html, *, title, status=None):
-    """The source page: the folded front matter and the numbered lines."""
+STATUS_TEXT = {"current": "现行", "expired": "过期", "superseded": "被取代"}
+
+
+def source_meta(fields, status):
+    """The state of a source, shown without opening the folded front matter: the status, the day it
+    was ingested and its id, the validity, and the reason when there is one. A field the front
+    matter does not name says so; the reason names no row of its own then."""
+    valid_from = fields.get("lore_valid_from")
+    valid_until = fields.get("lore_valid_until")
+    if valid_from and valid_until:
+        validity = f"{valid_from} 至 {valid_until}（含当天）"
+    else:
+        validity = valid_from or valid_until or "没填"
+    rows = [
+        ("状态", STATUS_TEXT.get(status or "current", status or "current")),
+        ("入库", fields.get("ingested") or "没填"),
+        ("编号", fields.get("lore_sha256") or "没填"),
+        ("有效期", validity),
+    ]
+    if fields.get("lore_reason"):
+        rows.append(("原因", str(fields["lore_reason"])))
+    return f'<section class="source-meta">\n<dl class="meta">\n{_meta_listing(rows)}\n</dl>\n</section>'
+
+
+def source_page(head, body_html, *, title, status=None, fields=None):
+    """The source page: the state of the source, the folded front matter and the numbered lines."""
     status_html = ""
     if status in ("expired", "superseded"):
         label = "过期" if status == "expired" else "被取代"
@@ -379,6 +613,7 @@ def source_page(head, body_html, *, title, status=None):
         status_html = f'<p class="badge {css}">{label}</p>'
     return (
         f"{status_html}\n"
+        f"{source_meta(fields or {}, status)}\n"
         f"{frontmatter_details(head)}\n"
         f'<div class="source" aria-label="{escape(title)}">\n{body_html}\n</div>'
     )
@@ -396,8 +631,8 @@ def source_actions(library_id, source_id, fields, current_sources):
     """The forms of the version operations for one source page, by the status it has now.
 
     ``fields`` is the front matter of the source, ``current_sources`` the ``(source_id, title)``
-    of the other current sources of the library, for the supersede dropdown. No form of deletion:
-    that is LL-207.
+    of the other current sources of the library, for the supersede dropdown. Deletion is not
+    here: it is one link away, to its own confirm page (``source_danger_zone``, LL-207).
     """
     base = f"/page/libraries/{escape(library_id)}/sources/{escape(source_id)}"
     status = fields.get("lore_status", "current")
@@ -444,11 +679,77 @@ def source_actions(library_id, source_id, fields, current_sources):
     return "\n".join(parts)
 
 
+def source_danger_zone(library_id, source_id):
+    """The one link to the removal confirm page, set apart from the version operations (LL-207).
+
+    No form here: the deletion is irreversible, so the post happens from its own page, after a
+    checkbox and a reason.
+    """
+    href = f"/page/libraries/{escape(library_id)}/sources/{escape(source_id)}/remove"
+    return f'<section class="source-danger">{_link("删除这份来源", href, css="danger-link")}</section>'
+
+
+def remove_confirm_page(library_id, source_id, title, filename, is_pdf, affected, warnings, back):
+    """The page that confirms the removal of one source (LL-207).
+
+    It says what is deleted, which articles change, that the step cannot be undone; the form asks
+    for a checkbox and a reason before it posts to the same address. ``affected`` holds the
+    articles that cite the source below the three article categories, as ``_mark_articles`` saw
+    them when the page was opened.
+    """
+    base = f"/page/libraries/{escape(library_id)}/sources/{escape(source_id)}"
+    parts = [
+        '<section class="remove-confirm">',
+        "<h1>删除这份来源</h1>",
+        '<p class="remove-source-name">标题：'
+        f"{escape(title or '没填')}　文件名：{escape(filename or '没填')}</p>",
+        "<h2>会删掉什么</h2>",
+        '<ul class="remove-what">',
+        "<li>这份来源的文件。</li>",
+    ]
+    if is_pdf:
+        parts.append("<li>上传时的原件和位置表。</li>")
+    parts += [
+        "</ul>",
+        '<p class="remove-warning">这一步撤不回。</p>',
+        "<h2>会改到哪些文章</h2>",
+    ]
+    if affected:
+        parts.append('<ul class="remove-affected">')
+        for path in affected:
+            parts.append(
+                "<li>"
+                f"{_link(path, view_url(library_id, path))}"
+                "——里面引用它的地方会被删掉；<code>sources</code> 里只有它的文章会整篇删掉。</li>"
+            )
+        parts.append("</ul>")
+    else:
+        parts.append('<p class="empty">没有文章引用它。</p>')
+    if warnings:
+        parts.append('<ul class="warnings">')
+        parts += [f"<li>{escape(warning)}</li>" for warning in warnings]
+        parts.append("</ul>")
+    parts += [
+        '<p class="form-note">打开这一页的时候是上面这样；提交前库可能又变了。</p>',
+        f'<form method="post" action="{base}/remove">',
+        '<label><input type="checkbox" name="confirm" value="yes" required> 我知道这一步撤不回</label>',
+        "<label>原因（写进提交说明，以后在历史里看得到） "
+        '<input type="text" name="reason" required maxlength="500"></label>',
+        '<button type="submit">确认删除</button>',
+        "</form>",
+        f'<p class="back-row">{_link("不删，回去", back)}</p>',
+        "</section>",
+    ]
+    return document("删除这份来源", "\n".join(parts))
+
+
 def source_result_page(library_id, action, body):
-    """The result of an expire, a reinstate or a validity change, as ``ask_result_page`` is.
+    """The result of an expire, a reinstate, a validity change or a removal, as ``ask_result_page``
+    is.
 
     ``body`` is the answer of the ``*_with`` function. ``body['superseded_by_path']``, which the
-    route adds when it can, links the source that superseded this one.
+    route adds when it can, links the source that superseded this one; ``body['reason']``, which
+    the removal route adds, is the sentence the user gave (LL-207).
     """
     source = body.get("source") or {}
     status = source.get("status") or ""
@@ -456,54 +757,73 @@ def source_result_page(library_id, action, body):
         "expire": "已过期" if status != "superseded" else "已被取代",
         "reinstate": "已恢复成现行",
         "validity": "已改有效期",
+        "remove": "已删除",
     }
     title = titles.get(action, "来源已更新")
     parts = ['<section class="source-result">', f"<h1>{escape(title)}</h1>"]
-    validity_line = _validity_line(source.get("valid_from"), source.get("valid_until"))
-    parts.append("<h2>这份来源现在的情况</h2>")
-    parts.append(
-        '<ul class="source-now">'
-        f'<li class="source-file">文件：{escape(source.get("filename") or "")}</li>'
-        f'<li class="source-status">状态：{escape(STATUS_LABELS.get(status, status))}</li>'
-        f'<li class="source-validity">有效期：{validity_line}</li>'
-        f'<li class="source-reason">原因：{escape(source.get("reason") or "没填")}</li>'
-        "</ul>"
-    )
-    if status == "superseded" and source.get("superseded_by"):
-        superseded_by_path = body.get("superseded_by_path")
-        if superseded_by_path:
-            href = view_url(library_id, superseded_by_path)
-            parts.append(f'<p class="superseded-by">取代它的来源：{_link(superseded_by_path, href)}</p>')
-        else:
-            parts.append('<p class="superseded-by">取代它的来源已不在库里。</p>')
-    parts.append("<h2>受影响的文章</h2>")
+    if action == "remove":
+        parts.append(
+            '<p class="removed-file">已删除：'
+            f"{escape(source.get('filename') or source.get('path') or '这份来源')}</p>"
+        )
+        if reason := body.get("reason"):
+            parts.append(f'<p class="source-reason">原因：{escape(reason)}</p>')
+    else:
+        validity_line = _validity_line(source.get("valid_from"), source.get("valid_until"))
+        parts.append("<h2>这份来源现在的情况</h2>")
+        parts.append(
+            '<ul class="source-now">'
+            f'<li class="source-file">文件：{escape(source.get("filename") or "")}</li>'
+            f'<li class="source-status">状态：{escape(STATUS_LABELS.get(status, status))}</li>'
+            f'<li class="source-validity">有效期：{validity_line}</li>'
+            f'<li class="source-reason">原因：{escape(source.get("reason") or "没填")}</li>'
+            "</ul>"
+        )
+        if status == "superseded" and source.get("superseded_by"):
+            superseded_by_path = body.get("superseded_by_path")
+            if superseded_by_path:
+                href = view_url(library_id, superseded_by_path)
+                parts.append(f'<p class="superseded-by">取代它的来源：{_link(superseded_by_path, href)}</p>')
+            else:
+                parts.append('<p class="superseded-by">取代它的来源已不在库里。</p>')
+    removing = action == "remove"
+    parts.append(f"<h2>{'改写的文章' if removing else '受影响的文章'}</h2>")
     affected = body.get("affected_articles") or []
     if not affected:
-        parts.append('<p class="empty">没有文章引用它，不用重写。</p>')
+        empty = "没有文章要改。" if removing else "没有文章引用它，不用重写。"
+        parts.append(f'<p class="empty">{empty}</p>')
     else:
         parts.append('<ul class="affected-articles">')
         parts += [f"<li>{_link(path, view_url(library_id, path))}</li>" for path in affected]
         parts.append("</ul>")
-    for heading, key, css in (
-        ("删掉的文章", "deleted_articles", "deleted-articles"),
-        ("连带改过的来源", "changed_sources", "changed-sources"),
-    ):
-        listed = body.get(key) or []
-        if not listed:
-            continue
-        parts.append(f"<h2>{heading}</h2>")
-        parts.append(f'<ul class="{css}">')
-        parts += [f"<li>{_link(path, view_url(library_id, path))}</li>" for path in listed]
+    deleted = body.get("deleted_articles") or []
+    if deleted or removing:
+        parts.append("<h2>删掉的文章</h2>")
+        if deleted:
+            parts.append('<ul class="deleted-articles">')
+            # the files are gone: their paths as text, never a link back to a 404 (LL-207)
+            parts += [f"<li>{escape(path)}</li>" for path in deleted]
+            parts.append("</ul>")
+        else:
+            parts.append('<p class="empty">没有文章被整篇删掉。</p>')
+    changed = body.get("changed_sources") or []
+    if changed:
+        parts.append("<h2>连带改过的来源</h2>")
+        parts.append('<ul class="changed-sources">')
+        parts += [f"<li>{_link(path, view_url(library_id, path))}</li>" for path in changed]
         parts.append("</ul>")
     warnings = body.get("warnings") or []
     if warnings:
         parts.append('<ul class="warnings">')
         parts += [f"<li>{escape(warning)}</li>" for warning in warnings]
         parts.append("</ul>")
-    href = view_url(library_id, source.get("path") or "")
     parts.append(f'<p class="revision">库现在是第 {escape(body.get("revision"))} 版</p>')
     library_href = f"/page/libraries/{escape(library_id)}"
-    back_row = f"{_link('回到这份来源', href)}　{_link('回到库', library_href)}"
+    if removing:
+        back_row = _link("回到库", library_href)  # the source is gone; no link back to a 404
+    else:
+        href = view_url(library_id, source.get("path") or "")
+        back_row = f"{_link('回到这份来源', href)}　{_link('回到库', library_href)}"
     parts.append(f'<p class="back-row">{back_row}</p>')
     parts.append("</section>")
     return document(title, "\n".join(parts))
@@ -523,6 +843,159 @@ def _error_text(error):
     return f"{code}: {detail}" if detail else code
 
 
+def backlog_page(library_id, survey):
+    """The three lists of the backlog of a library, as ``survey`` holds them: a current source no
+    article covers, an article flagged for a rewrite, an article whose stale sources went out of
+    step with what its front matter records. ``warnings`` are the articles that cannot be read."""
+    base = f"/page/libraries/{escape(library_id)}"
+    parts = ['<section class="backlog">', "<h1>积压清单</h1>"]
+    sections = (
+        (
+            "没覆盖的来源",
+            "现行、却没有任何文章引用它的来源。给它们写文章，或者等下一次全量编译。",
+            [
+                f"{_link(item.get('title') or item['path'], view_url(library_id, item['path']))}"
+                f"（{escape(item.get('type') or '')}）"
+                for item in survey.get("uncovered") or []
+            ],
+        ),
+        (
+            "待重写的文章",
+            "文件头里记着待重写的文章。",
+            [
+                _link(item.get("title") or item["path"], view_url(library_id, item["path"]))
+                for item in survey.get("flagged") or []
+            ],
+        ),
+        (
+            "过时的文章",
+            "引用了过期或被取代的来源、文件头里记的却对不上的文章。",
+            [
+                _link(item.get("title") or item["path"], view_url(library_id, item["path"]))
+                for item in survey.get("stale") or []
+            ],
+        ),
+    )
+    for heading, note, items in sections:
+        parts.append("<h2>" + escape(heading) + "</h2>")
+        parts.append(f'<p class="section-note">{escape(note)}</p>')
+        if not items:
+            parts.append('<p class="empty">没有</p>')
+        else:
+            parts.append('<ul class="backlog-list">')
+            parts += [f"<li>{item}</li>" for item in items]
+            parts.append("</ul>")
+    warnings = survey.get("warnings") or []
+    if warnings:
+        parts.append('<ul class="warnings">')
+        parts += [f"<li>{escape(warning)}</li>" for warning in warnings]
+        parts.append("</ul>")
+    parts.append(f'<p><a class="back" href="{base}">回到库</a></p>')
+    parts.append("</section>")
+    return document("积压清单", "\n".join(parts))
+
+
+RELATION_SECTIONS = (
+    ("article-cites-source", "文章引用来源"),
+    ("article-see-also", "文章互见"),
+    ("concept-relation", "概念关系"),
+    ("source-supersedes", "来源取代"),
+)
+
+
+def relations_page(library_id, relations):
+    """The lines of ``lore/relations.jsonl`` in one table per kind. The columns of a table are
+    every key of the kind, in the order it first appeared; the values are text, never links."""
+    base = f"/page/libraries/{escape(library_id)}"
+    parts = ['<section class="relations">', "<h1>关系</h1>"]
+    for kind, heading in RELATION_SECTIONS:
+        rows = [row for row in relations if row.get("kind") == kind]
+        parts.append("<h2>" + escape(heading) + "</h2>")
+        if not rows:
+            parts.append('<p class="empty">没有</p>')
+            continue
+        columns = []
+        for row in rows:
+            for key in row:
+                if key not in columns:
+                    columns.append(key)
+        body = []
+        for row in rows:
+            values = []
+            for key in columns:
+                value = row.get(key)
+                if isinstance(value, list):
+                    text = "、".join(str(item) for item in value)
+                elif value is None:
+                    text = ""
+                else:
+                    text = str(value)
+                values.append(f'<td class="relation-value">{escape(text)}</td>')
+            body.append('<tr class="relation-row">' + "".join(values) + "</tr>")
+        head = "".join(f"<th>{escape(column)}</th>" for column in columns)
+        parts.append(
+            '<table class="relation-table">\n<thead><tr>'
+            + head
+            + "</tr></thead>\n<tbody>\n"
+            + "\n".join(body)
+            + "\n</tbody>\n</table>"
+        )
+    parts.append(f'<p><a class="back" href="{base}">回到库</a></p>')
+    parts.append("</section>")
+    return document("关系", "\n".join(parts))
+
+
+def _index_fields(status, duration=None):
+    """The lines of the index status, shared by the status page and the result of a rebuild."""
+    collections = status.get("collections") or {}
+    wiki, raw = collections.get("wiki"), collections.get("raw")
+    raw_files = status.get("raw_files")
+    parts = [
+        '<p class="index-engine">引擎：'
+        f"{escape(status.get('engine') or '')}，方式：{escape(status.get('mode') or '')}</p>",
+        '<p class="index-collection">wiki collection：'
+        f"{escape(wiki or '')}，{escape(status.get('wiki_files'))} 个文件</p>",
+        '<p class="index-collection">raw collection：'
+        + (f"{escape(raw)}，{escape(raw_files)} 个文件" if raw else "没有")
+        + "</p>",
+    ]
+    if status.get("dirty"):
+        parts.append('<p class="notice">有没提交的改动，数字可能不准。</p>')
+    if status.get("current"):
+        parts.append('<p class="index-current">索引是最新的。</p>')
+    else:
+        parts.append('<p class="index-current">索引落后了，重建一下。</p>')
+    if duration is not None:
+        parts.append(f'<p class="index-duration">用了 {escape(duration)} 秒</p>')
+    return parts
+
+
+def index_page(library_id, status):
+    """The status of the search index of a library, read only, with the form that rebuilds it."""
+    base = f"/page/libraries/{escape(library_id)}"
+    parts = ['<section class="index">', "<h1>索引状态</h1>", *_index_fields(status)]
+    parts += [
+        f'<form method="post" action="{base}/index" data-waiting="#index-rebuild-waiting">\n'
+        '<button type="submit">重建索引</button>\n'
+        '<span id="index-rebuild-waiting" class="waiting"></span>\n'
+        "</form>",
+        f'<p><a class="back" href="{base}">回到库</a></p>',
+        "</section>",
+    ]
+    return document("索引状态", "\n".join(parts))
+
+
+def index_result_page(library_id, status, duration):
+    """The page after a rebuild: the same fields as the status page, plus the elapsed time."""
+    base = f"/page/libraries/{escape(library_id)}"
+    parts = ['<section class="index">', "<h1>索引已重建</h1>", *_index_fields(status, duration)]
+    parts += [
+        f'<p><a class="back" href="{base}">回到库</a></p>',
+        "</section>",
+    ]
+    return document("索引已重建", "\n".join(parts))
+
+
 def compile_result_page(library_id, report):
     """The result of a compile: status, counts, why an article was not accepted, elapsed time and
     whether the search index was updated."""
@@ -533,6 +1006,7 @@ def compile_result_page(library_id, report):
         '<section class="compile-result">',
         "<h1>编译结果</h1>",
         f'<p class="compile-status">状态：{escape(status)}</p>',
+        f'<p class="compile-scope">范围：{"全量" if report.get("scope") == "all" else "增量"}</p>',
         f'<p class="compile-written">写了 {len(articles)} 篇</p>',
     ]
     if report.get("failure_reason"):
@@ -626,3 +1100,172 @@ def ask_result_page(library_id, library_title, body):
     parts.append(f'<p><a class="back" href="/page/libraries/{escape(library_id)}">回到库</a></p>')
     parts.append("</section>")
     return document("提问结果", "\n".join(parts))
+
+
+def _hit_head(library_id, hit):
+    """The head of one hit: the layer label, the title linked, the category, the day, the flag."""
+    info = hit.get("document") or {}
+    refs = hit.get("source_refs") or []
+    if hit.get("layer") == "wiki":
+        label, title_href = "文章", view_url(library_id, info.get("filename") or "")
+    else:
+        label, title_href = "原文", None
+        if refs:
+            first = refs[0]
+            title_href = view_url(
+                library_id, first.get("path") or "", start=first.get("start_line"), end=first.get("end_line")
+            )
+            if first.get("file_line_start") is not None:
+                title_href += f"#L{first['file_line_start']}"
+    title = hit.get("title") or info.get("filename") or ""
+    title_html = _link(title, title_href) if title_href else escape(title)
+    meta = "　".join(escape(text) for text in (hit.get("category"), hit.get("updated")) if text)
+    badge = '<span class="badge needs-recompile">待重写</span>' if hit.get("needs_recompile") else ""
+    head = f'<p class="hit-head"><span class="hit-layer">{label}</span>　{title_html}'
+    if meta:
+        head += f"　{meta}"
+    if badge:
+        head += f"　{badge}"
+    return head + "</p>"
+
+
+def _hit_refs(library_id, hit):
+    """The source references of one hit, drawn as ``ask_result_page`` draws its references."""
+    refs = hit.get("source_refs") or []
+    if not refs:
+        return '<p class="hit-no-source">没有对得上的出处</p>'
+    parts = ['<ul class="hit-refs">']
+    for reference in refs:
+        path = reference.get("path") or ""
+        start = reference.get("start_line")
+        end = reference.get("end_line")
+        href = view_url(library_id, path, start=start, end=end)
+        if reference.get("file_line_start") is not None:
+            href += f"#L{reference['file_line_start']}"
+        lines = f"第 {start} 行" if start == end else f"第 {start}–{end} 行"
+        page = reference.get("page")
+        page_text = f"，第 {page} 页" if page is not None else ""
+        badge = ""
+        if reference.get("status") in ("superseded", "expired"):
+            css = escape(reference["status"])
+            text = "被取代" if reference["status"] == "superseded" else "过期"
+            badge = f' <span class="badge {css}">{text}</span>'
+        title = reference.get("title") or path.rsplit("/", 1)[-1]
+        parts.append(
+            '<li class="hit-ref">'
+            f'<p class="hit-ref-where">{_link(title, href)}{badge} · {escape(lines + page_text)}</p>'
+            f'<pre class="hit-ref-text">{escape(reference.get("text") or "")}</pre>'
+            "</li>"
+        )
+    parts.append("</ul>")
+    return "\n".join(parts)
+
+
+def search_page(library_id):
+    """The page that holds only the search form of one library."""
+    base = f"/page/libraries/{escape(library_id)}"
+    content = (
+        '<section class="search-page">\n'
+        "<h1>检索</h1>\n"
+        f"{_search_form(f'{base}/search', 'search-waiting')}\n"
+        f'<p class="back-row">{_link("回到库", base)}</p>\n'
+        "</section>"
+    )
+    return document("检索", content)
+
+
+def search_result_page(library_id, body):
+    """The result of a search: the words asked, the words looked up, each hit with its sources."""
+    base = f"/page/libraries/{escape(library_id)}"
+    hits = body.get("hits") or []
+    queries = body.get("queries") or []
+    parts = [
+        '<section class="search-result">',
+        "<h1>检索结果</h1>",
+        f'<p class="search-query">检索词：{escape(body.get("query") or "")}</p>',
+        f'<p class="search-queries">实际查的词：{escape("、".join(str(word) for word in queries))}</p>',
+        f'<p class="search-count">找到 {len(hits)} 条</p>',
+    ]
+    if body.get("fallback"):
+        parts.append('<p class="fallback-note">文章里没找到对得上原文的，改在原文里找了。</p>')
+    for hit in hits:
+        parts.append(
+            '<article class="hit">\n'
+            + _hit_head(library_id, hit)
+            + f'\n<pre class="hit-snippet">{escape(hit.get("snippet") or "")}</pre>\n'
+            + "<h3>出处</h3>\n"
+            + _hit_refs(library_id, hit)
+            + "\n</article>"
+        )
+    if body.get("run_id"):
+        parts.append(f'<p class="run-id">处理记录：{escape(body["run_id"])}</p>')
+    parts.append(
+        "<h2>再查一次</h2>\n"
+        + _search_form(f"{base}/search", "search-again-waiting", query=body.get("query") or "")
+    )
+    parts.append(f'<p class="back-row">{_link("回到库", base)}</p>')
+    parts.append("</section>")
+    return document("检索结果", "\n".join(parts))
+
+
+def archive_confirm_page(library_id, title, name, revision):
+    """The page that asks whether to archive the library (LL-204): what archiving means, the
+    reason it is done, and the revision the step is taken at."""
+    base = f"/page/libraries/{escape(library_id)}"
+    content = (
+        '<section class="archive-confirm">\n'
+        f"<h1>归档 {escape(title or name)}</h1>\n"
+        '<ul class="what-happens">\n'
+        "<li>归档以后，这个库从库列表里消失，不能编译、提问、上传、检索，直到恢复。</li>\n"
+        "<li>库里的文件一个不删：整个目录挪到归档的地方，恢复时原样搬回来。</li>\n"
+        "<li>想好了再点：恢复要去库列表的「已归档的库」那一节。</li>\n"
+        "</ul>\n"
+        f'<form method="post" action="{base}/archive">\n'
+        '<label>原因（可不填） <input type="text" name="reason"></label>\n'
+        f'<input type="hidden" name="revision" value="{escape(revision)}">\n'
+        '<button type="submit">归档</button>\n'
+        "</form>\n"
+        f'<p><a class="back" href="{base}">回到库</a></p>\n'
+        "</section>"
+    )
+    return document(f"归档 {title or name}", content)
+
+
+def adopt_list_page(names):
+    """The page that lists the directories below ``topics/`` that no library holds yet (LL-204)."""
+    parts = ['<section class="adopt-list">', "<h1>接管 topics/ 下现成的目录</h1>"]
+    if not names:
+        parts.append('<p class="empty">topics/ 下没有还没接管的目录。</p>')
+    else:
+        rows = [
+            f'<li class="adopt-dir">{escape(name)} '
+            f"{_link('接管', '/page/libraries/adopt/confirm?' + urlencode({'name': name}))}</li>"
+            for name in names
+        ]
+        parts.append('<ul class="adopt-dirs">\n' + "\n".join(rows) + "\n</ul>")
+    parts.append('<p><a class="back" href="/page/libraries">回到库列表</a></p>')
+    parts.append("</section>")
+    return document("接管目录", "\n".join(parts))
+
+
+def adopt_confirm_page(name):
+    """The page that asks whether to adopt the directory ``name`` (LL-204): what adopting does,
+    and nothing else — the name is taken from the query, the confirmation from the form."""
+    content = (
+        '<section class="adopt-confirm">\n'
+        f"<h1>接管 {escape(name)}</h1>\n"
+        '<ul class="what-happens">\n'
+        "<li>这个目录从此是 LoreLibrary 的一个库，里面的文件一个不改地留着。</li>\n"
+        "<li>它要还不是 Git 仓库，就成了一个；是的话，加上两条本地配置。</li>\n"
+        "<li>它的 .gitignore 里没有 .lore/ 就加一行，然后提交一次。</li>\n"
+        "<li>登记表里多一条；标题和描述从它自己的 config.md 读。</li>\n"
+        "</ul>\n"
+        '<form method="post" action="/page/libraries/adopt">\n'
+        f'<input type="hidden" name="name" value="{escape(name)}">\n'
+        '<input type="hidden" name="confirm" value="yes">\n'
+        '<button type="submit">确认接管</button>\n'
+        "</form>\n"
+        '<p><a class="back" href="/page/libraries/adopt">回到接管列表</a></p>\n'
+        "</section>"
+    )
+    return document(f"接管 {name}", content)

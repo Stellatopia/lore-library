@@ -839,6 +839,151 @@ def test_sources_over_the_limit_are_refused_at_the_edge(compiled, monkeypatch):
     assert generate(client, library_id).json()["status"] == "completed"
 
 
+def body_lines(library, path):
+    body = library.read_source(path).body
+    lines = body.split("\n")
+    if lines and lines[-1] == "":
+        lines.pop()
+    return lines
+
+
+def test_an_over_limit_report_says_which_source_by_how_much_and_what_to_do(compiled, monkeypatch):
+    client, library_id, model, paths = compiled
+    library = client.app.state.libraries.get(library_id)
+    s1, s2 = shown_chars_of(library, [paths[0]]), shown_chars_of(library, [paths[1]])
+    limit = max(s1, s2)  # neither one alone is over it; the two together are
+    monkeypatch.setenv("LORE_LIBRARY_COMPILE_INPUT_CHARS", str(limit))
+    model.replies = {"plan": plan_reply(paths)}
+
+    report = generate(client, library_id).json()
+
+    assert report["status"] == "failed"
+    assert report["failure_reason"] == "compile-plan-invalid"
+    total = s1 + s2
+    assert {
+        "path": "articles[0].sources",
+        "code": "input-too-large",
+        "detail": f"{SLUG}: {total} characters",
+    } in report["errors"]
+    detail = report["failure_detail"]
+    assert "articles[0]" in detail and SLUG in detail and "考勤制度" in detail
+    assert str(total) in detail and str(limit) in detail and str(total - limit) in detail
+    for path, size in ((paths[0], s1), (paths[1], s2)):
+        lines = body_lines(library, path)
+        assert f"- {path}：{size} 个字符（{len(lines)} 行）" in detail
+    bigger, smaller = (paths[0], paths[1]) if s1 > s2 else (paths[1], paths[0])
+    assert detail.index(f"- {bigger}：") < detail.index(f"- {smaller}：")  # from large to small
+    assert "没有哪一份单独超过" in detail
+    assert "一份就超过上限" not in detail
+    assert "。。" not in detail and "。；" not in detail and "。，" not in detail
+    assert report["model_calls"] == 1
+
+
+def test_an_over_limit_report_names_a_source_that_alone_is_over(compiled, monkeypatch):
+    client, library_id, model, paths = compiled
+    library = client.app.state.libraries.get(library_id)
+    s1, s2 = shown_chars_of(library, [paths[0]]), shown_chars_of(library, [paths[1]])
+    big = paths[0] if s1 > s2 else paths[1]
+    if s1 == s2:  # the fixture does not promise which one is bigger; make one bigger here
+        body = library.read_source(paths[1]).body
+        client.post(
+            f"/v1/libraries/{library_id}/sources",
+            params={"filename": "overtime.md"},
+            content=body.encode("utf-8") + "再补充一段。\n".encode(),
+            headers={"Content-Type": "application/octet-stream"},
+        )
+        s1, s2 = shown_chars_of(library, [paths[0]]), shown_chars_of(library, [paths[1]])
+        big = paths[0] if s1 > s2 else paths[1]
+    monkeypatch.setenv("LORE_LIBRARY_COMPILE_INPUT_CHARS", str(max(s1, s2) - 1))
+    model.replies = {"plan": plan_reply(paths)}
+
+    report = generate(client, library_id).json()
+
+    assert report["status"] == "failed"
+    assert report["failure_reason"] == "compile-plan-invalid"
+    detail = report["failure_detail"]
+    assert "一份就超过上限" in detail and big in detail and "拆成几份" in detail
+    assert "没有哪一份单独超过" not in detail
+    assert report["model_calls"] == 1
+
+
+def test_two_over_limit_articles_get_a_block_each_in_order(compiled, monkeypatch):
+    client, library_id, model, paths = compiled
+    library = client.app.state.libraries.get(library_id)
+    size = shown_chars_of(library, paths)
+    monkeypatch.setenv("LORE_LIBRARY_COMPILE_INPUT_CHARS", str(size - 1))
+    plan = json.loads(plan_reply(paths))
+    second = dict(plan["articles"][0])
+    second["slug"] = "overtime-rules"
+    plan["articles"].append(second)
+    model.replies = {"plan": json.dumps(plan, ensure_ascii=False)}
+
+    report = generate(client, library_id).json()
+
+    assert report["failure_reason"] == "compile-plan-invalid"
+    detail = report["failure_detail"]
+    assert "第 1 篇" in detail and "第 2 篇" in detail
+    assert detail.index("articles[0].sources input-too-large：第 1 篇") < detail.index(
+        "articles[1].sources input-too-large：第 2 篇"
+    )
+    assert "。。" not in detail and "。；" not in detail and "。，" not in detail
+
+
+def test_a_source_missing_from_the_library_is_not_listed_in_the_size_report(compiled, monkeypatch):
+    client, library_id, model, paths = compiled
+    library = client.app.state.libraries.get(library_id)
+    s1 = shown_chars_of(library, [paths[0]])
+    monkeypatch.setenv("LORE_LIBRARY_COMPILE_INPUT_CHARS", str(s1 - 1))
+    plan = json.loads(plan_reply([paths[0]]))
+    plan["articles"][0]["sources"] = [paths[0], "raw/articles/no-such-file.md"]
+    model.replies = {"plan": json.dumps(plan, ensure_ascii=False)}
+
+    report = generate(client, library_id).json()
+
+    codes = [error["code"] for error in report["errors"]]
+    assert "source-not-found" in codes and "input-too-large" in codes
+    detail = report["failure_detail"]
+    assert "no-such-file.md：0 个字符" not in detail
+    assert f"- {paths[0]}：" in detail
+
+
+def test_the_default_limit_of_80000_is_said_in_the_report(compiled, monkeypatch):
+    client, library_id, model, paths = compiled
+    made = client.post("/v1/libraries", json={"name": "annual"})
+    library_id_2 = made.json()["id"]
+    big = "".join(f"第{number}行" + "字" * 94 + "\n" for number in range(1, 901))
+    answer = client.post(
+        f"/v1/libraries/{library_id_2}/sources",
+        params={"filename": "annual-report.md"},
+        content=big.encode("utf-8"),
+        headers={"Content-Type": "application/octet-stream"},
+    )
+    assert answer.status_code == 201
+    big_path = answer.json()["path"]
+    monkeypatch.delenv("LORE_LIBRARY_COMPILE_INPUT_CHARS", raising=False)
+    model.replies = {"plan": plan_reply([big_path])}
+
+    report = generate(client, library_id_2).json()
+
+    assert report["status"] == "failed"
+    assert report["failure_reason"] == "compile-plan-invalid"
+    assert "80000" in report["failure_detail"]
+
+
+def test_plan_fault_lines_without_the_numbers_falls_back_to_one_line():
+    from lore_library.files_compile import _plan_fault_lines
+
+    plan = {"articles": [{"slug": SLUG, "title": "考勤制度", "category": "reference", "sources": []}]}
+    errors = [{"path": "articles[0].sources", "code": "input-too-large", "detail": f"{SLUG}: 9 characters"}]
+
+    detail = _plan_fault_lines(errors, plan)
+
+    assert detail.splitlines() == [
+        "articles[0].sources input-too-large："
+        "这一篇的来源加起来太长；把其中一些分给别的文章或放进 not_covered，这篇给的标题是“考勤制度”。"
+    ]
+
+
 def test_the_plan_prompt_tells_how_to_write_a_slug(compiled):
     client, library_id, model, paths = compiled
     model.replies = {"plan": plan_reply(paths), f"write:{SLUG}": write_reply(paths)}

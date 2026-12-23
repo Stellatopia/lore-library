@@ -1,9 +1,16 @@
 name: CI
 
+# Trigger rules for tests:
+# - pull_request (opened, synchronize, reopened, re-run) and a push to main run
+#   only the tests selected for the change (tools/select_tests.py).
+# - workflow_dispatch is the only entry for the full non-model suite. It is for
+#   the final acceptance of feature/library-on-disk merging into main and is
+#   triggered by a person; no push or pull_request event runs the full suite.
 on:
   pull_request:
   push:
     branches: [main]
+  workflow_dispatch:  # 手动入口：feature/library-on-disk 合进 main 的最终验收（全量，不调真实模型），由人触发
 
 permissions:
   contents: read
@@ -65,11 +72,30 @@ jobs:
           ALTER ROLE lore_library_test SET search_path = public;
           SQL
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          fetch-depth: 0
       - uses: astral-sh/setup-uv@d4b2f3b6ecc6e67c4457f6d3e41ec42d3d0fcb86 # v5
         with:
           python-version: "3.12"
       - name: Sync locked dependencies
         run: uv sync --frozen
+      - name: Select tests for this change
+        if: github.event_name != 'workflow_dispatch'
+        env:
+          PR_BODY: ${{ github.event.pull_request.body }}
+          BASE_REF: ${{ github.base_ref }}
+          BEFORE_SHA: ${{ github.event.before }}
+          AFTER_SHA: ${{ github.event.after }}
+        run: |
+          if [ "$GITHUB_EVENT_NAME" = "pull_request" ]; then
+            git -c safe.directory="$PWD" fetch --no-tags origin "$BASE_REF"
+            set -- "origin/$BASE_REF...HEAD" --pr-body-env PR_BODY
+          elif [ "$BEFORE_SHA" = "0000000000000000000000000000000000000000" ]; then
+            set -- "HEAD~1...HEAD"
+          else
+            set -- "$BEFORE_SHA...$AFTER_SHA"
+          fi
+          uv run python tools/select_tests.py "$@" --list-file /tmp/selected-tests.txt
       - name: Lint
         run: |
           uv run ruff check .
@@ -78,7 +104,28 @@ jobs:
         env:
           LORE_LIBRARY_MIGRATION_URL: host=/var/run/postgresql user=postgres dbname=lore_library_test
         run: uv run python -m lore_library.migrate
-      - name: Test
+      - name: Test the selected tests
+        if: github.event_name != 'workflow_dispatch'
+        env:
+          LORELIBRARY_TEST_DATABASE_URL: postgresql://lore_library_test:ci@127.0.0.1:5432/lore_library_test
+          LORELIBRARY_TEST_ADMIN_URL: host=/var/run/postgresql user=postgres
+        run: |
+          if [ ! -s /tmp/selected-tests.txt ]; then
+            echo "本次改动没有选中的用例（只有文档改动等）；只跑了 Lint。"
+            exit 0
+          fi
+          # Use the identity of the isolated PostgreSQL instance provisioned by this job.
+          cluster_id=$(su postgres -c "psql -h /var/run/postgresql -d lore_library_test -At -v ON_ERROR_STOP=1 -c 'SELECT system_identifier FROM pg_control_system()'")
+          case "$cluster_id" in ''|*[!0-9]*) echo 'Invalid test cluster identity' >&2; exit 1;; esac
+          export LORELIBRARY_TEST_CLUSTER_ID="$cluster_id"
+          unset LORE_LIBRARY_TEST_LLM
+          # Permission-based refusals (an unwritable source root) are real only for a user that is
+          # not root, so the tests run as the image's unprivileged PostgreSQL user.
+          exec su --preserve-environment postgres -c "$PWD/.venv/bin/python -m pytest -q \
+            -p no:cacheprovider --rootdir='$PWD' -c '$PWD/pyproject.toml' \
+            -m 'not llm and not llm_basic and not llm_integration' \$(tr '\n' ' ' < /tmp/selected-tests.txt)"
+      - name: Test the full suite (feature/library-on-disk -> main acceptance, manual)
+        if: github.event_name == 'workflow_dispatch'
         env:
           LORELIBRARY_TEST_DATABASE_URL: postgresql://lore_library_test:ci@127.0.0.1:5432/lore_library_test
           LORELIBRARY_TEST_ADMIN_URL: host=/var/run/postgresql user=postgres
@@ -98,10 +145,40 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          fetch-depth: 0
       - uses: astral-sh/setup-uv@d4b2f3b6ecc6e67c4457f6d3e41ec42d3d0fcb86 # v5
         with:
           python-version: "3.12"
       - name: Sync locked dependencies
         run: uv sync --frozen
-      - name: Test the files storage
-        run: uv run pytest tests/files
+      - name: Select tests for this change
+        if: github.event_name != 'workflow_dispatch'
+        env:
+          PR_BODY: ${{ github.event.pull_request.body }}
+          BASE_REF: ${{ github.base_ref }}
+          BEFORE_SHA: ${{ github.event.before }}
+          AFTER_SHA: ${{ github.event.after }}
+        run: |
+          if [ "$GITHUB_EVENT_NAME" = "pull_request" ]; then
+            git -c safe.directory="$PWD" fetch --no-tags origin "$BASE_REF"
+            set -- "origin/$BASE_REF...HEAD" --pr-body-env PR_BODY
+          elif [ "$BEFORE_SHA" = "0000000000000000000000000000000000000000" ]; then
+            set -- "HEAD~1...HEAD"
+          else
+            set -- "$BEFORE_SHA...$AFTER_SHA"
+          fi
+          uv run python tools/select_tests.py "$@" --only-under tests/files --list-file /tmp/selected-files.txt
+      - name: Test the selected files-storage tests
+        if: github.event_name != 'workflow_dispatch'
+        run: |
+          if [ ! -s /tmp/selected-files.txt ]; then
+            echo "本次改动没有落在 tests/files 下的选中用例；跳过。"
+            exit 0
+          fi
+          exec uv run python -m pytest -q -p no:cacheprovider --rootdir "$PWD" -c "$PWD/pyproject.toml" \
+            -m 'not llm and not llm_basic and not llm_integration' \
+            $(tr '\n' ' ' < /tmp/selected-files.txt)
+      - name: Test the full files storage (feature/library-on-disk -> main acceptance, manual)
+        if: github.event_name == 'workflow_dispatch'
+        run: uv run pytest -q tests/files

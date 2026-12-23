@@ -10,8 +10,9 @@ shown. Nothing here writes a library file.
 import json
 import posixpath
 import re
+import time
 from pathlib import Path
-from urllib.parse import urlsplit
+from urllib.parse import urlencode, urlsplit
 
 from fastapi import APIRouter, Request
 from fastapi.responses import HTMLResponse, RedirectResponse, Response
@@ -23,23 +24,34 @@ from lore_library import frontmatter
 from lore_library.citations import CitationError, parse_article, split_lines, verify_article
 from lore_library.files_api import (
     CHANGES,
+    adopt_library,
+    archive_library_at,
     create_library,
     create_source,
     original_bytes,
     problem_for,
+    restore_library_at,
+    update_library_at,
 )
 from lore_library.files_ask import ask_route
-from lore_library.files_compile import generate_wiki, needs_recompile
+from lore_library.files_compile import generate_wiki, needs_recompile, survey
+from lore_library.files_index import status_of
+from lore_library.files_relations import list_relations
+from lore_library.files_search import _search_values, search_route
 from lore_library.files_versions import (
     _date,
+    _mark_articles,
     _reason,
     _source_id,
     expire_source_with,
+    history_content,
+    history_listing,
     reinstate_source_with,
+    remove_source_with,
     update_source_validity_with,
 )
 from lore_library.frontmatter import FrontmatterError
-from lore_library.library_disk import ARTICLE_CATEGORIES, RAW_TYPES
+from lore_library.library_disk import ARTICLE_CATEGORIES, RAW_TYPES, valid_name
 from lore_library.library_git import LibraryError
 from lore_library.page import render, views
 from lore_library.problems import Problem
@@ -112,6 +124,15 @@ async def form_text(request):
 
 async def empty_receive():
     return {"type": "http.request", "body": b"", "more_body": False}
+
+
+def json_receive(raw):
+    """A receive that answers the inner request of a page action with ``raw`` as its body."""
+
+    async def receive():
+        return {"type": "http.request", "body": raw, "more_body": False}
+
+    return receive
 
 
 class PageRoute(APIRoute):
@@ -283,7 +304,7 @@ def root():
 
 
 @pages.get("/page/libraries")
-def libraries(request: Request):
+async def libraries(request: Request):
     hub = request.app.state.hub
     records, warnings = hub.libraries("active")
     items = []
@@ -300,16 +321,75 @@ def libraries(request: Request):
                 "article_count": len(article_paths(snapshot.paths)),
             }
         )
-    return html(views.libraries_page(items, warnings))
+    archived_records, archived_warnings = hub.libraries("archived")
+    archived = []
+    for record in archived_records:
+        # The revision is counted on the repository of the archived library (LL-204): the page
+        # takes it from here, it does not open the directory itself.
+        revision = await run_in_threadpool(hub.archived_revision, record["name"])
+        archived.append(
+            {
+                "id": record["id"],
+                "name": record["name"],
+                "title": record.get("title") or record["name"],
+                "description": record.get("description") or "",
+                "revision": revision,
+            }
+        )
+    return html(views.libraries_page(items, warnings, archived=archived, archived_warnings=archived_warnings))
+
+
+@pages.get("/page/libraries/adopt")
+def adopt_list_page(request: Request):
+    """The directories below ``topics/`` that no registered library holds: the ones a page can
+    adopt. ``.archive`` and every dotted name are not libraries to adopt."""
+    hub = request.app.state.hub
+    try:
+        registered = set(hub.registry()["wikis"])
+    except LibraryError as error:
+        # A root that holds ``topics/`` alone has no registry yet (``_registry_maybe`` says so of
+        # it): every directory below ``topics/`` is one to adopt. A registry that is there and
+        # cannot be read had the service refuse to start, so it is not what this is.
+        if error.reason != "hub-misconfigured":
+            raise
+        registered = set()
+    topics = hub.path / "topics"
+    names = []
+    if topics.is_dir():
+        for path in sorted(topics.iterdir()):
+            if path.is_dir() and not path.name.startswith(".") and path.name not in registered:
+                names.append(path.name)
+    return html(views.adopt_list_page(names))
+
+
+@pages.get("/page/libraries/adopt/confirm")
+def adopt_confirm_page(name: str | None = None):
+    if not valid_name(name):
+        raise Problem("invalid-input")
+    return html(views.adopt_confirm_page(name))
+
+
+@pages.post("/page/libraries/adopt")
+async def adopt_submit_page(request: Request):
+    form = await form_text(request)
+    name = form.get("name")
+    if not valid_name(name) or form.get("confirm") != "yes":  # only the confirm page leads here
+        raise Problem("invalid-input")
+    response = await run_in_threadpool(adopt_library, request, {"name": name})
+    record = json.loads(response.body)
+    return RedirectResponse(f"/page/libraries/{record['id']}", status_code=303)
 
 
 @pages.get("/page/libraries/{library_id}")
-def library_page(request: Request, library_id: str):
+async def library_page(request: Request, library_id: str):
     library = request.app.state.libraries.get(library_id)
     snapshot = Snapshot(library)
     config = fields_of(snapshot, "config.md") or {}
     name = library.path.name
     title = str(config.get("title") or name)
+    # the description of the registry, as record_held reads it
+    _, entry = request.app.state.hub.entry(library_id)
+    revision = await run_in_threadpool(library.revision)
     paths = snapshot.paths
     articles = article_paths(paths)
     needs = sum(1 for path in articles if (fields := fields_of(snapshot, path)) and needs_recompile(fields))
@@ -328,8 +408,66 @@ def library_page(request: Request, library_id: str):
             tree,
             library_id=library_id,
             uncommitted=uncommitted_count(library),
+            revision=revision,
+            description=str(entry.get("description") or ""),
         )
     )
+
+
+def form_revision(form):
+    """The revision a page form carries, as a number; 422 when the form says none."""
+    raw = form.get("revision") or ""
+    if not raw.isdigit():
+        raise Problem("invalid-input")
+    return int(raw)
+
+
+@pages.post("/page/libraries/{library_id}/settings")
+async def settings_page(request: Request, library_id: str):
+    library = request.app.state.libraries.get(library_id)
+    form = await form_text(request)
+    title = form.get("title") or ""
+    description = form.get("description")
+    if not title and not description:
+        raise Problem("invalid-input")  # the interface takes a title or a description, at least one
+    values = {"title": title or None, "description": description}
+    for field, longest in CHANGES.items():
+        value = values.get(field)
+        if value is not None and (len(value) > longest or "\0" in value):
+            raise Problem("invalid-input")
+    await run_in_threadpool(update_library_at, request, library_id, library, form_revision(form), values)
+    return RedirectResponse(f"/page/libraries/{library_id}", status_code=303)
+
+
+@pages.get("/page/libraries/{library_id}/archive")
+async def archive_confirm_page(request: Request, library_id: str):
+    """The page that asks whether to archive the library: it disappears from the list until it is
+    restored, so this step is not done from a link alone."""
+    library = request.app.state.libraries.get(library_id)
+    name = library.path.name
+    title = str(library.config().get("title") or name)
+    revision = await run_in_threadpool(library.revision)
+    return html(views.archive_confirm_page(library_id, title, name, revision))
+
+
+@pages.post("/page/libraries/{library_id}/archive")
+async def archive_page(request: Request, library_id: str):
+    form = await form_text(request)
+    reason = (form.get("reason") or "").strip()
+    if len(reason) > 500 or "\0" in reason:
+        raise Problem("invalid-input")
+    await run_in_threadpool(
+        archive_library_at, request, library_id, form_revision(form), reason=reason or None
+    )
+    # The page of the library is gone with the archive: back to the list.
+    return RedirectResponse("/page/libraries", status_code=303)
+
+
+@pages.post("/page/libraries/{library_id}/restore")
+async def restore_page(request: Request, library_id: str):
+    form = await form_text(request)
+    await run_in_threadpool(restore_library_at, request, library_id, form_revision(form))
+    return RedirectResponse(f"/page/libraries/{library_id}", status_code=303)
 
 
 @pages.post("/page/libraries")
@@ -406,15 +544,73 @@ async def upload_page(request: Request, library_id: str):
     kind = form.get("type") or None
     if kind is not None and (not isinstance(kind, str) or kind not in RAW_TYPES):
         raise Problem("invalid-input")
-    response = await run_in_threadpool(create_source, library_id, (upload.filename, kind, data), library)
+
+    def given(name):
+        value = form.get(name)
+        return value if isinstance(value, str) and value.strip() else None
+
+    # The same fields the API takes of its query parameters, passed as they were given:
+    # create_source checks them, only once it knows the bytes are new.
+    given_fields = {
+        "valid_from": given("valid_from"),
+        "valid_until": given("valid_until"),
+        "status": None,
+        "reason": given("reason"),
+    }
+    response = await run_in_threadpool(
+        create_source, library_id, (upload.filename, kind, data, given_fields), library
+    )
     record = json.loads(response.body)
     return RedirectResponse(views.view_url(library_id, record["path"]), status_code=303)
+
+
+@pages.get("/page/libraries/{library_id}/backlog")
+async def backlog_page(request: Request, library_id: str):
+    """The three lists of the backlog: uncovered sources, flagged articles, stale articles."""
+    library = request.app.state.libraries.get(library_id)
+    survey_of = await run_in_threadpool(survey, library)
+    return html(views.backlog_page(library_id, survey_of))
+
+
+@pages.get("/page/libraries/{library_id}/relations")
+async def relations_page(request: Request, library_id: str):
+    """The lines of ``lore/relations.jsonl``, grouped into one table per kind."""
+    library = request.app.state.libraries.get(library_id)
+    body = await list_relations(request, library_id, library)
+    return html(views.relations_page(library_id, body.get("relations") or []))
+
+
+@pages.get("/page/libraries/{library_id}/index")
+async def index_page(request: Request, library_id: str):
+    """The status of the search index, read only: nothing is updated."""
+    library = request.app.state.libraries.get(library_id)
+    status = await run_in_threadpool(
+        status_of, request.app.state.qmd, request.app.state.qmd_home, library, False
+    )
+    return html(views.index_page(library_id, status))
+
+
+@pages.post("/page/libraries/{library_id}/index")
+async def rebuild_index_page(request: Request, library_id: str):
+    """The rebuild of the search index: every collection brought current, and how long it took."""
+    library = request.app.state.libraries.get(library_id)
+    began = time.monotonic()
+    status = await run_in_threadpool(
+        status_of, request.app.state.qmd, request.app.state.qmd_home, library, True
+    )
+    duration_s = round(time.monotonic() - began, 3)
+    return html(views.index_result_page(library_id, status, duration_s))
 
 
 @pages.post("/page/libraries/{library_id}/compile")
 async def compile_page(request: Request, library_id: str):
     library = request.app.state.libraries.get(library_id)
-    inner = Request(request.scope, empty_receive)
+    form = await form_text(request)
+    scope = form.get("scope") or "incremental"
+    if scope not in ("incremental", "all"):
+        raise Problem("invalid-input")
+    body = json.dumps({"scope": scope}).encode("utf-8")
+    inner = Request(request.scope, json_receive(body))
     report = await generate_wiki(inner, library_id, library)
     return html(views.compile_result_page(library_id, report))
 
@@ -429,6 +625,32 @@ async def ask_page(request: Request, library_id: str):
     body = await ask_route(request, library_id, {"question": question})
     title = str(library.config().get("title") or library.path.name)
     return html(views.ask_result_page(library_id, title, body))
+
+
+@pages.get("/page/libraries/{library_id}/search")
+def search_form_page(request: Request, library_id: str):
+    """The page that holds only the search form of one library (LL-208)."""
+    request.app.state.libraries.get(library_id)  # 404 as the error page when it is unknown
+    return html(views.search_page(library_id))
+
+
+@pages.post("/page/libraries/{library_id}/search")
+async def search_page(request: Request, library_id: str):
+    """The search of one library: the form values checked here, the JSON route of the same
+    interface does the search and writes the record (LL-208)."""
+    library = request.app.state.libraries.get(library_id)
+    form = await form_text(request)
+    raw_top_k = (form.get("top_k") or "").strip()
+    if not raw_top_k:
+        top_k = 5
+    else:
+        try:
+            top_k = int(raw_top_k)
+        except ValueError:
+            raise Problem("invalid-input") from None
+    values = _search_values({"query": form.get("query") or "", "top_k": top_k})
+    body = await search_route(request, library_id, values, library)
+    return html(views.search_result_page(library_id, body))
 
 
 @pages.get("/page/libraries/{library_id}/view")
@@ -462,11 +684,15 @@ def source_view(snapshot, library, library_id, path, start, end):
     source = raw_source_of(snapshot, path)
     text = snapshot.text(path)
     head, _ = frontmatter.split(text)
+    try:
+        fields = frontmatter.load(head)
+    except FrontmatterError:
+        fields = {}  # a head that cannot be read costs the meta block alone, not the body
     count = len(split_lines(source.body))
     highlight = line_range(start, end, count)
     body_html = render.source_body_html(source.body, line_offset=source.line_offset, highlight=highlight)
     title = source.title or path.rsplit("/", 1)[-1]
-    page = views.source_page(head, body_html, title=title, status=source.status)
+    page = views.source_page(head, body_html, title=title, status=source.status, fields=fields)
     try:
         records = library.sources()
     except LibraryError:
@@ -479,7 +705,9 @@ def source_view(snapshot, library, library_id, path, start, end):
             if record["status"] == "current" and record["source_id"] != mine["source_id"]
         ]
         page += views.source_actions(library_id, mine["source_id"], mine["frontmatter"], others)
-    return title, page
+        page += views.source_danger_zone(library_id, mine["source_id"])
+    back = views.view_url(library_id, path, start=start, end=end)
+    return title, views.history_link(library_id, path, back=back) + page
 
 
 def superseded_by_path(library, body):
@@ -538,6 +766,47 @@ async def validity_page(request: Request, library_id: str, source_id: str):
     )
     body["superseded_by_path"] = superseded_by_path(library, body)
     return html(views.source_result_page(library_id, "validity", body))
+
+
+@pages.get("/page/libraries/{library_id}/sources/{source_id}/remove")
+async def remove_confirm_page(request: Request, library_id: str, source_id: str):
+    """The page that asks before the removal (LL-207): what goes away, which articles change."""
+    library = request.app.state.libraries.get(library_id)
+    record = library.record(source_id)  # 404 / 422 as the error page
+    path = record["path"]
+    fields = record["frontmatter"]
+
+    def marked():
+        return _mark_articles(library, path)[1::]
+
+    affected, warnings = await run_in_threadpool(marked)
+    title = fields.get("title") or path.rsplit("/", 1)[-1].removesuffix(".md")
+    back = views.view_url(library_id, path)
+    return html(
+        views.remove_confirm_page(
+            library_id,
+            source_id,
+            title,
+            fields.get("lore_filename"),
+            fields.get("lore_format") == "pdf",
+            affected,
+            warnings,
+            back,
+        )
+    )
+
+
+@pages.post("/page/libraries/{library_id}/sources/{source_id}/remove")
+async def remove_page(request: Request, library_id: str, source_id: str):
+    """The removal itself, only from the confirm page: a checkbox and a reason before it goes."""
+    library = request.app.state.libraries.get(library_id)
+    form = await form_text(request)
+    if form.get("confirm") != "yes":
+        raise Problem("invalid-input", detail="要勾“我知道这一步撤不回”才能删除")
+    reason = _reason(form.get("reason"))
+    body = await run_in_threadpool(remove_source_with, request, library_id, source_id, library, reason=reason)
+    body["reason"] = reason
+    return html(views.source_result_page(library_id, "remove", body))
 
 
 def wiki_view(snapshot, library_id, path):
@@ -647,7 +916,8 @@ def wiki_view(snapshot, library_id, path):
         + views.citation_table(rows)
     )
     title = str(fields.get("title") or path.rsplit("/", 1)[-1].removesuffix(".md"))
-    return title, content
+    link = views.history_link(library_id, path, back=views.view_url(library_id, path))
+    return title, link + content
 
 
 def markdown_view(snapshot, path):
@@ -663,6 +933,48 @@ def markdown_view(snapshot, path):
     except FrontmatterError:
         pass
     return title, views.markdown_page(head, body)
+
+
+@pages.get("/page/libraries/{library_id}/history")
+async def history_page(request: Request, library_id: str, path: str | None = None, back: str | None = None):
+    """The commits that changed one file, newest first, as the versions interface lists them.
+
+    The file does not have to exist now: a removed file still has its history.
+    """
+    library = request.app.state.libraries.get(library_id)
+    path = checked_path(path)
+    back = safe_back(back)
+    listing = await run_in_threadpool(history_listing, library, path, 100)
+    return html(views.history_page(library_id, path, back, listing))
+
+
+@pages.get("/page/libraries/{library_id}/history/view")
+async def revision_view(
+    request: Request,
+    library_id: str,
+    path: str | None = None,
+    revision: str | None = None,
+    back: str | None = None,
+):
+    """One revision of one file, as that commit holds it, said not to be the current content.
+
+    ``revision`` is the number of a revision of the library, or a commit id. The original of a
+    PDF revision is answered as bytes, as a download.
+    """
+    library = request.app.state.libraries.get(library_id)
+    path = checked_path(path)
+    back = safe_back(back)
+    if not revision:
+        raise Problem("invalid-input")
+    answer = await run_in_threadpool(history_content, library, path, revision)
+    if not isinstance(answer, dict):
+        answer.headers["Content-Disposition"] = f'attachment; filename="{path.rsplit("/", 1)[-1]}"'
+        return secure(answer)
+    snapshot = Snapshot(library)
+    sidebar = views.sidebar_html(library_id, snapshot.paths, marks_of(snapshot))
+    if not back:
+        back = f"/page/libraries/{library_id}/history?{urlencode({'path': path})}"
+    return html(views.revision_page(library_id, path, back, answer, sidebar))
 
 
 @pages.get("/page/static/{name}")

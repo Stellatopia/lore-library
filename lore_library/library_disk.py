@@ -238,15 +238,20 @@ def _generated(path):
 
 # ---- a raw file -----------------------------------------------------------------------------
 
+LORE_FIELDS = {"lore_valid_from", "lore_valid_until", "lore_status", "lore_reason"}
 
-def raw_file(filename, data, *, ingested, kind=None, body=None, taken=(), more=None):
+
+def raw_file(filename, data, *, ingested, kind=None, body=None, taken=(), more=None, lore=None):
     """The raw file of one upload: where it goes below ``raw/``, and its bytes.
 
     ``data`` is the upload as it was. A text upload (md, csv, jsonl) is the body as it is, byte for
     byte; for a PDF the body is the text that was extracted and ``data`` its original bytes.
     ``ingested`` is the day of the upload, ``taken`` the names the directory holds already, ``more``
     fields only a PDF has. ``kind`` is the directory below ``raw/``; by default it follows the
-    format of the upload. Nothing is written here.
+    format of the upload. ``lore`` holds the validity the upload was given (``lore_valid_from``,
+    ``lore_valid_until``, ``lore_status``, ``lore_reason``), written into the front matter after the
+    ``lore_status`` line; what was not given is not written. A key outside those four is a
+    ``ValueError``. Nothing is written here.
     """
     if not isinstance(filename, str) or not isinstance(data, bytes):
         raise ValueError("a file name and bytes are required")
@@ -276,6 +281,10 @@ def raw_file(filename, data, *, ingested, kind=None, body=None, taken=(), more=N
         "lore_line_count": count_lines(body),
         "lore_status": "current",
     }
+    if lore is not None:
+        if not LORE_FIELDS >= set(lore):
+            raise ValueError(f"the validity of an upload is one of {', '.join(sorted(LORE_FIELDS))}")
+        fields.update(lore)
     fields.update(more or {})
     path = f"{RAW}/{kind}/{_raw_name(ingested, title, data, taken)}"
     content = _file(fields, body)
@@ -969,7 +978,7 @@ class DiskLibrary:
             if fields.get("lore_format") == "pdf":
                 pages = self._pages(path, fields)
             try:
-                return make_raw_source(path, _load(self._root, path), pages)
+                return make_raw_source(path, _load(self._root, path), pages, pages.starts if pages else None)
             except SourceFileError as error:
                 raise LibraryError("invalid-source-file", str(error)) from None
 

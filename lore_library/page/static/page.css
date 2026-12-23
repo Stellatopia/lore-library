@@ -260,11 +260,150 @@ body {
   margin-left: 0.4rem;
 }
 
+/* the irreversible operation stands apart from the version forms (LL-207) */
+.source-danger {
+  margin-top: 0.75rem;
+  padding-top: 0.5rem;
+  border-top: 1px dashed var(--line);
+}
+
+.danger-link {
+  color: var(--failed);
+}
+
+.remove-confirm .remove-warning {
+  color: var(--failed);
+  font-weight: 600;
+}
+
 .source-now,
 .affected-articles,
 .deleted-articles,
-.changed-sources {
+.changed-sources,
+.backlog-list,
+.warnings {
   padding-left: 1.2rem;
+}
+
+/* LL-204: the settings form, the archive link and the confirmation pages, the archived section
+   of the list and the pages that adopt a directory of llm-wiki. */
+.settings,
+.archive-confirm,
+.adopt-list,
+.adopt-confirm {
+  max-width: 48rem;
+}
+
+.settings label,
+.archive-confirm label,
+.adopt-confirm label {
+  display: block;
+  margin: 0.4rem 0;
+}
+
+.archive-link {
+  margin-top: 1rem;
+}
+
+.what-happens,
+.archived-libraries,
+.adopt-dirs {
+  padding-left: 1.2rem;
+}
+
+.archived-libraries li,
+.adopt-dirs li {
+  margin: 0.6rem 0;
+}
+
+.archived-libraries form {
+  margin-top: 0.4rem;
+}
+
+.reads {
+  margin-top: 0.75rem;
+}
+
+.section-note,
+.form-note {
+  color: var(--muted);
+  margin: 0.25rem 0 0.5rem;
+}
+
+.relation-table {
+  border-collapse: collapse;
+  width: 100%;
+  margin-bottom: 1rem;
+}
+
+.relation-table th,
+.relation-table td {
+  border: 1px solid var(--line);
+  padding: 0.25rem 0.5rem;
+  text-align: left;
+  vertical-align: top;
+}
+
+.index-collection,
+.index-current,
+.index-duration,
+.index-engine {
+  margin: 0.4rem 0;
+}
+
+.history-link {
+  margin: 0 0 0.5rem;
+}
+
+.history-summary {
+  color: var(--muted);
+  margin: 0.25rem 0 0.5rem;
+}
+
+.history-table {
+  border-collapse: collapse;
+  width: 100%;
+  margin-bottom: 1rem;
+}
+
+.history-table th,
+.history-table td {
+  border: 1px solid var(--line);
+  padding: 0.25rem 0.5rem;
+  text-align: left;
+  vertical-align: top;
+}
+
+.revision-text {
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+
+.search-page,
+.search-result {
+  max-width: 60rem;
+}
+
+.hit {
+  border: 1px solid var(--line);
+  border-radius: 0.25rem;
+  margin: 0.75rem 0;
+  padding: 0.5rem 1rem;
+}
+
+.hit-head {
+  margin: 0.25rem 0;
+}
+
+.hit-layer,
+.hit-no-source {
+  color: var(--muted);
+}
+
+.hit-snippet,
+.hit-ref-text {
+  overflow-x: auto;
+  white-space: pre-wrap;
 }
 
 @media (max-width: 720px) {

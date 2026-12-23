@@ -27,7 +27,7 @@ import re
 import sys
 import threading
 from contextlib import contextmanager
-from datetime import UTC, datetime
+from datetime import UTC, date, datetime
 from typing import Annotated
 
 from fastapi import APIRouter, Depends, Request
@@ -38,13 +38,13 @@ from starlette.requests import ClientDisconnect
 from lore_library import contracts
 from lore_library.citations import check_citation, make_citation
 from lore_library.clock import today
-from lore_library.config import FILES, Settings
+from lore_library.config import FILES, MOST_PAGE_CONTEXT_PAGES, Settings
 from lore_library.library_disk import LORE, RAW, RAW_TYPES, DiskLibrary, raw_file
 from lore_library.library_git import LibraryError
 from lore_library.library_hub import HUB, STATUSES, TOPICS, LibraryHub
 from lore_library.pdf_extract import PDF_MAGIC, PdfRejected, extract_pdf
 from lore_library.problems import Problem
-from lore_library.source_view import read_lines
+from lore_library.source_view import page_around, read_lines
 from lore_library.sources import FORMATS, MAX_BYTES, check_text, count_lines, validate_name
 
 LIBRARY_CONTRACT = "library-and-sources.openapi.json"
@@ -105,7 +105,18 @@ def locked(runtime_dir, root):
 
 
 @contextmanager
-def started(app, *, root, runtime_dir, libraries, max_upload_bytes=None, model=None, hooks=None, qmd=None):
+def started(
+    app,
+    *,
+    root,
+    runtime_dir,
+    libraries,
+    max_upload_bytes=None,
+    page_context_pages=None,
+    model=None,
+    hooks=None,
+    qmd=None,
+):
     """Have the service hold, while it runs, what every route under ``files`` needs. It is what
     ``lifespan`` runs, in order:
 
@@ -126,7 +137,11 @@ def started(app, *, root, runtime_dir, libraries, max_upload_bytes=None, model=N
     """
     try:
         settings = Settings.from_env(
-            storage=FILES, root=root, runtime_dir=runtime_dir, max_upload_bytes=max_upload_bytes
+            storage=FILES,
+            root=root,
+            runtime_dir=runtime_dir,
+            max_upload_bytes=max_upload_bytes,
+            page_context_pages=page_context_pages,
         )
     except ValueError as error:
         refuse(str(error))
@@ -490,7 +505,9 @@ def list_libraries(request: Request):
     items = []
     for found in records[offset : offset + limit]:  # the page alone is read
         if found["status"] == "archived":
-            items.append(unopened(found))  # no route opens an archived library: its record is all there is
+            # No route opens an archived library: its revision is counted on its repository by one
+            # Git process (LL-204), the one restoring it needs. Its times stay null.
+            items.append(unopened(found, hub.archived_revision(found["name"])))
         else:
             # The one object the service holds for this library, not closed here: opened again for
             # each listing, it would recover the repository under a write in progress.
@@ -513,10 +530,17 @@ def update_library(
     library_id: str,
     library: DiskLibrary = Depends(opened_library),  # noqa: B008 - as the design writes it
 ):
+    seen = revision_seen(request)
+    return update_library_at(request, library_id, library, seen, values)
+
+
+def update_library_at(request: Request, library_id: str, library: DiskLibrary, seen: int, values: dict):
+    """The change of the title and the description of the library ``library``, at the revision
+    ``seen`` the caller declared: what the route does once the request is read. The page routes
+    call it with the values of their form, which they checked themselves."""
     hub = request.app.state.hub
     if "description" in values and values["description"] is None:
         values["description"] = ""  # a description given as null clears it, as under ``postgres``
-    seen = revision_seen(request)
     held = record_held(hub, library)
     # What changes nothing is not written and moves no revision, as under ``postgres``. The
     # revision is looked at first, as it is for a change that writes: another one is 412.
@@ -535,18 +559,26 @@ def update_library(
 
 @libraries.post(ITEM + "/archive", operation_id="archiveLibrary")
 def archive_library(request: Request, library_id: str):
+    seen = revision_seen(request)
+    return archive_library_at(request, library_id, seen)
+
+
+def archive_library_at(request: Request, library_id: str, seen: int, reason: str | None = None):
+    """The archiving of the library ``library_id`` at the revision ``seen`` the caller declared:
+    what the route does once the request is read. The page routes call it with the revision of
+    their form and the reason their confirmation page took (``reason`` is ``None`` unless one was
+    given; the Issue's signature sketch omits it, but the reason is to be written in the registry).
+    The JSON route takes no reason: it has no request body."""
     # No ``opened_library`` here: the status in the registry is read first. An archived library is
     # answered as it is, 200 and nothing written, as under ``postgres``; that door would say 409.
     hub, libraries = request.app.state.hub, request.app.state.libraries
     name, entry = registered(hub, library_id)
-    seen = revision_seen(request)
     if entry.get("status") == "archived":
-        # Said as a listing says it, which is the one place that reads an archived library's
-        # ``config.md`` (the root does, from its record): no revision to compare, no ETag to give.
-        return unopened(record_of(hub, "archived", library_id))
+        # Said as a listing says it, revision and all (LL-204): no revision to compare, no ETag to give.
+        return unopened(record_of(hub, "archived", library_id), hub.archived_revision(name))
     library = libraries.get(library_id)
     title = title_of(library)  # read while the library is open: it is not opened once it is archived
-    revision, _ = hub.archive(library_id, expected_revision=seen)
+    revision, _ = hub.archive(library_id, expected_revision=seen, reason=reason)
     libraries.forget(library_id)  # the directory was moved: the object is stale
     # Said from what the root gave and from the entry as it wrote it, not from a new listing: the
     # step succeeded, and a library beside it that cannot be listed is no reason to say otherwise.
@@ -556,11 +588,18 @@ def archive_library(request: Request, library_id: str):
 
 @libraries.post(ITEM + "/restore", operation_id="restoreLibrary")
 def restore_library(request: Request, library_id: str):
+    seen = revision_seen(request)
+    return restore_library_at(request, library_id, seen)
+
+
+def restore_library_at(request: Request, library_id: str, seen: int):
+    """The restoring of the library ``library_id`` at the revision ``seen`` the caller declared:
+    what the route does once the request is read. The page routes call it with the revision their
+    listing of the archived libraries gave."""
     # No ``opened_library`` here either: an archived library, the one there is to restore, is
     # refused by that door.
     hub, libraries = request.app.state.hub, request.app.state.libraries
     name, entry = registered(hub, library_id)
-    seen = revision_seen(request)
     if entry.get("status") != "archived":  # in use already: 200 and nothing written, as under ``postgres``
         library = libraries.get(library_id)
         if library.revision() != seen:
@@ -587,29 +626,122 @@ UPLOAD_FORMATS = {**FORMATS, ".pdf": "pdf"}  # the suffix of an upload, its form
 LINE_MOST = 400  # lines of a body one request to the lines of a source reads
 CONTEXT_MOST = 20  # lines of context around a range a resolve gives, as under ``postgres``
 KEY = "k1"  # the key of the one citation a resolve or a verify makes of the request
+VALIDITY = ("valid_from", "valid_until", "status", "reason")  # what an upload may be given besides
+DATE = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}")  # a day of the calendar, as the front matter writes it
+LORE_STATUSES = ("current", "expired")  # what an upload may be marked from the start
+
+
+def dated(value, name):
+    """``value`` as a day of the calendar: ``YYYY-MM-DD`` and a day there is. Anything else is 422,
+    the ``detail`` naming the parameter, what was received and what was asked."""
+    if isinstance(value, str) and DATE.fullmatch(value):
+        try:
+            date.fromisoformat(value)
+        except ValueError:
+            pass
+        else:
+            return value
+    raise Problem("invalid-input", detail=f"`{name}` 收到 {value!r}，要 YYYY-MM-DD，而且是日历上有的日子")
+
+
+def check_validity(valid_from, valid_until, status, reason):
+    """The validity one upload is given, checked the way ``PATCH`` checks it: the days are days of
+    the calendar, the reason a text of 1 to 500 characters once trimmed, the status one of
+    ``current`` and ``expired``. What comes back is the ``lore_`` fields of what was given; a
+    status of ``current``, or none, is the line ``raw_file`` writes anyway.
+
+    A ``valid_from`` after the ``valid_until`` is 422. A status of ``superseded`` is 422: what
+    supersedes a source is said by ``expire``. A source that is current and already past its
+    ``valid_until`` is 422, the day itself still being within the validity.
+    """
+    from lore_library.files_versions import CURRENT_PAST_DETAIL  # noqa: PLC0415 - it imports this module
+
+    lore = {}
+    days = {}
+    for name, value in (("valid_from", valid_from), ("valid_until", valid_until)):
+        if value is not None:
+            days[name] = dated(value, name)
+    if (
+        days.get("valid_from") is not None
+        and days.get("valid_until") is not None
+        and days["valid_from"] > days["valid_until"]
+    ):
+        raise Problem(
+            "invalid-input",
+            detail=(
+                f"有效期从哪天不能晚于到哪天：`valid_from` 收到 {days['valid_from']}，"
+                f"`valid_until` 收到 {days['valid_until']}"
+            ),
+        )
+    if status is not None:
+        if status == "superseded":
+            raise Problem(
+                "invalid-input",
+                detail=(
+                    "`status` 收到 'superseded'：上传时不能直接标成被取代，"
+                    "先上传，再对它用 `expire` 并带 `replaced_by`"
+                ),
+            )
+        if status not in LORE_STATUSES:
+            raise Problem("invalid-input", detail=f"`status` 收到 {status!r}，只能填 `current` 或 `expired`")
+    if reason is not None:
+        if not isinstance(reason, str):
+            raise Problem("invalid-input", detail=f"`reason` 收到 {reason!r}，要一段文字")
+        text = reason.strip()
+        if not 1 <= len(text) <= 500:
+            raise Problem(
+                "invalid-input",
+                detail=f"`reason` 去掉首尾空白后收到 {len(text)} 个字符，要 1 到 500 个字符",
+            )
+        lore["lore_reason"] = text
+    lore.update({"lore_" + name: value for name, value in days.items()})
+    if status == "expired":
+        lore["lore_status"] = "expired"
+    if (
+        (status or "current") == "current"
+        and "valid_until" in days
+        and days["valid_until"] < today().isoformat()
+    ):
+        raise Problem("invalid-input", detail=CURRENT_PAST_DETAIL)
+    return lore
 
 
 async def upload_request(request: Request):
-    """``(filename, type, data)`` of one upload: the name and the optional type from the query, the
-    bytes of the body, at most the limit of its extension of them within ``UPLOAD_DEADLINE``
-    seconds. A PDF takes ``LORE_LIBRARY_MAX_UPLOAD_BYTES``, a text upload 1 MiB.
+    """``(filename, type, data, lore)`` of one upload: the name and the optional type from the
+    query, the four optional fields of its validity, the bytes of the body, at most the limit of
+    its extension of them within ``UPLOAD_DEADLINE`` seconds. A PDF takes
+    ``LORE_LIBRARY_MAX_UPLOAD_BYTES``, a text upload 1 MiB. ``lore`` is the validity as it was
+    given, what ``create_source`` checks and turns into the front matter ``raw_file`` writes
+    besides its own lines.
 
-    A second ``filename``, an unknown query parameter, a ``type`` that is not one of the five, or
-    two of them, is 422. Not ``application/octet-stream``, or encoded another way than identity, is
-    415. A longer or stalled body is rejected with 413 or 408 and its connection closed: the rest
-    of the request is neither read nor buffered.
+    A second ``filename``, an unknown query parameter, a ``type`` that is not one of the five, two
+    of them, is 422. Not
+    ``application/octet-stream``, or encoded another way than identity, is 415. A longer or stalled
+    body is rejected with 413 or 408 and its connection closed: the rest of the request is neither
+    read nor buffered.
+
+    The validity is returned as it was given, not checked here: the bytes the library holds already
+    are answered 200 without the four fields being looked at, so ``create_source`` checks them only
+    once it knows the bytes are new.
     """
     names = request.query_params.getlist("filename")
     kinds = request.query_params.getlist("type")
-    if len(names) != 1 or set(request.query_params) - {"filename", "type"} or len(kinds) > 1:
+    given = {name: request.query_params.getlist(name) for name in VALIDITY}
+    if (
+        len(names) != 1
+        or set(request.query_params) - {"filename", "type", *VALIDITY}
+        or len(kinds) > 1
+        or any(len(values) > 1 for values in given.values())
+    ):
         raise invalid()
     if kinds and kinds[0] not in RAW_TYPES:
         raise invalid()
+    lore = {name: values[0] if values else None for name, values in given.items()}
     filename = names[0]
     suffix = suffix_of(filename)
     limit = request.app.state.settings.max_upload_bytes if suffix == ".pdf" else MAX_BYTES
     data = await receive(request, limit)
-    return filename, kinds[0] if kinds else None, data
+    return filename, kinds[0] if kinds else None, data, lore
 
 
 async def receive(request: Request, limit: int):
@@ -667,13 +799,14 @@ def check_upload(filename, kind, data):
         check_text(data)
 
 
-def pdf_changes(filename, data, kind, taken):
+def pdf_changes(filename, data, kind, taken, lore=None):
     """The three files one PDF upload adds to the library, by path: the original as it was sent,
     below ``lore/originals/``; the raw file, whose body is the text that was extracted; and the
     position map of its pages, below ``lore/sources/``.
 
     A PDF the extraction refuses raises 415, the reason of the refusal in ``detail``; nothing is
-    written. ``taken`` are the names the directory below ``raw/`` holds already. What comes back is
+    written. ``taken`` are the names the directory below ``raw/`` holds already. ``lore`` is the
+    validity of the upload, what ``raw_file`` writes into its front matter. What comes back is
     the path of the raw file, the three files, and how many lines the body of the raw file has.
     """
     try:
@@ -687,11 +820,19 @@ def pdf_changes(filename, data, kind, taken):
         kind=kind,
         taken=taken,
         body=extracted.text.encode("utf-8"),
+        lore=lore,
         more={
             "content_format": "pdf",
             "page_count": extracted.page_count,
             "extraction_tool": extracted.tool,
             "extraction_status": "ok",
+            # the pages without text, when there are any; a front-matter value may be a list of
+            # strings, so the page numbers go in as strings
+            **(
+                {"textless_pages": [str(page) for page in extracted.textless_pages]}
+                if extracted.textless_pages
+                else {}
+            ),
         },
     )
     name = path.rsplit("/", 1)[-1].removesuffix(".md")
@@ -766,6 +907,8 @@ def source_body(library_id, record, versions, revision):
     )
     if said["format"] == "pdf" and "page_count" in record["frontmatter"]:
         said["page_count"] = int(record["frontmatter"]["page_count"])  # a PDF says the pages it has
+        raw_textless = record["frontmatter"].get("textless_pages", [])  # the pages of it without text
+        said["textless_pages"] = sorted(int(page) for page in raw_textless)
     return said
 
 
@@ -790,22 +933,24 @@ def create_source(
     The name and the bytes are checked first: an extension the library does not take is 415, more
     than the limit of the extension is 413, bytes that are not what the format asks are 422. The
     bytes the library holds already are answered 200, as they were answered the first time, and
-    nothing is written. A new upload goes where its ``type`` puts it, else where its extension
+    nothing is written — the validity the upload carried is neither checked nor applied. A new
+    upload goes where its ``type`` puts it, else where its extension
     does (``.md`` below ``raw/articles/``, ``.csv`` and ``.jsonl`` below ``raw/data/``, ``.pdf``
     below ``raw/papers/``): what others left uncommitted is committed by ``sync`` first, then
     ``apply`` swaps the files in and commits them once, under the lock of the library. A PDF adds
     three files in that one commit: its original, its raw file and its position map.
     """
-    filename, kind, data = upload
+    filename, kind, data, lore = upload
     check_upload(filename, kind, data)
     digest = hashlib.sha256(data).hexdigest()
     if (record := held_source(library, digest)) is None:
+        lore = check_validity(*(upload[3][name] for name in VALIDITY))
         taken = library.raw_names(kind)  # every name of the directory, readable or not
         if suffix_of(filename) == ".pdf":
-            path, changes, lines = pdf_changes(filename, data, kind, taken)
+            path, changes, lines = pdf_changes(filename, data, kind, taken, lore=lore)
             summary = f"{path} ({lines} lines)"  # the ingest of a PDF names its raw file and its lines
         else:
-            path, content = raw_file(filename, data, ingested=today(), taken=taken, kind=kind)
+            path, content = raw_file(filename, data, ingested=today(), taken=taken, kind=kind, lore=lore)
             changes, summary = {path: content}, filename
         library.sync()
         library.apply(changes, "ingest", summary)
@@ -912,14 +1057,49 @@ def read_content(
     """
     record = library.record(source_id)
     start, end = integer_query(request, "start_line"), integer_query(request, "end_line")
-    if (start is None) != (end is None):
+    page = integer_query(request, "page")
+    asked = "context_pages" in request.query_params
+    pages = integer_query(request, "context_pages") if asked else None
+    if pages is not None and pages > MOST_PAGE_CONTEXT_PAGES:
         raise invalid()
-    if start is None:
+    if page is not None and start is not None:
+        raise invalid()  # one page, or a range of lines, not both
+    if (start is None) != (end is None):
+        raise invalid()  # a range names both of its ends, or neither
+    if start is None and page is None:
+        # The bytes of the original: no page of context is asked for here.
+        if asked:
+            raise invalid()
         return original_bytes(library, record)
+    # The pages of context the answer brings when it brings lines: what the request asked for, else
+    # the default of the setting; a read of one page expands only when the request asked. Zero
+    # brings none.
+    count = pages if asked else (0 if page is not None else request.app.state.settings.page_context_pages)
+    source = library.read_source(record["path"])
+    if page is not None:
+        starts = source.page_starts
+        if starts is None or not 1 <= page <= len(starts):
+            raise invalid()  # a page named that no source without pages can answer
+        last = record["line_count"]
+        ends = starts[page] - 1 if page < len(starts) else last
+        around = page_around(source, starts[page - 1], ends, count)
+        assert around is not None
+        centre, first_page, last_page, first, last = around
+        answer = {
+            "source_id": record["source_id"],
+            "path": record["path"],
+            "start_line": first,
+            "end_line": last,
+            "content_sha256": record["content_sha256"],  # the body as it is on disk, not as it was stored
+            "lines": [line_of(line) for line in read_lines(source, first, last)],
+        }
+        if count > 0:
+            answer["context_pages"] = {"page": centre, "from": first_page, "to": last_page}
+        return answer
     if not 1 <= start <= end <= record["line_count"] or end - start + 1 > LINE_MOST:
         raise invalid()
-    lines = read_lines(library.read_source(record["path"]), start, end)
-    return {
+    lines = read_lines(source, start, end)
+    answer = {
         "source_id": record["source_id"],
         "path": record["path"],
         "start_line": start,
@@ -927,6 +1107,17 @@ def read_content(
         "content_sha256": record["content_sha256"],  # the body as it is on disk, not as it was stored
         "lines": [line_of(line) for line in lines],
     }
+    around = page_around(source, start, end, count)
+    if around is not None and count > 0:
+        _, first_page, last_page, first, last = around
+        near = read_lines(source, first, last)
+        answer.update(
+            context="\n".join(line.text for line in near),
+            context_start_line=first,
+            context_end_line=last,
+            context_pages={"page": around[0], "from": first_page, "to": last_page},
+        )
+    return answer
 
 
 def integer_query(request, name):
@@ -969,17 +1160,34 @@ async def resolve_source(
     evidence here is 200 ``failed``, the reason in ``error``: no source, no such range, a range of
     more than ``LINE_MOST`` lines, another content. Anything else is 422.
     """
-    values = await json_body(request, {"source_ref", "context_lines", "quote"}, {"source_ref"})
+    values = await json_body(
+        request, {"source_ref", "context_lines", "context_pages", "quote"}, {"source_ref"}
+    )
     context = values.get("context_lines", 0)
     if not whole(context) or not 0 <= context <= CONTEXT_MOST:
         raise invalid()
+    given_pages = values.get("context_pages")
+    if given_pages is not None and (
+        not whole(given_pages) or not 0 <= given_pages <= MOST_PAGE_CONTEXT_PAGES
+    ):
+        raise invalid()
+    if given_pages is not None and given_pages > 0 and context > 0:
+        raise invalid()  # one kind of context at a time
+    # When the request names no context at all, the default of the setting holds; when it names a
+    # context_pages of 0, the answer carries none. A context_lines above 0 keeps the answer as it
+    # was before pages of context existed.
+    pages = (
+        None
+        if context > 0
+        else (given_pages if given_pages is not None else request.app.state.settings.page_context_pages)
+    )
     quote = values.get("quote")
     if quote is not None and not isinstance(quote, str):
         raise invalid()
-    return await run_in_threadpool(resolved, library, library_id, values["source_ref"], context, quote)
+    return await run_in_threadpool(resolved, library, library_id, values["source_ref"], context, quote, pages)
 
 
-def resolved(library, library_id, ref, context_lines, quote):
+def resolved(library, library_id, ref, context_lines, quote, context_pages=None):
     """The answer of one resolve: ``failed`` with the reason, or the lines, the context asked for
     and the check of the quote."""
     failure = {"status": "failed", "content_hash_verified": False, "library_id": library_id}
@@ -1049,7 +1257,21 @@ def resolved(library, library_id, ref, context_lines, quote):
         "text": "\n".join(line.text for line in lines),
         "lines": [line_of(line) for line in lines],
     }
-    if context_lines:
+    if context_pages:
+        # Pages of context, around the range: the whole pages on both sides, the ``## Page N``
+        # headings among them. A source without pages carries none of it, and neither does one
+        # where the setting or the request asked for no pages.
+        around = page_around(source, start, end, context_pages)
+        if around is not None:
+            page, first_page, last_page, first, last = around
+            near = read_lines(source, first, last)
+            result.update(
+                context="\n".join(line.text for line in near),
+                context_start_line=first,
+                context_end_line=last,
+                context_pages={"page": page, "from": first_page, "to": last_page},
+            )
+    elif context_lines:
         first, last = max(1, start - context_lines), min(record["line_count"], end + context_lines)
         around = read_lines(source, first, last)
         result.update(

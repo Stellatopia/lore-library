@@ -207,7 +207,7 @@
       "get": {
         "operationId": "listLibraries",
         "summary": "List libraries",
-        "description": "The libraries whose directory is there and whose config.md can be read, by name. A library that is registered and cannot be read is left out and said in the log of the service. A library in use carries its revision; the listing has no ETag. An archived library is listed only with status archived or all, and from its entry in wikis.json and its config.md alone, no route opening it: its revision, created_at and updated_at are null. The revision restoring an archived library needs is the one archiving it answered.",
+        "description": "The libraries whose directory is there and whose config.md can be read, by name. A library that is registered and cannot be read is left out and said in the log of the service. A library in use carries its revision; the listing has no ETag. An archived library is listed only with status archived or all, and from its entry in wikis.json and its config.md alone, no route opening it: its created_at and updated_at are null, and its revision is the number of commits of its repository, counted by one Git process — the revision restoring it needs. The listing has no ETag.",
         "parameters": [
           {
             "name": "status",
@@ -270,7 +270,7 @@
                       "title": "Attendance",
                       "description": "The old rules",
                       "status": "archived",
-                      "revision": null,
+                      "revision": 3,
                       "path": "topics/.archive/attendance",
                       "created_at": null,
                       "updated_at": null
@@ -916,7 +916,7 @@
       "post": {
         "operationId": "archiveLibrary",
         "summary": "Archive a library",
-        "description": "No request body. What others left uncommitted is committed first, the library is moved below topics/.archive/, and the entry of the library in wikis.json says archived: one commit in the library, so its revision grows by one. The revision of If-Match is compared before anything is written. The answer gives that revision and the entry of the library as the root wrote it; the library is not opened once it is archived, so created_at and updated_at are null. Asked of a library that is archived already: 200, the library as a listing gives it (a null revision, and no ETag), and nothing is written; If-Match is not compared, an archived library having no revision to compare. An archived library cannot be read or changed until it is restored; the revision restoring it needs is the one archiving it answered.",
+        "description": "No request body. What others left uncommitted is committed first, the library is moved below topics/.archive/, and the entry of the library in wikis.json says archived: one commit in the library, so its revision grows by one. The revision of If-Match is compared before anything is written. The answer gives that revision and the entry of the library as the root wrote it; the library is not opened once it is archived, so created_at and updated_at are null. Asked of a library that is archived already: 200, the library as a listing gives it (its revision counted on its repository, and no ETag), and nothing is written; If-Match is not compared, an archived library having no revision to compare. An archived library cannot be read or changed until it is restored; the revision restoring it needs is the one a listing of the archived libraries gives.",
         "parameters": [
           {
             "name": "If-Match",
@@ -1133,7 +1133,7 @@
       "post": {
         "operationId": "restoreLibrary",
         "summary": "Restore an archived library",
-        "description": "No request body. What others left uncommitted is committed first, the library is moved back below topics/, and the entry of the library in wikis.json says active again: one commit in the library, so its revision grows by one. The revision of If-Match is compared before anything is written; it is the one archiving the library answered, which the caller keeps: a listing does not open an archived library. The answer gives that revision and what the library says where it is now. Asked of a library that is in use: 200, the library as reading it gives it, and nothing is written; the revision of If-Match is compared first.",
+        "description": "No request body. What others left uncommitted is committed first, the library is moved back below topics/, and the entry of the library in wikis.json says active again: one commit in the library, so its revision grows by one. The revision of If-Match is compared before anything is written; it is the one a listing of the archived libraries gives, counted on the repository of the archived library. The answer gives that revision and what the library says where it is now. Asked of a library that is in use: 200, the library as reading it gives it, and nothing is written; the revision of If-Match is compared first.",
         "parameters": [
           {
             "name": "If-Match",
@@ -1350,7 +1350,7 @@
       "post": {
         "operationId": "createSource",
         "summary": "Ingest a source",
-        "description": "The body is the raw bytes of one file (Markdown, CSV or JSONL in UTF-8, or a PDF with a text layer), sent as application/octet-stream. The name to keep is the query parameter filename; the directory below raw/ is the query parameter type, else the one the extension puts the file in (.md articles, .csv and .jsonl data, .pdf papers). One commit of the library (ingest), so its revision grows by one; what others left uncommitted is committed by sync first. A PDF adds three files in that one commit: the original below lore/originals/, the raw file whose body is the text that was extracted below raw/papers/, and the position map of its pages below lore/sources/papers/. A PDF the extraction refuses is 415, the reason in detail, nothing written. The id of the source is the 64 digits of the sha256 of the upload, the original bytes. The same bytes the library holds already: 200, the source as it was answered the first time, and nothing is written. A text upload is at most 1 MiB, a PDF at most LORE_LIBRARY_MAX_UPLOAD_BYTES.",
+        "description": "The body is the raw bytes of one file (Markdown, CSV or JSONL in UTF-8, or a PDF with a text layer), sent as application/octet-stream. The name to keep is the query parameter filename; the directory below raw/ is the query parameter type, else the one the extension puts the file in (.md articles, .csv and .jsonl data, .pdf papers). The validity the source is given is written into the front matter of its raw file (lore_valid_from, lore_valid_until, lore_status, lore_reason), what was given only; it can be changed later by updateSourceValidity. A bad day (not YYYY-MM-DD, or no day of the calendar), a valid_from after the valid_until, a current source already past its valid_until, a status other than current and expired, or a reason of more than 500 characters or none once trimmed, is 422. The same bytes the library holds already: 200, the source as it was answered the first time, and nothing is written, the validity of that upload not looked at. One commit of the library (ingest), so its revision grows by one; what others left uncommitted is committed by sync first. A PDF adds three files in that one commit: the original below lore/originals/, the raw file whose body is the text that was extracted below raw/papers/, and the position map of its pages below lore/sources/papers/. A PDF the extraction refuses is 415, the reason in detail, nothing written: refused is one where no page holds a line of text, a scanned document that needs OCR first, which this service does not do; a PDF with some pages of text is taken, its pages without text recorded in textless_pages. The id of the source is the 64 digits of the sha256 of the upload, the original bytes. A text upload is at most 1 MiB, a PDF at most LORE_LIBRARY_MAX_UPLOAD_BYTES.",
         "parameters": [
           {
             "name": "filename",
@@ -1377,6 +1377,50 @@
               ],
               "description": "The directory of raw/ the source goes below. Absent: the one its extension names. A PDF takes only papers, another value is 422."
             }
+          },
+          {
+            "name": "valid_from",
+            "in": "query",
+            "schema": {
+              "type": "string",
+              "format": "date",
+              "description": "The day the validity of the source begins, YYYY-MM-DD, a day of the calendar, written into lore_valid_from. Another day is 422. After valid_until is 422. Absent: not written. The same bytes the library holds already: these four parameters are neither checked nor applied."
+            },
+            "example": "2026-01-01"
+          },
+          {
+            "name": "valid_until",
+            "in": "query",
+            "schema": {
+              "type": "string",
+              "format": "date",
+              "description": "The last day of the validity of the source, the day itself included, YYYY-MM-DD, a day of the calendar, written into lore_valid_until. Another day is 422. Before valid_from is 422. Before today while the status is current is 422; use expire for that. Absent: not written. The same bytes the library holds already: these four parameters are neither checked nor applied."
+            },
+            "example": "2026-12-31"
+          },
+          {
+            "name": "status",
+            "in": "query",
+            "schema": {
+              "type": "string",
+              "enum": [
+                "current",
+                "expired"
+              ],
+              "description": "The status of the source from the start, written into lore_status. superseded is 422: what supersedes a source is said by expire, with replaced_by. Any other value is 422. Absent: current. The same bytes the library holds already: these four parameters are neither checked nor applied."
+            },
+            "example": "expired"
+          },
+          {
+            "name": "reason",
+            "in": "query",
+            "schema": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 500,
+              "description": "Why the source is valid as it is, written into lore_reason. A text of 1 to 500 characters once trimmed; another length is 422. Absent: not written. The same bytes the library holds already: these four parameters are neither checked nor applied."
+            },
+            "example": "年度准则，年底换版"
           }
         ],
         "requestBody": {
@@ -1465,6 +1509,7 @@
                       "line_count": 4096,
                       "status": "current",
                       "page_count": 187,
+                      "textless_pages": [],
                       "valid_from": null,
                       "valid_until": null,
                       "reason": null,
@@ -1874,6 +1919,26 @@
             "minimum": 1
           },
           "description": "The last line of the body to read. At most the line_count of the source, and at most 400 lines with start_line."
+        },
+        {
+          "name": "context_pages",
+          "in": "query",
+          "schema": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 5,
+            "default": 1
+          },
+          "description": "With start_line and end_line, or with page: whole pages of context of a PDF around them, given all the same. When the request names none, the default holds, and the default is what LORE_LIBRARY_PAGE_CONTEXT_PAGES says on the service. A source without pages ignores it. Without start_line, end_line or page — reading the bytes of the original — 422."
+        },
+        {
+          "name": "page",
+          "in": "query",
+          "schema": {
+            "type": "integer",
+            "minimum": 1
+          },
+          "description": "Of a PDF: read the whole page N, from its first line to its last, the 400-line limit not applying. Beyond the pages the PDF has, or on a source without pages: 422. Given with start_line or end_line: 422. With context_pages, the lines are the pages around page N and the answer says which in context_pages."
         }
       ],
       "get": {
@@ -1902,20 +1967,49 @@
                 "schema": {
                   "$ref": "#/components/schemas/SourceLines"
                 },
-                "example": {
-                  "source_id": "9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08",
-                  "path": "raw/articles/2026-12-22-attendance.md",
-                  "start_line": 3,
-                  "end_line": 3,
-                  "content_sha256": "2c26b46b68ffc68ff99b453c1d30413413422d706483bfa0f98a5e886266e7ae",
-                  "lines": [
-                    {
-                      "line": 3,
-                      "file_line": 18,
-                      "page": null,
-                      "text": "全职员工每个工作日工作八小时。"
+                "examples": {
+                  "plain": {
+                    "value": {
+                      "source_id": "9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08",
+                      "path": "raw/articles/2026-12-22-attendance.md",
+                      "start_line": 3,
+                      "end_line": 3,
+                      "content_sha256": "2c26b46b68ffc68ff99b453c1d30413413422d706483bfa0f98a5e886266e7ae",
+                      "lines": [
+                        {
+                          "line": 3,
+                          "file_line": 18,
+                          "page": null,
+                          "text": "全职员工每个工作日工作八小时。"
+                        }
+                      ]
                     }
-                  ]
+                  },
+                  "paged": {
+                    "value": {
+                      "source_id": "9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08",
+                      "path": "raw/papers/2026-12-22-annual-report.md",
+                      "start_line": 41,
+                      "end_line": 84,
+                      "content_sha256": "2c26b46b68ffc68ff99b453c1d30413413422d706483bfa0f98a5e886266e7ae",
+                      "lines": [
+                        {
+                          "line": 41,
+                          "file_line": 56,
+                          "page": 2,
+                          "text": "## Page 2"
+                        }
+                      ],
+                      "context": "## Page 1\n营业收入增长 24%。\n## Page 2\n截至二零二四年六月三十日止财年的 10-K 表格。",
+                      "context_start_line": 38,
+                      "context_end_line": 128,
+                      "context_pages": {
+                        "page": 2,
+                        "from": 1,
+                        "to": 3
+                      }
+                    }
+                  }
                 }
               }
             }
@@ -2121,6 +2215,38 @@
                       ],
                       "citation": {
                         "ok": true
+                      }
+                    }
+                  },
+                  "paged": {
+                    "value": {
+                      "status": "resolved",
+                      "library_id": "95c4f9df-1fbe-49d9-8275-f330287cc956",
+                      "source_id": "9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08",
+                      "version": 7,
+                      "path": "raw/papers/2026-12-22-annual-report.md",
+                      "filename": "annual-report.pdf",
+                      "start_line": 41,
+                      "end_line": 44,
+                      "line_count": 400,
+                      "content_sha256": "2c26b46b68ffc68ff99b453c1d30413413422d706483bfa0f98a5e886266e7ae",
+                      "content_hash_verified": true,
+                      "text": "截至二零二四年六月三十日止财年的 10-K 表格。",
+                      "lines": [
+                        {
+                          "line": 41,
+                          "file_line": 56,
+                          "page": 2,
+                          "text": "截至二零二四年六月三十日止财年的 10-K 表格。"
+                        }
+                      ],
+                      "context": "## Page 1\n营业收入增长 24%。\n## Page 2\n截至二零二四年六月三十日止财年的 10-K 表格。",
+                      "context_start_line": 38,
+                      "context_end_line": 128,
+                      "context_pages": {
+                        "page": 2,
+                        "from": 1,
+                        "to": 3
                       }
                     }
                   },
@@ -2841,7 +2967,7 @@
             ],
             "minimum": 1,
             "readOnly": true,
-            "description": "The number of commits of the library, whoever made them. Null where the library is not opened: an archived library in a listing, or asked to be archived again."
+            "description": "The number of commits of the library, whoever made them. Counted on the library's repository by one Git process: for an archived library in a listing this is the revision restoring it needs — the same revision answering a second archive request carries — while its created_at and updated_at are null."
           },
           "path": {
             "type": "string",
@@ -3051,6 +3177,14 @@
             "minimum": 1,
             "description": "The pages of a PDF source. Away for a source of another format."
           },
+          "textless_pages": {
+            "type": "array",
+            "items": {
+              "type": "integer",
+              "minimum": 1
+            },
+            "description": "The pages of a PDF source from which no text could be extracted, each numbered from one, not repeated, in order; the body keeps their page markers and one note line under each. A PDF source has the field, empty when every page has text; away for a source of another format."
+          },
           "valid_from": {
             "type": [
               "string",
@@ -3196,6 +3330,43 @@
             "items": {
               "$ref": "#/components/schemas/SourceLine"
             }
+          },
+          "context": {
+            "type": "string",
+            "description": "The pages of context around the lines, joined with line feeds, the ``## Page N`` headings among them. There when the read brought pages of context: a context_pages above 0, given or by default, of a source that has pages."
+          },
+          "context_start_line": {
+            "type": "integer",
+            "minimum": 1,
+            "description": "The first line of the context, when the answer carries one."
+          },
+          "context_end_line": {
+            "type": "integer",
+            "minimum": 1,
+            "description": "The last line of the context, when the answer carries one."
+          },
+          "context_pages": {
+            "type": "object",
+            "description": "The pages of context, when the read of a PDF brought them: the page the read is centred on — with page given, the page asked for — and the first and the last page the lines run over. With page given there is no context string: the lines themselves are the pages around.",
+            "required": [
+              "page",
+              "from",
+              "to"
+            ],
+            "properties": {
+              "page": {
+                "type": "integer",
+                "minimum": 1
+              },
+              "from": {
+                "type": "integer",
+                "minimum": 1
+              },
+              "to": {
+                "type": "integer",
+                "minimum": 1
+              }
+            }
           }
         }
       },
@@ -3255,6 +3426,13 @@
             "maximum": 20,
             "default": 0,
             "description": "Lines of context around the range, as under postgres."
+          },
+          "context_pages": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 5,
+            "default": 1,
+            "description": "Whole pages of context around the range, of a PDF source: the page the range is on and this many pages on both sides, given all the same. When the request names none, the default holds, and the default is what LORE_LIBRARY_PAGE_CONTEXT_PAGES says on the service. Given together with a context_lines above 0: 422, one kind of context at a time. A source without pages ignores it."
           },
           "quote": {
             "type": "string",
@@ -3350,15 +3528,41 @@
           },
           "context": {
             "type": "string",
-            "description": "The context asked for, joined with line feeds. There when the request gave context_lines above 0."
+            "description": "The context asked for, joined with line feeds, the ``## Page N`` headings of a PDF among them. There when the request brought context: a context_lines above 0, or pages of context of a source that has pages."
           },
           "context_start_line": {
             "type": "integer",
-            "minimum": 1
+            "minimum": 1,
+            "description": "The first line of the context, when the answer carries one."
           },
           "context_end_line": {
             "type": "integer",
-            "minimum": 1
+            "minimum": 1,
+            "description": "The last line of the context, when the answer carries one."
+          },
+          "context_pages": {
+            "type": "object",
+            "description": "The pages of context of a PDF source, when the answer carries them: the page start_line is on, and the first and the last page the context runs over.",
+            "required": [
+              "page",
+              "from",
+              "to"
+            ],
+            "properties": {
+              "page": {
+                "type": "integer",
+                "minimum": 1,
+                "description": "The page the first line of the reference is on."
+              },
+              "from": {
+                "type": "integer",
+                "minimum": 1
+              },
+              "to": {
+                "type": "integer",
+                "minimum": 1
+              }
+            }
           },
           "citation": {
             "type": "object",
