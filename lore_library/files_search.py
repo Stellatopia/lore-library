@@ -296,6 +296,29 @@ class SearchOutcome:
     retrieval: dict
     fallback: bool
     queries: list[str]
+    qmd_unavailable: bool = False
+    index_missing: bool = False
+
+
+def _unavailable_outcome(query, library, detail=None) -> SearchOutcome:
+    """What a search answers when QMD cannot be used: no hits, the fallback marker, and a warning
+    in the processing record saying why."""
+    wiki_id = str(library.config().get("wiki_id"))
+    warning = "QMD unavailable"
+    if detail:
+        warning += f": {detail}"
+    retrieval = {
+        "libraries": [
+            {
+                "library_id": wiki_id,
+                "wiki": {"queries": [query], "hits": 0, "verified_refs": 0},
+            }
+        ],
+        "rejected": [],
+        "article_errors": [],
+        "warnings": [warning],
+    }
+    return SearchOutcome([], retrieval, True, [query], qmd_unavailable=True, index_missing=False)
 
 
 def _records_of(library):
@@ -543,14 +566,55 @@ def _map_raw_hit(hit, library, wiki_id, library_name, library_title, revision, r
 
 def search_library(library: DiskLibrary, query: str, top_k: int, call, home) -> SearchOutcome:
     """Search the Wiki of ``library`` for ``query``; when there is no hit or none of its hits has
-    a verified reference, search ``raw/`` as well. Every read sees the work tree as it is."""
-    from lore_library.files_index import collection_names, ensure_current
+    a verified reference, search ``raw/`` as well. Every read sees the work tree as it is. When
+    QMD is unavailable or fails, the request falls back instead of raising; when the index had
+    not been built for the library, ``index_missing`` says so and it is built on demand."""
+    from lore_library.files_index import built_of, collection_names, qmd_reachable
 
     wiki_id = str(library.config().get("wiki_id"))
     config = library.config()
     library_name = library.path.name
     library_title = config.get("title") or library_name
     wiki_name, raw_name = collection_names(wiki_id)
+    if not qmd_reachable(call):
+        return _unavailable_outcome(query, library)
+    index_missing = not built_of(home, library)
+    try:
+        return _search_built(
+            library,
+            query,
+            top_k,
+            call,
+            home,
+            wiki_id,
+            wiki_name,
+            raw_name,
+            library_name,
+            library_title,
+            index_missing,
+        )
+    except Problem as error:
+        if error.kind != "runtime-unavailable":
+            raise
+        return _unavailable_outcome(query, library, error.detail)
+
+
+def _search_built(
+    library,
+    query,
+    top_k,
+    call,
+    home,
+    wiki_id,
+    wiki_name,
+    raw_name,
+    library_name,
+    library_title,
+    index_missing,
+) -> SearchOutcome:
+    """``search_library`` once QMD answered its probe; any QMD failure still propagates here."""
+    from lore_library.files_index import ensure_current
+
     if not ensure_current(call, home, library, "wiki"):
         wiki_hits, wiki_queries = [], [query]
     else:
@@ -592,7 +656,14 @@ def search_library(library: DiskLibrary, query: str, top_k: int, call, home) -> 
         "article_errors": found["article_errors"],
         "warnings": found["warnings"],
     }
-    return SearchOutcome(mapped_wiki + raw_mapped, retrieval, fallback, queries)
+    return SearchOutcome(
+        mapped_wiki + raw_mapped,
+        retrieval,
+        fallback,
+        queries,
+        qmd_unavailable=False,
+        index_missing=index_missing,
+    )
 
 
 # -- the search of several libraries -----------------------------------------------------------
@@ -630,7 +701,12 @@ def search_libraries(libraries, query, top_k, call, home) -> SearchOutcome:
             if word not in queries:
                 queries.append(word)
     return SearchOutcome(
-        merge_by_rank(outcomes), retrieval, any(outcome.fallback for outcome in outcomes), queries
+        merge_by_rank(outcomes),
+        retrieval,
+        any(outcome.fallback for outcome in outcomes),
+        queries,
+        qmd_unavailable=any(outcome.qmd_unavailable for outcome in outcomes),
+        index_missing=any(outcome.index_missing for outcome in outcomes),
     )
 
 
@@ -729,6 +805,8 @@ def _answer_search(request, query, outcome, library_id):
         "engine": "qmd",
         "mode": "bm25",
         "fallback": outcome.fallback,
+        "qmd_unavailable": outcome.qmd_unavailable,
+        "index_missing": outcome.index_missing,
         "hits": hits,
     }
     run = new_run(request.app.state.runtime_dir, "search", library_id)

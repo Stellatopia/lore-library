@@ -226,7 +226,45 @@ def _search_form(action, waiting_id, query=None):
     )
 
 
-def library_page(title, name, overview, tree, *, library_id, uncommitted=0, revision=None, description=""):
+def _index_health_fields(status):
+    """The health lines shared by the library page and the index status pages: whether QMD is
+    reachable, whether the index was built for this library, and when it last succeeded."""
+    health = status.get("health")
+    if health is None:
+        if status.get("qmd_available") is False:
+            health = "unavailable"
+        elif status.get("built") is False:
+            health = "missing"
+        elif status.get("built") is True:
+            health = "available"
+    if health == "unavailable":
+        qmd, index = "不可用", "不可用"
+    elif health == "missing":
+        qmd, index = "可用", "缺失"
+    elif health == "available":
+        qmd, index = "可用", "已建过"
+    else:
+        qmd, index = "未知", "未知"
+    last = status.get("last_updated_at")
+    return [
+        f'<p class="index-qmd">QMD：{qmd}</p>',
+        f'<p class="index-built">索引：{index}</p>',
+        f'<p class="index-updated">上次成功更新：{escape(last) if last else "没有"}</p>',
+    ]
+
+
+def library_page(
+    title,
+    name,
+    overview,
+    tree,
+    *,
+    library_id,
+    uncommitted=0,
+    revision=None,
+    description="",
+    index_status=None,
+):
     """The page of one library: the tree on the left, the overview on the right, the form that
     changes the title and the description (LL-204) and the link to the archive confirmation."""
     notice = ""
@@ -274,9 +312,10 @@ def library_page(title, name, overview, tree, *, library_id, uncommitted=0, revi
         '<button type="submit">全量编译</button>\n'
         '<span id="compile-all-waiting" class="waiting"></span>\n'
         "</form>\n"
-        '<p class="form-note">全量编译把每份来源都当作没覆盖、每篇文章都当作待重写，比平时慢得多。</p>\n'
+        f'<p class="form-note">全量编译把每份来源都当作没覆盖、每篇文章都当作待重写，比平时慢得多。</p>\n'
         "<h2>索引</h2>\n"
-        f'<form method="post" action="{base}/index" data-waiting="#index-rebuild-waiting">\n'
+        + ("".join(_index_health_fields(index_status)) + "\n" if index_status is not None else "")
+        + f'<form method="post" action="{base}/index" data-waiting="#index-rebuild-waiting">\n'
         '<button type="submit">重建索引</button>\n'
         '<span id="index-rebuild-waiting" class="waiting"></span>\n'
         "</form>\n"
@@ -953,6 +992,7 @@ def _index_fields(status, duration=None):
     wiki, raw = collections.get("wiki"), collections.get("raw")
     raw_files = status.get("raw_files")
     parts = [
+        *_index_health_fields(status),
         '<p class="index-engine">引擎：'
         f"{escape(status.get('engine') or '')}，方式：{escape(status.get('mode') or '')}</p>",
         '<p class="index-collection">wiki collection：'
@@ -1194,8 +1234,13 @@ def search_result_page(library_id, body):
         f'<p class="search-queries">实际查的词：{escape("、".join(str(word) for word in queries))}</p>',
         f'<p class="search-count">找到 {len(hits)} 条</p>',
     ]
-    if body.get("fallback"):
-        parts.append('<p class="fallback-note">文章里没找到对得上原文的，改在原文里找了。</p>')
+    if body.get("qmd_unavailable"):
+        parts.append('<p class="fallback-note qmd-unavailable">QMD 不可用，这次检索回退了。</p>')
+    else:
+        if body.get("fallback"):
+            parts.append('<p class="fallback-note">文章里没找到对得上原文的，改在原文里找了。</p>')
+        if body.get("index_missing"):
+            parts.append('<p class="fallback-note index-missing">索引还没建过，这次先建了再查。</p>')
     for hit in hits:
         parts.append(
             '<article class="hit">\n'

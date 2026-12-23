@@ -152,9 +152,43 @@ def test_the_index_status_page_only_reads(env):
     response = client.get(f"/page/libraries/{library_id}/index")
     assert response.status_code == 200, response.text
     assert "qmd" in response.text and "bm25" in response.text
+    assert "QMD：可用" in response.text
+    assert "索引：缺失" in response.text
+    assert "上次成功更新：没有" in response.text
     assert "索引落后了" in response.text and "索引是最新的" not in response.text
     assert fake.only("update") == []
     assert re.search(r'<form[^>]*action="[^"]*/index"[^>]*data-waiting', response.text)
+
+
+def test_the_index_status_page_after_a_build_shows_the_update_time(env):
+    client, library_id, *_ = env
+    rebuilt = post(client, f"/page/libraries/{library_id}/index")
+    assert rebuilt.status_code == 200, rebuilt.text
+    assert "QMD：可用" in rebuilt.text
+    assert "索引：已建过" in rebuilt.text
+    assert "上次成功更新：没有" not in rebuilt.text
+    response = client.get(f"/page/libraries/{library_id}/index")
+    assert "索引是最新的" in response.text
+
+
+def test_the_index_status_page_says_when_qmd_is_stopped(env):
+    client, library_id, library, fake, _ = env
+    fake.available = False
+    response = client.get(f"/page/libraries/{library_id}/index")
+    assert response.status_code == 200, response.text
+    assert "QMD：不可用" in response.text
+    assert "索引：缺失" not in response.text
+    library_page = client.get(f"/page/libraries/{library_id}")
+    assert library_page.status_code == 200, library_page.text
+    assert "QMD：不可用" in library_page.text
+
+
+def test_the_library_page_index_area_shows_qmd_availability(env):
+    client, library_id, *_ = env
+    page = client.get(f"/page/libraries/{library_id}")
+    assert page.status_code == 200, page.text
+    assert "QMD：可用" in page.text
+    assert "索引：缺失" in page.text
 
 
 def test_the_rebuild_index_page_reports_the_duration(env):
@@ -264,6 +298,16 @@ def test_the_compile_page_says_the_index_failed_when_the_update_fails(env):
     assert response.status_code == 200, response.text
     assert "检索索引：失败" in response.text
     assert "检索索引：已更新" not in response.text
+
+
+def test_the_compile_page_says_the_index_failed_when_qmd_is_stopped(env):
+    client, library_id, library, fake, model = env
+    fake.available = False
+    response = compile_two_sources(client, library_id, model)
+    assert response.status_code == 200, response.text
+    assert "检索索引：失败" in response.text
+    assert "检索索引：没执行" not in response.text
+    assert fake.only("update") == []
 
 
 def test_the_compile_page_of_an_empty_library_says_nothing_was_updated(env):

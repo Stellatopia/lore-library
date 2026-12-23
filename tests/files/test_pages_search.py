@@ -170,12 +170,13 @@ def test_bad_form_input_is_a_422_page(search_env):
         assert "invalid-input" in response.text
 
 
-def test_a_qmd_failure_is_a_503_page(search_env):
+def test_a_qmd_failure_is_a_fallback_page(search_env):
     client, library_id, library, fake, _paths, _collection = search_env
     fake.fail_search = True
     response = post(client, f"/page/libraries/{library_id}/search", data={"query": "年假"})
-    assert response.status_code == 503, response.text
-    assert "状态码：503" in response.text
+    assert response.status_code == 200, response.text
+    assert "QMD 不可用，这次检索回退了" in response.text
+    assert "找到 0 条" in response.text
 
 
 def test_the_search_form_takes_only_the_same_origin(search_env):

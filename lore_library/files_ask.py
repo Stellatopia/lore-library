@@ -938,6 +938,10 @@ def _response(
     usage,
     duration_s,
     run_ok,
+    *,
+    fallback=False,
+    qmd_unavailable=False,
+    index_missing=False,
 ):
     return {
         "question": question,
@@ -953,6 +957,9 @@ def _response(
         "usage": usage,
         "duration_s": duration_s,
         "run_ok": run_ok,
+        "fallback": fallback,
+        "qmd_unavailable": qmd_unavailable,
+        "index_missing": index_missing,
     }
 
 
@@ -1021,10 +1028,8 @@ def _ask(
     try:
         return _ask_body(question, pairs, model, articles_limit, evidence_chars, qmd, home, run, started)
     except Exception as error:  # noqa: BLE001 - the catch-all is the point
-        if isinstance(error, Problem) and error.kind == "runtime-unavailable":
-            code = "runtime-unavailable"
-        else:
-            code = "internal-error"
+        unavailable = isinstance(error, Problem) and error.kind == "runtime-unavailable"
+        code = "runtime-unavailable" if unavailable else "internal-error"
         detail = f"{type(error).__name__}: {error}"
         LOGGER.exception("the ask failed outside the model call: %s", detail)
         response = _response(
@@ -1041,6 +1046,8 @@ def _ask(
             _usage([]),
             round(time.monotonic() - started, 1),
             False,
+            fallback=unavailable,
+            qmd_unavailable=unavailable,
         )
         return _store(run, response, _empty_retrieval(), [], [], [])
 
@@ -1060,6 +1067,9 @@ def _ask_body(
     materials = _Materials()
     raw_e_list: list[EDraft] = []
     outcomes = []
+    qmd_unavailable = False
+    index_missing = False
+    fallback = False
     for library, library_id in pairs:
         config = library.config()
         name = library.path.name
@@ -1067,6 +1077,29 @@ def _ask_body(
         outcome = search_library(library, question, max(articles_limit, 8), qmd, home)
         outcomes.append((library, library_id, name, title, outcome))
         _merge_retrieval(retrieval, outcome.retrieval)
+        qmd_unavailable = qmd_unavailable or outcome.qmd_unavailable
+        index_missing = index_missing or outcome.index_missing
+        fallback = fallback or outcome.fallback
+    if qmd_unavailable:
+        response = _response(
+            question,
+            "failed",
+            FAILED_ANSWER,
+            [],
+            [],
+            None,
+            None,
+            "runtime-unavailable",
+            "QMD 不可用",
+            0,
+            _usage([]),
+            round(time.monotonic() - started, 1),
+            False,
+            fallback=True,
+            qmd_unavailable=True,
+            index_missing=False,
+        )
+        return _store(run, response, retrieval, [], [], ["qmd-unavailable"])
     for library, library_id, name, title, outcome in outcomes:
         records = {record["path"]: record for record in library.sources()}
         revision = library.revision()
@@ -1097,6 +1130,8 @@ def _ask_body(
             _usage([]),
             round(time.monotonic() - started, 1),
             True,
+            fallback=fallback,
+            index_missing=index_missing,
         )
         return _store(run, response, retrieval, [], skipped, [])
 
@@ -1168,6 +1203,8 @@ def _ask_body(
             _usage(responses),
             duration_s,
             False,
+            fallback=fallback,
+            index_missing=index_missing,
         )
         return _store(run, response, retrieval, evidence, skipped, notes)
 
@@ -1214,6 +1251,8 @@ def _ask_body(
         _usage(responses),
         duration_s,
         True,
+        fallback=fallback,
+        index_missing=index_missing,
     )
     return _store(run, response, retrieval, evidence, skipped, notes)
 
