@@ -142,14 +142,16 @@ def empty_report(library_id, scope):
     }
 
 
-def usage_of(responses):
+def usage_of(usages):
     """The usage keys of every call added up. A call that reported none of a key puts ``null``
-    there; no call at all is ``null``."""
-    if not responses:
+    there; no call at all is ``null``. The callers pass the usage dicts of the successful
+    responses *and* of the failed calls: the provider may have reported the usage of the part
+    it did before failing, and that is real usage all the same (anchor #199)."""
+    if not usages:
         return None
     totals = {}
     for key in USAGE_KEYS:
-        values = [(response.usage or {}).get(key) for response in responses]
+        values = [(usage or {}).get(key) for usage in usages]
         totals[key] = None if any(value is None for value in values) else sum(values)
     totals["source"] = "provider"
     return totals
@@ -860,6 +862,7 @@ def generate(library, model, hooks, scope, run=None, env=None):
     started = time.monotonic()
     report = empty_report(_wiki_id_of(library), scope)
     responses = []
+    failed_usages = []  # what the provider reported of the calls it failed (anchor #199)
     taken = 0  # every call, the failed ones included: ``model_calls`` is said of them all
 
     def call(label, system, prompt):
@@ -872,6 +875,7 @@ def generate(library, model, hooks, scope, run=None, env=None):
         except ModelError as error:  # the failed call is recorded all the same
             if error.record is not None and run is not None:
                 run.add_call(error.record)
+            failed_usages.append((error.record or {}).get("usage"))
             raise
         responses.append(response)
         if run is not None:
@@ -903,7 +907,7 @@ def generate(library, model, hooks, scope, run=None, env=None):
         commit = None
     report.update(
         model_calls=taken,
-        usage=usage_of(responses),
+        usage=usage_of([response.usage for response in responses] + failed_usages),
         duration_s=round(time.monotonic() - started, 1),
         revision=revision,
         commit=commit,
@@ -1360,6 +1364,7 @@ async def generate_wiki(
     ``runtime-busy``, and no processing record is written for it."""
     values = await _scope_of(request)
     scope = values.get("scope", "incremental")
+    run = None
     try:
         with try_acquire("model"):
             model = _model_of(request.app)
@@ -1368,7 +1373,8 @@ async def generate_wiki(
     except ModelError as error:  # the model was never configured: the report says so all the same
         report = empty_report(_wiki_id_of(library, library_id), scope)
         report.update(status="failed", failure_reason=error.code, failure_detail=error.detail)
-        run = new_run(request.app.state.runtime_dir, "compile", report["library_id"])
+        if run is None:  # the call stopped before there was a run (the model was never configured):
+            run = new_run(request.app.state.runtime_dir, "compile", report["library_id"])
         run.finish(report)
         report["run_id"] = run.run_id
         return report
