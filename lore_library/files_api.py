@@ -738,12 +738,12 @@ async def upload_request(request: Request):
         raise invalid()
     lore = {name: values[0] if values else None for name, values in given.items()}
     filename = names[0]
-    limit = upload_limit(filename, request.app.state.settings.max_upload_bytes)
+    limit = upload_byte_limit(filename, request.app.state.settings.max_upload_bytes)
     data = await receive(request, limit)
     return filename, kinds[0] if kinds else None, data, lore
 
 
-def upload_limit(filename, max_upload_bytes):
+def upload_byte_limit(filename, max_upload_bytes):
     """The most bytes one upload named ``filename`` may have: a PDF takes
     ``max_upload_bytes``, the configured limit of one PDF upload; a text upload ``MAX_BYTES``."""
     return max_upload_bytes if suffix_of(filename) == ".pdf" else MAX_BYTES
@@ -793,7 +793,7 @@ def check_upload(filename, kind, data, max_upload_bytes):
     suffix = suffix_of(filename)
     if suffix not in UPLOAD_FORMATS:
         raise Problem("unsupported-media-type")
-    if len(data) > upload_limit(filename, max_upload_bytes):
+    if len(data) > upload_byte_limit(filename, max_upload_bytes):
         raise Problem("source-too-large")
     if suffix == ".pdf":
         if kind is not None and kind != "papers":
