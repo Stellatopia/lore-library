@@ -4,6 +4,7 @@ the two history routes. Real Git in temporary directories, no database, no real 
 
 import json
 from datetime import date
+from types import SimpleNamespace
 
 from library_tools import git
 from test_wiki_generate import SLUG, compiled, plan_reply, write_reply  # noqa: F401 - the fixture
@@ -15,6 +16,15 @@ SOURCES = "/v1/libraries/{library_id}/sources"
 SOURCE = SOURCES + "/{source_id}"
 HISTORY = "/v1/libraries/{library_id}/history"
 HISTORY_REVISION = HISTORY + "/{revision}"
+
+
+def revision_text(response, label):
+    """The text of a history revision response, naming what came back when it is not there."""
+    body = response.json()
+    keys = sorted(body) if isinstance(body, dict) else type(body).__name__
+    assert response.status_code == 200, (label, response.status_code, keys)
+    assert isinstance(body, dict) and "content" in body, (label, response.status_code, keys)
+    return body["content"]
 
 
 def compiled_library(client, library_id, model, paths):
@@ -82,16 +92,18 @@ def test_expire_reinstate_and_history(compiled, monkeypatch):
     assert [c["operation"] for c in page["commits"]][:2] == ["expire", "ingest"]
     assert page["commits"][0]["summary"] == f"{path} expired until 2026-06-30: 换新规定"
     old_revision = page["commits"][1]["revision"]
-    old = client.get(
+    old_response = client.get(
         HISTORY_REVISION.format(library_id=library_id, revision=old_revision), params={"path": path}
-    ).json()
-    old_fields = frontmatter.load(frontmatter.split(old["content"])[0])
+    )
+    old = revision_text(old_response, "old revision")
+    old_fields = frontmatter.load(frontmatter.split(old)[0])
     assert old_fields["lore_status"] == "current" and "lore_reason" not in old_fields
-    new = client.get(
+    new_response = client.get(
         HISTORY_REVISION.format(library_id=library_id, revision=page["commits"][0]["commit"][:7]),
         params={"path": path},
-    ).json()
-    assert frontmatter.load(frontmatter.split(new["content"])[0])["lore_status"] == "expired"
+    )
+    new = revision_text(new_response, "new revision")
+    assert frontmatter.load(frontmatter.split(new)[0])["lore_status"] == "expired"
 
     answer = client.post(SOURCE.format(library_id=library_id, source_id=ids[path]) + "/reinstate")
     assert answer.status_code == 200, answer.text
@@ -102,6 +114,35 @@ def test_expire_reinstate_and_history(compiled, monkeypatch):
     assert git("log", "-1", "--format=%s", cwd=where(client, library_id)).strip() == (
         f"reinstate: {path} reinstated"
     )
+
+
+def test_a_digit_only_short_commit_id_reads_its_commit_not_a_missing_revision():
+    commit = "1234567890" * 4
+    asked = []
+
+    class Git:
+        def run(self, *arguments):
+            if arguments == ("rev-list", "HEAD"):
+                return commit + "\n"
+            if arguments == ("show", "-s", "--format=%cI", commit):
+                return "2026-12-01T00:00:00+00:00\n"
+            raise AssertionError(arguments)
+
+        def command(self, arguments, check=True):
+            asked.append(arguments)
+            if arguments == ["rev-parse", "--verify", f"{commit[:7]}^{{commit}}"]:
+                return SimpleNamespace(returncode=0, stdout=(commit + "\n").encode())
+            if arguments == ["show", f"{commit}:raw/articles/a.md"]:
+                return SimpleNamespace(returncode=0, stdout=b"lore_status: expired\n")
+            raise AssertionError(arguments)
+
+    library = SimpleNamespace(revision=lambda: 1, git=Git())
+
+    answer = files_versions.history_content(library, "raw/articles/a.md", commit[:7])
+
+    assert answer["content"] == "lore_status: expired\n"
+    assert answer["commit"] == commit and answer["revision"] == 1
+    assert asked[0] == ["rev-parse", "--verify", f"{commit[:7]}^{{commit}}"]
 
 
 def test_expire_with_replaced_by_changes_both(compiled, monkeypatch):
