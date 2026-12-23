@@ -193,6 +193,11 @@ def _digest(data):
     return hashlib.sha256(data).hexdigest()
 
 
+def _source_identity(fields, body):
+    """The id a raw file is known by: the digest its front matter names, else that of its body."""
+    return fields.get("lore_sha256", _digest(body.encode("utf-8")))
+
+
 # ---- the text of log.md and of a commit ----------------------------------------------------
 
 
@@ -628,6 +633,9 @@ class DiskLibrary:
         self._revision = 0
         self._versions_head = None  # the HEAD the versions of the raw files were read at
         self._versions = {}  # the path of a raw file, the revision of the commit that added it
+        self._paths_head = None  # the HEAD the paths of the raw files by source id were read at
+        self._paths = {}  # the path of a raw file, by the source id it is known by
+        self._unreadable = []  # the paths of raw files whose front matter cannot be read
 
     def __enter__(self):
         return self
@@ -880,6 +888,9 @@ class DiskLibrary:
         data = _load(self._root, path)
         if data is None:
             raise LibraryError("source-not-found", path)
+        return self._parse_raw(path, data)
+
+    def _parse_raw(self, path, data):
         try:
             text = data.decode("utf-8")
             head, body = frontmatter.split(text)
@@ -892,12 +903,11 @@ class DiskLibrary:
         except (UnicodeDecodeError, FrontmatterError):
             raise LibraryError("invalid-source-file", path) from None
 
-    def _raw_record(self, path):
-        fields, body, line_offset, byte_size = self._read_raw(path)
+    def _record_of(self, path, fields, body, line_offset, byte_size):
         digest = _digest(body.encode("utf-8"))
         return {
             "path": path,
-            "source_id": fields.get("lore_sha256", digest),
+            "source_id": _source_identity(fields, body),
             "title": fields.get("title", path.rsplit("/", 1)[-1].removesuffix(".md")),
             "type": path.split("/")[1],
             "filename": fields.get("lore_filename"),
@@ -912,15 +922,91 @@ class DiskLibrary:
             "frontmatter": fields,
         }
 
+    def _raw_record(self, path):
+        fields, body, line_offset, byte_size = self._read_raw(path)
+        return self._record_of(path, fields, body, line_offset, byte_size)
+
+    def _read_index(self, *, rebuild=False):
+        """The path of each raw file by the source id it is known by, read from a full listing of
+        ``raw/`` and kept for one HEAD of the library. Built again when HEAD changes or when
+        ``rebuild`` asks for it; the records that listing read are returned then, and None when the
+        cached index was used. The records are not kept: a later lookup reads the file again, so a
+        change that is not committed yet is seen."""
+        self._usable()
+        head = self.git.head()
+        if not rebuild and head == self._paths_head:
+            return None
+        unreadable, listed = [], {}
+        for record in self.sources(unreadable=unreadable):
+            listed.setdefault(record["source_id"], record)
+        self._paths = {source_id: record["path"] for source_id, record in listed.items()}
+        self._unreadable, self._paths_head = unreadable, head
+        return listed
+
+    def _locate(self, source_id, *, rebuild=False):
+        """``(path, record)`` of the raw file known by ``source_id``. ``record`` is what the index
+        listed the file as when this call built the index, else None.
+
+        A source id the index does not hold is looked up in a fresh listing before saying it is
+        not there, so a file that appeared in the working tree since the index was built is found
+        too. A file whose front matter cannot be read is ``invalid-source-file`` when its ids name
+        ``source_id``; no file known by it is ``source-not-found``."""
+        with self._lock:
+            listed = self._read_index(rebuild=rebuild)
+            path = self._paths.get(source_id)
+            if path is None and listed is None:
+                listed = self._read_index(rebuild=True)
+                path = self._paths.get(source_id)
+            if path is not None:
+                return path, (listed or {}).get(source_id)
+            for candidate in self._unreadable:
+                if source_id in self._ids_of(candidate):
+                    raise LibraryError("invalid-source-file", candidate)
+            raise LibraryError("source-not-found", str(source_id))
+
+    def _source_entry(self, source_id):
+        """``(record, read)`` for the raw file known by ``source_id``. ``record`` is the record the
+        index read when this call built the index, else None. ``read`` reads the file once and
+        answers ``(path, data, fields, body, line_offset, byte_size)``; a path the index holds that
+        is no longer that source is looked up again in a fresh listing, so a changed, moved,
+        missing or broken file is answered as a full listing answers it."""
+        with self._lock:
+            path, listed = self._locate(source_id)
+
+            def read():
+                candidate = path
+                for attempt in (0, 1):
+                    if attempt:
+                        candidate, _ = self._locate(source_id, rebuild=True)
+                    try:
+                        _within(candidate)
+                        data = _load(self._root, candidate)
+                        if data is None:
+                            raise LibraryError("source-not-found", candidate)
+                        fields, body, line_offset, byte_size = self._parse_raw(candidate, data)
+                    except LibraryError as error:
+                        if not attempt and error.reason in ("source-not-found", "invalid-source-file"):
+                            continue
+                        raise
+                    if _source_identity(fields, body) == source_id:
+                        return candidate, data, fields, body, line_offset, byte_size
+                    if attempt:
+                        raise LibraryError("source-not-found", str(source_id)) from None
+                raise AssertionError("a path is either read or raised above")
+
+            return listed, read
+
     def source(self, source_id):
         """The body of the raw file whose id is ``source_id``, as bytes."""
         with self._lock:
-            return self._read_raw(self._path_of(source_id))[1].encode("utf-8")
+            _, read = self._source_entry(source_id)
+            return read()[3].encode("utf-8")
 
     def lines(self, source_id, first, last):
         """Lines ``first`` to ``last`` of the body of a raw file, counted from its first line."""
         with self._lock:
-            _, body, _, _ = self._read_raw(self._path_of(source_id))
+            _, read = self._source_entry(source_id)
+            _, _, _, body, _, _ = read()
             if not 1 <= first <= last:
                 raise ValueError("lines are counted from 1, the first not after the last")
             return list(split_lines(body)[first - 1 : last])
@@ -928,12 +1014,30 @@ class DiskLibrary:
     def record(self, source_id):
         """The record of the raw file whose id is ``source_id``, as ``sources()`` lists one.
 
-        The file is found the way ``source()`` finds it: among the files whose front matter can be
-        read, and then, by the ids it may be known by, among those it cannot. ``source-not-found``
-        when no file is known by the id, ``invalid-source-file`` when the one that is cannot be read.
+        The file is found by the index of the library at its HEAD, read again for the one lookup;
+        a path that is no longer that source is looked up in a fresh listing. ``source-not-found``
+        when no file is known by the id, ``invalid-source-file`` when the one that is cannot be
+        read.
         """
         with self._lock:
-            return self._raw_record(self._path_of(source_id))
+            listed, read = self._source_entry(source_id)
+            if listed is not None:
+                return listed
+            path, _, fields, body, line_offset, byte_size = read()
+            return self._record_of(path, fields, body, line_offset, byte_size)
+
+    def record_and_bytes(self, source_id):
+        """``(record, data, fields)`` of the raw file whose id is ``source_id``, from one read:
+        the record as ``sources()`` lists one, its bytes and its front matter."""
+        with self._lock:
+            _, read = self._source_entry(source_id)
+            path, data, fields, body, line_offset, byte_size = read()
+            return self._record_of(path, fields, body, line_offset, byte_size), data, fields
+
+    def record_from_bytes(self, path, data):
+        """The record of the raw file at ``path`` whose bytes are ``data``, without reading it."""
+        fields, body, line_offset, byte_size = self._parse_raw(path, data)
+        return self._record_of(path, fields, body, line_offset, byte_size)
 
     def raw_source(self, path):
         """A raw file as ``citations`` checks it. A file that recorded no digest of its body is
@@ -973,12 +1077,22 @@ class DiskLibrary:
         """
         with self._lock:
             _within(path)
-            fields, _, _, _ = self._read_raw(path)
+            data = _load(self._root, path)
+            if data is None:
+                raise LibraryError("source-not-found", path)
+            fields, _, _, _ = self._parse_raw(path, data)
+            return self.source_view(path, data, fields)
+
+    def source_view(self, path, data, fields):
+        """The ``RawSource`` of the raw file at ``path`` whose bytes and front matter are ``data``
+        and ``fields``; only a PDF reads its position map beside them."""
+        with self._lock:
+            _within(path)
             pages = None
             if fields.get("lore_format") == "pdf":
                 pages = self._pages(path, fields)
             try:
-                return make_raw_source(path, _load(self._root, path), pages, pages.starts if pages else None)
+                return make_raw_source(path, data, pages, pages.starts if pages else None)
             except SourceFileError as error:
                 raise LibraryError("invalid-source-file", str(error)) from None
 
@@ -1013,21 +1127,7 @@ class DiskLibrary:
             raise LibraryError("invalid-source-file", f"{path}: lore_line_count") from None
 
     def _path_of(self, source_id):
-        unreadable = []
-        found = [
-            record["path"]
-            for record in self.sources(unreadable=unreadable)
-            if record["source_id"] == source_id
-        ]
-        if not found:
-            # The file may be there and not readable: that is a file that cannot be used, not one that
-            # does not exist.
-            for path in unreadable:
-                if source_id in self._ids_of(path):
-                    raise LibraryError("invalid-source-file", path) from None
-        if not found:
-            raise LibraryError("source-not-found", str(source_id))
-        return found[0]
+        return self._locate(source_id)[0]
 
     def _ids_of(self, path):
         """The ids the raw file at ``path`` may be known by although its front matter cannot be read:
