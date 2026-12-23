@@ -1610,7 +1610,7 @@
             }
           },
           "413": {
-            "description": "The body is larger than 1 MiB",
+            "description": "The body is larger than its limit: 1 MiB for a text upload, LORE_LIBRARY_MAX_UPLOAD_BYTES for a PDF",
             "content": {
               "application/problem+json": {
                 "schema": {
@@ -1629,7 +1629,7 @@
             }
           },
           "415": {
-            "description": "The extension of filename is not .md, .pdf, .csv or .jsonl; the body of a PDF does not begin with %PDF- or its text layer was refused; or the body is not application/octet-stream",
+            "description": "The extension of filename is not .md, .pdf, .csv or .jsonl; the body of a PDF does not begin with %PDF- or its text layer was refused; the Content-Encoding is one other than identity; or the body is not application/octet-stream",
             "content": {
               "application/problem+json": {
                 "schema": {
@@ -1718,7 +1718,7 @@
       "get": {
         "operationId": "listSources",
         "summary": "List the sources",
-        "description": "The raw files of the library that can be read, by the day each was ingested and then by name, a page as under postgres. A raw file whose front matter cannot be read costs its own place alone: it is left out, and its path is said in warnings. The reading commits nothing.",
+        "description": "The raw files of the library that can be read, by the day each was ingested and then by name, a page as under postgres. A raw file whose front matter cannot be read, or whose lore_status is not current, expired or superseded, costs its own place alone: it is left out, and warnings says which. The reading commits nothing.",
         "parameters": [
           {
             "name": "limit",
@@ -1929,7 +1929,7 @@
             "maximum": 5,
             "default": 1
           },
-          "description": "With start_line and end_line, or with page: whole pages of context of a PDF around them, given all the same. When the request names none, the default holds, and the default is what LORE_LIBRARY_PAGE_CONTEXT_PAGES says on the service. A source without pages ignores it. Without start_line, end_line or page — reading the bytes of the original — 422."
+          "description": "With start_line and end_line, or with page: whole pages of context of a PDF around them, given all the same. With start_line and end_line, when the request names none, the default holds, and the default is what LORE_LIBRARY_PAGE_CONTEXT_PAGES says on the service. With page alone, when the request names none, the answer holds that page alone and no pages around it. A source without pages ignores it. Without start_line, end_line or page — reading the bytes of the original — 422."
         },
         {
           "name": "page",
@@ -2063,7 +2063,7 @@
             }
           },
           "422": {
-            "description": "One line parameter without the other, one that is not one whole number, a range that is not within the body, or one of more than 400 lines; or the raw file cannot be read",
+            "description": "One line parameter without the other, one that is not one whole number, a range that is not within the body or one of more than 400 lines, a page the source does not have, page given with start_line or end_line, context_pages without a range or page or with both a range and context_lines; or the raw file cannot be read",
             "content": {
               "application/problem+json": {
                 "schema": {
@@ -2323,7 +2323,7 @@
             }
           },
           "422": {
-            "description": "The body is not an object of the allowed fields, the reference is missing a field or names another one, a line is not a whole number, context_lines is below 0 or above 20, or the quote is not text. No detail.",
+            "description": "The body is not an object of the allowed fields, the reference is missing a field or names another one, a line is not a whole number, context_lines is below 0 or above 20, context_pages is below 0 or above 5 or is above 0 with context_lines above 0, or the quote is not text. A well-formed reference whose lines are not a range of positive integers is 200 failed. No detail.",
             "content": {
               "application/problem+json": {
                 "schema": {
@@ -2545,7 +2545,7 @@
             }
           },
           "422": {
-            "description": "The body is not an object of the four fields, the path does not lead below raw/, a line is not a whole number, or the quote is not text. No detail.",
+            "description": "The body is not an object of the four fields, the path does not lead below raw/, a line is not a whole number, or the quote is not text — 422 invalid-input. A raw file whose front matter cannot be read is 422 invalid-source-file. No detail.",
             "content": {
               "application/problem+json": {
                 "schema": {
@@ -2809,7 +2809,7 @@
                     "source": {"$ref": "#/components/schemas/Source"},
                     "affected_articles": {"type": "array", "items": {"type": "string"}},
                     "deleted_articles": {"type": "array", "items": {"type": "string"}},
-                    "changed_sources": {"type": "array", "items": {"type": "object"}},
+                    "changed_sources": {"type": "array", "items": {"type": "string"}},
                     "warnings": {"type": "array", "items": {"type": "string"}}
                   }
                 },
@@ -2843,6 +2843,15 @@
               }
             }
           },
+          "400": {
+            "description": "The body is not JSON in UTF-8",
+            "content": {
+              "application/problem+json": {
+                "schema": {"$ref": "#/components/schemas/Problem"},
+                "example": {"type": "urn:lorelibrary:problem:malformed-json", "title": "Malformed JSON", "status": 400}
+              }
+            }
+          },
           "404": {
             "description": "The library or the source is not found",
             "content": {
@@ -2867,6 +2876,15 @@
               "application/problem+json": {
                 "schema": {"$ref": "#/components/schemas/Problem"},
                 "example": {"type": "urn:lorelibrary:problem:invalid-input", "title": "Invalid input", "status": 422}
+              }
+            }
+          },
+          "500": {
+            "description": "Unexpected internal failure",
+            "content": {
+              "application/problem+json": {
+                "schema": {"$ref": "#/components/schemas/Problem"},
+                "example": {"type": "urn:lorelibrary:problem:internal-error", "title": "Unexpected internal failure", "status": 500}
               }
             }
           },
@@ -3253,7 +3271,7 @@
             "items": {
               "type": "string"
             },
-            "description": "The paths of the raw files whose front matter cannot be read, left out of items. There when there is one, away when there is none."
+            "description": "Warnings about raw files left out of items: the path of a raw file whose front matter cannot be read, and a sentence for one whose lore_status is not current, expired or superseded. There when there is at least one, away when there is none."
           }
         }
       },
@@ -3381,15 +3399,15 @@
         "properties": {
           "source_id": {
             "type": "string",
-            "pattern": "^[0-9a-f]{64}$"
+            "description": "The id of the source, the 64 digits of the sha256 of the upload; another string is no source of the library and is 200 failed source_not_found."
           },
           "start_line": {
             "type": "integer",
-            "minimum": 1
+            "description": "The first line of the range. Any whole number is taken; one that does not begin a range of positive integers is 200 failed invalid_line_range."
           },
           "end_line": {
             "type": "integer",
-            "minimum": 1
+            "description": "The last line of the range. Any whole number is taken; one that does not end a range of positive integers is 200 failed invalid_line_range."
           },
           "library_id": {
             "type": "string",
@@ -3405,8 +3423,7 @@
           },
           "content_sha256": {
             "type": "string",
-            "pattern": "^[0-9a-f]{64}$",
-            "description": "When given, the digest of the body as it is on disk: of a PDF the extracted text, not the original. Another digest is 200 failed, content_hash_mismatch."
+            "description": "When given, compared with the digest of the body as it is on disk: of a PDF the extracted text, not the original. Another string is 200 failed, content_hash_mismatch."
           }
         }
       },
@@ -3645,16 +3662,15 @@
         "properties": {
           "path": {
             "type": "string",
-            "pattern": "^raw/[^\\r\\n]+$",
-            "description": "The raw file of the library the quote is checked against."
+            "description": "The raw file of the library the quote is checked against. It must begin with raw/; another path is 422 invalid-input. A path below raw/ that names no raw file is 200 code source_not_found; one whose front matter cannot be read is 422 invalid-source-file."
           },
           "start_line": {
             "type": "integer",
-            "minimum": 1
+            "description": "The first line of the range. Any whole number is taken; one that does not begin a range of positive integers is 200 code invalid_line_range."
           },
           "end_line": {
             "type": "integer",
-            "minimum": 1
+            "description": "The last line of the range. Any whole number is taken; one that does not end a range of positive integers is 200 code invalid_line_range."
           },
           "quote": {
             "type": "string"
@@ -3685,11 +3701,11 @@
           },
           "start_line": {
             "type": "integer",
-            "minimum": 1
+            "description": "The first line as the request gave it; it is not checked to be positive here, the code says when it was not."
           },
           "end_line": {
             "type": "integer",
-            "minimum": 1
+            "description": "The last line as the request gave it."
           },
           "quote": {
             "type": "string",
@@ -3717,15 +3733,13 @@
               "integer",
               "null"
             ],
-            "minimum": 1,
-            "description": "The line an editor shows, for whoever jumps to it. Null when no raw file of the library is at the path."
+            "description": "The line an editor shows, for whoever jumps to it; start_line plus the offset of the body in the file. Null when no raw file of the library is at the path."
           },
           "file_line_end": {
             "type": [
               "integer",
               "null"
             ],
-            "minimum": 1,
             "description": "Null when no raw file of the library is at the path."
           },
           "page": {
