@@ -117,6 +117,11 @@ Run `uv run ruff check .`, `uv run ruff format --check .`, and `uv run pytest`.
 Missing inputs or unexecuted required tests do not establish acceptance. Preserve actual
 Red/Green and regression evidence against the approved protected test baseline.
 
+`pyproject.toml` runs pytest under pytest-xdist (`-n auto --dist loadgroup`). Tests whose
+fixtures reach the test database are pinned to one worker, because the test login admits five
+concurrent connections; all other tests are grouped by test module and spread over the other
+workers. `tests/conftest.py` assigns the groups. Pass `-n0` to run serially.
+
 ## Selecting tests for a change
 
 The full non-model suite is for the final acceptance of `feature/library-on-disk` merging into
