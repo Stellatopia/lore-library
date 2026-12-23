@@ -14,6 +14,8 @@ from test_files_search import SearchQmd, offset_of, replay, upload
 from test_pages import hrefs, query_of
 from test_pages_actions import make_client, post
 
+from lore_library.files_index import collection_names
+
 
 @pytest.fixture
 def search_env(tmp_path, monkeypatch):
@@ -70,8 +72,7 @@ def test_the_result_page_agrees_with_the_api(search_env):
 
 
 def test_the_raw_fallback_is_said_and_linked_to_the_source_lines(search_env):
-    client, library_id, library, fake, paths, _collection = search_env
-    collection = f"lib-{library.config().get('wiki_id')}"
+    client, library_id, library, fake, paths, collection = search_env
     fake.results[(collection, "规章制度")] = []
     long_path = upload(
         client,
@@ -79,7 +80,7 @@ def test_the_raw_fallback_is_said_and_linked_to_the_source_lines(search_env):
         "long.md",
         "\n".join(f"第 {number} 行写的是规章制度。" for number in range(1, 26)) + "\n",
     )
-    raw_collection = f"raw-{library.config().get('wiki_id')}"
+    _, raw_collection = collection_names(library.config().get("wiki_id"))
     offset = offset_of(library, long_path)
     rel = long_path.split("/", 1)[1]
     fake.results[(raw_collection, "规章制度")] = [replay(raw_collection, rel, offset + 12, offset + 10, 5)]
