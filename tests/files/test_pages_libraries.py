@@ -6,6 +6,7 @@ No database, no browser, no model. The helpers are those of the other page tests
 interface tests: the interface helpers take a client, and the client of ``make_client`` is one.
 """
 
+import asyncio
 import json
 import re
 
@@ -249,6 +250,49 @@ def test_an_archive_from_another_site_is_refused(tmp_path, monkeypatch):
         )
         assert cross.status_code == 403
         assert "cross-origin-request" in cross.text
+
+
+def test_the_library_list_and_library_page_read_files_off_the_event_loop(tmp_path, monkeypatch):
+    """#224: the file and Git reads of both routes run in a worker thread, not the event loop."""
+    from lore_library.page import routes
+
+    with make_client(tmp_path, monkeypatch) as client:
+        library_id = make_library(client)["id"]
+        hub = client.app.state.hub
+        readings = []
+
+        def on_loop(name, real):
+            def call(*args, **kwargs):
+                try:
+                    asyncio.get_running_loop()
+                    on_event_loop = True
+                except RuntimeError:
+                    on_event_loop = False
+                readings.append((name, on_event_loop))
+                return real(*args, **kwargs)
+
+            return call
+
+        monkeypatch.setattr(hub, "libraries", on_loop("libraries", hub.libraries))
+        monkeypatch.setattr(hub, "entry", on_loop("entry", hub.entry))
+        original_snapshot = routes.Snapshot
+
+        class RecordingSnapshot(original_snapshot):
+            def __init__(self, library):
+                try:
+                    asyncio.get_running_loop()
+                    on_event_loop = True
+                except RuntimeError:
+                    on_event_loop = False
+                readings.append(("snapshot", on_event_loop))
+                super().__init__(library)
+
+        monkeypatch.setattr(routes, "Snapshot", RecordingSnapshot)
+        assert client.get("/page/libraries").status_code == 200
+        assert client.get(f"/page/libraries/{library_id}").status_code == 200
+
+    assert {name for name, _ in readings} == {"libraries", "entry", "snapshot"}
+    assert not any(on_event_loop for _, on_event_loop in readings)
 
 
 def test_the_pages_escape_what_the_registry_holds(tmp_path, monkeypatch):

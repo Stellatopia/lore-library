@@ -186,11 +186,21 @@ def usage_of(responses):
 # -- the survey ---------------------------------------------------------------------------------
 
 
+def _read_text(library, path):
+    """The UTF-8 text of ``path`` below the library. A file that is not UTF-8 raises the
+    ``UnicodeDecodeError`` with the library path on it, so the report can name the file."""
+    try:
+        return (library.path / path).read_text(encoding="utf-8")
+    except UnicodeDecodeError as error:
+        error.library_path = path
+        raise
+
+
 def _read_root(library, path):
     """The text of a file of the library root itself (``config.md``, ``schema.md``).
     TODO(主路径外): [L2d-2] #138 exposes no reader for the root files; this reads the path
     directly."""
-    return (library.path / path).read_text(encoding="utf-8")
+    return _read_text(library, path)
 
 
 def _schema_state(library, report):
@@ -231,9 +241,7 @@ def _survey(library, scope, warnings):
         path, fields = record["path"], record["frontmatter"]
         article_paths.append(path)
         try:
-            article = parse_article(
-                (library.path / path).read_text(encoding="utf-8"), posixpath.dirname(path)
-            )
+            article = parse_article(_read_text(library, path), posixpath.dirname(path))
         except (CitationError, FrontmatterError, UnicodeDecodeError):
             warnings.append(path)
             continue
@@ -906,7 +914,9 @@ def _failure_detail(library, error):
         strerror = error.strerror or str(error)
         return f"读写库里的文件失败（{where}：{strerror}）。看这个文件在不在、权限对不对。（原始错误：{raw}）"
     if isinstance(error, UnicodeDecodeError):
-        return f"库里的一个文件不是 UTF-8 文本。把它存成 UTF-8 再编译。（原始错误：{raw}）"
+        where = getattr(error, "library_path", None)
+        named = f"（{where}）" if where else ""
+        return f"库里的一个文件不是 UTF-8 文本{named}。把它存成 UTF-8 再编译。（原始错误：{raw}）"
     return f"编译程序自己出错了。（原始错误：{raw}）"
 
 
@@ -917,7 +927,8 @@ def _wiki_id_of(library, fallback=None):
     try:
         return str(library.config().get("wiki_id"))
     except LibraryError:
-        return str(fallback if fallback is not None else getattr(library, "_wiki_id", None))
+        held = fallback if fallback is not None else library.wiki_id
+        return "" if held is None else str(held)
 
 
 def generate(
@@ -1119,7 +1130,7 @@ def _write_article(
     existing = None
     if planned["action"] == "update":
         held = readable.get(slug)
-        existing = (library.path / held["path"]).read_text(encoding="utf-8") if held else None
+        existing = _read_text(library, held["path"]) if held else None
     prompt = write_prompt(config, schema, planned, readable, records, shown, existing)
     _assemble.notes = []
     reply = call(
@@ -1286,7 +1297,7 @@ def _publish(
         if slug in written:
             text = written[slug]["text"]
         else:
-            text = (library.path / path).read_text(encoding="utf-8")
+            text = _read_text(library, path)
             if deleted:
                 cleaned = remove_links_to_deleted(text, deleted)
                 if cleaned != text:
@@ -1299,7 +1310,7 @@ def _publish(
             if slug in deleted or slug in written or slug in backlinks:
                 continue
             path = held["path"]
-            text = (library.path / path).read_text(encoding="utf-8")
+            text = _read_text(library, path)
             cleaned = remove_links_to_deleted(text, deleted)
             if cleaned != text and not moved(path):
                 changes[path] = cleaned.encode("utf-8")

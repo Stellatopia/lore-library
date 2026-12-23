@@ -302,7 +302,7 @@ def root():
 
 
 @pages.get("/page/libraries")
-async def libraries(request: Request):
+def libraries(request: Request):
     hub = request.app.state.hub
     records, warnings = hub.libraries("active")
     items = []
@@ -324,7 +324,7 @@ async def libraries(request: Request):
     for record in archived_records:
         # The revision is counted on the repository of the archived library (LL-204): the page
         # takes it from here, it does not open the directory itself.
-        revision = await run_in_threadpool(hub.archived_revision, record["name"])
+        revision = hub.archived_revision(record["name"])
         archived.append(
             {
                 "id": record["id"],
@@ -379,7 +379,7 @@ async def adopt_submit_page(request: Request):
 
 
 @pages.get("/page/libraries/{library_id}")
-async def library_page(request: Request, library_id: str):
+def library_page(request: Request, library_id: str):
     library = request.app.state.libraries.get(library_id)
     snapshot = Snapshot(library)
     config = fields_of(snapshot, "config.md") or {}
@@ -387,7 +387,7 @@ async def library_page(request: Request, library_id: str):
     title = str(config.get("title") or name)
     # the description of the registry, as record_held reads it
     _, entry = request.app.state.hub.entry(library_id)
-    revision = await run_in_threadpool(library.revision)
+    revision = library.revision()
     paths = snapshot.paths
     articles = article_paths(paths)
     needs = sum(1 for path in articles if (fields := fields_of(snapshot, path)) and needs_recompile(fields))
@@ -566,8 +566,8 @@ async def upload_page(request: Request, library_id: str):
 async def backlog_page(request: Request, library_id: str):
     """The three lists of the backlog: uncovered sources, flagged articles, stale articles."""
     library = request.app.state.libraries.get(library_id)
-    survey_of = await run_in_threadpool(survey, library)
-    return html(views.backlog_page(library_id, survey_of))
+    survey_result = await run_in_threadpool(survey, library)
+    return html(views.backlog_page(library_id, survey_result))
 
 
 @pages.get("/page/libraries/{library_id}/relations")
