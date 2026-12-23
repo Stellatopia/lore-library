@@ -29,6 +29,7 @@ from lore_library.files_api import (
     archive_library_at,
     create_library,
     create_source,
+    mistyped_sentence,
     original_bytes,
     problem_for,
     restore_library_at,
@@ -500,16 +501,6 @@ async def create_library_page(request: Request):
     response = await run_in_threadpool(create_library, request, values)
     record = json.loads(response.body)
     return RedirectResponse(f"/page/libraries/{record['id']}", status_code=303)
-
-
-def mistyped_sentence(record):
-    """The sentence about a source whose ``lore_status`` is none of the three values, as the
-    interface says it (``list_sources``): it is left off the backlog."""
-    return (
-        f"{record['path']}：文件头里 lore_status 写的是 “{record['status']}”，"
-        "不是 current、expired、superseded 之一；这份来源不在待办的任何一张单子里。"
-        "把它改成三个值之一。"
-    )
 
 
 @pages.get("/page/libraries/{library_id}/sources")
