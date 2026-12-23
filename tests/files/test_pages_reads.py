@@ -13,7 +13,14 @@ from test_files_search import SearchQmd, upload
 from test_pages import article_file, definition, hrefs, query_of, raw_file, write
 from test_pages_actions import make_client, post
 from test_wiki_generate import ATTENDANCE as SOURCE_TEXT
-from test_wiki_generate import OVERTIME, SLUG, plan_reply, write_reply
+from test_wiki_generate import (
+    OVERTIME,
+    SLUG,
+    one_article_reply,
+    plan_reply,
+    two_article_plan,
+    write_reply,
+)
 from test_wiki_generate import ScriptedModel as CompileModel
 
 from lore_library.files_index import collection_names
@@ -223,3 +230,144 @@ def test_the_backlog_page_escapes_the_titles(env):
     assert response.status_code == 200, response.text
     assert "<img" not in response.text
     assert "&lt;img src=x onerror=alert(1)&gt;" in response.text
+
+
+# -- the page and the API compile through the same function -------------------------------------
+
+
+def scenario_replies(scenario, paths):
+    if scenario == "normal":
+        return {
+            "plan": plan_reply(paths),
+            f"write:{SLUG}": write_reply(paths),
+        }
+    if scenario == "partial":
+        return {
+            "plan": json.dumps(two_article_plan(paths), ensure_ascii=False),
+            f"write:{SLUG}": write_reply([paths[0]]),
+            "write:overtime-rules": one_article_reply(paths[1], "这句引文不在来源里。"),
+            "write:overtime-rules:repair": one_article_reply(paths[1], "还是不对的一句。"),
+        }
+    if scenario == "failed":
+        plan = json.loads(plan_reply(paths))
+        plan["articles"][0]["category"] = "essay"
+        return {"plan": json.dumps(plan, ensure_ascii=False)}
+    raise AssertionError(scenario)
+
+
+def persisted_files(library):
+    """The files a compile leaves, without the random wiki id, the commit hashes of log.md and
+    the Git store of the library itself."""
+    files = {}
+    for path in sorted(library.path.rglob("*")):
+        if not path.is_file():
+            continue
+        relative = path.relative_to(library.path).as_posix()
+        if relative == "config.md" or relative.startswith(".git/"):
+            continue
+        data = path.read_bytes()
+        if relative == "log.md":
+            data = re.sub(rb"previous [0-9a-f]{40}", b"previous <commit>", data)
+        files[relative] = data
+    return files
+
+
+def comparable_report(report):
+    return {
+        key: value
+        for key, value in report.items()
+        if key
+        not in {
+            "kind",
+            "started_at",
+            "ended_at",
+            "calls",
+            "run_id",
+            "duration_s",
+            "commit",
+            "library_id",
+        }
+    }
+
+
+def run_compile_entry(tmp_path, monkeypatch, entry, scenario):
+    base = tmp_path / entry
+    base.mkdir()
+    model = CompileModel({})
+    with make_client(base, monkeypatch, qmd=SearchQmd(), model=model) as client:
+        library_id = client.post("/v1/libraries", json={"name": "attendance"}).json()["id"]
+        paths = [
+            upload(client, library_id, "attendance.md", SOURCE_TEXT),
+            upload(client, library_id, "overtime.md", OVERTIME),
+        ]
+        model.replies = scenario_replies(scenario, paths)
+        if entry == "page":
+            answer = post(client, f"/page/libraries/{library_id}/compile")
+            response = None
+        else:
+            answer = client.post(f"/v1/libraries/{library_id}/wiki/generate", json={})
+            response = answer.json() if answer.status_code == 200 else None
+        assert answer.status_code == 200, answer.text
+        library = client.app.state.libraries.get(library_id)
+        records = sorted((client.app.state.runtime_dir / "runs").glob("compile-*.json"))
+        assert len(records) == 1
+        record = json.loads(records[0].read_text(encoding="utf-8"))
+        return response, record, persisted_files(library)
+
+
+@pytest.mark.parametrize("scenario", ["normal", "partial", "failed"])
+def test_page_and_api_compile_leave_the_same_report_and_files(tmp_path, monkeypatch, scenario):
+    api_response, api_record, api_files = run_compile_entry(tmp_path, monkeypatch, "api", scenario)
+    _, page_record, page_files = run_compile_entry(tmp_path, monkeypatch, "page", scenario)
+
+    assert comparable_report(api_response) == comparable_report(page_record)
+    assert comparable_report(api_record) == comparable_report(page_record)
+    assert api_record["calls"] == page_record["calls"]
+    assert api_files == page_files
+
+
+def test_page_and_api_refuse_a_bad_scope_with_the_same_problem(tmp_path, monkeypatch):
+    with make_client(tmp_path, monkeypatch, qmd=SearchQmd(), model=CompileModel({})) as client:
+        library_id = client.post("/v1/libraries", json={"name": "handbook"}).json()["id"]
+        page = post(client, f"/page/libraries/{library_id}/compile", data={"scope": "bogus"})
+        api = client.post(f"/v1/libraries/{library_id}/wiki/generate", json={"scope": "bogus"})
+
+    assert page.status_code == api.status_code == 422
+    assert "invalid-input" in page.text
+    assert api.json()["type"].endswith("invalid-input")
+
+
+def test_page_and_api_report_the_same_model_error(tmp_path, monkeypatch):
+    monkeypatch.setenv("LORE_LIBRARY_MODEL", "zhipuai-coding-plan/glm-5.4")
+    monkeypatch.setenv("LORE_LIBRARY_LLM_BASE_URL", "http://127.0.0.1:9/v1")
+    monkeypatch.setenv("LORE_LIBRARY_TOKEN_COMMAND", "/bin/echo not-a-key")
+    monkeypatch.setenv("LORE_LIBRARY_MODEL_OUTPUT_LIMIT", "40000")
+    seen = {}
+    for entry in ("api", "page"):
+        base = tmp_path / entry
+        base.mkdir()
+        with make_client(base, monkeypatch, qmd=SearchQmd()) as client:
+            library_id = client.post("/v1/libraries", json={"name": "attendance"}).json()["id"]
+            upload(client, library_id, "attendance.md", SOURCE_TEXT)
+            if entry == "page":
+                answer = post(client, f"/page/libraries/{library_id}/compile")
+                assert answer.status_code == 200, answer.text
+                assert "runtime-unavailable" in answer.text
+                response = None
+            else:
+                answer = client.post(f"/v1/libraries/{library_id}/wiki/generate", json={})
+                assert answer.status_code == 200, answer.text
+                response = answer.json()
+            records = sorted((client.app.state.runtime_dir / "runs").glob("compile-*.json"))
+            assert len(records) == 1
+            seen[entry] = (
+                response,
+                json.loads(records[0].read_text(encoding="utf-8")),
+            )
+
+    api_response, api_record = seen["api"]
+    _, page_record = seen["page"]
+    assert comparable_report(api_response) == comparable_report(page_record)
+    assert comparable_report(api_record) == comparable_report(page_record)
+    assert api_record["status"] == page_record["status"] == "failed"
+    assert api_record["failure_reason"] == page_record["failure_reason"] == "runtime-unavailable"
