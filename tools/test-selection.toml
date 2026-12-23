@@ -180,6 +180,11 @@
   "tests/test_pdf_extract.py",
 ]
 
+"lore_library/html_extract.py" = [
+  "tests/files/test_html_source.py",
+  "tests/files/test_library_reads.py",
+]
+
 "lore_library/source_view.py" = [
   "tests/files/test_ask.py",
   "tests/files/test_citations_verify.py",

@@ -712,6 +712,14 @@
               "null"
             ],
             "description": "The page of a PDF, when it has one; null otherwise."
+          },
+          "source_line": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "minimum": 1,
+            "description": "The line of the original HTML source the first cited line comes from; absent for other sources."
           }
         }
       },
