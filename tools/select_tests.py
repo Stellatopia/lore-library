@@ -85,7 +85,11 @@ class Selection:
 
 
 def _git(root: Path, *args: str) -> str:
-    result = subprocess.run(["git", "-C", str(root), *args], capture_output=True, text=True)
+    result = subprocess.run(
+        ["git", "-c", f"safe.directory={root.resolve()}", "-C", str(root), *args],
+        capture_output=True,
+        text=True,
+    )
     if result.returncode != 0:
         raise SelectionError(f"git {' '.join(args)} 失败：{result.stderr.strip()}")
     return result.stdout
@@ -133,7 +137,7 @@ def old_ref(root: Path, range_spec: str) -> str:
 
 def _show(root: Path, ref: str, path: str) -> str | None:
     result = subprocess.run(
-        ["git", "-C", str(root), "show", f"{ref}:{path}"],
+        ["git", "-c", f"safe.directory={root.resolve()}", "-C", str(root), "show", f"{ref}:{path}"],
         capture_output=True,
         text=True,
     )
