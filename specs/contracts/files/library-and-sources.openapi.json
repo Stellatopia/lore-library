@@ -1918,6 +1918,26 @@
             "minimum": 1
           },
           "description": "The last line of the body to read. At most the line_count of the source, and at most 400 lines with start_line."
+        },
+        {
+          "name": "context_pages",
+          "in": "query",
+          "schema": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 5,
+            "default": 1
+          },
+          "description": "With start_line and end_line, or with page: whole pages of context of a PDF around them, given all the same. When the request names none, the default holds, and the default is what LORE_LIBRARY_PAGE_CONTEXT_PAGES says on the service. A source without pages ignores it. Without start_line, end_line or page — reading the bytes of the original — 422."
+        },
+        {
+          "name": "page",
+          "in": "query",
+          "schema": {
+            "type": "integer",
+            "minimum": 1
+          },
+          "description": "Of a PDF: read the whole page N, from its first line to its last, the 400-line limit not applying. Beyond the pages the PDF has, or on a source without pages: 422. Given with start_line or end_line: 422. With context_pages, the lines are the pages around page N and the answer says which in context_pages."
         }
       ],
       "get": {
@@ -1946,20 +1966,49 @@
                 "schema": {
                   "$ref": "#/components/schemas/SourceLines"
                 },
-                "example": {
-                  "source_id": "9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08",
-                  "path": "raw/articles/2026-12-22-attendance.md",
-                  "start_line": 3,
-                  "end_line": 3,
-                  "content_sha256": "2c26b46b68ffc68ff99b453c1d30413413422d706483bfa0f98a5e886266e7ae",
-                  "lines": [
-                    {
-                      "line": 3,
-                      "file_line": 18,
-                      "page": null,
-                      "text": "全职员工每个工作日工作八小时。"
+                "examples": {
+                  "plain": {
+                    "value": {
+                      "source_id": "9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08",
+                      "path": "raw/articles/2026-12-22-attendance.md",
+                      "start_line": 3,
+                      "end_line": 3,
+                      "content_sha256": "2c26b46b68ffc68ff99b453c1d30413413422d706483bfa0f98a5e886266e7ae",
+                      "lines": [
+                        {
+                          "line": 3,
+                          "file_line": 18,
+                          "page": null,
+                          "text": "全职员工每个工作日工作八小时。"
+                        }
+                      ]
                     }
-                  ]
+                  },
+                  "paged": {
+                    "value": {
+                      "source_id": "9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08",
+                      "path": "raw/papers/2026-12-22-annual-report.md",
+                      "start_line": 41,
+                      "end_line": 84,
+                      "content_sha256": "2c26b46b68ffc68ff99b453c1d30413413422d706483bfa0f98a5e886266e7ae",
+                      "lines": [
+                        {
+                          "line": 41,
+                          "file_line": 56,
+                          "page": 2,
+                          "text": "## Page 2"
+                        }
+                      ],
+                      "context": "## Page 1\n营业收入增长 24%。\n## Page 2\n截至二零二四年六月三十日止财年的 10-K 表格。",
+                      "context_start_line": 38,
+                      "context_end_line": 128,
+                      "context_pages": {
+                        "page": 2,
+                        "from": 1,
+                        "to": 3
+                      }
+                    }
+                  }
                 }
               }
             }
@@ -2165,6 +2214,38 @@
                       ],
                       "citation": {
                         "ok": true
+                      }
+                    }
+                  },
+                  "paged": {
+                    "value": {
+                      "status": "resolved",
+                      "library_id": "95c4f9df-1fbe-49d9-8275-f330287cc956",
+                      "source_id": "9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08",
+                      "version": 7,
+                      "path": "raw/papers/2026-12-22-annual-report.md",
+                      "filename": "annual-report.pdf",
+                      "start_line": 41,
+                      "end_line": 44,
+                      "line_count": 400,
+                      "content_sha256": "2c26b46b68ffc68ff99b453c1d30413413422d706483bfa0f98a5e886266e7ae",
+                      "content_hash_verified": true,
+                      "text": "截至二零二四年六月三十日止财年的 10-K 表格。",
+                      "lines": [
+                        {
+                          "line": 41,
+                          "file_line": 56,
+                          "page": 2,
+                          "text": "截至二零二四年六月三十日止财年的 10-K 表格。"
+                        }
+                      ],
+                      "context": "## Page 1\n营业收入增长 24%。\n## Page 2\n截至二零二四年六月三十日止财年的 10-K 表格。",
+                      "context_start_line": 38,
+                      "context_end_line": 128,
+                      "context_pages": {
+                        "page": 2,
+                        "from": 1,
+                        "to": 3
                       }
                     }
                   },
@@ -3240,6 +3321,43 @@
             "items": {
               "$ref": "#/components/schemas/SourceLine"
             }
+          },
+          "context": {
+            "type": "string",
+            "description": "The pages of context around the lines, joined with line feeds, the ``## Page N`` headings among them. There when the read brought pages of context: a context_pages above 0, given or by default, of a source that has pages."
+          },
+          "context_start_line": {
+            "type": "integer",
+            "minimum": 1,
+            "description": "The first line of the context, when the answer carries one."
+          },
+          "context_end_line": {
+            "type": "integer",
+            "minimum": 1,
+            "description": "The last line of the context, when the answer carries one."
+          },
+          "context_pages": {
+            "type": "object",
+            "description": "The pages of context, when the read of a PDF brought them: the page the read is centred on — with page given, the page asked for — and the first and the last page the lines run over. With page given there is no context string: the lines themselves are the pages around.",
+            "required": [
+              "page",
+              "from",
+              "to"
+            ],
+            "properties": {
+              "page": {
+                "type": "integer",
+                "minimum": 1
+              },
+              "from": {
+                "type": "integer",
+                "minimum": 1
+              },
+              "to": {
+                "type": "integer",
+                "minimum": 1
+              }
+            }
           }
         }
       },
@@ -3299,6 +3417,13 @@
             "maximum": 20,
             "default": 0,
             "description": "Lines of context around the range, as under postgres."
+          },
+          "context_pages": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 5,
+            "default": 1,
+            "description": "Whole pages of context around the range, of a PDF source: the page the range is on and this many pages on both sides, given all the same. When the request names none, the default holds, and the default is what LORE_LIBRARY_PAGE_CONTEXT_PAGES says on the service. Given together with a context_lines above 0: 422, one kind of context at a time. A source without pages ignores it."
           },
           "quote": {
             "type": "string",
@@ -3394,15 +3519,41 @@
           },
           "context": {
             "type": "string",
-            "description": "The context asked for, joined with line feeds. There when the request gave context_lines above 0."
+            "description": "The context asked for, joined with line feeds, the ``## Page N`` headings of a PDF among them. There when the request brought context: a context_lines above 0, or pages of context of a source that has pages."
           },
           "context_start_line": {
             "type": "integer",
-            "minimum": 1
+            "minimum": 1,
+            "description": "The first line of the context, when the answer carries one."
           },
           "context_end_line": {
             "type": "integer",
-            "minimum": 1
+            "minimum": 1,
+            "description": "The last line of the context, when the answer carries one."
+          },
+          "context_pages": {
+            "type": "object",
+            "description": "The pages of context of a PDF source, when the answer carries them: the page start_line is on, and the first and the last page the context runs over.",
+            "required": [
+              "page",
+              "from",
+              "to"
+            ],
+            "properties": {
+              "page": {
+                "type": "integer",
+                "minimum": 1,
+                "description": "The page the first line of the reference is on."
+              },
+              "from": {
+                "type": "integer",
+                "minimum": 1
+              },
+              "to": {
+                "type": "integer",
+                "minimum": 1
+              }
+            }
           },
           "citation": {
             "type": "object",

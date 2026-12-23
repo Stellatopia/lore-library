@@ -978,7 +978,7 @@ class DiskLibrary:
             if fields.get("lore_format") == "pdf":
                 pages = self._pages(path, fields)
             try:
-                return make_raw_source(path, _load(self._root, path), pages)
+                return make_raw_source(path, _load(self._root, path), pages, pages.starts if pages else None)
             except SourceFileError as error:
                 raise LibraryError("invalid-source-file", str(error)) from None
 

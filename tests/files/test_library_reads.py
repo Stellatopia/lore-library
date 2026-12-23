@@ -99,6 +99,22 @@ def test_read_source_reads_a_pdf_with_the_page_of_its_lines(files_client):
     assert git("status", "--porcelain", cwd=files_client.app.state.hub.path / library["path"]) == ""
 
 
+def test_read_source_of_a_pdf_carries_the_first_line_of_every_page(files_client):
+    from lore_library.pdf_extract import extract_pdf
+
+    library = made(files_client)
+    data = pdf(FIRST, FIRST)
+    source = ingested(files_client, library["id"], "annual-report.pdf", data)
+    raw = disk(files_client, library).read_source(source["path"])
+    assert raw.page_starts == extract_pdf(data).page_starts  # what the position map recorded
+
+
+def test_read_source_of_a_text_upload_carries_no_pages(files_client):
+    library = made(files_client)
+    source = ingested(files_client, library["id"], "rules.md", b"first line\nsecond line\n")
+    assert disk(files_client, library).read_source(source["path"]).page_starts is None
+
+
 # ---- a path that leaves the library ---------------------------------------------------------
 
 
