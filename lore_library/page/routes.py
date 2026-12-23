@@ -737,9 +737,17 @@ def superseded_by_path(library, body):
         return None
 
 
+def page_library(request, library_id):
+    """The library of a page route; 404 when there is none."""
+    library = request.app.state.libraries.get(library_id)
+    if library is None:
+        raise Problem("library-not-found")
+    return library
+
+
 @pages.post("/page/libraries/{library_id}/sources/{source_id}/expire")
 async def expire_page(request: Request, library_id: str, source_id: str):
-    library = request.app.state.libraries.get(library_id)
+    library = page_library(request, library_id)
     form = await form_text(request)
     replaced_by = _source_id(form["replaced_by"]) if form.get("replaced_by") else None
     valid_until = _date(form["valid_until"]) if form.get("valid_until") else None
@@ -760,7 +768,7 @@ async def expire_page(request: Request, library_id: str, source_id: str):
 
 @pages.post("/page/libraries/{library_id}/sources/{source_id}/reinstate")
 async def reinstate_page(request: Request, library_id: str, source_id: str):
-    library = request.app.state.libraries.get(library_id)
+    library = page_library(request, library_id)
     body = await run_in_threadpool(reinstate_source_with, request, library_id, source_id, library)
     body["superseded_by_path"] = superseded_by_path(library, body)
     return html(views.source_result_page(library_id, "reinstate", body))
@@ -768,7 +776,7 @@ async def reinstate_page(request: Request, library_id: str, source_id: str):
 
 @pages.post("/page/libraries/{library_id}/sources/{source_id}/validity")
 async def validity_page(request: Request, library_id: str, source_id: str):
-    library = request.app.state.libraries.get(library_id)
+    library = page_library(request, library_id)
     form = await form_text(request)
     parsed = {
         "valid_from": _date(form["valid_from"]) if form.get("valid_from") else None,

@@ -1052,6 +1052,54 @@ def test_plan_fault_lines_without_the_numbers_falls_back_to_one_line():
     ]
 
 
+@pytest.mark.parametrize(
+    "article",
+    [
+        {"slug": SLUG, "category": "reference", "sources": ["raw/articles/attendance.md"]},
+        {"slug": SLUG, "title": 123, "category": "reference", "sources": ["raw/articles/attendance.md"]},
+    ],
+)
+def test_an_over_limit_block_omits_a_missing_or_non_string_title(article):
+    from lore_library.files_compile import _plan_fault_lines
+
+    path = "raw/articles/attendance.md"
+    plan = {"articles": [article]}
+    errors = [{"path": "articles[0].sources", "code": "input-too-large", "detail": f"{SLUG}: 10 characters"}]
+
+    detail = _plan_fault_lines(errors, plan, {path: {"line_count": 1}}, {path: 10}, 5)
+
+    assert f"第 1 篇（{SLUG}）的来源" in detail
+    assert "标题“None”" not in detail and "标题“123”" not in detail
+
+
+@pytest.mark.parametrize(
+    "plan,index",
+    [
+        ({}, 0),
+        ({"articles": []}, 0),
+        ({"articles": [{"slug": SLUG, "title": "考勤制度", "sources": []}]}, 1),
+    ],
+)
+def test_an_over_limit_block_without_a_matching_article_falls_back_to_one_line(plan, index):
+    from lore_library.files_compile import _plan_fault_lines
+
+    path = "raw/articles/attendance.md"
+    errors = [
+        {
+            "path": f"articles[{index}].sources",
+            "code": "input-too-large",
+            "detail": f"{SLUG}: 10 characters",
+        }
+    ]
+
+    detail = _plan_fault_lines(errors, plan, {path: {"line_count": 1}}, {path: 10}, 5)
+
+    assert detail == (
+        f"articles[{index}].sources input-too-large："
+        "这一篇的来源加起来太长；把其中一些分给别的文章或放进 not_covered。"
+    )
+
+
 def test_the_plan_prompt_tells_how_to_write_a_slug(compiled):
     client, library_id, model, paths = compiled
     model.replies = {"plan": plan_reply(paths), f"write:{SLUG}": write_reply(paths)}
