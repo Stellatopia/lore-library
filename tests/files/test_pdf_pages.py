@@ -133,6 +133,18 @@ def test_a_context_pages_that_is_not_one_whole_number_from_0_to_5_is_422(files_c
     problem(response, 422, "invalid-input")
 
 
+@pytest.mark.parametrize(
+    "given",
+    ["abc", "-1", "99999999999999999999"],
+    ids=["text", "negative", "huge"],
+)
+def test_a_content_context_pages_that_is_not_0_to_5_is_422(files_client, given):
+    library = made(files_client)
+    source = ingested(files_client, library["id"], "annual-report.pdf", FIVE_PAGES)
+    response = content(files_client, library, source["id"], start_line=6, end_line=7, context_pages=given)
+    problem(response, 422, "invalid-input")
+
+
 def test_a_source_without_pages_ignores_the_context_pages(files_client):
     library = made(files_client)
     source = ingested(files_client, library["id"], "rules.md", b"first line\nsecond line\n")
