@@ -24,6 +24,7 @@ from test_wiki_generate import (
 from test_wiki_generate import ScriptedModel as CompileModel
 
 from lore_library.files_index import collection_names
+from lore_library.page import views
 
 CURRENT = "全职员工每个工作日工作八小时。\n"
 
@@ -151,6 +152,7 @@ def test_the_index_status_page_only_reads(env):
     response = client.get(f"/page/libraries/{library_id}/index")
     assert response.status_code == 200, response.text
     assert "qmd" in response.text and "bm25" in response.text
+    assert "索引落后了" in response.text and "索引是最新的" not in response.text
     assert fake.only("update") == []
     assert re.search(r'<form[^>]*action="[^"]*/index"[^>]*data-waiting', response.text)
 
@@ -215,6 +217,72 @@ def test_a_failed_full_compile_shows_the_reason(env):
     assert response.status_code == 200, response.text
     assert "状态：failed" in response.text
     assert "失败原因" in response.text
+    assert "检索索引：没执行" in response.text
+    assert "检索索引：已更新" not in response.text
+
+
+def compile_two_sources(client, library_id, model):
+    paths = [
+        upload(client, library_id, "attendance.md", SOURCE_TEXT),
+        upload(client, library_id, "overtime.md", OVERTIME),
+    ]
+    model.replies = {
+        "plan": plan_reply(paths),
+        f"write:{SLUG}": write_reply(paths),
+    }
+    return post(client, f"/page/libraries/{library_id}/compile", data={"scope": "all"})
+
+
+def registered_wiki(library, fake):
+    wiki_name, _ = collection_names(library.config().get("wiki_id"))
+    fake.registered[wiki_name] = str((library.path / "wiki").resolve())
+
+
+def test_the_compile_page_says_the_index_was_updated_once_the_update_ran(env):
+    client, library_id, library, fake, model = env
+    registered_wiki(library, fake)
+    response = compile_two_sources(client, library_id, model)
+    assert response.status_code == 200, response.text
+    assert "检索索引：已更新" in response.text
+    assert fake.only("update")
+
+
+def test_the_compile_page_says_the_index_was_not_run_without_a_registered_collection(env):
+    client, library_id, library, fake, model = env
+    response = compile_two_sources(client, library_id, model)
+    assert response.status_code == 200, response.text
+    assert "检索索引：没执行" in response.text
+    assert "检索索引：已更新" not in response.text
+    assert fake.only("update") == []
+
+
+def test_the_compile_page_says_the_index_failed_when_the_update_fails(env):
+    client, library_id, library, fake, model = env
+    registered_wiki(library, fake)
+    fake.fail_update = True
+    response = compile_two_sources(client, library_id, model)
+    assert response.status_code == 200, response.text
+    assert "检索索引：失败" in response.text
+    assert "检索索引：已更新" not in response.text
+
+
+def test_the_compile_page_of_an_empty_library_says_nothing_was_updated(env):
+    client, library_id, *_ = env
+    response = post(client, f"/page/libraries/{library_id}/compile")
+    assert response.status_code == 200, response.text
+    assert "写了 0 篇" in response.text
+    assert "检索索引：没执行" in response.text
+    assert "检索索引：已更新" not in response.text
+
+
+def test_a_compile_report_without_an_index_status_does_not_claim_an_update():
+    page = views.compile_result_page("handbook", {"status": "completed", "articles": [], "survey": {}})
+    assert "检索索引：没执行" in page
+    assert "检索索引：已更新" not in page
+    updated = views.compile_result_page(
+        "handbook", {"status": "completed", "articles": [], "survey": {}, "index_status": "updated"}
+    )
+    assert "检索索引：已更新" in updated
 
 
 def test_the_backlog_page_escapes_the_titles(env):

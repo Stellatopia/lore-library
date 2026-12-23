@@ -247,13 +247,17 @@ class RefreshHooks:
         """One update after the release, for the ``wiki`` collection alone: nothing is done for a
         collection that was never registered — the first search registers and builds it. A
         collection registered under a path the library is no longer at is removed and added again
-        first, so the update does not run against the old path (LL-188-4)."""
+        first, so the update does not run against the old path (LL-188-4).
+
+        Answers ``"updated"`` when the update ran and its marks were recorded, or ``"not-run"``
+        when there is no registered collection to update."""
         name, _ = collection_names(library.config().get("wiki_id"))
         if registered_path(self.call, name) is None:
-            return
+            return "not-run"
         ensure_collection(self.call, name, library.path / "wiki")
         ran(self.call, "update")
         record_marks(self.home, name, library.path / "wiki", fingerprint(library.git, "wiki"))
+        return "updated"
 
 
 # -- the routes --------------------------------------------------------------------------------
