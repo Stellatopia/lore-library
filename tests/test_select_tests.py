@@ -262,6 +262,23 @@ def test_deleting_a_module_selects_its_tests_and_old_direct_importers(repo):
     assert "lore_library/c.py" in result.stdout
 
 
+def test_renaming_a_module_across_directories_selects_old_and_new_locations(repo):
+    repo, map_path = repo
+    git(repo, "mv", "lore_library/a.py", "lore_library/pkg/a.py")
+    git(repo, "commit", "-qm", "move a into pkg")
+    result = run(repo, map_path, "HEAD~1...HEAD")
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert selected_lines(result.stdout) == [
+        "tests/test_a.py",
+        "tests/test_c.py",
+        "tests/test_pkg.py",
+    ]
+    assert "lore_library/a.py" in result.stdout
+    assert "lore_library/pkg/a.py" in result.stdout
+    assert "直接受影响的调用方" in result.stdout
+    assert "lore_library/c.py" in result.stdout
+
+
 def test_deleting_a_test_module_selects_the_existing_tests_that_import_it(repo):
     repo, map_path = repo
     git(repo, "rm", "-q", "tests/test_a.py")
