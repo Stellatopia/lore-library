@@ -36,7 +36,10 @@ import pytest
 from psycopg import sql
 from psycopg.conninfo import conninfo_to_dict, make_conninfo
 
-RUN = uuid.uuid4().hex[:10]
+# One run prefix per pytest session. Every xdist worker collects the same tests, so the
+# session's xdist test run id (or this process's own id when running serially) names the run;
+# parametrized ids that carry ``PREFIX`` must agree between workers.
+RUN = (os.environ.get("PYTEST_XDIST_TESTRUNUID") or uuid.uuid4().hex)[:10]
 PREFIX = f"f17-{RUN}-"
 FIELDS = {"id", "name", "description", "status", "revision", "created_at", "updated_at"}
 PROBLEM_TYPES = {
@@ -53,6 +56,42 @@ UNAVAILABLE_TYPES = {
     "urn:lorelibrary:problem:commit-outcome-unknown",
 }
 COLUMNS = "id::text, name, description, status, revision, created_at, updated_at"
+
+# Fixtures that reach the test database (directly or through another fixture). The test login
+# admits five concurrent connections, so these tests all stay on one xdist worker; the rest of
+# the suite needs no external resource and is spread over the workers by module.
+DATABASE_FIXTURES = frozenset(
+    {
+        "admin",
+        "admin_url",
+        "content_cleanup",
+        "db",
+        "disposable",
+        "libraries",
+        "owned_sources",
+        "rig",
+        "rigs",
+        "run_dsn",
+        "source_root",
+    }
+)
+
+
+def pytest_collection_modifyitems(items):
+    """Keep every test module on one worker and all database tests on one worker together.
+
+    A database test is one whose fixture closure names a fixture of ``DATABASE_FIXTURES``.
+    Everything else is grouped by its module, so a module-scoped fixture stays shared inside
+    one test process as it was when the suite ran serially.
+    """
+    for item in items:
+        if any(True for _ in item.iter_markers("xdist_group")):
+            continue
+        if set(item.fixturenames) & DATABASE_FIXTURES:
+            group = "database"
+        else:
+            group = "module:" + item.nodeid.split("::", 1)[0]
+        item.add_marker(pytest.mark.xdist_group(group))
 
 
 def env(name, default=None):
