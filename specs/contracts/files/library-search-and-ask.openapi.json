@@ -32,6 +32,7 @@
           },
           "404": {"description": "Library not found, as a problem of the library contract."},
           "409": {"description": "Archived library, as a problem of the library contract."},
+          "500": {"$ref": "#/components/responses/InternalError"},
           "503": {"description": "Runtime unavailable, as a problem of the library contract."}
         }
       },
@@ -58,6 +59,7 @@
           },
           "404": {"description": "Library not found, as a problem of the library contract."},
           "409": {"description": "Archived library, as a problem of the library contract."},
+          "500": {"$ref": "#/components/responses/InternalError"},
           "503": {"description": "Runtime unavailable, as a problem of the library contract."}
         }
       }
@@ -145,9 +147,11 @@
               }
             }
           },
+          "400": {"$ref": "#/components/responses/MalformedJson"},
           "404": {"description": "Library not found, as a problem of the library contract."},
           "409": {"description": "Archived library, as a problem of the library contract."},
           "422": {"description": "The request is not one, as a problem of the library contract."},
+          "500": {"$ref": "#/components/responses/InternalError"},
           "503": {"description": "Runtime unavailable, as a problem of the library contract."}
         }
       }
@@ -179,9 +183,11 @@
               }
             }
           },
+          "400": {"$ref": "#/components/responses/MalformedJson"},
           "404": {"description": "Library not found, as a problem of the library contract."},
           "409": {"description": "Archived library, as a problem of the library contract."},
           "422": {"description": "The request is not one, as a problem of the library contract."},
+          "500": {"$ref": "#/components/responses/InternalError"},
           "503": {"description": "Runtime unavailable, as a problem of the library contract."}
         }
       }
@@ -276,6 +282,7 @@
                 }
               }
             },
+            "400": {"$ref": "#/components/responses/MalformedJson"},
             "404": {
               "description": "Library not found, as a problem of the library contract."
             },
@@ -285,6 +292,7 @@
             "422": {
               "description": "Invalid input, as a problem of the library contract."
             },
+            "500": {"$ref": "#/components/responses/InternalError"},
             "503": {
               "description": "Runtime unavailable or busy, as a problem of the library contract."
             }
@@ -374,6 +382,7 @@
                 }
               }
             },
+            "400": {"$ref": "#/components/responses/MalformedJson"},
             "404": {
               "description": "Library not found, as a problem of the library contract."
             },
@@ -383,6 +392,7 @@
             "422": {
               "description": "Invalid input, as a problem of the library contract."
             },
+            "500": {"$ref": "#/components/responses/InternalError"},
             "503": {
               "description": "Runtime unavailable or busy, as a problem of the library contract."
             }
@@ -391,7 +401,69 @@
       }
   },
   "components": {
+    "responses": {
+      "MalformedJson": {
+        "description": "The body is not JSON in UTF-8",
+        "content": {
+          "application/problem+json": {
+            "schema": {
+              "$ref": "#/components/schemas/Problem"
+            },
+            "example": {
+              "type": "urn:lorelibrary:problem:malformed-json",
+              "title": "Malformed JSON",
+              "status": 400
+            }
+          }
+        }
+      },
+      "InternalError": {
+        "description": "Unexpected internal failure",
+        "content": {
+          "application/problem+json": {
+            "schema": {
+              "$ref": "#/components/schemas/Problem"
+            },
+            "example": {
+              "type": "urn:lorelibrary:problem:internal-error",
+              "title": "Unexpected internal failure",
+              "status": 500
+            }
+          }
+        }
+      }
+    },
     "schemas": {
+      "Problem": {
+        "type": "object",
+        "required": [
+          "type",
+          "title",
+          "status"
+        ],
+        "properties": {
+          "type": {
+            "type": "string",
+            "format": "uri-reference"
+          },
+          "title": {
+            "type": "string"
+          },
+          "status": {
+            "type": "integer",
+            "minimum": 400,
+            "maximum": 599
+          },
+          "detail": {
+            "type": "string",
+            "description": "Why the library modules refused: their reason, what they say of it. A request that is not well formed carries none."
+          },
+          "instance": {
+            "type": "string",
+            "format": "uri-reference"
+          }
+        }
+      },
       "IndexStatus": {
         "type": "object",
         "description": "What the service says of the search index of one library. Unlike the index status of the database storage, it says no ``collection``, ``files_indexed`` or ``wiki_articles``: every layer of the library is one collection of its own.",
