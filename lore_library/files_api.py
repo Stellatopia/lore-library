@@ -861,6 +861,24 @@ def held_source(library, digest):
     return next((record for record in library.sources() if record["source_id"] == digest), None)
 
 
+def textless_pages_of(fields):
+    """The page numbers of ``textless_pages`` in a front matter; a malformed field or entry is
+    skipped rather than failing the read."""
+    value = fields.get("textless_pages", [])
+    if not isinstance(value, list):
+        return []
+    return sorted(page for item in value if (page := _page_number(item)) is not None)
+
+
+def _page_number(item):
+    if isinstance(item, bool):
+        return None
+    try:
+        return int(item)
+    except (TypeError, ValueError):
+        return None
+
+
 def source_body(library_id, record, versions, revision):
     """The source of one raw file in a response: what ``postgres`` says of one, and what ``files``
     says besides.
@@ -907,8 +925,7 @@ def source_body(library_id, record, versions, revision):
     )
     if said["format"] == "pdf" and "page_count" in record["frontmatter"]:
         said["page_count"] = int(record["frontmatter"]["page_count"])  # a PDF says the pages it has
-        raw_textless = record["frontmatter"].get("textless_pages", [])  # the pages of it without text
-        said["textless_pages"] = sorted(int(page) for page in raw_textless)
+        said["textless_pages"] = textless_pages_of(record["frontmatter"])  # the pages without text
     return said
 
 
