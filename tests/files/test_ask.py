@@ -14,6 +14,7 @@ from test_files_search import SearchQmd, replay, upload
 
 from files.files_tools import service
 from lore_library import files_ask
+from lore_library.files_index import collection_names
 from lore_library.knowledge.llm import ModelResponse
 from lore_library.library_git import LibraryError
 from lore_library.runtime_locks import LOCKS
@@ -89,7 +90,7 @@ def read_run(client, body):
 
 def wiki_hit(library, fake, query="年假", *, line=11, body="全职员工每年享有十天年假，按入职日期折算。"):
     wiki_id = str(library.config().get("wiki_id"))
-    collection = f"lib-{wiki_id}"
+    collection, _ = collection_names(wiki_id)
     fake.results[(collection, query)] = [
         replay(collection, "references/annual-leave.md", line, line, 1, body=body)
     ]
