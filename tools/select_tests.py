@@ -10,6 +10,8 @@ The selection is the union of:
 
 * the tests mapped to the changed files (plus the tests of their direct callers
   within ``lore_library/``, and the test modules that import a changed test helper);
+  a deleted file is matched by its old path, and the callers of a deleted module
+  are read from the old side of the range;
 * the acceptance-item tests named in the pull request body between the markers
   ``<!-- lorelibrary-acceptance-tests`` and ``-->``, one pytest node id per line;
 * the tests named on the command line for a smoke run (``--smoke``).
@@ -109,9 +111,25 @@ def load_map(map_path: Path) -> dict:
     return config
 
 
-def changed_files(root: Path, range_spec: str) -> list[str]:
-    output = _git(root, "diff", "--name-only", "-z", "--diff-filter=ACMR", range_spec)
+def _diff_names(root: Path, range_spec: str, diff_filter: str) -> list[str]:
+    output = _git(
+        root,
+        "diff",
+        "--name-only",
+        "-z",
+        "--no-renames",
+        f"--diff-filter={diff_filter}",
+        range_spec,
+    )
     return sorted({path for path in output.split("\0") if path})
+
+
+def changed_files(root: Path, range_spec: str) -> list[str]:
+    return _diff_names(root, range_spec, "ACMRD")
+
+
+def deleted_files(root: Path, range_spec: str) -> set[str]:
+    return set(_diff_names(root, range_spec, "D"))
 
 
 def _range_sides(range_spec: str) -> tuple[str | None, str | None]:
@@ -133,6 +151,18 @@ def old_ref(root: Path, range_spec: str) -> str:
             raise SelectionError(f"提交范围缺少右侧：{range_spec}")
         return _git(root, "merge-base", left, right).strip()
     return left
+
+
+def _tree_files(root: Path, ref: str, prefix: str) -> list[str]:
+    output = _git(root, "ls-tree", "-r", "--name-only", "-z", ref, "--", prefix)
+    return [path for path in output.split("\0") if path]
+
+
+def _read_text(path: Path) -> str | None:
+    try:
+        return path.read_text(encoding="utf-8")
+    except OSError:
+        return None
 
 
 def _show(root: Path, ref: str, path: str) -> str | None:
@@ -237,22 +267,27 @@ def _dotted_candidates(rel_to_tests: str) -> set[str]:
     return candidates
 
 
-def _test_import_graph(root: Path) -> dict[str, set[str]]:
+def _test_import_graph(root: Path, ref: str | None = None) -> dict[str, set[str]]:
     """Reverse import edges among files below tests/ (imported -> importers)."""
     tests_dir = root / "tests"
-    if not tests_dir.is_dir():
-        return {}
-    files = sorted(path for path in tests_dir.rglob("*.py"))
-    candidates = {
-        path.relative_to(tests_dir).as_posix(): _dotted_candidates(path.relative_to(tests_dir).as_posix())
-        for path in files
-    }
+    if ref is None:
+        if not tests_dir.is_dir():
+            return {}
+        files = [path.relative_to(tests_dir).as_posix() for path in sorted(tests_dir.rglob("*.py"))]
+        texts = {rel: _read_text(tests_dir / rel) for rel in files}
+    else:
+        files = [path[len("tests/") :] for path in _tree_files(root, ref, "tests/") if path.endswith(".py")]
+        texts = {rel: _show(root, ref, f"tests/{rel}") for rel in files}
+    candidates = {rel: _dotted_candidates(rel) for rel in files}
     imports: dict[str, set[str]] = {}
-    for path in files:
-        rel = path.relative_to(tests_dir).as_posix()
+    for rel in files:
+        text = texts.get(rel)
+        if text is None:
+            imports[rel] = set()
+            continue
         try:
-            tree = ast.parse(path.read_text(encoding="utf-8"))
-        except (SyntaxError, OSError):
+            tree = ast.parse(text)
+        except SyntaxError:
             imports[rel] = set()
             continue
         names: set[str] = set()
@@ -273,8 +308,8 @@ def _test_import_graph(root: Path) -> dict[str, set[str]]:
     return reverse
 
 
-def _affected_test_files(root: Path, rel_to_tests: str) -> list[str]:
-    reverse = _test_import_graph(root)
+def _affected_test_files(root: Path, rel_to_tests: str, ref: str | None = None) -> list[str]:
+    reverse = _test_import_graph(root, ref)
     seen = {rel_to_tests}
     queue = [rel_to_tests]
     while queue:
@@ -287,43 +322,53 @@ def _affected_test_files(root: Path, rel_to_tests: str) -> list[str]:
     for rel in seen:
         if Path(rel).name.startswith("test_"):
             full = f"tests/{rel}"
-            if full not in REAL_MODEL_TESTS:
+            if full not in REAL_MODEL_TESTS and (root / full).is_file():
                 affected.append(full)
     return sorted(affected)
 
 
-def _source_graph(root: Path) -> dict[str, set[str]]:
+def _source_imports(text: str) -> list[str]:
+    try:
+        tree = ast.parse(text)
+    except SyntaxError:
+        return []
+    candidates: list[str] = []
+    for node in ast.walk(tree):
+        if isinstance(node, ast.ImportFrom) and node.module:
+            if not node.module.startswith("lore_library"):
+                continue
+            candidates.append(node.module)
+            candidates.extend(f"{node.module}.{alias.name}" for alias in node.names)
+        elif isinstance(node, ast.Import):
+            candidates.extend(alias.name for alias in node.names if alias.name.startswith("lore_library"))
+    return candidates
+
+
+def _source_graph(root: Path, ref: str | None = None) -> dict[str, set[str]]:
     """Direct importers within lore_library: changed module -> importing modules."""
     base = root / "lore_library"
-    if not base.is_dir():
-        return {}
+    if ref is None:
+        if not base.is_dir():
+            return {}
+        files = [path.relative_to(root).as_posix() for path in sorted(base.rglob("*.py"))]
+    else:
+        files = sorted(path for path in _tree_files(root, ref, "lore_library/") if path.endswith(".py"))
     modules: dict[str, str] = {}
-    for path in sorted(base.rglob("*.py")):
-        rel = path.relative_to(root).as_posix()
+    for rel in files:
         module = "lore_library." + rel[len("lore_library/") : -3].replace("/", ".")
         if module.endswith(".__init__"):
             module = module[: -len(".__init__")]
         modules[rel] = module
     by_module = {module: rel for rel, module in modules.items()}
     reverse: dict[str, set[str]] = {rel: set() for rel in modules}
-    for rel in modules:
-        try:
-            tree = ast.parse((root / rel).read_text(encoding="utf-8"))
-        except (SyntaxError, OSError):
+    for rel in files:
+        text = _read_text(root / rel) if ref is None else _show(root, ref, rel)
+        if text is None:
             continue
-        for node in ast.walk(tree):
-            candidates: list[str] = []
-            if isinstance(node, ast.ImportFrom) and node.module:
-                if not node.module.startswith("lore_library"):
-                    continue
-                candidates.append(node.module)
-                candidates.extend(f"{node.module}.{alias.name}" for alias in node.names)
-            elif isinstance(node, ast.Import):
-                candidates.extend(alias.name for alias in node.names if alias.name.startswith("lore_library"))
-            for candidate in candidates:
-                target = by_module.get(candidate)
-                if target is not None and target != rel:
-                    reverse[target].add(rel)
+        for candidate in _source_imports(text):
+            target = by_module.get(candidate)
+            if target is not None and target != rel:
+                reverse[target].add(rel)
     return reverse
 
 
@@ -385,6 +430,7 @@ def select(
     if not changed:
         raise NoChanges("提交范围内没有改动文件（不会当作通过）")
     result.changed = changed
+    deleted = deleted_files(root, range_spec)
 
     paths = config["paths"]
     support = config.get("support", {})
@@ -414,9 +460,13 @@ def select(
             _add_unique(result.mapped[path], tests)
             _add_unique(result.selected, tests)
             if path.startswith("lore_library/") and path.endswith(".py"):
-                if source_callers is None:
-                    source_callers = _source_graph(root)
-                for caller_path in sorted(source_callers.get(path, ())):
+                if path in deleted:
+                    callers = _source_graph(root, old_ref(root, range_spec)).get(path, set())
+                else:
+                    if source_callers is None:
+                        source_callers = _source_graph(root)
+                    callers = source_callers.get(path, set())
+                for caller_path in sorted(callers):
                     caller_matched, caller_tests = _tests_for_path(caller_path, paths)
                     if caller_matched and caller_tests:
                         result.callers.append((path, caller_path, caller_tests))
@@ -427,6 +477,8 @@ def select(
             rel_to_tests = path[len("tests/") :]
             if path in support:
                 tests = list(support[path])
+            elif path in deleted:
+                tests = _affected_test_files(root, rel_to_tests, old_ref(root, range_spec))
             else:
                 tests = _affected_test_files(root, rel_to_tests)
             if tests:
