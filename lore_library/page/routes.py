@@ -312,13 +312,12 @@ def root():
     return RedirectResponse("/page/libraries", status_code=307)
 
 
-@pages.get("/page/libraries")
-async def libraries(request: Request):
-    hub = request.app.state.hub
+def libraries_page_data(hub, open_libraries):
+    """The active and archived libraries the list shows, read in one block off the event loop."""
     records, warnings = hub.libraries("active")
     items = []
     for record in records:
-        library = request.app.state.libraries.get(record["id"])
+        library = open_libraries.get(record["id"])
         snapshot = Snapshot(library)
         items.append(
             {
@@ -335,16 +334,24 @@ async def libraries(request: Request):
     for record in archived_records:
         # The revision is counted on the repository of the archived library (LL-204): the page
         # takes it from here, it does not open the directory itself.
-        revision = await run_in_threadpool(hub.archived_revision, record["name"])
         archived.append(
             {
                 "id": record["id"],
                 "name": record["name"],
                 "title": record.get("title") or record["name"],
                 "description": record.get("description") or "",
-                "revision": revision,
+                "revision": hub.archived_revision(record["name"]),
             }
         )
+    return items, warnings, archived, archived_warnings
+
+
+@pages.get("/page/libraries")
+async def libraries(request: Request):
+    state = request.app.state
+    items, warnings, archived, archived_warnings = await run_in_threadpool(
+        libraries_page_data, state.hub, state.libraries
+    )
     return html(views.libraries_page(items, warnings, archived=archived, archived_warnings=archived_warnings))
 
 
@@ -389,16 +396,15 @@ async def adopt_submit_page(request: Request):
     return RedirectResponse(f"/page/libraries/{record['id']}", status_code=303)
 
 
-@pages.get("/page/libraries/{library_id}")
-async def library_page(request: Request, library_id: str):
-    library = request.app.state.libraries.get(library_id)
+def library_page_data(hub, open_libraries, library_id):
+    """The library and its tree for the page, read in one block off the event loop."""
+    library = open_libraries.get(library_id)
     snapshot = Snapshot(library)
     config = fields_of(snapshot, "config.md") or {}
     name = library.path.name
     title = str(config.get("title") or name)
     # the description of the registry, as record_held reads it
-    _, entry = request.app.state.hub.entry(library_id)
-    revision = await run_in_threadpool(library.revision)
+    _, entry = hub.entry(library_id)
     paths = snapshot.paths
     articles = article_paths(paths)
     needs = sum(1 for path in articles if (fields := fields_of(snapshot, path)) and needs_recompile(fields))
@@ -408,20 +414,33 @@ async def library_page(request: Request, library_id: str):
         "needs_recompile": needs,
         "last_compile": last_compile_time(library),
     }
-    tree = views.sidebar_html(library_id, paths, marks_of(snapshot))
-    index_status = await run_in_threadpool(
-        status_of, request.app.state.qmd, request.app.state.qmd_home, library, False
-    )
+    return {
+        "library": library,
+        "title": title,
+        "name": name,
+        "overview": overview,
+        "tree": views.sidebar_html(library_id, paths, marks_of(snapshot)),
+        "description": str(entry.get("description") or ""),
+        "uncommitted": uncommitted_count(library),
+        "revision": library.revision(),
+    }
+
+
+@pages.get("/page/libraries/{library_id}")
+async def library_page(request: Request, library_id: str):
+    state = request.app.state
+    data = await run_in_threadpool(library_page_data, state.hub, state.libraries, library_id)
+    index_status = await run_in_threadpool(status_of, state.qmd, state.qmd_home, data["library"], False)
     return html(
         views.library_page(
-            title,
-            name,
-            overview,
-            tree,
+            data["title"],
+            data["name"],
+            data["overview"],
+            data["tree"],
             library_id=library_id,
-            uncommitted=uncommitted_count(library),
-            revision=revision,
-            description=str(entry.get("description") or ""),
+            uncommitted=data["uncommitted"],
+            revision=data["revision"],
+            description=data["description"],
             index_status=index_status,
         )
     )
