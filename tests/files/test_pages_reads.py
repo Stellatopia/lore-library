@@ -106,6 +106,110 @@ def test_the_backlog_page_lists_the_three_sections(env):
     assert "待重写的文章" in page
 
 
+FLAGGED_ARTICLE = "wiki/references/flagged.md"
+
+
+def seed_flagged_article(client, library_id, library):
+    cited = upload(client, library_id, "attendance.md", SOURCE_TEXT)
+    write(
+        library.path,
+        FLAGGED_ARTICLE,
+        article_file(
+            "待重写",
+            "reference",
+            [cited],
+            ["# 待重写", "", f"{CURRENT}[^k1]"],
+            [definition("k1", CURRENT.strip(), "考勤制度", cited, 1)],
+            {"lore_needs_recompile": "true"},
+        ),
+    )
+    library.sync()
+    return cited
+
+
+def update_flagged_plan(source):
+    return json.dumps(
+        {
+            "articles": [
+                {
+                    "slug": "flagged",
+                    "action": "update",
+                    "title": "待重写",
+                    "category": "reference",
+                    "sources": [source],
+                    "reason": "待重写",
+                }
+            ],
+            "drop": [],
+            "not_covered": [],
+        },
+        ensure_ascii=False,
+    )
+
+
+def test_the_backlog_shows_the_failure_reason_and_drops_the_completed_article(env):
+    client, library_id, library, fake, model = env
+    cited = seed_flagged_article(client, library_id, library)
+    model.replies = {
+        "plan": update_flagged_plan(cited),
+        "write:flagged": one_article_reply(cited, "这句引文不在来源里。"),
+        "write:flagged:repair": one_article_reply(cited, "还是不对的一句。"),
+    }
+    compiled = post(client, f"/page/libraries/{library_id}/compile")
+    assert compiled.status_code == 200, compiled.text
+    assert "quote_not_found" in compiled.text
+
+    page = client.get(f"/page/libraries/{library_id}/backlog")
+    assert page.status_code == 200, page.text
+    assert "quote_not_found: the quote is not in the cited lines" in page.text
+
+    model.replies = {"plan": update_flagged_plan(cited), "write:flagged": write_reply([cited])}
+    compiled = post(client, f"/page/libraries/{library_id}/compile")
+    assert compiled.status_code == 200, compiled.text
+    assert "completed" in compiled.text
+    page = client.get(f"/page/libraries/{library_id}/backlog")
+    assert page.status_code == 200, page.text
+    assert "quote_not_found" not in page.text
+    assert not any(query_of(link).get("path") == FLAGGED_ARTICLE for link in hrefs(page.text))
+    assert page.text.count('<p class="empty">没有</p>') == 3
+
+
+def test_the_backlog_shows_the_compile_reason_for_an_uncovered_source(env):
+    client, library_id, library, fake, model = env
+    uncovered = upload(client, library_id, "unused.md", "没人引用的规定。\n")
+    before = client.get(f"/page/libraries/{library_id}/backlog")
+    assert before.status_code == 200, before.text
+    assert "报告里没有记" in before.text
+    model.replies = {
+        "plan": json.dumps(
+            {
+                "articles": [],
+                "drop": [],
+                "not_covered": [{"path": uncovered, "reason": "打算以后单独写"}],
+            },
+            ensure_ascii=False,
+        )
+    }
+    compiled = post(client, f"/page/libraries/{library_id}/compile")
+    assert compiled.status_code == 200, compiled.text
+    page = client.get(f"/page/libraries/{library_id}/backlog")
+    assert page.status_code == 200, page.text
+    assert "打算以后单独写" in page.text
+    assert "报告里没有记" not in page.text
+
+
+def test_the_backlog_shows_a_plan_fault_for_the_article_it_names(env):
+    client, library_id, library, fake, model = env
+    seed_flagged_article(client, library_id, library)
+    model.replies = {"plan": json.dumps({"articles": [], "drop": [], "not_covered": []}, ensure_ascii=False)}
+    compiled = post(client, f"/page/libraries/{library_id}/compile")
+    assert compiled.status_code == 200, compiled.text
+    assert "compile-plan-invalid" in compiled.text
+    page = client.get(f"/page/libraries/{library_id}/backlog")
+    assert page.status_code == 200, page.text
+    assert "flagged-article-missing: flagged" in page.text
+
+
 def test_the_backlog_page_of_an_empty_library_says_none(env):
     client, library_id, *_ = env
     response = client.get(f"/page/libraries/{library_id}/backlog")
