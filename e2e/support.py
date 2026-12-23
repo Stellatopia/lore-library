@@ -12,7 +12,7 @@ import re
 from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
-from urllib.parse import parse_qs, urlsplit
+from urllib.parse import parse_qs, urljoin, urlsplit
 
 import httpx
 
@@ -77,6 +77,17 @@ def validate_base_url(raw):
     if parts.path not in ("", "/") or parts.query or parts.fragment:
         raise IsolationError(f"{BASE_URL_ENV} 只能指向服务根地址：{raw!r}")
     return f"{parts.scheme}://127.0.0.1:{port}"
+
+
+def resolve_link(base_url, href):
+    """Resolve a page link against the configured service address.
+
+    The host comes only from ``base_url``; without it the link is refused with the reason
+    instead of falling back to a placeholder host.
+    """
+    if not base_url:
+        raise IsolationError(f"解析相对链接需要 {BASE_URL_ENV} 配置的目标地址，不能使用占位 host")
+    return urljoin(base_url, href)
 
 
 def timeout_seconds(environ, name, default):

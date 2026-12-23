@@ -354,6 +354,12 @@
   "tests/files/test_pages_versions.py",
 ]
 
+# -- browser scenario -------------------------------------------------------------
+
+"e2e/support.py" = [
+  "tests/test_e2e_support.py",
+]
+
 # -- knowledge pipeline (PostgreSQL knowledge routes and runtime) -----------------
 
 "lore_library/knowledge_api.py" = [
@@ -538,9 +544,10 @@ reason = "依赖、测试配置、服务入口或包入口改变，全部不调�
 
 # Markdown (and text) files outside `specs/` are documentation. A Python file
 # whose code is unchanged outside docstrings and comments is also documentation.
-# `e2e/` holds the local-only Playwright scenarios: they need a browser, a real
-# model and a real QMD, so they are not mapped to tests and PR checks only lint
-# them; a person runs them as `e2e/README.md` says.
+# `e2e/` holds the local-only Playwright scenario: it needs a browser, a real
+# model and a real QMD, so the scenario itself is not mapped to tests and PR
+# checks only lint it; `e2e/support.py` maps to its pure unit tests. A person
+# runs the scenario as `e2e/README.md` says.
 extensions = [".md", ".rst", ".txt"]
 paths = ["docs/", "e2e/"]
 files = ["LICENSE"]

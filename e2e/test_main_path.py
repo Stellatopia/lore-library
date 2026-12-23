@@ -12,7 +12,7 @@ from __future__ import annotations
 import hashlib
 import re
 import uuid
-from urllib.parse import parse_qs, urljoin, urlsplit
+from urllib.parse import parse_qs, urlsplit
 
 import pytest
 from playwright.sync_api import TimeoutError as PlaywrightTimeoutError
@@ -30,6 +30,7 @@ from e2e.support import (
     count_body_lines,
     library_id_from_url,
     query_of,
+    resolve_link,
     run_id_in_page,
 )
 
@@ -350,7 +351,7 @@ def test_from_empty_library_to_a_cited_source_line(target, session):
             assert links.count() == len(ask_references)
             for index, ref in enumerate(ask_references):
                 href = links.nth(index).get_attribute("href") or ""
-                parts = urlsplit(urljoin("http://127.0.0.1", href))
+                parts = urlsplit(resolve_link(target.base_url, href))
                 assert parts.path == f"/page/libraries/{library_id}/view"
                 query = parse_qs(parts.query)
                 assert query.get("path") == [ref["path"]]
