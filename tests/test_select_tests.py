@@ -251,6 +251,57 @@ def test_changing_a_test_module_selects_tests_that_import_it(repo):
     assert selected_lines(result.stdout) == ["tests/test_a.py", "tests/test_user.py"]
 
 
+def test_deleting_a_module_selects_its_tests_and_old_direct_importers(repo):
+    repo, map_path = repo
+    git(repo, "rm", "-q", "lore_library/a.py")
+    git(repo, "commit", "-qm", "delete a")
+    result = run(repo, map_path, "HEAD~1...HEAD")
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert selected_lines(result.stdout) == ["tests/test_a.py", "tests/test_c.py"]
+    assert "直接受影响的调用方" in result.stdout
+    assert "lore_library/c.py" in result.stdout
+
+
+def test_deleting_a_test_module_selects_the_existing_tests_that_import_it(repo):
+    repo, map_path = repo
+    git(repo, "rm", "-q", "tests/test_a.py")
+    git(repo, "commit", "-qm", "delete test_a")
+    result = run(repo, map_path, "HEAD~1...HEAD")
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert selected_lines(result.stdout) == ["tests/test_user.py"]
+
+
+def test_deleting_a_test_helper_uses_the_support_list(repo):
+    repo, map_path = repo
+    git(repo, "rm", "-q", "tests/helper.py")
+    git(repo, "commit", "-qm", "delete helper")
+    result = run(repo, map_path, "HEAD~1...HEAD")
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert selected_lines(result.stdout) == ["tests/test_a.py"]
+
+
+def test_deleting_an_unmapped_file_is_reported_with_exit_code_three(repo):
+    repo, map_path = repo
+    git(repo, "rm", "-q", "notes.bin")
+    git(repo, "commit", "-qm", "delete notes")
+    result = run(repo, map_path, "HEAD~1...HEAD")
+    assert result.returncode == 3, result.stdout + result.stderr
+    assert "notes.bin" in result.stdout
+
+
+def test_deleting_a_doc_file_runs_only_doc_checks(repo):
+    repo, map_path = repo
+    git(repo, "rm", "-q", "README.md")
+    git(repo, "commit", "-qm", "delete readme")
+    result = run(repo, map_path, "HEAD~1...HEAD")
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert "README.md" in result.stdout
+    assert selected_lines(result.stdout) == []
+    result = run(repo, map_path, "HEAD~1...HEAD", "--run")
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert (repo / "doccheck.out").read_text(encoding="utf-8") == "ran"
+
+
 @pytest.mark.parametrize("transport", ["file", "env"])
 def test_acceptance_tests_named_in_the_pr_body_are_added(repo, tmp_path, transport):
     repo, map_path = repo
