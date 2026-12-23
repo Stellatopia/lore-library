@@ -18,6 +18,7 @@ dependencies = [
 dev = [
   "httpx>=0.29.0,<0.30",
   "openapi-spec-validator>=0.9.0,<0.10",
+  "playwright>=1.66.1,<1.67",
   "pytest>=9.2.0,<10",
   "reportlab==4.4.9",
   "ruff>=0.17.6,<0.18",
@@ -32,6 +33,7 @@ addopts = "-ra --strict-markers"
 pythonpath = ["."]
 markers = [
   "admin: needs LORELIBRARY_TEST_ADMIN_URL (migration authority on the local socket)",
+  "e2e: needs LORE_E2E_LIVE=1 and an isolated 127.0.0.1 service",
   "llm: needs LORE_LIBRARY_TEST_LLM=1 and the OpenCode/QMD runtime (authorized model calls)",
   "llm_basic: needs LORE_LIBRARY_TEST_LLM_DIRECT=1 and the local Qwen on Ollama (free, no credential)",
   "llm_integration: needs LORE_LIBRARY_TEST_LLM_DIRECT=1 and the GLM endpoint of glm.env (authorized model calls)",
