@@ -1350,7 +1350,7 @@
       "post": {
         "operationId": "createSource",
         "summary": "Ingest a source",
-        "description": "The body is the raw bytes of one file (Markdown, CSV or JSONL in UTF-8, or a PDF with a text layer), sent as application/octet-stream. The name to keep is the query parameter filename; the directory below raw/ is the query parameter type, else the one the extension puts the file in (.md articles, .csv and .jsonl data, .pdf papers). The validity the source is given is written into the front matter of its raw file (lore_valid_from, lore_valid_until, lore_status, lore_reason), what was given only; it can be changed later by updateSourceValidity. A bad day (not YYYY-MM-DD, or no day of the calendar), a valid_from after the valid_until, a current source already past its valid_until, a status other than current and expired, or a reason of more than 500 characters or none once trimmed, is 422. The same bytes the library holds already: 200, the source as it was answered the first time, and nothing is written, the validity of that upload not looked at. One commit of the library (ingest), so its revision grows by one; what others left uncommitted is committed by sync first. A PDF adds three files in that one commit: the original below lore/originals/, the raw file whose body is the text that was extracted below raw/papers/, and the position map of its pages below lore/sources/papers/. A PDF the extraction refuses is 415, the reason in detail, nothing written. The id of the source is the 64 digits of the sha256 of the upload, the original bytes. A text upload is at most 1 MiB, a PDF at most LORE_LIBRARY_MAX_UPLOAD_BYTES.",
+        "description": "The body is the raw bytes of one file (Markdown, CSV or JSONL in UTF-8, or a PDF with a text layer), sent as application/octet-stream. The name to keep is the query parameter filename; the directory below raw/ is the query parameter type, else the one the extension puts the file in (.md articles, .csv and .jsonl data, .pdf papers). The validity the source is given is written into the front matter of its raw file (lore_valid_from, lore_valid_until, lore_status, lore_reason), what was given only; it can be changed later by updateSourceValidity. A bad day (not YYYY-MM-DD, or no day of the calendar), a valid_from after the valid_until, a current source already past its valid_until, a status other than current and expired, or a reason of more than 500 characters or none once trimmed, is 422. The same bytes the library holds already: 200, the source as it was answered the first time, and nothing is written, the validity of that upload not looked at. One commit of the library (ingest), so its revision grows by one; what others left uncommitted is committed by sync first. A PDF adds three files in that one commit: the original below lore/originals/, the raw file whose body is the text that was extracted below raw/papers/, and the position map of its pages below lore/sources/papers/. A PDF the extraction refuses is 415, the reason in detail, nothing written: refused is one where no page holds a line of text, a scanned document that needs OCR first, which this service does not do; a PDF with some pages of text is taken, its pages without text recorded in textless_pages. The id of the source is the 64 digits of the sha256 of the upload, the original bytes. A text upload is at most 1 MiB, a PDF at most LORE_LIBRARY_MAX_UPLOAD_BYTES.",
         "parameters": [
           {
             "name": "filename",
@@ -1509,6 +1509,7 @@
                       "line_count": 4096,
                       "status": "current",
                       "page_count": 187,
+                      "textless_pages": [],
                       "valid_from": null,
                       "valid_until": null,
                       "reason": null,
@@ -3175,6 +3176,14 @@
             "type": "integer",
             "minimum": 1,
             "description": "The pages of a PDF source. Away for a source of another format."
+          },
+          "textless_pages": {
+            "type": "array",
+            "items": {
+              "type": "integer",
+              "minimum": 1
+            },
+            "description": "The pages of a PDF source from which no text could be extracted, each numbered from one, not repeated, in order; the body keeps their page markers and one note line under each. A PDF source has the field, empty when every page has text; away for a source of another format."
           },
           "valid_from": {
             "type": [

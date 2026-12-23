@@ -826,6 +826,13 @@ def pdf_changes(filename, data, kind, taken, lore=None):
             "page_count": extracted.page_count,
             "extraction_tool": extracted.tool,
             "extraction_status": "ok",
+            # the pages without text, when there are any; a front-matter value may be a list of
+            # strings, so the page numbers go in as strings
+            **(
+                {"textless_pages": [str(page) for page in extracted.textless_pages]}
+                if extracted.textless_pages
+                else {}
+            ),
         },
     )
     name = path.rsplit("/", 1)[-1].removesuffix(".md")
@@ -900,6 +907,8 @@ def source_body(library_id, record, versions, revision):
     )
     if said["format"] == "pdf" and "page_count" in record["frontmatter"]:
         said["page_count"] = int(record["frontmatter"]["page_count"])  # a PDF says the pages it has
+        raw_textless = record["frontmatter"].get("textless_pages", [])  # the pages of it without text
+        said["textless_pages"] = sorted(int(page) for page in raw_textless)
     return said
 
 

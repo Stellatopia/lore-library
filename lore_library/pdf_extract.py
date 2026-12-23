@@ -18,6 +18,7 @@ import pypdf
 
 PDF_MAGIC = b"%PDF-"
 TOOL = f"pypdf {version('pypdf')}"
+TEXTLESS_PAGE = "（这一页没有可抽取的文字。）"  # the line a page without text still gets, under its marker
 LISTED_PAGES = 20  # page numbers named in the detail of a rejection; ``pages`` always has them all
 # What pypdf 6.21.4 says when it has to decrypt AES without ``cryptography``, which this project does
 # not install (``pypdf/_crypt_providers/_fallback.py``). It is the only sentence that means the file is
@@ -32,6 +33,7 @@ class ExtractedPdf:
     page_starts: tuple[int, ...]  # line of each ``## Page N``
     tool: str
     control_chars_replaced: int  # control characters that became one space each
+    textless_pages: tuple[int, ...]  # the numbers of the pages that hold no text, in order; empty when none
 
 
 class PdfRejected(Exception):
@@ -49,7 +51,8 @@ def extract_pdf(data: bytes) -> ExtractedPdf:
     """Extract every page, or raise PdfRejected: not-a-pdf, encrypted, no-text-layer, parser-error.
 
     An encrypted file is refused by its flag alone: pypdf extracts one whose password is empty. A file
-    without a single page has no text layer either.
+    without a single page has no text layer either, and so has a file where no page holds a line of
+    text; a file with some pages of text and some without is kept, the textless pages recorded.
     """
     if not data.startswith(PDF_MAGIC):
         raise PdfRejected("not-a-pdf", detail="the file does not start with %PDF-")
@@ -99,17 +102,25 @@ def _assemble(texts: list[str]) -> ExtractedPdf:
         raise PdfRejected("no-text-layer", detail="the file has no pages")
     pages = [_clean(text) for text in texts]
     textless = tuple(number for number, (text, _) in enumerate(pages, 1) if not text.strip())
-    if textless:
-        raise PdfRejected("no-text-layer", textless, detail=f"pages without any text: {_listed(textless)}")
+    if len(textless) == len(pages):
+        raise PdfRejected(
+            "no-text-layer",
+            textless,
+            detail="no page has text that can be extracted; a scanned document needs OCR first, "
+            "which this service does not do",
+        )
     lines = []
     starts = []
     replaced = 0
     for number, (text, count) in enumerate(pages, 1):
         starts.append(len(lines) + 1)
         lines.append(f"## Page {number}")
-        lines.extend(text.rstrip("\n").split("\n"))
+        if not text.strip():
+            lines.append(TEXTLESS_PAGE)
+        else:
+            lines.extend(text.rstrip("\n").split("\n"))
         replaced += count
-    return ExtractedPdf("\n".join(lines), len(texts), tuple(starts), TOOL, replaced)
+    return ExtractedPdf("\n".join(lines), len(texts), tuple(starts), TOOL, replaced, textless)
 
 
 def _listed(pages: tuple[int, ...]) -> str:
