@@ -33,7 +33,7 @@ from lore_library.files_api import (
     problem_for,
     restore_library_at,
     update_library_at,
-    upload_limit,
+    upload_byte_limit,
 )
 from lore_library.files_ask import ask_route
 from lore_library.files_compile import (
@@ -552,7 +552,7 @@ async def upload_page(request: Request, library_id: str):
     upload = form.get("file")
     if not isinstance(upload, UploadFile) or not upload.filename:
         raise Problem("invalid-input")
-    limit = upload_limit(upload.filename, request.app.state.settings.max_upload_bytes)
+    limit = upload_byte_limit(upload.filename, request.app.state.settings.max_upload_bytes)
     data = await read_upload(upload, limit)
     kind = form.get("type") or None
     if kind is not None and (not isinstance(kind, str) or kind not in RAW_TYPES):
