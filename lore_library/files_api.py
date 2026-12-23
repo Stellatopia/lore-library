@@ -738,10 +738,15 @@ async def upload_request(request: Request):
         raise invalid()
     lore = {name: values[0] if values else None for name, values in given.items()}
     filename = names[0]
-    suffix = suffix_of(filename)
-    limit = request.app.state.settings.max_upload_bytes if suffix == ".pdf" else MAX_BYTES
+    limit = upload_limit(filename, request.app.state.settings.max_upload_bytes)
     data = await receive(request, limit)
     return filename, kinds[0] if kinds else None, data, lore
+
+
+def upload_limit(filename, max_upload_bytes):
+    """The most bytes one upload named ``filename`` may have: a PDF takes
+    ``max_upload_bytes``, the configured limit of one PDF upload; a text upload ``MAX_BYTES``."""
+    return max_upload_bytes if suffix_of(filename) == ".pdf" else MAX_BYTES
 
 
 async def receive(request: Request, limit: int):
@@ -778,16 +783,18 @@ def suffix_of(filename):
 Upload = Annotated[tuple, Depends(upload_request)]
 
 
-def check_upload(filename, kind, data):
+def check_upload(filename, kind, data, max_upload_bytes):
     """One upload as the library takes it: the name is well formed, the extension is one it takes,
     the bytes fit the limit of the extension, and they are what the format asks. A text upload is
     UTF-8, without a BOM or a NUL, and says something; a PDF begins with ``%PDF-``. A PDF of
     another ``type`` than ``papers`` is 422: the type says where the file goes, and a PDF goes
-    below ``raw/papers/``."""
+    below ``raw/papers/``. The limit is ``max_upload_bytes`` for a PDF, ``MAX_BYTES`` for text."""
     validate_name(filename)
     suffix = suffix_of(filename)
     if suffix not in UPLOAD_FORMATS:
         raise Problem("unsupported-media-type")
+    if len(data) > upload_limit(filename, max_upload_bytes):
+        raise Problem("source-too-large")
     if suffix == ".pdf":
         if kind is not None and kind != "papers":
             raise invalid()
@@ -941,6 +948,7 @@ sources = APIRouter()
 
 @sources.post(SOURCE_COLLECTION, status_code=201, operation_id="createSource")
 def create_source(
+    request: Request,
     library_id: str,
     upload: Upload,
     library: DiskLibrary = Depends(opened_library),  # noqa: B008 - as the design writes it
@@ -958,7 +966,7 @@ def create_source(
     three files in that one commit: its original, its raw file and its position map.
     """
     filename, kind, data, lore = upload
-    check_upload(filename, kind, data)
+    check_upload(filename, kind, data, request.app.state.settings.max_upload_bytes)
     digest = hashlib.sha256(data).hexdigest()
     if (record := held_source(library, digest)) is None:
         lore = check_validity(*(upload[3][name] for name in VALIDITY))

@@ -524,8 +524,10 @@ def sources_page(library_id, items, warnings=(), unreadable_count=0):
             path = record["path"]
             filename = record.get("filename") or path.rsplit("/", 1)[-1]
             title = record.get("title") or filename
-            status = record.get("status") or "current"
-            label = {"current": "现行", "expired": "过期", "superseded": "被取代"}.get(status, status)
+            status = record.get("status") or ""
+            label = {"current": "现行", "expired": "过期", "superseded": "被取代"}.get(
+                status, status or "没填"
+            )
             fields = record.get("frontmatter") or {}
             valid_from = fields.get("lore_valid_from")
             valid_until = fields.get("lore_valid_until")
@@ -594,7 +596,7 @@ def source_meta(fields, status):
     else:
         validity = valid_from or valid_until or "没填"
     rows = [
-        ("状态", STATUS_TEXT.get(status or "current", status or "current")),
+        ("状态", STATUS_TEXT.get(status, status or "没填")),
         ("入库", fields.get("ingested") or "没填"),
         ("编号", fields.get("lore_sha256") or "没填"),
         ("有效期", validity),
@@ -1036,10 +1038,14 @@ def compile_result_page(library_id, report):
     parts.append(
         f'<p class="compile-duration">用了 {escape(duration if duration is not None else "未知")} 秒</p>'
     )
-    if report.get("index_error"):
-        index_text = f"没有更新：{report['index_error']}"
-    else:
+    index_status = report.get("index_status")
+    if report.get("index_error") or index_status == "failed":
+        reason = report.get("index_error")
+        index_text = f"失败：{reason}" if reason else "失败"
+    elif index_status == "updated":
         index_text = "已更新"
+    else:
+        index_text = "没执行"
     parts.append(f'<p class="compile-index">检索索引：{escape(index_text)}</p>')
     parts.append(f'<p><a class="back" href="{library_href}">回到库</a></p>')
     parts.append("</section>")

@@ -33,6 +33,7 @@ from lore_library.files_api import (
     problem_for,
     restore_library_at,
     update_library_at,
+    upload_limit,
 )
 from lore_library.files_ask import ask_route
 from lore_library.files_compile import (
@@ -69,6 +70,7 @@ LOOPBACK_HOSTS = {"127.0.0.1", "localhost", "[::1]"}
 STATIC_DIR = Path(__file__).resolve().parent / "static"
 STATIC_FILES = {"page.css": "text/css", "app.js": "text/javascript"}
 SCHEME = re.compile(r"^[A-Za-z][A-Za-z0-9+.-]*:")
+UPLOAD_CHUNK = 64 * 1024
 
 
 def loopback_host(host):
@@ -127,6 +129,18 @@ async def form_text(request):
     """The text fields of a page form."""
     form = await request.form()
     return {name: value for name, value in form.items() if isinstance(value, str)}
+
+
+async def read_upload(upload, limit):
+    """The bytes of ``upload``, at most ``limit`` of them, read in chunks: one byte past the limit
+    is refused with 413 and the rest of the upload is left unread, not held in memory."""
+    chunks, size = [], 0
+    while chunk := await upload.read(min(UPLOAD_CHUNK, limit + 1 - size)):
+        size += len(chunk)
+        if size > limit:
+            raise Problem("source-too-large")
+        chunks.append(chunk)
+    return b"".join(chunks)
 
 
 async def empty_receive():
@@ -538,7 +552,8 @@ async def upload_page(request: Request, library_id: str):
     upload = form.get("file")
     if not isinstance(upload, UploadFile) or not upload.filename:
         raise Problem("invalid-input")
-    data = await upload.read()
+    limit = upload_limit(upload.filename, request.app.state.settings.max_upload_bytes)
+    data = await read_upload(upload, limit)
     kind = form.get("type") or None
     if kind is not None and (not isinstance(kind, str) or kind not in RAW_TYPES):
         raise Problem("invalid-input")
@@ -556,7 +571,7 @@ async def upload_page(request: Request, library_id: str):
         "reason": given("reason"),
     }
     response = await run_in_threadpool(
-        create_source, library_id, (upload.filename, kind, data, given_fields), library
+        create_source, request, library_id, (upload.filename, kind, data, given_fields), library
     )
     record = json.loads(response.body)
     return RedirectResponse(views.view_url(library_id, record["path"]), status_code=303)

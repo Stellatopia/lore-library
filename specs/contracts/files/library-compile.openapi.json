@@ -753,6 +753,7 @@
           "failure_reason",
           "failure_detail",
           "errors",
+          "index_status",
           "index_error",
           "revision",
           "commit"
@@ -878,6 +879,15 @@
             "items": {
               "type": "object"
             }
+          },
+          "index_status": {
+            "type": "string",
+            "enum": [
+              "updated",
+              "not-run",
+              "failed"
+            ],
+            "description": "Whether the search index was updated after the release: updated when the collection was registered and the update ran, not-run when there was no update (a failed compile, no collection registered, or nothing to do), failed when the update raised, with the reason in index_error."
           },
           "index_error": {
             "type": [
