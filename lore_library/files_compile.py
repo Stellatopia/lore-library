@@ -27,10 +27,12 @@ import os
 import posixpath
 import re
 import time
-from collections.abc import Collection, Mapping
-from typing import Protocol
+from collections.abc import Callable, Collection, Mapping
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Literal, Protocol, cast
 
-from fastapi import APIRouter, Depends, Request
+from fastapi import APIRouter, Depends, FastAPI, Request
 from starlette.concurrency import run_in_threadpool
 
 from lore_library import frontmatter
@@ -46,11 +48,17 @@ from lore_library.clock import today
 from lore_library.files_api import opened_library
 from lore_library.files_relations import check_relations, vocabulary_of
 from lore_library.frontmatter import FrontmatterError
-from lore_library.knowledge.llm import LOW, OUTPUT_CEILING, ModelError, ModelRequest
+from lore_library.knowledge.llm import (
+    LOW,
+    OUTPUT_CEILING,
+    Model,
+    ModelError,
+    ModelRequest,
+)
 from lore_library.library_disk import RAW, WIKI, DiskLibrary
 from lore_library.library_git import LibraryError
 from lore_library.problems import Problem
-from lore_library.runs import new_run, read_run
+from lore_library.runs import Run, new_run, read_run
 from lore_library.runtime_locks import try_acquire
 
 ITEM = "/v1/libraries/{library_id}"
@@ -100,6 +108,22 @@ class DefaultCompileHooks:
 
     def refresh_search_index(self, library):
         pass
+
+
+CompileScope = Literal["incremental", "all"]
+CompileReport = dict[str, object]
+
+
+@dataclass(frozen=True)
+class CompileRuntime:
+    """What a service gives a compile besides the library and the scope: the model it calls, the
+    hooks of the release, and the runtime directory its processing record is written below.
+    ``model`` is asked for only when a compile needs it; a ``ModelError`` of asking is reported
+    like one of a call."""
+
+    model: Callable[[], Model]
+    hooks: CompileHooks
+    runtime_dir: Path
 
 
 # -- the report ---------------------------------------------------------------------------------
@@ -901,7 +925,14 @@ def _wiki_id_of(library, fallback=None):
         return str(fallback if fallback is not None else getattr(library, "_wiki_id", None))
 
 
-def generate(library, model, hooks, scope, run=None, env=None):
+def generate(
+    library: DiskLibrary,
+    model: Model,
+    hooks: CompileHooks,
+    scope: CompileScope,
+    run: Run | None = None,
+    env: Mapping[str, str] | None = None,
+) -> CompileReport:
     """The compile of the Wiki of ``library``, the whole path at once, the report the answer.
 
     ``model`` is anything with ``complete(ModelRequest)``; ``hooks`` the two calls of the release;
@@ -974,6 +1005,25 @@ def generate(library, model, hooks, scope, run=None, env=None):
         else:
             report["run_id"] = run.run_id
     return report
+
+
+def compile_library(library: DiskLibrary, scope: CompileScope, runtime: CompileRuntime) -> CompileReport:
+    """One compile of ``library`` in ``scope``: the model lock, the model of the runtime, the
+    processing record and its report, shared by the page and the API entry. A ``Problem`` of the
+    lock is raised; a ``ModelError`` of resolving the model becomes a failed report and a record."""
+    try:
+        with try_acquire("model"):
+            model = runtime.model()
+            run = new_run(runtime.runtime_dir, "compile", _wiki_id_of(library))
+            return generate(library, model, runtime.hooks, scope, run)
+    except ModelError as error:  # the model was never configured: the report says so all the same
+        wiki_id = _wiki_id_of(library)
+        report = empty_report(wiki_id, scope)
+        report.update(status="failed", failure_reason=error.code, failure_detail=error.detail)
+        run = new_run(runtime.runtime_dir, "compile", wiki_id)
+        run.finish(report)
+        report["run_id"] = run.run_id
+        return report
 
 
 def _compile(library, hooks, scope, report, call, env):
@@ -1428,40 +1478,38 @@ async def generate_wiki(
     became of it. A ``scope`` that is not one of the two is 422; a library that is not there or is
     archived is 404 or 409 before anything runs; a compile or an ask already running is 503
     ``runtime-busy``, and no processing record is written for it."""
-    values = await _scope_of(request)
-    scope = values.get("scope", "incremental")
-    try:
-        with try_acquire("model"):
-            model = _model_of(request.app)
-            run = new_run(request.app.state.runtime_dir, "compile", _wiki_id_of(library, library_id))
-            return await run_in_threadpool(generate, library, model, request.app.state.hooks, scope, run)
-    except ModelError as error:  # the model was never configured: the report says so all the same
-        report = empty_report(_wiki_id_of(library, library_id), scope)
-        report.update(status="failed", failure_reason=error.code, failure_detail=error.detail)
-        run = new_run(request.app.state.runtime_dir, "compile", report["library_id"])
-        run.finish(report)
-        report["run_id"] = run.run_id
-        return report
+    scope = await _scope_of(request)
+    return await run_in_threadpool(compile_library, library, scope, compile_runtime(request.app))
 
 
-async def _scope_of(request):
-    """``{"scope": …}`` of the body, or the empty object of a body there is none of. Anything else
+async def _scope_of(request: Request) -> CompileScope:
+    """The scope of the body: ``incremental`` when there is no body or it names none. Anything else
     in the way of a field, or a scope that is not one of the two, is 422."""
     raw = await request.body()
     if not raw:
-        return {}
+        return "incremental"
     try:
         values = json.loads(raw.decode("utf-8"))
     except (ValueError, UnicodeDecodeError):
         raise Problem("malformed-json") from None
     if not isinstance(values, dict) or set(values) - {"scope"}:
         raise Problem("invalid-input")
-    if values.get("scope", "incremental") not in ("incremental", "all"):
+    scope = values.get("scope", "incremental")
+    if scope not in ("incremental", "all"):
         raise Problem("invalid-input")
-    return values
+    return cast(CompileScope, scope)
 
 
-def _model_of(app):
+def compile_runtime(app: FastAPI) -> CompileRuntime:
+    """The compile dependencies of the service: its model, its hooks and its runtime directory."""
+    return CompileRuntime(
+        model=lambda: _model_of(app),
+        hooks=app.state.hooks,
+        runtime_dir=app.state.runtime_dir,
+    )
+
+
+def _model_of(app: FastAPI) -> Model:
     """The model of the service: the one the application was made with, or ``HttpModel.from_env``
     the first time a compile needs one, and that one ever after."""
     model = app.state.model

@@ -12,6 +12,7 @@ import posixpath
 import re
 import time
 from pathlib import Path
+from typing import cast
 from urllib.parse import urlencode, urlsplit
 
 from fastapi import APIRouter, Request
@@ -34,7 +35,13 @@ from lore_library.files_api import (
     update_library_at,
 )
 from lore_library.files_ask import ask_route
-from lore_library.files_compile import generate_wiki, needs_recompile, survey
+from lore_library.files_compile import (
+    CompileScope,
+    compile_library,
+    compile_runtime,
+    needs_recompile,
+    survey,
+)
 from lore_library.files_index import status_of
 from lore_library.files_relations import list_relations
 from lore_library.files_search import _search_values, search_route
@@ -124,15 +131,6 @@ async def form_text(request):
 
 async def empty_receive():
     return {"type": "http.request", "body": b"", "more_body": False}
-
-
-def json_receive(raw):
-    """A receive that answers the inner request of a page action with ``raw`` as its body."""
-
-    async def receive():
-        return {"type": "http.request", "body": raw, "more_body": False}
-
-    return receive
 
 
 class PageRoute(APIRoute):
@@ -609,9 +607,12 @@ async def compile_page(request: Request, library_id: str):
     scope = form.get("scope") or "incremental"
     if scope not in ("incremental", "all"):
         raise Problem("invalid-input")
-    body = json.dumps({"scope": scope}).encode("utf-8")
-    inner = Request(request.scope, json_receive(body))
-    report = await generate_wiki(inner, library_id, library)
+    report = await run_in_threadpool(
+        compile_library,
+        library,
+        cast(CompileScope, scope),
+        compile_runtime(request.app),
+    )
     return html(views.compile_result_page(library_id, report))
 
 
