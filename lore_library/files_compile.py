@@ -46,7 +46,7 @@ from lore_library.clock import today
 from lore_library.files_api import opened_library
 from lore_library.files_relations import check_relations, vocabulary_of
 from lore_library.frontmatter import FrontmatterError
-from lore_library.knowledge.llm import ModelError, ModelRequest
+from lore_library.knowledge.llm import LOW, OUTPUT_CEILING, ModelError, ModelRequest
 from lore_library.library_disk import RAW, WIKI, DiskLibrary
 from lore_library.library_git import LibraryError
 from lore_library.problems import Problem
@@ -65,6 +65,10 @@ CONFIDENCE = ("high", "medium-high", "medium", "medium-low", "low")
 VOLATILITY = ("hot", "warm", "cold")
 SLUG = re.compile(r"[a-z][a-z0-9-]{0,59}")
 WRITE_ATTEMPTS = 2  # one write and one repair, no more
+# The plan keeps its 16000-token budget. A write asks up to the output ceiling and the model
+# setting bounds it: 16384 by default, 32768 when configured for a model that supports it.
+PLAN_MAX_OUTPUT_TOKENS = 16000
+WRITE_MAX_OUTPUT_TOKENS = OUTPUT_CEILING
 USAGE_KEYS = ("input_tokens", "output_tokens", "reasoning_tokens", "cached_tokens")
 SYSTEM = "You compile the Wiki of a knowledge library. Answer with one JSON object and nothing else."
 LOGGER = logging.getLogger(__name__)
@@ -482,6 +486,8 @@ def _plan_fault_lines(errors, plan, records=None, shown_chars=None, limit=None):
             title = titles.get(index)
             if title:
                 note += f"，这篇给的标题是“{title}”"
+        if code == "source-not-found" and detail:
+            note = f"{note}；这一项抄的是 {detail}"
         if code == "duplicate-slug" and detail in first_seen:
             # the naming comes before the rule, so one reads who is at fault and then how to fix it
             note = f"它和 articles[{first_seen[detail]}] 用的是同一个标识；{note}"
@@ -901,12 +907,18 @@ def generate(library, model, hooks, scope, run=None, env=None):
     responses = []
     taken = 0  # every call, the failed ones included: ``model_calls`` is said of them all
 
-    def call(label, system, prompt):
+    def call(label, system, prompt, *, variant="", max_output_tokens=PLAN_MAX_OUTPUT_TOKENS):
         nonlocal taken
         taken += 1
         try:
             response = model.complete(
-                ModelRequest(system=system, prompt=prompt, max_output_tokens=16000, label=label)
+                ModelRequest(
+                    system=system,
+                    prompt=prompt,
+                    max_output_tokens=max_output_tokens,
+                    variant=variant,
+                    label=label,
+                )
             )
         except ModelError as error:  # the failed call is recorded all the same
             if error.record is not None and run is not None:
@@ -1060,7 +1072,13 @@ def _write_article(
         existing = (library.path / held["path"]).read_text(encoding="utf-8") if held else None
     prompt = write_prompt(config, schema, planned, readable, records, shown, existing)
     _assemble.notes = []
-    reply = call(f"write:{slug}", SYSTEM, prompt)
+    reply = call(
+        f"write:{slug}",
+        SYSTEM,
+        prompt,
+        variant=LOW,
+        max_output_tokens=WRITE_MAX_OUTPUT_TOKENS,
+    )
     given, why = _json_object(reply)
     asked_again = False
     if given is None:
@@ -1069,6 +1087,8 @@ def _write_article(
             f"write:{slug}:repair",
             SYSTEM,
             prompt + f"\n\n# 上一次的回复\n{reply}\n\n上一次不是一个 JSON 对象：{why}。只回一个 JSON 对象。",
+            variant=LOW,
+            max_output_tokens=WRITE_MAX_OUTPUT_TOKENS,
         )
         given, why = _json_object(reply)
         if given is None:
@@ -1108,6 +1128,8 @@ def _write_article(
             f"write:{slug}:repair",
             SYSTEM,
             prompt + last + f"\n\n# 错误清单\n{detail}\n把每一个错误改掉，再回一个 JSON 对象。",
+            variant=LOW,
+            max_output_tokens=WRITE_MAX_OUTPUT_TOKENS,
         )
         given, why = _json_object(reply)
         if given is None:

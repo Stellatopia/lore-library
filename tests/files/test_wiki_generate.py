@@ -4,9 +4,12 @@ No real model is called: one object answers per ``label``, as the design asks th
 """
 
 import json
+from contextlib import contextmanager
 
 import pytest
+from fake_llm import FakeLlmServer, say
 from files_tools import service
+from llm_harness import env_for, model_for
 
 from lore_library import frontmatter
 from lore_library.knowledge.llm import ModelError, ModelResponse
@@ -159,6 +162,48 @@ def write_reply(paths, *, quote_ok=True, see_also=()):
 def generate(client, library_id, scope=None):
     body = {"scope": scope} if scope else {}
     return client.post(f"/v1/libraries/{library_id}/wiki/generate", json=body)
+
+
+def upload_source(client, library_id, name, body):
+    answer = client.post(
+        f"/v1/libraries/{library_id}/sources",
+        params={"filename": name},
+        content=body.encode("utf-8"),
+        headers={"Content-Type": "application/octet-stream"},
+    )
+    assert answer.status_code == 201
+    return answer.json()["path"]
+
+
+def http_reply(content, finish="stop", reasoning=None):
+    """The body of a reply of the fake HTTP endpoint, one choice."""
+    message = {"content": content}
+    if reasoning is not None:
+        message["reasoning_content"] = reasoning
+    return say(
+        {
+            "choices": [{"message": message, "finish_reason": finish}],
+            "model": "glm-5.4",
+        }
+    )
+
+
+@contextmanager
+def http_compiled(monkeypatch, tmp_path, **env):
+    """A service with a library of two sources whose compile calls an ``HttpModel`` aimed at the
+    fake HTTP endpoint. ``env`` changes the model settings; replies are appended to
+    ``server.script`` once the paths of the uploaded sources are known."""
+    with FakeLlmServer() as server:
+        model = model_for(server, env=env_for(server, **env), sleep=lambda seconds: None)
+        with service(monkeypatch, tmp_path, model=model) as client:
+            made = client.post("/v1/libraries", json={"name": "attendance"})
+            assert made.status_code == 201
+            library_id = made.json()["id"]
+            paths = [
+                upload_source(client, library_id, "attendance.md", ATTENDANCE),
+                upload_source(client, library_id, "overtime.md", OVERTIME),
+            ]
+            yield client, library_id, server, paths
 
 
 def test_the_main_path_compiles_two_sources_into_one_article(compiled):
@@ -642,6 +687,29 @@ def test_a_plan_that_misses_a_source_is_refused(compiled):
     assert {"path": "not_covered", "code": "uncovered-source-missing", "detail": paths[1]} in report["errors"]
 
 
+def test_a_plan_that_misspells_a_source_path_names_the_item_and_the_path(compiled):
+    client, library_id, model, paths = compiled
+    wrong = "raw/articles/attandance.md"
+    plan = json.loads(plan_reply(paths))
+    plan["articles"][0]["sources"] = [paths[0], wrong]
+    plan["not_covered"] = [{"path": paths[1], "reason": "先不覆盖"}]
+    model.replies = {"plan": json.dumps(plan, ensure_ascii=False)}
+    revision = client.get(f"/v1/libraries/{library_id}").json()["revision"]
+
+    report = generate(client, library_id).json()
+
+    assert report["status"] == "failed"
+    assert report["published"] is False
+    assert report["failure_reason"] == "compile-plan-invalid"
+    assert report["errors"] == [{"path": "articles[0].sources", "code": "source-not-found", "detail": wrong}]
+    detail = report["failure_detail"]
+    assert "articles[0].sources" in detail
+    assert "考勤制度" in detail
+    assert wrong in detail
+    assert client.get(f"/v1/libraries/{library_id}").json()["revision"] == revision
+    assert client.get(f"/v1/libraries/{library_id}/wiki").json()["items"] == []
+
+
 def test_an_item_of_not_covered_whose_path_is_not_a_string_refuses_the_plan(compiled):
     """A path that is a list cannot even join the set of covered paths: the plan is refused by
     name, not a 500 with the model's answer lost."""
@@ -1112,6 +1180,152 @@ def test_the_prompt_of_plain_sources_says_none_of_it(compiled):
     assert "有效到" not in prompt
     assert "被 " + paths[0] + " 取代" not in prompt
     assert "，原因：" not in prompt
+
+
+# -- what the compile sends to the HTTP model --------------------------------------------------
+
+
+def test_a_write_asks_the_http_model_for_low_effort_and_16384_tokens(monkeypatch, tmp_path):
+    with http_compiled(monkeypatch, tmp_path) as (client, library_id, server, paths):
+        server.script.extend([http_reply(plan_reply(paths)), http_reply(write_reply(paths))])
+
+        report = generate(client, library_id).json()
+
+        assert report["published"] is True
+        assert report["model"] == "glm-5.4"
+        assert len(server.received) == 2
+        plan_body, write_body = (request["body"] for request in server.received)
+        assert [
+            (body["model"], body.get("reasoning_effort"), body["max_tokens"])
+            for body in (plan_body, write_body)
+        ] == [("glm-5.4", None, 16000), ("glm-5.4", "low", 16384)]
+        calls = client.get(f"/v1/runs/{report['run_id']}").json()["calls"]
+        assert [
+            (
+                call["label"],
+                call["request"]["model"],
+                call["request"]["reasoning_effort"],
+                call["request"]["max_tokens"],
+            )
+            for call in calls
+        ] == [
+            ("plan", "glm-5.4", None, 16000),
+            (f"write:{SLUG}", "glm-5.4", "low", 16384),
+        ]
+
+
+def test_a_write_repair_also_asks_for_low_effort_and_16384_tokens(monkeypatch, tmp_path):
+    with http_compiled(monkeypatch, tmp_path) as (client, library_id, server, paths):
+        server.script.extend(
+            [
+                http_reply(plan_reply(paths)),
+                http_reply("不是 JSON 对象"),
+                http_reply(write_reply(paths)),
+            ]
+        )
+
+        report = generate(client, library_id).json()
+
+        assert report["published"] is True
+        assert [
+            (request["body"].get("reasoning_effort"), request["body"]["max_tokens"])
+            for request in server.received
+        ] == [(None, 16000), ("low", 16384), ("low", 16384)]
+        calls = client.get(f"/v1/runs/{report['run_id']}").json()["calls"]
+        assert [call["label"] for call in calls] == ["plan", f"write:{SLUG}", f"write:{SLUG}:repair"]
+        assert (calls[2]["request"]["reasoning_effort"], calls[2]["request"]["max_tokens"]) == (
+            "low",
+            16384,
+        )
+
+
+def test_a_configured_32768_output_limit_reaches_the_write_request(monkeypatch, tmp_path):
+    with http_compiled(monkeypatch, tmp_path, LORE_LIBRARY_MODEL_OUTPUT_LIMIT="32768") as (
+        client,
+        library_id,
+        server,
+        paths,
+    ):
+        server.script.extend([http_reply(plan_reply(paths)), http_reply(write_reply(paths))])
+
+        report = generate(client, library_id).json()
+
+        assert report["published"] is True
+        plan_body, write_body = (request["body"] for request in server.received)
+        assert (plan_body.get("reasoning_effort"), plan_body["max_tokens"]) == (None, 16000)
+        assert (write_body.get("reasoning_effort"), write_body["max_tokens"]) == ("low", 32768)
+        calls = client.get(f"/v1/runs/{report['run_id']}").json()["calls"]
+        assert calls[1]["request"]["max_tokens"] == 32768
+        assert calls[1]["request"]["reasoning_effort"] == "low"
+
+
+def test_an_incompatible_output_limit_is_reported_when_the_compile_needs_the_model(monkeypatch, tmp_path):
+    with service(monkeypatch, tmp_path) as client:
+        made = client.post("/v1/libraries", json={"name": "attendance"})
+        assert made.status_code == 201
+        library_id = made.json()["id"]
+        upload_source(client, library_id, "attendance.md", ATTENDANCE)
+        monkeypatch.setenv("LORE_LIBRARY_MODEL", "zhipuai-coding-plan/glm-5.4")
+        monkeypatch.setenv("LORE_LIBRARY_LLM_BASE_URL", "http://127.0.0.1:9/v1")
+        monkeypatch.setenv("LORE_LIBRARY_TOKEN_COMMAND", "/bin/echo not-a-key")
+        monkeypatch.setenv("LORE_LIBRARY_MODEL_OUTPUT_LIMIT", "40000")
+
+        report = generate(client, library_id).json()
+
+        assert report["status"] == "failed"
+        assert report["published"] is False
+        assert report["failure_reason"] == "runtime-unavailable"
+        assert report["failure_detail"] == (
+            "LORE_LIBRARY_MODEL_OUTPUT_LIMIT must be an integer from 1 to 32768"
+        )
+
+
+@pytest.mark.parametrize(
+    "reply, detail",
+    [
+        (
+            http_reply("", "stop", reasoning="很长的思考" * 100),
+            "content is empty",
+        ),
+        (http_reply('{"title": "考点', "length"), "finish_reason is 'length'"),
+    ],
+    ids=["thinking-used-all-and-content-empty", "output-truncated"],
+)
+def test_a_failed_write_keeps_the_old_article_and_publishes_nothing(monkeypatch, tmp_path, reply, detail):
+    with http_compiled(monkeypatch, tmp_path) as (client, library_id, server, paths):
+        server.script.extend([http_reply(plan_reply(paths)), http_reply(write_reply(paths))])
+        assert generate(client, library_id).json()["published"] is True
+        library = client.app.state.libraries.get(library_id)
+        old_path = f"wiki/references/{SLUG}.md"
+        old_text = library.read_bytes(old_path)
+        leave = upload_source(client, library_id, "leave.md", "请假要提前一天申请。\n")
+        revision = client.get(f"/v1/libraries/{library_id}").json()["revision"]
+        plan = {
+            "articles": [
+                {
+                    "slug": "leave-policy",
+                    "action": "create",
+                    "title": "请假规定",
+                    "category": "reference",
+                    "sources": [leave],
+                    "reason": "新来源",
+                }
+            ],
+            "drop": [],
+            "not_covered": [],
+        }
+        server.script.extend([http_reply(json.dumps(plan, ensure_ascii=False)), reply])
+
+        report = generate(client, library_id).json()
+
+        assert report["status"] == "failed"
+        assert report["published"] is False
+        assert report["failure_reason"] == "runtime-failed"
+        assert report["failure_detail"] == detail
+        assert report["model_calls"] == 2
+        assert library.read_bytes(old_path) == old_text
+        assert not (library.path / "wiki/references/leave-policy.md").exists()
+        assert client.get(f"/v1/libraries/{library_id}").json()["revision"] == revision
 
 
 # -- a call to the model that fails -------------------------------------------------------------

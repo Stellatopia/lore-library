@@ -119,10 +119,14 @@ def test_the_reasoning_effort_is_the_one_asked_for(server, variant, setting, sen
     "asked, limit, sent",
     [
         (16000, None, 16000),
-        (40000, None, 16000),
+        (16384, None, 16384),
+        (32768, None, 16384),
+        (40000, None, 16384),
         (500, None, 500),
         (9000, "8000", 8000),
-        (9000, "32000", 9000),
+        (9000, "32768", 9000),
+        (32768, "32768", 32768),
+        (40000, "32768", 32768),
     ],
 )
 def test_max_tokens_is_the_lesser_of_the_request_and_the_limit(server, asked, limit, sent):
