@@ -253,13 +253,13 @@ def test_the_hook_updates_a_registered_collection_and_leaves_an_unregistered_one
         library_id = client.post("/v1/libraries", json={"name": "attendance"}).json()["id"]
         library = client.app.state.libraries.get(library_id)
         hooks = client.app.state.hooks
-        hooks.refresh_search_index(library)
+        assert hooks.refresh_search_index(library) == "not-run"
         assert fake.only("update") == []  # never registered: the first search does it
         assert read_state(client.app.state.qmd_home) == {}
         (name, _) = collection_names(library.config().get("wiki_id"))
         fake.registered[name] = str(library.path / "wiki")
         hooks.relations_bytes(library, {})  # the wrapped hook answers this one, and does not fail
-        hooks.refresh_search_index(library)
+        assert hooks.refresh_search_index(library) == "updated"
         assert len(fake.only("update")) == 1
         recorded = read_state(client.app.state.qmd_home)
         assert recorded[name]["count"] == 5
