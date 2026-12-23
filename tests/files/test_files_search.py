@@ -30,6 +30,7 @@ class SearchQmd:
         self.calls = []
         self.results = {}
         self.fail_search = False
+        self.fail_update = False
 
     def __call__(self, *args):
         self.calls.append(args)
@@ -44,6 +45,8 @@ class SearchQmd:
             self.registered.pop(args[2], None)
             return 0, ""
         if args[0] == "update":
+            if self.fail_update:
+                return 1, "the update failed"
             return 0, ""
         if args[0] == "search":
             if self.fail_search:
