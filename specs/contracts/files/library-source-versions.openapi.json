@@ -98,6 +98,9 @@
               }
             }
           },
+          "400": {
+            "$ref": "#/components/responses/MalformedJson"
+          },
           "404": {
             "description": "The library or the source is not found",
             "content": {
@@ -144,6 +147,9 @@
                 }
               }
             }
+          },
+          "500": {
+            "$ref": "#/components/responses/InternalError"
           },
           "503": {
             "description": "A compile or ask is running, or the storage failed",
@@ -226,6 +232,9 @@
               }
             }
           },
+          "400": {
+            "$ref": "#/components/responses/MalformedJson"
+          },
           "404": {
             "description": "The library or the source is not found",
             "content": {
@@ -272,6 +281,9 @@
               }
             }
           },
+          "500": {
+            "$ref": "#/components/responses/InternalError"
+          },
           "503": {
             "description": "A compile or ask is running, or the storage failed",
             "content": {
@@ -285,6 +297,20 @@
                   "status": 503
                 }
               }
+            }
+          }
+        },
+        "requestBody": {
+          "required": false,
+          "description": "An empty body or an empty JSON object; any field is 422.",
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {},
+                "additionalProperties": false
+              },
+              "example": {}
             }
           }
         }
@@ -375,6 +401,9 @@
               }
             }
           },
+          "400": {
+            "$ref": "#/components/responses/MalformedJson"
+          },
           "404": {
             "description": "The library or the source is not found",
             "content": {
@@ -420,6 +449,9 @@
                 }
               }
             }
+          },
+          "500": {
+            "$ref": "#/components/responses/InternalError"
           },
           "503": {
             "description": "A compile or ask is running, or the storage failed",
@@ -552,6 +584,12 @@
                 }
               }
             }
+          },
+          "500": {
+            "$ref": "#/components/responses/InternalError"
+          },
+          "503": {
+            "$ref": "#/components/responses/StorageFailure"
           }
         }
       }
@@ -560,7 +598,7 @@
       "get": {
         "operationId": "readHistoryRevision",
         "summary": "Read a file at one revision",
-        "description": "The file at one revision, given as a revision number or a 4 to 40 hex-digit commit id (LL-L8a-1 #147). A token of only decimal digits is a revision number when the library has one numbered so; otherwise it is tried as a commit id. A missing revision is 404 revision-not-found, a path absent in it 404 path-not-found, a malformed revision 422. A file below lore/originals/ is answered as bytes; a file that is not UTF-8 is 422.",
+        "description": "The file at one revision, given as a revision number or a 4 to 40 hex-digit commit id (LL-L8a-1 #147). A token of only decimal digits is a revision number when the library has one numbered so; otherwise it is tried as a commit id. A missing revision is 404 revision-not-found, a path absent in it 404 path-not-found, a malformed revision 422. A file below lore/originals/ is answered as bytes: application/pdf for a .pdf original, text/html for a .html original and application/octet-stream otherwise. A file that is not UTF-8 is 422.",
         "parameters": [
           {
             "name": "library_id",
@@ -603,6 +641,20 @@
                   "commit": "9f86d081884c7d659a2feaa0c55ad015a3bf4f1b",
                   "committed_at": "2026-12-20T05:31:02+08:00",
                   "content": "---\ntitle: \"Leave\"\n---\n\nfour lines\n"
+                }
+              },
+              "application/pdf": {
+                "schema": {
+                  "type": "string",
+                  "format": "binary",
+                  "description": "The original of a PDF file, as it was committed."
+                }
+              },
+              "text/html": {
+                "schema": {
+                  "type": "string",
+                  "format": "binary",
+                  "description": "The original of an HTML file, as it was committed."
                 }
               },
               "application/octet-stream": {
@@ -658,6 +710,12 @@
                 }
               }
             }
+          },
+          "500": {
+            "$ref": "#/components/responses/InternalError"
+          },
+          "503": {
+            "$ref": "#/components/responses/StorageFailure"
           }
         }
       }
@@ -668,18 +726,11 @@
       "VersionChange": {
         "type": "object",
         "additionalProperties": false,
-        "description": "The body of expire and PATCH. expire takes replaced_by, valid_until, reason (none required); PATCH takes valid_from, valid_until, reason, at least one. A null date or reason clears the field; a reason is 1 to 500 characters once trimmed; a date is YYYY-MM-DD and a real day.",
+        "description": "The body of expire: replaced_by, valid_until, reason (none required). A null date or reason clears the field; a reason is 1 to 500 characters once trimmed; a date is YYYY-MM-DD and a real day. A field outside these three is 422.",
         "properties": {
           "replaced_by": {
             "type": "string",
             "pattern": "^[0-9a-f]{64}$"
-          },
-          "valid_from": {
-            "type": [
-              "string",
-              "null"
-            ],
-            "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}$"
           },
           "valid_until": {
             "type": [
@@ -1047,6 +1098,54 @@
             ],
             "pattern": "^[0-9a-f]{64}$",
             "description": "lore_superseded_by of the raw file: the source id that superseded it; null when absent."
+          }
+        }
+      }
+    },
+    "responses": {
+      "MalformedJson": {
+        "description": "The body is not JSON in UTF-8",
+        "content": {
+          "application/problem+json": {
+            "schema": {
+              "$ref": "#/components/schemas/Problem"
+            },
+            "example": {
+              "type": "urn:lorelibrary:problem:malformed-json",
+              "title": "Malformed JSON",
+              "status": 400
+            }
+          }
+        }
+      },
+      "InternalError": {
+        "description": "Unexpected internal failure",
+        "content": {
+          "application/problem+json": {
+            "schema": {
+              "$ref": "#/components/schemas/Problem"
+            },
+            "example": {
+              "type": "urn:lorelibrary:problem:internal-error",
+              "title": "Unexpected internal failure",
+              "status": 500
+            }
+          }
+        }
+      },
+      "StorageFailure": {
+        "description": "The library root or Git failed",
+        "content": {
+          "application/problem+json": {
+            "schema": {
+              "$ref": "#/components/schemas/Problem"
+            },
+            "example": {
+              "type": "urn:lorelibrary:problem:storage-failure",
+              "title": "Storage failure",
+              "status": 503,
+              "detail": "hub-misconfigured: wikis.json is not JSON in UTF-8"
+            }
           }
         }
       }

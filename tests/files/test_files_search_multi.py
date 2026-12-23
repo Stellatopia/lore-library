@@ -27,9 +27,12 @@ class SearchQmd:
         self.results = {}
         self.searches = []
         self.fail_search = False
+        self.available = True
 
     def __call__(self, *args):
         self.calls.append(args)
+        if not self.available:
+            return 1, "qmd is not running"
         if args[:2] == ("collection", "show"):
             if args[2] in self.registered:
                 return 0, f"collection {args[2]}\n  Path: {self.registered[args[2]]}\n"
@@ -382,7 +385,7 @@ def test_bad_input_and_library_refusals_follow_the_order(two_libraries):
     assert fake.searches == []
 
 
-def test_a_qmd_failure_is_503_and_writes_no_record(two_libraries):
+def test_a_qmd_failure_falls_back_with_a_record(two_libraries):
     client = two_libraries["client"]
     fake = two_libraries["fake"]
     fake.fail_search = True
@@ -390,7 +393,11 @@ def test_a_qmd_failure_is_503_and_writes_no_record(two_libraries):
         MULTI_SEARCH,
         json={"query": "年假", "library_ids": [two_libraries["attendance_id"]]},
     )
-    assert answer.status_code == 503, answer.text
-    assert answer.json()["type"].endswith("runtime-unavailable")
-    runs = client.app.state.settings.runtime_dir / "runs"
-    assert not runs.exists() or not list(runs.glob("search-*.json"))
+    assert answer.status_code == 200, answer.text
+    body = answer.json()
+    assert body["fallback"] is True
+    assert body["qmd_unavailable"] is True
+    assert body["index_missing"] is False
+    assert body["hits"] == []
+    record = run_record(client, body["run_id"])
+    assert any("search failed" in warning for warning in record["retrieval"]["warnings"])

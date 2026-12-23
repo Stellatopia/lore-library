@@ -106,6 +106,110 @@ def test_the_backlog_page_lists_the_three_sections(env):
     assert "待重写的文章" in page
 
 
+FLAGGED_ARTICLE = "wiki/references/flagged.md"
+
+
+def seed_flagged_article(client, library_id, library):
+    cited = upload(client, library_id, "attendance.md", SOURCE_TEXT)
+    write(
+        library.path,
+        FLAGGED_ARTICLE,
+        article_file(
+            "待重写",
+            "reference",
+            [cited],
+            ["# 待重写", "", f"{CURRENT}[^k1]"],
+            [definition("k1", CURRENT.strip(), "考勤制度", cited, 1)],
+            {"lore_needs_recompile": "true"},
+        ),
+    )
+    library.sync()
+    return cited
+
+
+def update_flagged_plan(source):
+    return json.dumps(
+        {
+            "articles": [
+                {
+                    "slug": "flagged",
+                    "action": "update",
+                    "title": "待重写",
+                    "category": "reference",
+                    "sources": [source],
+                    "reason": "待重写",
+                }
+            ],
+            "drop": [],
+            "not_covered": [],
+        },
+        ensure_ascii=False,
+    )
+
+
+def test_the_backlog_shows_the_failure_reason_and_drops_the_completed_article(env):
+    client, library_id, library, fake, model = env
+    cited = seed_flagged_article(client, library_id, library)
+    model.replies = {
+        "plan": update_flagged_plan(cited),
+        "write:flagged": one_article_reply(cited, "这句引文不在来源里。"),
+        "write:flagged:repair": one_article_reply(cited, "还是不对的一句。"),
+    }
+    compiled = post(client, f"/page/libraries/{library_id}/compile")
+    assert compiled.status_code == 200, compiled.text
+    assert "quote_not_found" in compiled.text
+
+    page = client.get(f"/page/libraries/{library_id}/backlog")
+    assert page.status_code == 200, page.text
+    assert "quote_not_found: the quote is not in the cited lines" in page.text
+
+    model.replies = {"plan": update_flagged_plan(cited), "write:flagged": write_reply([cited])}
+    compiled = post(client, f"/page/libraries/{library_id}/compile")
+    assert compiled.status_code == 200, compiled.text
+    assert "completed" in compiled.text
+    page = client.get(f"/page/libraries/{library_id}/backlog")
+    assert page.status_code == 200, page.text
+    assert "quote_not_found" not in page.text
+    assert not any(query_of(link).get("path") == FLAGGED_ARTICLE for link in hrefs(page.text))
+    assert page.text.count('<p class="empty">没有</p>') == 3
+
+
+def test_the_backlog_shows_the_compile_reason_for_an_uncovered_source(env):
+    client, library_id, library, fake, model = env
+    uncovered = upload(client, library_id, "unused.md", "没人引用的规定。\n")
+    before = client.get(f"/page/libraries/{library_id}/backlog")
+    assert before.status_code == 200, before.text
+    assert "报告里没有记" in before.text
+    model.replies = {
+        "plan": json.dumps(
+            {
+                "articles": [],
+                "drop": [],
+                "not_covered": [{"path": uncovered, "reason": "打算以后单独写"}],
+            },
+            ensure_ascii=False,
+        )
+    }
+    compiled = post(client, f"/page/libraries/{library_id}/compile")
+    assert compiled.status_code == 200, compiled.text
+    page = client.get(f"/page/libraries/{library_id}/backlog")
+    assert page.status_code == 200, page.text
+    assert "打算以后单独写" in page.text
+    assert "报告里没有记" not in page.text
+
+
+def test_the_backlog_shows_a_plan_fault_for_the_article_it_names(env):
+    client, library_id, library, fake, model = env
+    seed_flagged_article(client, library_id, library)
+    model.replies = {"plan": json.dumps({"articles": [], "drop": [], "not_covered": []}, ensure_ascii=False)}
+    compiled = post(client, f"/page/libraries/{library_id}/compile")
+    assert compiled.status_code == 200, compiled.text
+    assert "compile-plan-invalid" in compiled.text
+    page = client.get(f"/page/libraries/{library_id}/backlog")
+    assert page.status_code == 200, page.text
+    assert "flagged-article-missing: flagged" in page.text
+
+
 def test_the_backlog_page_of_an_empty_library_says_none(env):
     client, library_id, *_ = env
     response = client.get(f"/page/libraries/{library_id}/backlog")
@@ -152,9 +256,43 @@ def test_the_index_status_page_only_reads(env):
     response = client.get(f"/page/libraries/{library_id}/index")
     assert response.status_code == 200, response.text
     assert "qmd" in response.text and "bm25" in response.text
+    assert "QMD：可用" in response.text
+    assert "索引：缺失" in response.text
+    assert "上次成功更新：没有" in response.text
     assert "索引落后了" in response.text and "索引是最新的" not in response.text
     assert fake.only("update") == []
     assert re.search(r'<form[^>]*action="[^"]*/index"[^>]*data-waiting', response.text)
+
+
+def test_the_index_status_page_after_a_build_shows_the_update_time(env):
+    client, library_id, *_ = env
+    rebuilt = post(client, f"/page/libraries/{library_id}/index")
+    assert rebuilt.status_code == 200, rebuilt.text
+    assert "QMD：可用" in rebuilt.text
+    assert "索引：已建过" in rebuilt.text
+    assert "上次成功更新：没有" not in rebuilt.text
+    response = client.get(f"/page/libraries/{library_id}/index")
+    assert "索引是最新的" in response.text
+
+
+def test_the_index_status_page_says_when_qmd_is_stopped(env):
+    client, library_id, library, fake, _ = env
+    fake.available = False
+    response = client.get(f"/page/libraries/{library_id}/index")
+    assert response.status_code == 200, response.text
+    assert "QMD：不可用" in response.text
+    assert "索引：缺失" not in response.text
+    library_page = client.get(f"/page/libraries/{library_id}")
+    assert library_page.status_code == 200, library_page.text
+    assert "QMD：不可用" in library_page.text
+
+
+def test_the_library_page_index_area_shows_qmd_availability(env):
+    client, library_id, *_ = env
+    page = client.get(f"/page/libraries/{library_id}")
+    assert page.status_code == 200, page.text
+    assert "QMD：可用" in page.text
+    assert "索引：缺失" in page.text
 
 
 def test_the_rebuild_index_page_reports_the_duration(env):
@@ -264,6 +402,16 @@ def test_the_compile_page_says_the_index_failed_when_the_update_fails(env):
     assert response.status_code == 200, response.text
     assert "检索索引：失败" in response.text
     assert "检索索引：已更新" not in response.text
+
+
+def test_the_compile_page_says_the_index_failed_when_qmd_is_stopped(env):
+    client, library_id, library, fake, model = env
+    fake.available = False
+    response = compile_two_sources(client, library_id, model)
+    assert response.status_code == 200, response.text
+    assert "检索索引：失败" in response.text
+    assert "检索索引：没执行" not in response.text
+    assert fake.only("update") == []
 
 
 def test_the_compile_page_of_an_empty_library_says_nothing_was_updated(env):
