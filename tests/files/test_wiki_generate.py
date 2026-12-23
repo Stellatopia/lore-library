@@ -1287,6 +1287,36 @@ def test_a_write_repair_also_asks_for_low_effort_and_16384_tokens(monkeypatch, t
         )
 
 
+def test_a_validation_failure_repair_also_asks_for_low_effort_and_16384_tokens(monkeypatch, tmp_path):
+    with http_compiled(monkeypatch, tmp_path) as (client, library_id, server, paths):
+        server.script.extend(
+            [
+                http_reply(plan_reply(paths)),
+                http_reply(write_reply(paths, quote_ok=False)),
+                http_reply(write_reply(paths)),
+            ]
+        )
+
+        report = generate(client, library_id).json()
+
+        assert report["status"] == "completed"
+        assert report["published"] is True
+        assert report["articles"][0]["attempts"] == 2
+        _, write_body, repair_body = (request["body"] for request in server.received)
+        assert (write_body.get("reasoning_effort"), write_body["max_tokens"]) == ("low", 16384)
+        assert (repair_body.get("reasoning_effort"), repair_body["max_tokens"]) == ("low", 16384)
+        calls = client.get(f"/v1/runs/{report['run_id']}").json()["calls"]
+        assert [call["label"] for call in calls] == ["plan", f"write:{SLUG}", f"write:{SLUG}:repair"]
+        assert (calls[1]["request"]["reasoning_effort"], calls[1]["request"]["max_tokens"]) == (
+            "low",
+            16384,
+        )
+        assert (calls[2]["request"]["reasoning_effort"], calls[2]["request"]["max_tokens"]) == (
+            "low",
+            16384,
+        )
+
+
 def test_a_configured_32768_output_limit_reaches_the_write_request(monkeypatch, tmp_path):
     with http_compiled(monkeypatch, tmp_path, LORE_LIBRARY_MODEL_OUTPUT_LIMIT="32768") as (
         client,
