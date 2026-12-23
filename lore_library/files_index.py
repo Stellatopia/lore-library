@@ -15,6 +15,7 @@ import re
 import subprocess
 import threading
 import time
+from datetime import UTC, datetime
 from pathlib import Path
 
 from fastapi import APIRouter, Depends, Request
@@ -78,6 +79,18 @@ def ran(call, *args):
     return out
 
 
+def qmd_reachable(call) -> bool:
+    """Whether QMD answers at all: ``collection list`` exits 0. Not configured, missing or failing
+    is False; other problems propagate."""
+    try:
+        code, _out = call("collection", "list")
+    except Problem as error:
+        if error.kind == "runtime-unavailable":
+            return False
+        raise
+    return code == 0
+
+
 # -- the four numbers of one layer -------------------------------------------------------------
 
 
@@ -112,11 +125,20 @@ def read_state(home):
     return json.loads(path.read_text(encoding="utf-8"))
 
 
+def timestamp():
+    """The current UTC time, in the form recorded as the last successful update."""
+    return datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
 def record_marks(home, name, directory, marks):
-    """The four numbers of one collection, with the path it was built from, written whole: first
-    beside, then renamed over."""
+    """The four numbers of one collection, with the path it was built from and the time of that
+    successful build or update, written whole: first beside, then renamed over."""
     state = read_state(home)
-    state[name] = {"path": str(Path(directory).resolve()), **marks}
+    state[name] = {
+        "path": str(Path(directory).resolve()),
+        "updated_at": timestamp(),
+        **marks,
+    }
     path = state_path(home)
     path.parent.mkdir(parents=True, exist_ok=True)
     temporary = path.with_name(path.name + ".tmp")
@@ -153,6 +175,34 @@ def marks_recorded(marks, entry, directory=None):
 def collection_names(library_id):
     wiki_id = str(library_id)
     return f"lib-{wiki_id}", f"raw-{wiki_id}"
+
+
+MARKS = ("tree", "count", "max_mtime", "dirty")
+
+
+def built_of(home, library) -> bool:
+    """Whether the index of this library was built: the wiki collection has recorded marks for
+    the directory the library is at now. Stale marks still count as built; a missing record or an
+    old path does not."""
+    wiki_name, _raw_name = collection_names(library.config().get("wiki_id"))
+    entry = read_state(home).get(wiki_name)
+    if not isinstance(entry, dict) or not all(key in entry for key in MARKS):
+        return False
+    return entry.get("path") == str(Path(library.path / "wiki").resolve())
+
+
+def last_updated_at(home, library) -> str | None:
+    """The newest recorded time of a successful build or update of this library's collections, or
+    None when none was recorded with a time."""
+    wiki_name, raw_name = collection_names(library.config().get("wiki_id"))
+    state = read_state(home)
+    times = []
+    for name in (wiki_name, raw_name):
+        entry = state.get(name)
+        value = entry.get("updated_at") if isinstance(entry, dict) else None
+        if isinstance(value, str) and value:
+            times.append(value)
+    return max(times) if times else None
 
 
 def registered_path(call, name):
@@ -204,22 +254,36 @@ def ensure_current(call, home, library, layer):
 
 def status_of(call, home, library, update):
     """``IndexStatus`` of the library. ``update`` is what ``POST`` asks: every layer is brought
-    current first; ``GET`` only compares the four numbers with what was recorded."""
+    current first; ``GET`` only compares the four numbers with what was recorded and probes QMD
+    without failing: a stopped or missing QMD is ``qmd_available`` false and ``health``
+    ``unavailable``, while an available QMD without a built index is ``missing``."""
     wiki_name, raw_name = collection_names(library.config().get("wiki_id"))
     raw_directory = library.path / "raw"
+    available = qmd_reachable(call)
     if update:
+        if not available:
+            raise Problem("runtime-unavailable", detail="qmd is not available")
         wiki_now = ensure_current(call, home, library, "wiki")
         raw_now = ensure_current(call, home, library, "raw") if raw_directory.is_dir() else True
+    elif available:
+        try:
+            wiki_now = (
+                marks_recorded(fingerprint(library.git, "wiki"), read_state(home).get(wiki_name))
+                if registered_path(call, wiki_name) is not None
+                else False
+            )
+            raw_now = True
+            if raw_directory.is_dir() and registered_path(call, raw_name) is not None:
+                raw_now = marks_recorded(fingerprint(library.git, "raw"), read_state(home).get(raw_name))
+        except Problem as error:
+            if error.kind != "runtime-unavailable":
+                raise
+            available, wiki_now, raw_now = False, False, False
     else:
-        wiki_now = (
-            marks_recorded(fingerprint(library.git, "wiki"), read_state(home).get(wiki_name))
-            if registered_path(call, wiki_name) is not None
-            else False
-        )
-        raw_now = True
-        if raw_directory.is_dir() and registered_path(call, raw_name) is not None:
-            raw_now = marks_recorded(fingerprint(library.git, "raw"), read_state(home).get(raw_name))
+        wiki_now = raw_now = False
     wiki_marks = fingerprint(library.git, "wiki")
+    built = built_of(home, library)
+    health = "unavailable" if not available else ("missing" if not built else "available")
     return {
         "engine": "qmd",
         "mode": "bm25",
@@ -228,6 +292,10 @@ def status_of(call, home, library, update):
         "raw_files": fingerprint(library.git, "raw")["count"] if raw_directory.is_dir() else None,
         "dirty": wiki_marks["dirty"],
         "current": bool(wiki_now and raw_now),
+        "qmd_available": available,
+        "built": built,
+        "last_updated_at": last_updated_at(home, library),
+        "health": health,
     }
 
 
@@ -250,8 +318,11 @@ class RefreshHooks:
         first, so the update does not run against the old path (LL-188-4).
 
         Answers ``"updated"`` when the update ran and its marks were recorded, or ``"not-run"``
-        when there is no registered collection to update."""
+        when there is no registered collection to update. A QMD that does not answer raises 503
+        ``runtime-unavailable`` rather than looking like an unregistered collection."""
         name, _ = collection_names(library.config().get("wiki_id"))
+        if not qmd_reachable(self.call):
+            raise Problem("runtime-unavailable", detail="qmd is not available")
         if registered_path(self.call, name) is None:
             return "not-run"
         ensure_collection(self.call, name, library.path / "wiki")

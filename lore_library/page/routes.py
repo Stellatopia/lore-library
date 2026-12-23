@@ -408,6 +408,9 @@ async def library_page(request: Request, library_id: str):
         "last_compile": last_compile_time(library),
     }
     tree = views.sidebar_html(library_id, paths, marks_of(snapshot))
+    index_status = await run_in_threadpool(
+        status_of, request.app.state.qmd, request.app.state.qmd_home, library, False
+    )
     return html(
         views.library_page(
             title,
@@ -418,6 +421,7 @@ async def library_page(request: Request, library_id: str):
             uncommitted=uncommitted_count(library),
             revision=revision,
             description=str(entry.get("description") or ""),
+            index_status=index_status,
         )
     )
 
