@@ -2,6 +2,8 @@
 
 - [Product overview](product/overview.md)
 - [Typical user stories](product/user-stories.md)
+- [本地开发](technical/local-development.md)
+- [开始真用：本机 files 模式操作说明](technical/start-using.md)
 
 Technical design is maintained as Living Architecture under `docs/technical/architecture/` and testable capability behavior as Living Specifications under `specs/`, as those documents are approved and needed. See the [repository instructions](../AGENTS.md) for approval and verification requirements.
 
