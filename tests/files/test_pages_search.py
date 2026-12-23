@@ -14,6 +14,8 @@ from test_files_search import SearchQmd, offset_of, replay, upload
 from test_pages import hrefs, query_of
 from test_pages_actions import make_client, post
 
+from lore_library.page import views
+
 
 @pytest.fixture
 def search_env(tmp_path, monkeypatch):
@@ -107,6 +109,13 @@ def test_a_search_without_hits_says_so(search_env):
     assert response.status_code == 200, response.text
     assert "找到 0 条" in response.text
     assert 'class="hit"' not in response.text
+
+
+@pytest.mark.parametrize("document", [{}, {"filename": ""}])
+def test_a_wiki_hit_without_a_filename_is_plain_text(document):
+    head = views._hit_head("lib-1", {"layer": "wiki", "title": "无文件名的文章", "document": document})
+    assert "无文件名的文章" in head
+    assert "href=" not in head
 
 
 def test_the_query_and_the_snippet_are_escaped(search_env, tmp_path):
