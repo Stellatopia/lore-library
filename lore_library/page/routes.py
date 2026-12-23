@@ -29,11 +29,13 @@ from lore_library.files_api import (
     archive_library_at,
     create_library,
     create_source,
+    import_url,
     original_bytes,
     problem_for,
     restore_library_at,
     update_library_at,
     upload_limit,
+    url_values,
 )
 from lore_library.files_ask import ask_route
 from lore_library.files_compile import (
@@ -574,6 +576,32 @@ async def upload_page(request: Request, library_id: str):
         create_source, request, library_id, (upload.filename, kind, data, given_fields), library
     )
     record = json.loads(response.body)
+    return RedirectResponse(views.view_url(library_id, record["path"]), status_code=303)
+
+
+@pages.post("/page/libraries/{library_id}/sources/url")
+async def import_url_page(request: Request, library_id: str):
+    """Import a source from one public URL: the same fields as the upload form where they apply,
+    fetched and ingested by the shared route, then opened on its source page."""
+    library = request.app.state.libraries.get(library_id)
+    form = await form_text(request)
+
+    def given(name):
+        value = form.get(name)
+        return value.strip() if isinstance(value, str) and value.strip() else None
+
+    values = {
+        "url": given("url"),
+        "filename": given("filename"),
+        "type": given("type"),
+        "valid_from": given("valid_from"),
+        "valid_until": given("valid_until"),
+        "reason": given("reason"),
+    }
+    imported = url_values(values)
+    record, _ = await run_in_threadpool(
+        import_url, library, imported, request.app.state.settings.max_upload_bytes
+    )
     return RedirectResponse(views.view_url(library_id, record["path"]), status_code=303)
 
 

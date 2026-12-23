@@ -1,0 +1,528 @@
+"""Importing a source from a public URL under the ``files`` storage (Issue 281).
+
+Every test runs against a synthetic local HTTP server, real Git in temporary directories, no
+database and no model. The four acceptance cases (a normal fetch, 404, a timeout, binary content)
+ask the service the way a caller does; two more tests show an imported source listed, compiled and
+asked about like a file source.
+"""
+
+import hashlib
+import re
+import threading
+import time
+from contextlib import contextmanager
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from urllib.parse import urlsplit
+
+import pytest
+from library_tools import git
+
+from files.files_tools import files_client, service  # noqa: F401 - the fixture, imported for pytest
+from lore_library import frontmatter, source_url
+from lore_library.clock import today
+from lore_library.config import LEAST_UPLOAD_BYTES
+from lore_library.sources import MAX_BYTES
+
+COLLECTION = "/v1/libraries"
+SOURCES = COLLECTION + "/{library_id}/sources"
+SOURCE = SOURCES + "/{source_id}"
+SOURCE_URL = SOURCES + "/url"
+CONTENT = SOURCE + "/content"
+OCTET_STREAM = {"Content-Type": "application/octet-stream"}
+LEAVE = "全职员工每年享有十天年假，按入职日期折算。\n"
+ATTENDANCE = "全职员工每个工作日工作八小时。\n"
+PNG = b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR" + b"\x00" * 32
+
+
+class _Handler(BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+
+    def do_GET(self):
+        try:
+            self.answer()
+        except (BrokenPipeError, ConnectionResetError):
+            pass  # a timeout test closes the connection while the route is still sleeping
+
+    def answer(self):
+        route = self.server.routes.get(urlsplit(self.path).path)
+        if route is None:
+            body = b"not found"
+            self.send_response(404)
+            self.send_header("Content-Type", "text/plain")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+            return
+        if route["delay"]:
+            time.sleep(route["delay"])
+        body = route["body"]
+        self.send_response(route["status"])
+        self.send_header("Content-Type", route["media"])
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def log_message(self, format, *args):  # noqa: A002 - the stdlib signature
+        pass
+
+
+class _Server(ThreadingHTTPServer):
+    daemon_threads = True
+
+    def __init__(self, routes):
+        super().__init__(("127.0.0.1", 0), _Handler)
+        self.routes = routes
+
+
+@contextmanager
+def synthetic_server():
+    """A local HTTP server with routes added by ``serve``."""
+    server = _Server({})
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    base = f"http://127.0.0.1:{server.server_address[1]}"
+    try:
+        yield base, server.routes
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=5)
+
+
+@pytest.fixture
+def web():
+    with synthetic_server() as (base, routes):
+        yield base, routes
+
+
+def serve(routes, path, body, *, status=200, media="text/markdown", delay=0.0):
+    routes[path] = {"body": body, "status": status, "media": media, "delay": delay}
+
+
+def made(client, name="handbook"):
+    response = client.post(COLLECTION, json={"name": name})
+    assert response.status_code == 201, response.text
+    return response.json()
+
+
+def import_url(client, library_id, url, **fields):
+    return client.post(SOURCE_URL.format(library_id=library_id), json={"url": url, **fields})
+
+
+def problem(response, status, kind):
+    assert response.status_code == status, response.text
+    assert response.headers["content-type"].startswith("application/problem+json")
+    assert response.json()["type"] == f"urn:lorelibrary:problem:{kind}"
+    return response.json()
+
+
+def where(client, library):
+    return client.app.state.hub.path / library["path"]
+
+
+def sha256(data):
+    return hashlib.sha256(data).hexdigest()
+
+
+# ---- the main path: a normal fetch is ingested with its URL and fetch time ---------------------
+
+
+def test_a_url_is_fetched_and_ingested_with_its_url_and_fetch_time(files_client, web):
+    base, routes = web
+    serve(routes, "/docs/leave.md", LEAVE.encode("utf-8"))
+    library = made(files_client)
+    url = f"{base}/docs/leave.md"
+
+    response = import_url(files_client, library["id"], url)
+
+    assert response.status_code == 201, response.text
+    source = response.json()
+    body = LEAVE.encode("utf-8")
+    assert source["id"] == source["sha256"] == sha256(body)
+    assert source["filename"] == "leave.md"
+    assert source["format"] == "md" and source["type"] == "articles"
+    assert source["path"].startswith("raw/articles/") and source["line_count"] == 1
+    assert source["version"] == 2  # the create commit is revision 1, the ingest one is 2
+    assert response.headers["location"].endswith(f"/sources/{sha256(body)}")
+
+    root = where(files_client, library)
+    raw = root / source["path"]
+    text = raw.read_text(encoding="utf-8")
+    head, stored_body = frontmatter.split(text)
+    fields = frontmatter.load(head)
+    assert fields["source"] == url
+    assert fields["lore_url"] == url
+    assert fields["tags"] == ["url"]
+    assert fields["ingested"] == today().isoformat()
+    assert re.fullmatch(r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z", fields["lore_fetched_at"])
+    assert stored_body == LEAVE
+    assert git("status", "--porcelain", cwd=root) == ""
+    subject = git("log", "-1", "--format=%s", cwd=root).strip()
+    assert subject.startswith("ingest: ")
+
+    listed = files_client.get(SOURCES.format(library_id=library["id"])).json()["items"]
+    assert [item["path"] for item in listed] == [source["path"]]
+    read = files_client.get(CONTENT.format(library_id=library["id"], source_id=source["id"]))
+    assert read.status_code == 200, read.text
+    assert read.text == LEAVE
+
+    # The same URL again is the existing dedup rule: 200, no new commit.
+    before = files_client.app.state.libraries.get(library["id"]).revision()
+    again = import_url(files_client, library["id"], url)
+    assert again.status_code == 200, again.text
+    assert again.json()["id"] == source["id"]
+    library_open = files_client.app.state.libraries.get(library["id"])
+    assert library_open.revision() == before
+    assert len(files_client.get(SOURCES.format(library_id=library["id"])).json()["items"]) == 1
+
+
+def test_the_bytes_of_a_url_share_the_dedup_rule_with_an_upload(files_client, web):
+    base, routes = web
+    serve(routes, "/attendance.md", ATTENDANCE.encode("utf-8"))
+    library = made(files_client)
+    imported = import_url(files_client, library["id"], f"{base}/attendance.md")
+    assert imported.status_code == 201, imported.text
+
+    uploaded = files_client.post(
+        SOURCES.format(library_id=library["id"]),
+        params={"filename": "other-name.md"},
+        content=ATTENDANCE.encode("utf-8"),
+        headers=OCTET_STREAM,
+    )
+
+    assert uploaded.status_code == 200, uploaded.text
+    assert uploaded.json()["path"] == imported.json()["path"]
+    assert len(files_client.get(SOURCES.format(library_id=library["id"])).json()["items"]) == 1
+
+
+def test_a_url_without_an_extension_takes_one_from_its_content_type(files_client, web):
+    base, routes = web
+    serve(routes, "/policies/attendance", ATTENDANCE.encode("utf-8"), media="text/plain")
+    library = made(files_client)
+
+    response = import_url(files_client, library["id"], f"{base}/policies/attendance")
+
+    assert response.status_code == 201, response.text
+    source = response.json()
+    assert source["filename"] == "attendance.md"
+    assert source["path"].endswith("-attendance.md")
+    # A filename given with the request stands in for the one derived from the URL.
+    serve(routes, "/download", LEAVE.encode("utf-8"), media="text/markdown")
+    named = import_url(files_client, library["id"], f"{base}/download", filename="annual-leave.md")
+    assert named.status_code == 201, named.text
+    assert named.json()["filename"] == "annual-leave.md"
+    assert named.json()["path"].endswith("-annual-leave.md")
+
+
+def test_a_pdf_url_is_ingested_like_a_pdf_upload(files_client, web):
+    from test_pdf_extract import HELVETICA, pdf, text
+
+    base, routes = web
+    data = pdf(text((72, HELVETICA, ["Annual Report", "Fiscal Year 2026"])))
+    serve(routes, "/report.pdf", data, media="application/pdf")
+    library = made(files_client)
+
+    response = import_url(files_client, library["id"], f"{base}/report.pdf")
+
+    assert response.status_code == 201, response.text
+    source = response.json()
+    assert source["format"] == "pdf" and source["type"] == "papers"
+    assert source["id"] == sha256(data)
+    root = where(files_client, library)
+    assert (root / "lore/originals" / f"{sha256(data)}.pdf").read_bytes() == data
+    raw = (root / source["path"]).read_text(encoding="utf-8")
+    head, _ = frontmatter.split(raw)
+    fields = frontmatter.load(head)
+    assert fields["source"] == f"{base}/report.pdf"
+    assert fields["lore_url"] == f"{base}/report.pdf"
+    assert "lore_fetched_at" in fields
+
+
+# ---- the other three acceptance cases: 404, timeout, binary content ----------------------------
+
+
+def test_a_url_that_answers_404_is_a_clear_problem(files_client, web):
+    base, _routes = web
+    library = made(files_client)
+    before = files_client.app.state.libraries.get(library["id"]).revision()
+    url = f"{base}/missing.md"
+
+    response = import_url(files_client, library["id"], url)
+
+    body = problem(response, 502, "source-unreachable")
+    assert url in body["detail"]
+    assert "404" in body["detail"]
+    library_open = files_client.app.state.libraries.get(library["id"])
+    assert library_open.revision() == before
+    assert files_client.get(SOURCES.format(library_id=library["id"])).json()["items"] == []
+
+
+def test_a_url_that_does_not_answer_in_time_is_a_clear_timeout(files_client, web, monkeypatch):
+    base, routes = web
+    serve(routes, "/slow.md", LEAVE.encode("utf-8"), delay=0.8)
+    monkeypatch.setattr(source_url, "FETCH_DEADLINE", 0.2)
+    library = made(files_client)
+    before = files_client.app.state.libraries.get(library["id"]).revision()
+    url = f"{base}/slow.md"
+
+    response = import_url(files_client, library["id"], url)
+
+    body = problem(response, 504, "source-fetch-timeout")
+    assert url in body["detail"]
+    assert "超时" in body["detail"]
+    library_open = files_client.app.state.libraries.get(library["id"])
+    assert library_open.revision() == before
+    assert files_client.get(SOURCES.format(library_id=library["id"])).json()["items"] == []
+
+
+def test_an_unreachable_url_is_a_clear_problem(files_client):
+    import socket
+
+    with socket.socket() as probe:
+        probe.bind(("127.0.0.1", 0))
+        port = probe.getsockname()[1]
+    url = f"http://127.0.0.1:{port}/gone.md"
+    library = made(files_client)
+
+    response = import_url(files_client, library["id"], url)
+
+    body = problem(response, 502, "source-unreachable")
+    assert url in body["detail"]
+    assert body["detail"].strip()
+
+
+@pytest.mark.parametrize(
+    ("media", "body"),
+    [
+        ("image/png", PNG),
+        ("application/octet-stream", PNG),
+        ("text/plain", b"\xff\xfenot utf-8\x00"),
+    ],
+    ids=["content-type-image", "octet-stream-binary", "text-content-binary"],
+)
+def test_binary_content_is_refused_with_a_clear_problem(files_client, web, media, body):
+    base, routes = web
+    serve(routes, "/blob.md", body, media=media)
+    library = made(files_client)
+    before = files_client.app.state.libraries.get(library["id"]).revision()
+    url = f"{base}/blob.md"
+
+    response = import_url(files_client, library["id"], url)
+
+    answered = problem(response, 415, "unsupported-media-type")
+    assert url in answered["detail"]
+    library_open = files_client.app.state.libraries.get(library["id"])
+    assert library_open.revision() == before
+    assert files_client.get(SOURCES.format(library_id=library["id"])).json()["items"] == []
+
+
+def test_an_unsupported_extension_from_a_url_is_refused(files_client, web):
+    base, routes = web
+    serve(routes, "/page.html", b"<html>hello</html>\n", media="text/html")
+    library = made(files_client)
+    url = f"{base}/page.html"
+
+    response = import_url(files_client, library["id"], url)
+
+    answered = problem(response, 415, "unsupported-media-type")
+    assert url in answered["detail"]
+
+
+# ---- size limits and input validation -----------------------------------------------------------
+
+
+def test_a_text_url_over_one_mib_is_refused_by_the_shared_limit(files_client, web):
+    base, routes = web
+    serve(routes, "/big.md", b"x" * (MAX_BYTES + 1), media="text/markdown")
+    library = made(files_client)
+    url = f"{base}/big.md"
+
+    response = import_url(files_client, library["id"], url)
+
+    answered = problem(response, 413, "source-too-large")
+    assert url in answered["detail"]
+    assert str(MAX_BYTES) in answered["detail"]
+    assert files_client.get(SOURCES.format(library_id=library["id"])).json()["items"] == []
+
+
+def test_a_pdf_url_over_the_configured_limit_is_refused(tmp_path, monkeypatch, web):
+    from test_pages_sources import pdf_of_size
+
+    base, routes = web
+    serve(routes, "/big.pdf", pdf_of_size(LEAST_UPLOAD_BYTES + 1), media="application/pdf")
+    with service(monkeypatch, tmp_path, max_upload_bytes=LEAST_UPLOAD_BYTES) as client:
+        library = made(client)
+        url = f"{base}/big.pdf"
+
+        response = import_url(client, library["id"], url)
+
+        answered = problem(response, 413, "source-too-large")
+        assert url in answered["detail"]
+        assert str(LEAST_UPLOAD_BYTES) in answered["detail"]
+        assert client.get(SOURCES.format(library_id=library["id"])).json()["items"] == []
+
+
+@pytest.mark.parametrize(
+    "url",
+    [
+        "ftp://example.com/file.md",
+        "file:///etc/passwd",
+        "http:///missing-host.md",
+        "http://user:pw@example.com/a.md",
+    ],
+    ids=["ftp", "file", "no-host", "credentials"],
+)
+def test_a_url_that_is_not_a_plain_http_address_is_refused(files_client, url):
+    library = made(files_client)
+
+    response = import_url(files_client, library["id"], url)
+
+    answered = problem(response, 422, "invalid-input")
+    assert answered.get("detail")
+    if "pw" not in url:
+        assert url in answered["detail"]
+
+
+def test_a_malformed_or_unknown_json_field_is_refused(files_client):
+    library = made(files_client)
+    bad = files_client.post(
+        SOURCE_URL.format(library_id=library["id"]),
+        content=b"{not json",
+        headers={"Content-Type": "application/json"},
+    )
+    problem(bad, 400, "malformed-json")
+    unknown = import_url(files_client, library["id"], "https://example.com/a.md", extra="x")
+    problem(unknown, 422, "invalid-input")
+
+
+# ---- the page entry ----------------------------------------------------------------------------
+
+
+@pytest.fixture
+def page_env(tmp_path, monkeypatch, web):
+    from test_pages_actions import make_client
+
+    with make_client(tmp_path, monkeypatch) as client:
+        library_id = client.post("/v1/libraries", json={"name": "handbook"}).json()["id"]
+        yield client, library_id
+
+
+def test_the_page_has_a_url_import_form_and_imports_into_the_source_page(page_env, web):
+    from test_pages_actions import post
+
+    client, library_id = page_env
+    base, routes = web
+    serve(routes, "/docs/leave.md", LEAVE.encode("utf-8"))
+    url = f"{base}/docs/leave.md"
+
+    library_page = client.get(f"/page/libraries/{library_id}")
+    assert library_page.status_code == 200
+    assert "从 URL 导入" in library_page.text
+    assert f'action="/page/libraries/{library_id}/sources/url"' in library_page.text
+    assert 'name="url"' in library_page.text
+
+    response = post(
+        client,
+        f"/page/libraries/{library_id}/sources/url",
+        data={
+            "url": url,
+            "type": "notes",
+            "valid_from": "2026-01-01",
+            "valid_until": "2027-12-31",
+            "reason": "网页规定",
+        },
+        follow_redirects=False,
+    )
+
+    assert response.status_code == 303, response.text
+    location = response.headers["location"]
+    assert "/view?" in location
+    page = client.get(location)
+    assert page.status_code == 200, page.text
+    assert LEAVE.strip() in page.text
+    assert url in page.text
+    assert "2027-12-31" in page.text and "网页规定" in page.text
+
+    listed = client.get(f"/page/libraries/{library_id}/sources")
+    assert listed.status_code == 200
+    assert "leave.md" in listed.text
+    items = client.get(SOURCES.format(library_id=library_id)).json()["items"]
+    assert len(items) == 1 and items[0]["path"].startswith("raw/notes/")
+
+
+def test_the_page_shows_a_url_fetch_error_with_the_url_and_reason(page_env, web):
+    from test_pages_actions import post
+
+    client, library_id = page_env
+    base, _routes = web
+    url = f"{base}/missing.md"
+
+    response = post(
+        client,
+        f"/page/libraries/{library_id}/sources/url",
+        data={"url": url},
+    )
+
+    assert response.status_code == 502, response.text
+    assert "source-unreachable" in response.text
+    assert url in response.text
+    assert "404" in response.text
+
+
+# ---- listed, compiled and asked about like a file source ---------------------------------------
+
+
+def test_an_imported_source_is_listed_and_compiled_like_a_file_source(tmp_path, monkeypatch, web):
+    from test_wiki_generate import SLUG, ScriptedModel, plan_reply, write_reply
+
+    base, routes = web
+    serve(routes, "/attendance.md", ATTENDANCE.encode("utf-8"))
+    model = ScriptedModel({})
+    with service(monkeypatch, tmp_path, model=model) as client:
+        library = made(client)
+        imported = import_url(client, library["id"], f"{base}/attendance.md")
+        assert imported.status_code == 201, imported.text
+        path = imported.json()["path"]
+
+        listed = client.get(SOURCES.format(library_id=library["id"])).json()["items"]
+        assert [item["path"] for item in listed] == [path]
+
+        model.replies = {"plan": plan_reply([path]), f"write:{SLUG}": write_reply([path])}
+        report = client.post(f"/v1/libraries/{library['id']}/wiki/generate", json={}).json()
+
+        assert report["status"] == "completed", report
+        assert report["published"] is True
+        library_open = client.app.state.libraries.get(library["id"])
+        article = library_open.read_bytes(f"wiki/references/{SLUG}.md").decode("utf-8")
+        assert "## Sources" in article and path in article
+
+
+def test_an_imported_source_is_usable_when_asking(tmp_path, monkeypatch, web):
+    from test_ask import LEAVE as ASK_LEAVE
+    from test_ask import ScriptedModel as AskModel
+    from test_ask import answer_json, article, wiki_hit, write_article
+    from test_files_search import SearchQmd
+
+    monkeypatch.delenv("LORE_LIBRARY_ASK_ARTICLES", raising=False)
+    monkeypatch.delenv("LORE_LIBRARY_ASK_EVIDENCE_CHARS", raising=False)
+    base, routes = web
+    serve(routes, "/leave.md", ASK_LEAVE.encode("utf-8"))
+    fake = SearchQmd()
+    model = AskModel()
+    with service(monkeypatch, tmp_path, qmd=fake, model=model) as client:
+        library = made(client, "attendance")
+        imported = import_url(client, library["id"], f"{base}/leave.md")
+        assert imported.status_code == 201, imported.text
+        path = imported.json()["path"]
+        library_open = client.app.state.libraries.get(library["id"])
+        write_article(library_open, article([path]))
+        wiki_hit(library_open, fake)
+        model.replies = [answer_json("answered", "全职员工每年享有十天年假。[E1]")]
+
+        response = client.post(f"/v1/libraries/{library['id']}/ask", json={"question": "年假有几天？"})
+
+        assert response.status_code == 200, response.text
+        body = response.json()
+        assert body["grounding_status"] == "grounded"
+        assert [ref["path"] for ref in body["references"]] == [path]
+        assert body["references"][0]["text"] == ASK_LEAVE.strip()

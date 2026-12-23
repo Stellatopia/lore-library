@@ -1880,6 +1880,371 @@
         }
       }
     },
+    "/v1/libraries/{library_id}/sources/url": {
+      "parameters": [
+        {
+          "name": "library_id",
+          "in": "path",
+          "required": true,
+          "schema": {
+            "type": "string",
+            "pattern": "^[A-Za-z0-9][A-Za-z0-9._:-]{7,127}$",
+            "description": "The id of the library: the wiki_id of its config.md, as the entry of the library in wikis.json names it. An id that names no library, well-formed or not, is 404."
+          }
+        }
+      ],
+      "post": {
+        "operationId": "createSourceFromUrl",
+        "summary": "Ingest a source from a public URL",
+        "description": "Fetches one public HTTP or HTTPS URL (a GET, following at most 5 redirects, with no credential from the environment or the URL) and ingests its bytes through the same rules as createSource: the name is the filename field when given, else the last segment of the URL path when it has an extension, else that segment or the host with the extension its Content-Type names (Markdown when it names none). The bytes must be UTF-8 text for .md, .csv and .jsonl, without a BOM or NUL and not empty; or a PDF with a text layer for .pdf. The shared size limit applies: at most 1 MiB for a text source, at most LORE_LIBRARY_MAX_UPLOAD_BYTES for a PDF. The raw file is marked with the URL (source, tags, lore_url) and the fetch time (lore_fetched_at); ingested is the local day. The same bytes the library holds already are answered 200, as they were answered the first time, and nothing is written: the deduplication rule is the one of createSource. A fetch that does not finish within 15 seconds is 504 source-fetch-timeout; a transport failure or a non-2xx response (404 for example) is 502 source-unreachable; the detail of either names the URL and the reason. A body larger than the shared limit is 413, a Content-Type or content that is not text or PDF is 415 unsupported-media-type; the detail names the URL.",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": [
+                  "url"
+                ],
+                "properties": {
+                  "url": {
+                    "type": "string",
+                    "format": "uri",
+                    "minLength": 1,
+                    "maxLength": 2048,
+                    "description": "The public http or https URL to fetch. A URL with a user name or password, another scheme, or no host is 422."
+                  },
+                  "filename": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": 255,
+                    "description": "The name to keep for the source: no path separator, no control character. Absent: derived from the URL and Content-Type."
+                  },
+                  "type": {
+                    "type": "string",
+                    "enum": [
+                      "articles",
+                      "papers",
+                      "repos",
+                      "notes",
+                      "data"
+                    ],
+                    "description": "The directory of raw/ the source goes below. Absent: the one its extension names. A PDF takes only papers, another value is 422."
+                  },
+                  "valid_from": {
+                    "type": "string",
+                    "format": "date",
+                    "description": "The day the validity of the source begins, YYYY-MM-DD, written into lore_valid_from. Another day is 422. Absent: not written. The same bytes the library holds already: the validity is neither checked nor applied."
+                  },
+                  "valid_until": {
+                    "type": "string",
+                    "format": "date",
+                    "description": "The last day of the validity of the source, the day itself included, YYYY-MM-DD, written into lore_valid_until. Another day is 422. Before valid_from, or before today while current, is 422. Absent: not written."
+                  },
+                  "status": {
+                    "type": "string",
+                    "enum": [
+                      "current",
+                      "expired"
+                    ],
+                    "description": "The status of the source from the start, written into lore_status. Any other value is 422. Absent: current."
+                  },
+                  "reason": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": 500,
+                    "description": "Why the source is valid as it is, written into lore_reason. A text of 1 to 500 characters once trimmed; another length is 422. Absent: not written."
+                  }
+                }
+              },
+              "example": {
+                "url": "https://example.com/policies/attendance.md",
+                "type": "articles",
+                "reason": "年度准则，年底换版"
+              }
+            }
+          }
+        },
+        "responses": {
+          "201": {
+            "description": "Source fetched and ingested",
+            "headers": {
+              "Location": {
+                "required": true,
+                "description": "Source resource URI",
+                "schema": {
+                  "type": "string",
+                  "format": "uri-reference"
+                },
+                "example": "/v1/libraries/95c4f9df-1fbe-49d9-8275-f330287cc956/sources/9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08"
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Source"
+                },
+                "example": {
+                  "id": "9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08",
+                  "library_id": "95c4f9df-1fbe-49d9-8275-f330287cc956",
+                  "filename": "attendance.md",
+                  "format": "md",
+                  "version": 2,
+                  "byte_size": 512,
+                  "sha256": "9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08",
+                  "created_at": "2026-12-24T00:00:00Z",
+                  "path": "raw/articles/2026-12-24-attendance.md",
+                  "type": "articles",
+                  "line_count": 3,
+                  "status": "current",
+                  "valid_from": null,
+                  "valid_until": null,
+                  "reason": null,
+                  "supersedes": [],
+                  "superseded_by": null
+                }
+              }
+            }
+          },
+          "200": {
+            "description": "The library holds the same bytes already; nothing was written",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Source"
+                },
+                "example": {
+                  "id": "9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08",
+                  "library_id": "95c4f9df-1fbe-49d9-8275-f330287cc956",
+                  "filename": "attendance.md",
+                  "format": "md",
+                  "version": 2,
+                  "byte_size": 512,
+                  "sha256": "9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08",
+                  "created_at": "2026-12-24T00:00:00Z",
+                  "path": "raw/articles/2026-12-24-attendance.md",
+                  "type": "articles",
+                  "line_count": 3,
+                  "status": "current",
+                  "valid_from": null,
+                  "valid_until": null,
+                  "reason": null,
+                  "supersedes": [],
+                  "superseded_by": null
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "The body is not JSON",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                },
+                "examples": {
+                  "standard": {
+                    "value": {
+                      "type": "urn:lorelibrary:problem:malformed-json",
+                      "title": "Malformed JSON",
+                      "status": 400
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "No entry of wikis.json names the id",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                },
+                "examples": {
+                  "standard": {
+                    "value": {
+                      "type": "urn:lorelibrary:problem:library-not-found",
+                      "title": "Library not found",
+                      "status": 404,
+                      "detail": "library-not-found: 3f2504e0-4f89-41d3-9a0c-0305e82c3301"
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "The library is archived",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                },
+                "examples": {
+                  "standard": {
+                    "value": {
+                      "type": "urn:lorelibrary:problem:library-archived",
+                      "title": "Archived library metadata conflict",
+                      "status": 409,
+                      "detail": "library-archived: topics/.archive/attendance is archived; restore it first"
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "413": {
+            "description": "The body is larger than the shared limit of its format: 1 MiB for text, LORE_LIBRARY_MAX_UPLOAD_BYTES for a PDF",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                },
+                "examples": {
+                  "standard": {
+                    "value": {
+                      "type": "urn:lorelibrary:problem:source-too-large",
+                      "title": "Source too large",
+                      "status": 413,
+                      "detail": "抓取 https://example.com/big.md 的内容有 1048577 字节，超过上限 1048576 字节"
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "415": {
+            "description": "The URL's Content-Type or content is not text or PDF, the content is not UTF-8 text without a BOM or NUL, the extension is not one the library takes, or a PDF does not begin with %PDF- or has no text layer",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                },
+                "examples": {
+                  "standard": {
+                    "value": {
+                      "type": "urn:lorelibrary:problem:unsupported-media-type",
+                      "title": "Unsupported media type",
+                      "status": 415,
+                      "detail": "抓取 https://example.com/logo.png 的内容不是文本或 PDF：Content-Type 是 image/png"
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "The URL is not http or https, has no host or carries a user name or password; a field is unknown or of another type; the filename is not well formed; a validity field is bad; or the fetched text is empty",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                },
+                "examples": {
+                  "standard": {
+                    "value": {
+                      "type": "urn:lorelibrary:problem:invalid-input",
+                      "title": "Invalid input",
+                      "status": 422,
+                      "detail": "URL 只支持 http 和 https：ftp://example.com/file.md"
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "Unexpected internal failure",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                },
+                "examples": {
+                  "standard": {
+                    "value": {
+                      "type": "urn:lorelibrary:problem:internal-error",
+                      "title": "Unexpected internal failure",
+                      "status": 500
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "502": {
+            "description": "The URL could not be fetched: a transport failure, too many redirects, or a non-2xx response; the detail names the URL and the reason",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                },
+                "examples": {
+                  "standard": {
+                    "value": {
+                      "type": "urn:lorelibrary:problem:source-unreachable",
+                      "title": "Source unreachable",
+                      "status": 502,
+                      "detail": "抓取 https://example.com/missing.md 失败：HTTP 404 Not Found"
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "The library could not be written: a read, a write or Git went wrong and the library is as it was. The detail names the reason. Or the commit outcome is unknown.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                },
+                "examples": {
+                  "git": {
+                    "value": {
+                      "type": "urn:lorelibrary:problem:storage-failure",
+                      "title": "Storage failure",
+                      "status": 503,
+                      "detail": "git-failed: git add: injected failure"
+                    }
+                  },
+                  "unknown_commit": {
+                    "value": {
+                      "type": "urn:lorelibrary:problem:commit-outcome-unknown",
+                      "title": "Commit outcome unknown",
+                      "status": 503,
+                      "detail": "The library cannot be read or written until it is opened again"
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "504": {
+            "description": "The URL fetch did not finish within 15 seconds; the detail names the URL and the reason",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                },
+                "examples": {
+                  "standard": {
+                    "value": {
+                      "type": "urn:lorelibrary:problem:source-fetch-timeout",
+                      "title": "Source fetch timeout",
+                      "status": 504,
+                      "detail": "抓取 https://example.com/slow.md 超时（15 秒）：ReadTimeout: timed out"
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/v1/libraries/{library_id}/sources/{source_id}/content": {
       "parameters": [
         {

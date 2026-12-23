@@ -6,6 +6,7 @@ license = "Apache-2.0"
 requires-python = ">=3.12"
 dependencies = [
   "fastapi>=0.165.2,<0.166",
+  "httpx>=0.29.0,<0.30",
   "markdown-it-py>=4,<5",
   "psycopg[binary]>=3.3.10,<3.4",
   "pypdf>=6.21.4,<6.22",
@@ -16,7 +17,6 @@ dependencies = [
 
 [dependency-groups]
 dev = [
-  "httpx>=0.29.0,<0.30",
   "openapi-spec-validator>=0.9.0,<0.10",
   "playwright>=1.66.1,<1.67",
   "pytest>=9.2.0,<10",

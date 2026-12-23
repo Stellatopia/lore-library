@@ -264,6 +264,20 @@ def library_page(title, name, overview, tree, *, library_id, uncommitted=0, revi
         '<button type="submit">上传</button>\n'
         '<span id="upload-waiting" class="waiting"></span>\n'
         "</form>\n"
+        "<h2>从 URL 导入</h2>\n"
+        f'<form method="post" action="{base}/sources/url" data-waiting="#url-waiting">\n'
+        '<label>URL <input type="url" name="url" required></label>\n'
+        '<label>文件名（可选） <input type="text" name="filename" maxlength="255"></label>\n'
+        '<label>目录 <select name="type">\n'
+        '<option value="">按扩展名自动</option>\n'
+        + "".join(f'<option value="{escape(kind)}">{escape(kind)}</option>' for kind in RAW_TYPES)
+        + "\n</select></label>\n"
+        '<label>有效期从 <input type="date" name="valid_from"></label>\n'
+        '<label>有效期到（含当天） <input type="date" name="valid_until"></label>\n'
+        '<label>原因 <input type="text" name="reason" maxlength="500"></label>\n'
+        '<button type="submit">导入</button>\n'
+        '<span id="url-waiting" class="waiting"></span>\n'
+        "</form>\n"
         "<h2>编译</h2>\n"
         f'<form method="post" action="{base}/compile" data-waiting="#compile-waiting">\n'
         '<button type="submit">编译</button>\n'

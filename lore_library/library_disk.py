@@ -246,7 +246,19 @@ def _generated(path):
 LORE_FIELDS = {"lore_valid_from", "lore_valid_until", "lore_status", "lore_reason"}
 
 
-def raw_file(filename, data, *, ingested, kind=None, body=None, taken=(), more=None, lore=None):
+def raw_file(
+    filename,
+    data,
+    *,
+    ingested,
+    kind=None,
+    body=None,
+    taken=(),
+    more=None,
+    lore=None,
+    origin=None,
+    fetched_at=None,
+):
     """The raw file of one upload: where it goes below ``raw/``, and its bytes.
 
     ``data`` is the upload as it was. A text upload (md, csv, jsonl) is the body as it is, byte for
@@ -256,7 +268,9 @@ def raw_file(filename, data, *, ingested, kind=None, body=None, taken=(), more=N
     format of the upload. ``lore`` holds the validity the upload was given (``lore_valid_from``,
     ``lore_valid_until``, ``lore_status``, ``lore_reason``), written into the front matter after the
     ``lore_status`` line; what was not given is not written. A key outside those four is a
-    ``ValueError``. Nothing is written here.
+    ``ValueError``. ``origin`` is the URL a source was imported from; when given, the source is
+    marked as a URL (``source``, ``tags``, ``lore_url``) and ``fetched_at`` is written as
+    ``lore_fetched_at``. Nothing is written here.
     """
     if not isinstance(filename, str) or not isinstance(data, bytes):
         raise ValueError("a file name and bytes are required")
@@ -274,10 +288,10 @@ def raw_file(filename, data, *, ingested, kind=None, body=None, taken=(), more=N
     title = filename.rsplit(".", 1)[0]
     fields = {
         "title": title,
-        "source": f"upload:{filename}",
+        "source": origin if origin is not None else f"upload:{filename}",
         "type": kind,
         "ingested": str(ingested),
-        "tags": ["upload"],
+        "tags": ["url"] if origin is not None else ["upload"],
         "summary": _summary(body, title),
         "lore_filename": filename,
         "lore_format": suffix[1:],
@@ -286,6 +300,10 @@ def raw_file(filename, data, *, ingested, kind=None, body=None, taken=(), more=N
         "lore_line_count": count_lines(body),
         "lore_status": "current",
     }
+    if origin is not None:
+        fields["lore_url"] = origin
+        if fetched_at is not None:
+            fields["lore_fetched_at"] = fetched_at
     if lore is not None:
         if not LORE_FIELDS >= set(lore):
             raise ValueError(f"the validity of an upload is one of {', '.join(sorted(LORE_FIELDS))}")
