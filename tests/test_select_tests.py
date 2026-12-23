@@ -203,6 +203,14 @@ def test_no_changes_is_not_a_pass(repo):
     assert "没有改动" in result.stdout
 
 
+def test_an_unmatched_file_does_not_pass_even_when_filtered(repo):
+    repo, map_path = repo
+    commit(repo, "notes.bin", "opaque 3\n")
+    result = run(repo, map_path, "HEAD~1...HEAD", "--only-under", "tests/files")
+    assert result.returncode == 3, result.stdout + result.stderr
+    assert "notes.bin" in result.stdout
+
+
 def test_an_empty_mapping_is_not_a_pass(repo):
     repo, map_path = repo
     commit(repo, "lore_library/empty.py", "X = 2\n")

@@ -598,24 +598,22 @@ def main(argv: list[str] | None = None) -> int:
     selected = list(selection.selected)
     if args.only_under:
         selected = [item for item in selected if _under_prefix(item, args.only_under)]
-        if args.list_file:
-            _write_list(Path(args.list_file), selected)
-        if not selected:
-            if selection.smoke or selection.code_changed:
-                print(f"没有落在 {args.only_under} 下的选中用例，跳过（不算运行了测试）")
-                return EXIT_OK
-            print("只有文档改动；文档检查由不按范围过滤的那次运行负责，这里跳过")
-            return EXIT_OK
-    elif args.list_file:
+    if args.list_file:
         _write_list(Path(args.list_file), selected)
 
-    _print_report(selection, selected)
-
     if selection.unmatched:
-        print("未匹配到用例的改动文件（退出码 3，不会当作通过）：")
-        for path in selection.unmatched:
-            print(f"  {path}")
+        _print_report(selection, selected)
+        print("有改动文件未匹配到用例（退出码 3，不会当作通过）")
         return EXIT_UNMATCHED
+
+    if args.only_under and not selected:
+        if selection.smoke or selection.code_changed:
+            print(f"没有落在 {args.only_under} 下的选中用例，跳过（不算运行了测试）")
+            return EXIT_OK
+        print("只有文档改动；文档检查由不按范围过滤的那次运行负责，这里跳过")
+        return EXIT_OK
+
+    _print_report(selection, selected)
 
     doc_only = not selected and not selection.code_changed and bool(selection.docs)
     if not selected and not doc_only:
