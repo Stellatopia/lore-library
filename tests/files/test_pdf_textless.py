@@ -103,6 +103,20 @@ def test_the_lines_of_a_textless_page_carry_its_page(files_client):
     assert lines["lines"][1]["text"] == NOTE
 
 
+def test_a_resolve_of_the_note_line_carries_its_page(files_client):
+    library = made(files_client)
+    data = pdf(*FOUR_PAGES)
+    source = source_of(files_client, library, "annual-report.pdf", data)
+    resolve_of = SOURCES.format(library_id=library["id"]) + "/resolve"
+    ref = {"source_id": source["id"], "start_line": 5, "end_line": 5}
+
+    answer = files_client.post(resolve_of, json={"source_ref": ref}).json()
+
+    assert answer["status"] == "resolved"
+    assert [line["page"] for line in answer["lines"]] == [2]
+    assert answer["lines"][0]["text"] == NOTE
+
+
 def test_a_pdf_where_every_page_has_text_has_an_empty_field(files_client):
     library = made(files_client)
     data = pdf(text((72, HELVETICA, ["Annual Report"])), text((72, SONG, ["第二章"])))
