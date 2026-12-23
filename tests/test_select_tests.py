@@ -1,0 +1,395 @@
+"""The test selector: path-to-test mapping, acceptance items, smoke set and exit codes."""
+
+import ast
+import os
+import re
+import subprocess
+import sys
+from pathlib import Path
+
+import pytest
+
+from tools.select_tests import REAL_MODEL_TESTS, SelectionError, load_map, parse_acceptance
+
+ROOT = Path(__file__).resolve().parents[1]
+SCRIPT = ROOT / "tools/select_tests.py"
+MAP = ROOT / "tools/test-selection.toml"
+
+GIT = [
+    "git",
+    "-c",
+    "user.name=Selection Test",
+    "-c",
+    "user.email=selection@example.invalid",
+    "-c",
+    "commit.gpgsign=false",
+    "-c",
+    "init.defaultBranch=main",
+]
+
+
+def git(repo, *args):
+    subprocess.run([*GIT, "-C", str(repo), *args], check=True, capture_output=True, text=True)
+
+
+def write(repo, rel, text):
+    path = repo / rel
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(text, encoding="utf-8")
+
+
+TEMPLATE_MAP = """\
+[paths]
+"lore_library/a.py" = ["tests/test_a.py"]
+"lore_library/b.py" = ["tests/test_b.py"]
+"lore_library/c.py" = ["tests/test_c.py"]
+"lore_library/empty.py" = []
+"lore_library/pkg/" = ["tests/test_pkg.py"]
+
+[all]
+paths = ["deps.txt"]
+exclude = ["tests/test_model.py"]
+reason = "all-reason"
+
+[doc]
+extensions = [".md", ".rst", ".txt"]
+paths = ["docs/"]
+files = ["LICENSE"]
+reason = "doc-reason"
+commands = [["sh", "-c", "printf ran > doccheck.out"]]
+
+[support]
+"tests/helper.py" = ["tests/test_a.py"]
+
+[smoke]
+tests = ["tests/test_c.py::test_c"]
+"""
+
+
+@pytest.fixture
+def repo(tmp_path):
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    files = {
+        "lore_library/__init__.py": "",
+        "lore_library/a.py": "def one():\n    return 1\n",
+        "lore_library/b.py": "def two():\n    return 2\n",
+        "lore_library/c.py": ("from lore_library.a import one\n\n\ndef three():\n    return one()\n"),
+        "lore_library/empty.py": "X = 1\n",
+        "lore_library/pkg/__init__.py": "",
+        "lore_library/pkg/x.py": "X = 3\n",
+        "tests/test_a.py": "def test_one():\n    assert True\n",
+        "tests/test_b.py": "def test_two():\n    assert True\n",
+        "tests/test_c.py": "def test_c():\n    assert True\n",
+        "tests/test_pkg.py": "def test_pkg():\n    assert True\n",
+        "tests/test_user.py": "from test_a import test_one  # noqa: F401\n",
+        "tests/test_model.py": "def test_model():\n    assert True\n",
+        "tests/helper.py": "HELPER = 1\n",
+        "README.md": "# Demo\n",
+        "LICENSE": "MIT\n",
+        "notes.bin": "opaque\n",
+        "deps.txt": "deps\n",
+        "pyproject.toml": '[tool.pytest.ini_options]\ntestpaths = ["tests"]\n',
+    }
+    for rel, text in files.items():
+        write(repo, rel, text)
+    git(repo, "init", "-q")
+    git(repo, "add", "-A")
+    git(repo, "commit", "-qm", "baseline")
+    map_path = tmp_path / "map.toml"
+    map_path.write_text(TEMPLATE_MAP, encoding="utf-8")
+    return repo, map_path
+
+
+def commit(repo, rel, text, message="change"):
+    write(repo, rel, text)
+    git(repo, "add", "-A")
+    git(repo, "commit", "-qm", message)
+
+
+def run(repo, map_path, *args, env=None):
+    command = [
+        sys.executable,
+        str(SCRIPT),
+        "--root",
+        str(repo),
+        "--map",
+        str(map_path),
+        *args,
+    ]
+    environment = dict(os.environ)
+    if env:
+        environment.update(env)
+    return subprocess.run(command, capture_output=True, text=True, env=environment, cwd=str(repo))
+
+
+def selected_lines(output):
+    match = re.search(r"(?:选中的用例|冒烟集)（\d+[^）]*）：\n(.*)\Z", output, re.S)
+    if not match:
+        return []
+    return [line.strip() for line in match.group(1).splitlines() if line.strip()]
+
+
+def test_one_module_selects_its_tests_and_direct_source_callers(repo):
+    repo, map_path = repo
+    commit(repo, "lore_library/a.py", "def one():\n    return 10\n")
+    result = run(repo, map_path, "HEAD~1...HEAD")
+    assert result.returncode == 0, result.stdout + result.stderr
+    tests = selected_lines(result.stdout)
+    assert tests == ["tests/test_a.py", "tests/test_c.py"]
+    assert "直接受影响的调用方" in result.stdout
+    assert "lore_library/c.py" in result.stdout
+
+
+def test_two_modules_select_the_union_of_their_tests(repo):
+    repo, map_path = repo
+    write(repo, "lore_library/a.py", "def one():\n    return 11\n")
+    write(repo, "lore_library/b.py", "def two():\n    return 22\n")
+    git(repo, "add", "-A")
+    git(repo, "commit", "-qm", "two modules")
+    result = run(repo, map_path, "HEAD~1...HEAD")
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert selected_lines(result.stdout) == [
+        "tests/test_a.py",
+        "tests/test_b.py",
+        "tests/test_c.py",
+    ]
+
+
+def test_documentation_change_selects_no_tests_and_runs_only_doc_checks(repo):
+    repo, map_path = repo
+    commit(repo, "README.md", "# Demo\n\nMore docs.\n")
+    result = run(repo, map_path, "HEAD~1...HEAD")
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert "doc-reason" in result.stdout
+    assert "README.md" in result.stdout
+    assert "选中的用例（0）" in result.stdout
+    assert selected_lines(result.stdout) == []
+
+    listed = repo.parent / "listed.txt"
+    result = run(repo, map_path, "HEAD~1...HEAD", "--list-file", str(listed))
+    assert result.returncode == 0
+    assert listed.read_text(encoding="utf-8") == ""
+
+    result = run(repo, map_path, "HEAD~1...HEAD", "--run")
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert (repo / "doccheck.out").read_text(encoding="utf-8") == "ran"
+    assert "文档检查通过" in result.stdout
+
+
+def test_a_comment_only_python_change_is_documentation(repo):
+    repo, map_path = repo
+    commit(repo, "lore_library/a.py", "# a comment only\ndef one():\n    return 1\n")
+    result = run(repo, map_path, "HEAD~1...HEAD")
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert "lore_library/a.py" in result.stdout
+    assert "doc-reason" in result.stdout
+    assert selected_lines(result.stdout) == []
+
+
+def test_a_changed_file_without_a_test_is_reported_with_its_own_exit_code(repo):
+    repo, map_path = repo
+    commit(repo, "notes.bin", "opaque 2\n")
+    result = run(repo, map_path, "HEAD~1...HEAD")
+    assert result.returncode == 3, result.stdout + result.stderr
+    assert "notes.bin" in result.stdout
+    assert result.returncode not in (0, 1)
+
+
+def test_no_changes_is_not_a_pass(repo):
+    repo, map_path = repo
+    result = run(repo, map_path, "HEAD...HEAD")
+    assert result.returncode == 4, result.stdout + result.stderr
+    assert "没有改动" in result.stdout
+
+
+def test_an_empty_mapping_is_not_a_pass(repo):
+    repo, map_path = repo
+    commit(repo, "lore_library/empty.py", "X = 2\n")
+    result = run(repo, map_path, "HEAD~1...HEAD")
+    assert result.returncode == 4, result.stdout + result.stderr
+    assert "没有选中任何用例" in result.stdout
+
+
+def test_the_all_paths_section_selects_every_non_model_test(repo):
+    repo, map_path = repo
+    commit(repo, "deps.txt", "deps 2\n")
+    result = run(repo, map_path, "HEAD~1...HEAD")
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert selected_lines(result.stdout) == [
+        "tests/test_a.py",
+        "tests/test_b.py",
+        "tests/test_c.py",
+        "tests/test_pkg.py",
+        "tests/test_user.py",
+    ]
+    assert "all-reason" in result.stdout
+    assert "tests/test_model.py" not in result.stdout.split("选中的用例", 1)[1]
+
+
+def test_a_dynamic_test_helper_uses_the_support_list(repo):
+    repo, map_path = repo
+    commit(repo, "tests/helper.py", "HELPER = 2\n")
+    result = run(repo, map_path, "HEAD~1...HEAD")
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert selected_lines(result.stdout) == ["tests/test_a.py"]
+
+
+def test_changing_a_test_module_selects_tests_that_import_it(repo):
+    repo, map_path = repo
+    commit(repo, "tests/test_a.py", "def helper():\n    return 1\n\ndef test_one():\n    assert True\n")
+    result = run(repo, map_path, "HEAD~1...HEAD")
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert selected_lines(result.stdout) == ["tests/test_a.py", "tests/test_user.py"]
+
+
+@pytest.mark.parametrize("transport", ["file", "env"])
+def test_acceptance_tests_named_in_the_pr_body_are_added(repo, tmp_path, transport):
+    repo, map_path = repo
+    commit(repo, "lore_library/a.py", "def one():\n    return 12\n")
+    body = "Some PR text.\n<!-- lorelibrary-acceptance-tests\n- `tests/test_b.py::test_two`\n-->\n"
+    if transport == "file":
+        path = tmp_path / "pr-body.md"
+        path.write_text(body, encoding="utf-8")
+        result = run(repo, map_path, "HEAD~1...HEAD", "--pr-body-file", str(path))
+    else:
+        result = run(repo, map_path, "HEAD~1...HEAD", "--pr-body-env", "PR_BODY", env={"PR_BODY": body})
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert selected_lines(result.stdout) == [
+        "tests/test_a.py",
+        "tests/test_b.py::test_two",
+        "tests/test_c.py",
+    ]
+
+
+def test_acceptance_parsing_names_node_ids_and_markers():
+    body = "x\n<!-- lorelibrary-acceptance-tests\n# comment\n`tests/a.py::test_a`\n- tests/b.py\n-->\n"
+    assert parse_acceptance(body) == ["tests/a.py::test_a", "tests/b.py"]
+    with pytest.raises(SelectionError):
+        parse_acceptance("<!-- lorelibrary-acceptance-tests\n# only a comment\n-->")
+
+
+def test_a_missing_acceptance_test_is_a_usage_error(repo, tmp_path):
+    repo, map_path = repo
+    commit(repo, "lore_library/a.py", "def one():\n    return 13\n")
+    path = tmp_path / "pr-body.md"
+    path.write_text("<!-- lorelibrary-acceptance-tests\ntests/missing.py::test_x\n-->\n", encoding="utf-8")
+    result = run(repo, map_path, "HEAD~1...HEAD", "--pr-body-file", str(path))
+    assert result.returncode == 2
+    assert "验收项用例不存在" in result.stderr
+
+
+def test_smoke_lists_and_runs_its_own_set(repo, tmp_path):
+    repo, map_path = repo
+    result = run(repo, map_path, "--smoke")
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert selected_lines(result.stdout) == ["tests/test_c.py::test_c"]
+    result = run(repo, map_path, "--smoke", "--run")
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert "选测执行：1 项，耗时" in result.stdout
+
+
+def test_smoke_failure_has_exit_code_one(repo, tmp_path):
+    repo, map_path = repo
+    write(repo, "tests/test_fail.py", "def test_fail():\n    assert False\n")
+    git(repo, "add", "-A")
+    git(repo, "commit", "-qm", "failing test")
+    map_text = map_path.read_text(encoding="utf-8").replace(
+        'tests = ["tests/test_c.py::test_c"]',
+        'tests = ["tests/test_fail.py::test_fail"]',
+    )
+    map_path.write_text(map_text, encoding="utf-8")
+    result = run(repo, map_path, "--smoke", "--run")
+    assert result.returncode == 1, result.stdout + result.stderr
+    assert "结果：失败" in result.stdout
+
+
+def test_only_under_filters_selected_tests(repo):
+    repo, map_path = repo
+    commit(repo, "lore_library/a.py", "def one():\n    return 14\n")
+    listed = repo.parent / "filtered.txt"
+    result = run(
+        repo,
+        map_path,
+        "HEAD~1...HEAD",
+        "--only-under",
+        "tests/files",
+        "--list-file",
+        str(listed),
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert listed.read_text(encoding="utf-8") == ""
+    assert "没有落在 tests/files 下的选中用例" in result.stdout
+
+    result = run(
+        repo,
+        map_path,
+        "HEAD~1...HEAD",
+        "--only-under",
+        "tests/test_a.py",
+        "--list-file",
+        str(listed),
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert listed.read_text(encoding="utf-8") == "tests/test_a.py\n"
+
+
+def test_the_repository_map_covers_the_tree_and_names_existing_tests():
+    config = load_map(MAP)
+    source_files = sorted(path.relative_to(ROOT).as_posix() for path in (ROOT / "lore_library").rglob("*.py"))
+    for rel in source_files:
+        matched = (
+            any((key.endswith("/") and rel.startswith(key)) or key == rel for key in config["paths"])
+            or rel in config["all"]["paths"]
+        )
+        assert matched, f"no mapping for {rel}"
+    for key in config["paths"]:
+        target = ROOT / key
+        assert target.exists(), f"mapping key does not exist: {key}"
+        for test in config["paths"][key]:
+            test_path = test.split("::", 1)[0]
+            assert (ROOT / test_path).is_file(), f"mapped test does not exist: {test}"
+            assert test_path not in REAL_MODEL_TESTS, f"real-model test mapped: {test}"
+    for key, tests in config.get("support", {}).items():
+        assert (ROOT / key).is_file(), f"support key does not exist: {key}"
+        for test in tests:
+            assert (ROOT / test.split("::", 1)[0]).is_file(), f"support test missing: {test}"
+            assert test.split("::", 1)[0] not in REAL_MODEL_TESTS
+    for rel in config["all"]["paths"]:
+        assert (ROOT / rel).exists(), f"all path does not exist: {rel}"
+    for test in config["all"]["exclude"]:
+        assert test in REAL_MODEL_TESTS
+
+    smoke = config["smoke"]["tests"]
+    assert 4 <= len(smoke) <= 6
+    assert len(set(smoke)) == len(smoke)
+    for item in smoke:
+        test_file, function = item.split("::", 1)
+        assert test_file not in REAL_MODEL_TESTS
+        tree = ast.parse((ROOT / test_file).read_text(encoding="utf-8"))
+        names = {node.name for node in tree.body if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))}
+        assert function in names, f"smoke test not found: {item}"
+
+    referenced = set()
+    for tests in config["paths"].values():
+        referenced.update(tests)
+    for tests in config.get("support", {}).values():
+        referenced.update(tests)
+    all_test_files = {path.relative_to(ROOT).as_posix() for path in (ROOT / "tests").rglob("test_*.py")}
+    missing = sorted(all_test_files - referenced - set(REAL_MODEL_TESTS))
+    assert not missing, f"test files not referenced by the map: {missing}"
+
+
+def test_the_repository_spec_selects_contract_and_conformance_tests(repo):
+    config = load_map(MAP)
+    assert config["paths"]["specs/"] == [
+        "tests/files/test_contract.py",
+        "tests/test_f18_sources.py",
+        "tests/test_f19_generation.py",
+        "tests/test_f20_index.py",
+        "tests/test_f22_answers.py",
+        "tests/test_f22_resolution.py",
+        "tests/test_knowledge_contract.py",
+        "tests/test_pipeline_conformance.py",
+        "tests/test_t10_contract.py",
+    ]
