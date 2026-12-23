@@ -431,7 +431,10 @@ def _input_too_large_block(error, plan, records, shown_chars, limit, titles):
     if not match or not numbers or records is None or shown_chars is None or limit is None:
         return None
     index, slug, total = int(match.group(1)), numbers.group(1), int(numbers.group(2))
-    item = plan["articles"][index] if isinstance(plan, dict) else None
+    articles = plan.get("articles") if isinstance(plan, dict) else None
+    if not isinstance(articles, list) or not 0 <= index < len(articles):
+        return None
+    item = articles[index]
     sources = item.get("sources") if isinstance(item, dict) else None
     if not isinstance(sources, list):
         return None
