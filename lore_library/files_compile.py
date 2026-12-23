@@ -456,12 +456,17 @@ def _input_too_large_block(error, plan, records, shown_chars, limit, titles):
     if not match or not numbers or records is None or shown_chars is None or limit is None:
         return None
     index, slug, total = int(match.group(1)), numbers.group(1), int(numbers.group(2))
-    item = plan["articles"][index] if isinstance(plan, dict) else None
+    articles = plan.get("articles") if isinstance(plan, dict) else None
+    if not isinstance(articles, list) or not 0 <= index < len(articles):
+        return None
+    item = articles[index]
     sources = item.get("sources") if isinstance(item, dict) else None
     if not isinstance(sources, list):
         return None
+    title = titles.get(index)
+    named = f"，标题“{title}”" if isinstance(title, str) and title else ""
     lines = [
-        f"articles[{index}].sources input-too-large：第 {index + 1} 篇（{slug}，标题“{titles.get(index)}”）"
+        f"articles[{index}].sources input-too-large：第 {index + 1} 篇（{slug}{named}）"
         f"的来源加起来 {total} 个字符，上限 {limit}，超了 {total - limit} 个。"
         "数的是写文章时放进提示的那部分：每份来源正文的每一行，前面加 L<行号>|、后面加换行。"
     ]
