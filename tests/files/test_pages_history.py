@@ -5,6 +5,8 @@ No database, no model: the library lives on a temporary root, Git is real, and t
 made through the JSON interface of the versions routes.
 """
 
+import difflib
+from html import escape, unescape
 from urllib.parse import urlencode
 
 from test_files_search import LEAVE, upload
@@ -31,6 +33,10 @@ def history_links(document):
 
 def revision_links(document):
     return [href for href in hrefs(document) if "/history/view?" in href]
+
+
+def diff_links(document):
+    return [href for href in hrefs(document) if "/history/diff?" in href]
 
 
 def expire(client, library_id, source_id, **values):
@@ -121,6 +127,74 @@ def test_revision_page_shows_the_content_of_that_version(tmp_path, monkeypatch):
         root = str(client.app.state.libraries.get(library_id).path)
         assert root not in first.text
         assert root not in second.text
+
+
+def test_each_revision_shows_the_difference_from_the_one_before(tmp_path, monkeypatch):
+    with make_client(tmp_path, monkeypatch) as client:
+        library_id = library_id_of(client)
+        path = upload(client, library_id, "leave.md", LEAVE)
+        source_id = source_ids(client, library_id)[path]
+        expire(client, library_id, source_id, reason="换新规定", valid_until="2026-06-30")
+        reinstated = post(client, f"/v1/libraries/{library_id}/sources/{source_id}/reinstate", json={})
+        assert reinstated.status_code == 200, reinstated.text
+        changed = client.patch(
+            f"/v1/libraries/{library_id}/sources/{source_id}",
+            json={"valid_from": "2027-01-01", "valid_until": "2027-12-31", "reason": "顺延"},
+        )
+        assert changed.status_code == 200, changed.text
+
+        history = client.get(f"/page/libraries/{library_id}/history?{urlencode({'path': path})}")
+        assert history.status_code == 200, history.text
+        assert history.text.count('<tr class="history-row">') == 4, history.text
+        assert history.text.count(">查看改动</a>") == 4, history.text
+        links = diff_links(history.text)
+        assert len(links) == 4
+
+        contents = {}
+        for href in links:
+            revision = int(query_of(href)["revision"])
+            answer = client.get(f"/v1/libraries/{library_id}/history/{revision}?{urlencode({'path': path})}")
+            assert answer.status_code == 200, answer.text
+            contents[revision] = answer.json()["content"]
+        revisions = sorted(contents)
+        for older, newer in zip(revisions, revisions[1:], strict=False):
+            href = next(href for href in links if int(query_of(href)["revision"]) == newer)
+            page = client.get(href)
+            assert page.status_code == 200, page.text
+            expected = "\n".join(
+                difflib.unified_diff(
+                    contents[older].splitlines(),
+                    contents[newer].splitlines(),
+                    fromfile=f"第 {older} 版",
+                    tofile=f"第 {newer} 版",
+                    lineterm="",
+                )
+            )
+            assert escape(expected) in page.text, page.text
+        oldest = next(href for href in links if int(query_of(href)["revision"]) == revisions[0])
+        first = client.get(oldest)
+        assert first.status_code == 200, first.text
+        assert "这是最早的一版" in first.text
+        assert escape(f"+{contents[revisions[0]].splitlines()[0]}") in unescape(first.text)
+
+
+def test_history_diff_errors_are_the_existing_error_pages(tmp_path, monkeypatch):
+    with make_client(tmp_path, monkeypatch) as client:
+        library_id = library_id_of(client)
+        path = upload(client, library_id, "leave.md", LEAVE)
+        base = f"/page/libraries/{library_id}/history/diff"
+
+        missing = client.get(f"{base}?{urlencode({'path': path, 'revision': 999})}")
+        assert missing.status_code == 404, missing.text
+        assert "revision-not-found" in missing.text
+
+        mistyped = client.get(f"{base}?{urlencode({'path': path, 'revision': 'abc'})}")
+        assert mistyped.status_code == 422, mistyped.text
+        assert "invalid-input" in mistyped.text
+
+        no_revision = client.get(f"{base}?{urlencode({'path': path})}")
+        assert no_revision.status_code == 422, no_revision.text
+        assert "invalid-input" in no_revision.text
 
 
 def test_history_errors_are_the_existing_error_pages(tmp_path, monkeypatch):
