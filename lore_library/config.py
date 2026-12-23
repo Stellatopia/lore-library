@@ -48,10 +48,10 @@ def _given_path(variable, value):
     return Path(text)
 
 
-def upload_limit(given=None):
-    """The limit of one PDF upload, in bytes: what ``LORE_LIBRARY_MAX_UPLOAD_BYTES`` says, else
-    ``DEFAULT_UPLOAD_BYTES``. ``given`` is what a test passes instead. Not one whole number, or
-    less than ``LEAST_UPLOAD_BYTES``: the service does not start."""
+def configured_upload_bytes(given=None):
+    """The configured limit of one PDF upload, in bytes: what ``LORE_LIBRARY_MAX_UPLOAD_BYTES``
+    says, else ``DEFAULT_UPLOAD_BYTES``. ``given`` is what a test passes instead. Not one whole
+    number, or less than ``LEAST_UPLOAD_BYTES``: the service does not start."""
     text = os.environ.get(UPLOAD_VARIABLE, "") if given is None else str(given)
     if not text:
         return DEFAULT_UPLOAD_BYTES
@@ -117,7 +117,7 @@ class Settings:
                 None,
                 root,
                 runtime_dir.resolve(),
-                upload_limit(given.get("max_upload_bytes")),
+                configured_upload_bytes(given.get("max_upload_bytes")),
                 page_context_limit(given.get("page_context_pages")),
             )
         return cls(

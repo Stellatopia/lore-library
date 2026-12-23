@@ -1127,7 +1127,9 @@ def _hit_head(library_id, hit):
     info = hit.get("document") or {}
     refs = hit.get("source_refs") or []
     if hit.get("layer") == "wiki":
-        label, title_href = "文章", view_url(library_id, info.get("filename") or "")
+        filename = info.get("filename") or ""
+        label = "文章"
+        title_href = view_url(library_id, filename) if filename else None
     else:
         label, title_href = "原文", None
         if refs:

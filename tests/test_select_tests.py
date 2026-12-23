@@ -355,6 +355,29 @@ def test_a_missing_acceptance_test_is_a_usage_error(repo, tmp_path):
     assert "验收项用例不存在" in result.stderr
 
 
+@pytest.mark.parametrize(
+    "bad",
+    ["tests/test_b.py::test_two; touch /tmp/x", "tests/test_b.py::test_two$(id)"],
+)
+def test_an_acceptance_item_with_disallowed_characters_is_skipped_and_named(repo, tmp_path, bad):
+    repo, map_path = repo
+    commit(repo, "lore_library/a.py", "def one():\n    return 15\n")
+    path = tmp_path / "pr-body.md"
+    path.write_text(
+        f"<!-- lorelibrary-acceptance-tests\ntests/test_b.py::test_two\n{bad}\n-->\n",
+        encoding="utf-8",
+    )
+    result = run(repo, map_path, "HEAD~1...HEAD", "--pr-body-file", str(path))
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert selected_lines(result.stdout) == [
+        "tests/test_a.py",
+        "tests/test_b.py::test_two",
+        "tests/test_c.py",
+    ]
+    assert f"  {bad}（不在白名单 [A-Za-z0-9_./:-] 内）" in result.stdout
+    assert "已跳过" in result.stdout
+
+
 def test_smoke_lists_and_runs_its_own_set(repo, tmp_path):
     repo, map_path = repo
     result = run(repo, map_path, "--smoke")
