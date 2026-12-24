@@ -177,14 +177,19 @@ def empty_report(library_id, scope):
     }
 
 
-def usage_of(responses):
+def failed_usage(error):
+    """The same normalized usage as a successful reply, when a failed reply was readable."""
+    return ((error.record or {}).get("response") or {}).get("usage")
+
+
+def usage_of(usages):
     """The usage keys of every call added up. A call that reported none of a key puts ``null``
     there; no call at all is ``null``."""
-    if not responses:
+    if not usages:
         return None
     totals = {}
     for key in USAGE_KEYS:
-        values = [(response.usage or {}).get(key) for response in responses]
+        values = [(usage or {}).get(key) for usage in usages]
         totals[key] = None if any(value is None for value in values) else sum(values)
     totals["source"] = "provider"
     return totals
@@ -318,14 +323,15 @@ def _json_object(text):
 # -- the plan -----------------------------------------------------------------------------------
 
 
-def plan_prompt(config, schema, uncovered, forced, readable, records):
+def plan_prompt(config, schema, uncovered, forced, readable, records, shown_chars, limit):
     """The prompt of the plan: the two root files in full, one line per item of the three lists,
     and the articles of the library as they are."""
     lines = [config, "", schema, "", "# 未被覆盖的来源"]
     for path in uncovered:
         record = records[path]
         lines.append(
-            f"- {path}，{record['title']}，{record['type']}，{record['line_count']} 行，{record['status']}"
+            f"- {path}，{record['title']}，{record['type']}，{record['line_count']} 行，"
+            f"{shown_chars[path]} 个字符，{record['status']}"
         )
     lines.append("# 被标记或过时的文章")
     for slug in sorted(forced):
@@ -346,6 +352,8 @@ def plan_prompt(config, schema, uncovered, forced, readable, records):
         "同一次计划里两篇文章的 slug 不能一样，也不能和上面“库里现有的文章”里的任何一个一样："
         "create 的 slug 是新的，update 的 slug 要在那张单子里。"
         "每一份未覆盖的来源要么在某篇文章的 sources 里，要么在 not_covered 里。"
+        f"一篇文章的 sources 加起来不超过 {limit} 个字符，按上面每个来源后面写的字符数相加；"
+        "超了就把其中一些分给别的文章，分不出去的放进 not_covered。"
         "被标记或过时的文章要么以 action=update 出现在 articles 里，要么在 drop 里。"
     )
     return "\n".join(lines)
@@ -1044,12 +1052,10 @@ def generate(
     is published, and the report says the code and the one sentence of the model module."""
     started = time.monotonic()
     report = empty_report(_wiki_id_of(library), scope)
-    responses = []
-    taken = 0  # every call, the failed ones included: ``model_calls`` is said of them all
+    usages = []
 
     def call(label, system, prompt, *, variant="", max_output_tokens=PLAN_MAX_OUTPUT_TOKENS):
-        nonlocal taken
-        taken += 1
+        usages.append(None)  # Count a failed call even if it returns no usage.
         try:
             response = model.complete(
                 ModelRequest(
@@ -1061,10 +1067,14 @@ def generate(
                 )
             )
         except ModelError as error:  # the failed call is recorded all the same
+            usages[-1] = failed_usage(error)
             if error.record is not None and run is not None:
                 run.add_call(error.record)
             raise
-        responses.append(response)
+        if response.record.get("outcome") == "replayed":
+            usages.pop()  # Keep the replay in the audit log, outside provider totals.
+        else:
+            usages[-1] = response.usage
         if run is not None:
             run.add_call(response.record)
         _note_model_mismatch(report, response.record)
@@ -1093,8 +1103,8 @@ def generate(
     except Exception:
         commit = None
     report.update(
-        model_calls=taken,
-        usage=usage_of(responses),
+        model_calls=len(usages),
+        usage=usage_of(usages),
         duration_s=round(time.monotonic() - started, 1),
         revision=revision,
         commit=commit,
@@ -1156,7 +1166,7 @@ def _compile(library, hooks, scope, report, call, env):
         shown_chars[path] = len(shown[path][0])
 
     # -- step 2: the plan ----------------------------------------------------------------------
-    prompt = plan_prompt(config, schema, uncovered, flagged | stale, readable, records)
+    prompt = plan_prompt(config, schema, uncovered, flagged | stale, readable, records, shown_chars, limit)
     reply = call("plan", SYSTEM, prompt)
     plan, why = _json_object(reply)
     if plan is None:

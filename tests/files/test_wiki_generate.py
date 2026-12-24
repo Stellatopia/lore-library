@@ -1232,6 +1232,22 @@ def test_the_plan_prompt_tells_how_to_write_a_slug(compiled):
     assert "也不能和上面“库里现有的文章”里的任何一个一样" in prompt
 
 
+def test_the_plan_prompt_tells_how_long_the_sources_of_one_article_may_be(compiled, monkeypatch):
+    client, library_id, model, paths = compiled
+    monkeypatch.setenv("LORE_LIBRARY_COMPILE_INPUT_CHARS", "123456")
+    model.replies = {"plan": plan_reply(paths), f"write:{SLUG}": write_reply(paths)}
+
+    report = generate(client, library_id).json()
+
+    assert report["published"] is True
+    prompt = model.prompts["plan"]
+    library = client.app.state.libraries.get(library_id)
+    line = [item for item in prompt.splitlines() if item.startswith(f"- {paths[0]}，")][0]
+    assert f"{shown_chars_of(library, [paths[0]])} 个字符" in line  # the size the check counts
+    assert "一篇文章的 sources 加起来不超过 123456 个字符" in prompt  # and the limit itself
+    assert "分给别的文章" in prompt and "分不出去的放进 not_covered" in prompt
+
+
 def test_a_report_of_a_duplicate_slug_names_both_articles(compiled):
     client, library_id, model, paths = compiled
     plan = json.loads(plan_reply(paths))
@@ -1525,6 +1541,36 @@ def test_a_failed_write_keeps_the_old_article_and_publishes_nothing(monkeypatch,
 
 
 # -- a call to the model that fails -------------------------------------------------------------
+
+
+@pytest.mark.parametrize("reported", [True, False])
+def test_failed_write_usage_is_included_or_left_unknown(monkeypatch, tmp_path, reported):
+    def reply(text, finish, usage):
+        return say(
+            {
+                "choices": [{"message": {"content": text}, "finish_reason": finish}],
+                "usage": usage,
+            }
+        )
+
+    with http_compiled(monkeypatch, tmp_path) as (client, library_id, server, paths):
+        server.script.extend(
+            [
+                reply(plan_reply(paths), "stop", {"prompt_tokens": 10, "completion_tokens": 5}),
+                reply(
+                    "partial", "length", {"prompt_tokens": 17, "completion_tokens": 23} if reported else None
+                ),
+            ]
+        )
+        report = generate(client, library_id).json()
+        assert report["failure_reason"] == "runtime-failed"
+        assert report["model_calls"] == 2
+        assert report["usage"]["input_tokens"] == (27 if reported else None)
+        assert report["usage"]["output_tokens"] == (28 if reported else None)
+        assert report["usage"]["cached_tokens"] is None
+        run = client.get(f"/v1/runs/{report['run_id']}").json()
+        assert run["usage"] == report["usage"]
+        assert [row["outcome"] for row in run["calls"]] == ["ok", "failed"]
 
 
 @pytest.mark.parametrize("code", ["runtime-rejected", "runtime-failed", "runtime-unavailable"])
