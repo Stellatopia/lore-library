@@ -16,7 +16,8 @@ Layout below the library directory:
     wiki/_index.md, wiki/<category>/_index.md
     output/_index.md        nothing is written to output/ in the first phase
     inbox/.processed/       nothing is written to inbox/ in the first phase
-    lore/                   the files of LoreLibrary itself: originals of PDF uploads, their position maps
+    lore/                   the files of LoreLibrary itself: originals of PDF and HTML uploads,
+                        their position maps
     .obsidian/              three settings files, as the init of llm-wiki makes them
     .gitignore              ignores .lore/ and all but the three settings files
     .lore/                  the state of a write that is under way; never committed
@@ -85,7 +86,7 @@ OUTPUT = "output"
 AREAS = (RAW, WIKI, LORE, OUTPUT)
 ROOT_FILES = (CONFIG, SCHEMA, README)
 RAW_TYPES = ("articles", "papers", "repos", "notes", "data")
-UPLOAD_FORMATS = {".md": "md", ".pdf": "pdf", ".csv": "csv", ".jsonl": "jsonl"}
+UPLOAD_FORMATS = {".md": "md", ".pdf": "pdf", ".html": "html", ".csv": "csv", ".jsonl": "jsonl"}
 WIKI_DIRECTORIES = ("concepts", "topics", "references", "theses")  # theses/ is left to Kover
 ARTICLE_CATEGORIES = WIKI_DIRECTORIES[:3]
 GITIGNORE = (
@@ -111,7 +112,7 @@ OBJECT = re.compile(r"[0-9a-f]{38}")  # a loose object below its directory of tw
 TEMPORARY = re.compile(r"\.[0-9a-f]{16}\.part")  # what ``_write`` writes a file to before it is moved
 RAW_NAME = 60  # characters of the whole name of a raw file
 SUMMARY = 200  # characters of the summary of a source
-UPLOAD_TYPES = {"md": "articles", "pdf": "papers", "csv": "data", "jsonl": "data"}
+UPLOAD_TYPES = {"md": "articles", "pdf": "papers", "html": "articles", "csv": "data", "jsonl": "data"}
 
 # The three settings that the init of llm-wiki makes below .obsidian/ (d60674f,
 # claude-plugin/commands/wiki.md, lines 47 to 78), as they are given there. The command of
@@ -262,7 +263,7 @@ def raw_file(filename, data, *, ingested, kind=None, body=None, taken=(), more=N
         raise ValueError("a file name and bytes are required")
     suffix = "." + filename.rsplit(".", 1)[1].lower() if "." in filename else ""
     if suffix not in UPLOAD_FORMATS:
-        raise ValueError(f"a .md, .pdf, .csv or .jsonl file is required: {filename!r}")
+        raise ValueError(f"a .md, .pdf, .html, .csv or .jsonl file is required: {filename!r}")
     if body is None:
         body = data
     elif not isinstance(body, bytes):
@@ -1067,13 +1068,21 @@ class DiskLibrary:
 
     def read_source(self, path):
         """A raw file as ``source_view`` reads it: the bytes of the file and, for a PDF, the page
-        of every line of its body, from the position map beside it. The original of a PDF is
-        checked against the digest it is named by first: one that no longer matches is
-        ``source-integrity-failure``. A file that is not there or cannot be read is
-        ``invalid-source-file``; so is one whose recorded line count is not the count of its body.
+        of every line of its body and for an HTML source the line of the original page of every
+        line, from the position map beside it. A path outside ``raw/``, ``wiki/`` or ``lore/``, or
+        one that walks out through ``..``, stands still on ``.`` or carries an empty segment, is
+        ``invalid-source-file``. A file that is not there is ``source-not-found``; one that is not
+        a regular file is ``not-a-regular-file``, and a directory on the way that is not one is
+        ``not-a-directory``. A file whose bytes are not UTF-8, whose front matter cannot be read,
+        or whose recorded line count is not the count of its body is ``invalid-source-file``.
 
-        The map is read from the file beside the raw file, which carries the name of it: a raw file
-        named ``…-2.md`` keeps its map beside it, under ``lore/sources/<type>/``.
+        For a PDF or HTML source the original is checked against the digest it is named by first:
+        one that is not there or no longer matches is ``source-integrity-failure``. A position
+        map that cannot be read or is stale is ``invalid-source-file``; a source without a map is
+        read without pages or source lines.
+
+        The map is read from the file named after the raw file, which carries the name of it: a
+        raw file named ``…-2.md`` keeps its map under ``lore/sources/<type>/``, named ``…-2.json``.
         """
         with self._lock:
             _within(path)
@@ -1085,22 +1094,25 @@ class DiskLibrary:
 
     def source_view(self, path, data, fields):
         """The ``RawSource`` of the raw file at ``path`` whose bytes and front matter are ``data``
-        and ``fields``; only a PDF reads its position map beside them."""
+        and ``fields``; a PDF reads its page map and an HTML source its line map beside them."""
         with self._lock:
             _within(path)
-            pages = None
-            if fields.get("lore_format") == "pdf":
+            pages = source_lines = None
+            kind = fields.get("lore_format")
+            if kind == "pdf":
                 pages = self._pages(path, fields)
+            elif kind == "html":
+                source_lines = self._html_lines(path, fields)
             try:
-                return make_raw_source(path, data, pages, pages.starts if pages else None)
+                return make_raw_source(path, data, pages, pages.starts if pages else None, source_lines)
             except SourceFileError as error:
                 raise LibraryError("invalid-source-file", str(error)) from None
 
-    def _pages(self, path, fields):
-        """The position map of the PDF whose raw file is at ``path``, or None when it has none. The
-        original of the PDF is checked against the digest it is named by first."""
+    def _position_map(self, path, fields, suffix):
+        """The position map of one extracted source, or None when it has none. The original is
+        checked against the digest its name carries first."""
         digest = fields.get("lore_sha256")
-        outside = f"{LORE}/originals/{digest}.pdf" if isinstance(digest, str) else None
+        outside = f"{LORE}/originals/{digest}.{suffix}" if isinstance(digest, str) else None
         data = _load(self._root, outside) if outside else None
         if data is None or _digest(data) != digest:
             raise LibraryError("source-integrity-failure", outside or f"{LORE}/originals/")
@@ -1109,22 +1121,58 @@ class DiskLibrary:
         where = f"{LORE}/sources/{kind}/{name}.json"
         held = _load(self._root, where)
         if held is None:
-            return None
+            return where, None
         try:
             mapping = json.loads(held.decode("utf-8"))
-            starts = mapping["page_starts"]
-        except (ValueError, KeyError, UnicodeDecodeError, TypeError):
+        except (ValueError, UnicodeDecodeError, TypeError):
             raise LibraryError("invalid-source-file", f"{where}: the position map cannot be read") from None
+        if not isinstance(mapping, dict):
+            raise LibraryError("invalid-source-file", f"{where}: the position map cannot be read")
         # The map carries the digest of the body it was written for: one that is another is stale.
         if mapping.get("body_sha256") != fields.get("lore_body_sha256"):
             raise LibraryError(
                 "invalid-source-file", f"{where}: the position map is stale: the body of {path} changed"
             )
+        return where, mapping
+
+    def _pages(self, path, fields):
+        """The position map of the PDF whose raw file is at ``path``, or None when it has none. The
+        original of the PDF is checked against the digest it is named by first."""
+        where, mapping = self._position_map(path, fields, "pdf")
+        if mapping is None:
+            return None
+        try:
+            starts = mapping["page_starts"]
+        except KeyError:
+            raise LibraryError("invalid-source-file", f"{where}: the position map cannot be read") from None
         count = fields.get("lore_line_count")
         try:
             return PageMap(starts, int(count))
         except (TypeError, ValueError):
             raise LibraryError("invalid-source-file", f"{path}: lore_line_count") from None
+
+    def _html_lines(self, path, fields):
+        """The position map of the HTML source whose raw file is at ``path``: the line of the
+        original source of every body line, or None when it has no map."""
+        where, mapping = self._position_map(path, fields, "html")
+        if mapping is None:
+            return None
+        try:
+            source_lines = mapping["source_lines"]
+            count = int(fields.get("lore_line_count"))
+            if not isinstance(source_lines, list) or len(source_lines) != count:
+                raise ValueError
+            checked = []
+            for entry in source_lines:
+                if entry is None:
+                    checked.append(None)
+                elif isinstance(entry, int) and not isinstance(entry, bool) and entry >= 1:
+                    checked.append(entry)
+                else:
+                    raise ValueError
+            return tuple(checked)
+        except (KeyError, TypeError, ValueError):
+            raise LibraryError("invalid-source-file", f"{where}: the position map cannot be read") from None
 
     def _path_of(self, source_id):
         return self._locate(source_id)[0]

@@ -19,7 +19,6 @@ import pypdf
 PDF_MAGIC = b"%PDF-"
 TOOL = f"pypdf {version('pypdf')}"
 TEXTLESS_PAGE = "（这一页没有可抽取的文字。）"  # the line a page without text still gets, under its marker
-LISTED_PAGES = 20  # page numbers named in the detail of a rejection; ``pages`` always has them all
 # What pypdf 6.21.4 says when it has to decrypt AES without ``cryptography``, which this project does
 # not install (``pypdf/_crypt_providers/_fallback.py``). It is the only sentence that means the file is
 # encrypted: its other DependencyErrors are about brotli and jbig2dec, for files that are not.
@@ -121,8 +120,3 @@ def _assemble(texts: list[str]) -> ExtractedPdf:
             lines.extend(text.rstrip("\n").split("\n"))
         replaced += count
     return ExtractedPdf("\n".join(lines), len(texts), tuple(starts), TOOL, replaced, textless)
-
-
-def _listed(pages: tuple[int, ...]) -> str:
-    named = ", ".join(str(number) for number in pages[:LISTED_PAGES])
-    return f"{named}, … ({len(pages)} in total)" if len(pages) > LISTED_PAGES else named

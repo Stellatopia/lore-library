@@ -13,9 +13,11 @@ from library_tools import git
 from test_pdf_extract import HELVETICA, encrypted, pdf, text
 
 from files.files_tools import files_client, service  # noqa: F401 - the fixture, imported for pytest
-from lore_library.config import DEFAULT_UPLOAD_BYTES, LEAST_UPLOAD_BYTES, Settings, upload_limit
-from lore_library.files_api import StartupRefused
+from lore_library.config import DEFAULT_UPLOAD_BYTES, LEAST_UPLOAD_BYTES, Settings, configured_upload_bytes
+from lore_library.files_api import StartupRefused, check_upload
 from lore_library.pdf_extract import extract_pdf
+from lore_library.problems import Problem
+from lore_library.sources import MAX_BYTES
 
 COLLECTION = "/v1/libraries"
 SOURCES = COLLECTION + "/{library_id}/sources"
@@ -232,6 +234,16 @@ def test_the_limit_of_a_pdf_is_the_setting_and_a_text_keeps_one_mib(tmp_path, mo
         problem(upload(client, library["id"], "big.md", b"x" * (1048576 + 1)), 413, "source-too-large")
 
 
+def test_check_upload_checks_the_bytes_against_the_limit_of_the_extension():
+    with pytest.raises(Problem) as over_pdf:
+        check_upload("report.pdf", None, b"%PDF-" + b"x" * 6, 10)
+    assert over_pdf.value.kind == "source-too-large"
+    check_upload("report.pdf", None, b"%PDF-" + b"x" * 5, 10)  # exactly the limit is taken
+    with pytest.raises(Problem) as over_text:
+        check_upload("rules.md", None, b"x" * (MAX_BYTES + 1), DEFAULT_UPLOAD_BYTES)
+    assert over_text.value.kind == "source-too-large"
+
+
 def test_the_same_bytes_again_are_200_and_write_nothing(files_client):
     library = made(files_client)
     data = pdf(FIRST)
@@ -253,7 +265,7 @@ def test_a_limit_that_is_not_a_number_of_bytes_refuses_the_start(monkeypatch, tm
 
 def test_the_default_limit_is_20_mib(monkeypatch):
     monkeypatch.delenv("LORE_LIBRARY_MAX_UPLOAD_BYTES", raising=False)
-    assert upload_limit() == DEFAULT_UPLOAD_BYTES == 20_971_520
+    assert configured_upload_bytes() == DEFAULT_UPLOAD_BYTES == 20_971_520
     settings = Settings.from_env(
         storage="files", root="/tmp/lore-library-root", runtime_dir="/tmp/lore-library-runtime"
     )

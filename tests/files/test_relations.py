@@ -140,6 +140,51 @@ def test_a_relation_that_does_not_pass_is_repaired_once(compiled):
     assert report["articles"][0]["relations"] == 1
 
 
+def test_the_write_prompt_and_its_repair_carry_the_relation_rule_and_example(compiled):
+    client, library_id, model, paths = compiled
+    bad = [{**RELATION, "evidence": []}]
+    model.replies = {
+        "plan": plan_reply(paths),
+        f"write:{SLUG}": reply_with_relations(paths, bad),
+        f"write:{SLUG}:repair": reply_with_relations(paths, [RELATION]),
+    }
+
+    report = client.post(f"/v1/libraries/{library_id}/wiki/generate", json={}).json()
+
+    assert report["status"] == "completed"
+    write_prompt = model.prompts[f"write:{SLUG}"]
+    assert "citations 的 key 和正文脚注都只用 k 加数字" in write_prompt
+    assert "evidence 必须是本篇 citations 里出现过的 key 列表" in write_prompt
+    assert "subject、object 是不超过 200 字的非空文本" in write_prompt
+    assert '"evidence": ["k1"]' in write_prompt
+    repair_prompt = model.prompts[f"write:{SLUG}:repair"]
+    assert "evidence is empty" in repair_prompt
+    assert "evidence 必须是本篇 citations 里出现过的 key 列表" in repair_prompt
+    assert '"evidence": ["k1"]' in repair_prompt
+
+
+def test_a_footnote_key_of_another_form_is_told_the_rule_and_repaired(compiled):
+    client, library_id, model, paths = compiled
+    bad = json.loads(write_reply(paths))
+    bad["citations"][0]["key"] = "k18b"
+    bad["body"] = bad["body"].replace("[^k1]", "[^k18b]")
+    model.replies = {
+        "plan": plan_reply(paths),
+        f"write:{SLUG}": json.dumps(bad, ensure_ascii=False),
+        f"write:{SLUG}:repair": write_reply(paths),
+    }
+
+    report = client.post(f"/v1/libraries/{library_id}/wiki/generate", json={}).json()
+
+    assert report["status"] == "completed"
+    assert report["articles"][0]["attempts"] == 2
+    repair_prompt = model.prompts[f"write:{SLUG}:repair"]
+    assert "k18b" in repair_prompt
+    guidance = repair_prompt.split("# 正确格式", 1)[1]
+    assert '"evidence": ["k2"]' in guidance  # the valid key the last reply gave, not k18b
+    assert '"k18b"' not in guidance
+
+
 def test_a_relation_that_never_passes_leaves_the_article_out(compiled):
     client, library_id, model, paths = compiled
     bad = [
