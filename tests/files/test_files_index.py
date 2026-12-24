@@ -15,6 +15,7 @@ from test_pages_actions import make_client
 
 from files.files_tools import service
 from lore_library.files_index import fingerprint, read_state
+from lore_library.problems import Problem
 
 INDEX = "/v1/libraries/{library_id}/index"
 FIELDS = {
@@ -300,7 +301,7 @@ def test_the_four_numbers_of_a_layer(tmp_path):
     assert committed["count"] == 1
 
 
-def test_the_hook_updates_a_registered_collection_and_leaves_an_unregistered_one(tmp_path, monkeypatch):
+def test_the_hook_registers_both_collections_and_records_their_marks(tmp_path, monkeypatch):
     from lore_library.files_index import collection_names
 
     fake = FakeQmd()
@@ -308,16 +309,75 @@ def test_the_hook_updates_a_registered_collection_and_leaves_an_unregistered_one
         library_id = client.post("/v1/libraries", json={"name": "attendance"}).json()["id"]
         library = client.app.state.libraries.get(library_id)
         hooks = client.app.state.hooks
-        assert hooks.refresh_search_index(library) == "not-run"
-        assert fake.only("update") == []  # never registered: the first search does it
-        assert read_state(client.app.state.qmd_home) == {}
-        (name, _) = collection_names(library.config().get("wiki_id"))
-        fake.registered[name] = str(library.path / "wiki")
+        wiki_name, raw_name = collection_names(library.config().get("wiki_id"))
+        assert said(client, library_id)["current"] is False  # nothing registered yet
+        assert fake.only("update") == []
         hooks.relations_bytes(library, {})  # the wrapped hook answers this one, and does not fail
         assert hooks.refresh_search_index(library) == "updated"
         assert len(fake.only("update")) == 1
+        assert fake.registered == {
+            wiki_name: str((library.path / "wiki").resolve()),
+            raw_name: str((library.path / "raw").resolve()),
+        }
         recorded = read_state(client.app.state.qmd_home)
-        assert recorded[name]["count"] == 5
+        assert set(recorded) == {wiki_name, raw_name}
+        assert recorded[wiki_name]["count"] == 5
+        assert recorded[raw_name]["count"] == 6  # the index of raw/ and one per type
+        for name, layer in ((wiki_name, "wiki"), (raw_name, "raw")):
+            assert recorded[name]["path"] == str((library.path / layer).resolve())
+            assert set(recorded[name]) == {"path", "tree", "count", "max_mtime", "dirty", "updated_at"}
+        body = said(client, library_id)
+        assert body["current"] is True
+        assert body["built"] is True
+        assert body["health"] == "available"
+        assert body["last_updated_at"]
+
+
+def test_the_hook_judges_a_library_without_raw_on_the_wiki_alone(indexed):
+    client, library_id, fake = indexed
+    library = client.app.state.libraries.get(library_id)
+    hooks = client.app.state.hooks
+    for path in sorted((library.path / "raw").rglob("*"), reverse=True):
+        path.rmdir() if path.is_dir() else path.unlink()
+    (library.path / "raw").rmdir()
+    assert hooks.refresh_search_index(library) == "updated"
+    assert len(fake.only("update")) == 1
+    wiki_name = said(client, library_id)["collections"]["wiki"]
+    assert set(fake.registered) == {wiki_name}
+    assert set(read_state(client.app.state.qmd_home)) == {wiki_name}
+    body = said(client, library_id)
+    assert body["collections"]["raw"] is None
+    assert body["raw_files"] is None
+    assert body["current"] is True
+
+
+def test_the_hook_does_not_claim_an_index_when_qmd_is_not_available(indexed):
+    client, library_id, fake = indexed
+    library = client.app.state.libraries.get(library_id)
+    fake.available = False
+    with pytest.raises(Problem) as failed:
+        client.app.state.hooks.refresh_search_index(library)
+    assert failed.value.kind == "runtime-unavailable"
+    assert fake.only("update") == []
+    assert read_state(client.app.state.qmd_home) == {}
+    assert said(client, library_id)["current"] is False
+
+
+def test_a_failed_hook_update_leaves_no_marks_that_could_look_current(indexed):
+    client, library_id, fake = indexed
+    library = client.app.state.libraries.get(library_id)
+    hooks = client.app.state.hooks
+    assert hooks.refresh_search_index(library) == "updated"
+    assert read_state(client.app.state.qmd_home)
+    fake.fail_update = True
+    with pytest.raises(Problem) as failed:
+        hooks.refresh_search_index(library)
+    assert failed.value.kind == "runtime-unavailable"
+    assert read_state(client.app.state.qmd_home) == {}
+    assert said(client, library_id)["current"] is False
+    fake.fail_update = False
+    assert hooks.refresh_search_index(library) == "updated"
+    assert said(client, library_id)["current"] is True
 
 
 # -- the library moved (LL-188-4) -----------------------------------------------------------------
@@ -349,15 +409,19 @@ def test_the_hook_re_registers_a_collection_whose_path_moved(tmp_path, monkeypat
         library_id = client.post("/v1/libraries", json={"name": "attendance"}).json()["id"]
         library = client.app.state.libraries.get(library_id)
         hooks = client.app.state.hooks
-        (name, _) = collection_names(library.config().get("wiki_id"))
-        fake.registered[name] = "/somewhere/the/library/was/wiki"
+        (wiki_name, raw_name) = collection_names(library.config().get("wiki_id"))
+        fake.registered[wiki_name] = "/somewhere/the/library/was/wiki"
+        fake.registered[raw_name] = "/somewhere/the/library/was/raw"
 
-        hooks.refresh_search_index(library)
+        assert hooks.refresh_search_index(library) == "updated"
 
-        assert fake.registered[name] == str((library.path / "wiki").resolve())
+        assert fake.registered[wiki_name] == str((library.path / "wiki").resolve())
+        assert fake.registered[raw_name] == str((library.path / "raw").resolve())
         assert len(fake.only("update")) == 1
         recorded = read_state(client.app.state.qmd_home)
-        assert recorded[name]["path"] == str((library.path / "wiki").resolve())
+        assert recorded[wiki_name]["path"] == str((library.path / "wiki").resolve())
+        assert recorded[raw_name]["path"] == str((library.path / "raw").resolve())
+        assert said(client, library_id)["current"] is True
 
 
 # -- a damaged or stale record never claims to be current (#250) -------------------------------
