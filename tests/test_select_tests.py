@@ -394,6 +394,73 @@ def test_a_missing_acceptance_test_is_a_usage_error(repo, tmp_path):
     assert "验收项用例不存在" in result.stderr
 
 
+def test_acceptance_keeps_a_nested_pytest_node(repo, tmp_path):
+    repo, map_path = repo
+    path = "tests/nested/test_sample.py"
+    commit(repo, path, "class TestSample:\n    def test_ok(self): pass\n")
+    commit(repo, "README.md", "More docs\n")
+    item = f"{path}::TestSample::test_ok"
+    output = tmp_path / "selected"
+    result = run(
+        repo,
+        map_path,
+        "HEAD~1...HEAD",
+        "--pr-body-env",
+        "PR_BODY",
+        "--list-file",
+        str(output),
+        "--run",
+        env={"PR_BODY": f"<!-- lorelibrary-acceptance-tests\n{item}\n-->"},
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert output.read_text().splitlines() == [item]
+    assert "1 passed" in result.stdout
+
+
+@pytest.mark.parametrize(
+    "case", ["absolute", "parent", "sibling", "file-link", "dir-link", "root-link", "loop"]
+)
+def test_acceptance_rejects_paths_outside_the_test_boundary(repo, tmp_path, case):
+    repo, map_path = repo
+    commit(repo, "lore_library/a.py", "X = 1\n")
+    write(repo, "tests_other/example.py", "# inert file\n")
+    write(tmp_path, "outside/example.py", "# inert file\n")
+    if case == "absolute":
+        path = str(repo / "tests/test_b.py")
+    elif case == "parent":
+        path = "tests/../tests/test_b.py"
+    elif case == "sibling":
+        path = "tests_other/example.py"
+    elif case == "file-link":
+        path = "tests/example.py"
+        (repo / path).symlink_to(repo / "tests_other/example.py")
+    elif case == "dir-link":
+        path = "tests/nested/example.py"
+        (repo / "tests/nested").symlink_to(tmp_path / "outside")
+    elif case == "root-link":
+        path = "tests/example.py"
+        (repo / "tests").rename(repo / "original_tests")
+        (repo / "tests").symlink_to(tmp_path / "outside")
+    else:
+        path = "tests/loop.py"
+        (repo / path).symlink_to("loop.py")
+    item = f"{path}::test_example"
+    output = tmp_path / "selected"
+    result = run(
+        repo,
+        map_path,
+        "HEAD~1...HEAD",
+        "--pr-body-env",
+        "PR_BODY",
+        "--list-file",
+        str(output),
+        env={"PR_BODY": f"<!-- lorelibrary-acceptance-tests\n{item}\n-->"},
+    )
+    assert result.returncode == 2, result.stdout + result.stderr
+    assert "tests/" in result.stderr and item in result.stderr
+    assert not output.exists()
+
+
 @pytest.mark.parametrize(
     "bad",
     ["tests/test_b.py::test_two; touch /tmp/x", "tests/test_b.py::test_two$(id)"],
@@ -516,6 +583,14 @@ def test_the_repository_map_covers_the_tree_and_names_existing_tests():
     all_test_files = {path.relative_to(ROOT).as_posix() for path in (ROOT / "tests").rglob("test_*.py")}
     missing = sorted(all_test_files - referenced - set(REAL_MODEL_TESTS))
     assert not missing, f"test files not referenced by the map: {missing}"
+
+
+@pytest.mark.parametrize("source", ["lore_library/files_ask.py", "lore_library/files_search.py"])
+def test_cross_library_tests_are_selected_for_each_source(repo, source):
+    repo, _ = repo
+    commit(repo, source, "X = 1\n")
+    result = select_tests.select(repo, load_map(MAP), "HEAD~1...HEAD")
+    assert "tests/files/test_cross_library.py" in result.selected
 
 
 def test_the_repository_spec_selects_contract_and_conformance_tests(repo):

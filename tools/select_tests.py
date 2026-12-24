@@ -409,6 +409,22 @@ def _add_unique(target: list[str], items) -> None:
             target.append(item)
 
 
+def _check_acceptance_path(root: Path, item: str) -> None:
+    path = Path(item.split("::", 1)[0])
+    if not path.is_relative_to("tests") or ".." in path.parts:
+        raise SelectionError(f"验收项须使用 tests/ 下不含 .. 的相对路径：{item}")
+    try:
+        target = (root / path).resolve(strict=True)
+    except FileNotFoundError as error:
+        raise SelectionError(f"PR 正文点名的验收项用例不存在：{item}") from error
+    except (OSError, RuntimeError) as error:
+        raise SelectionError(f"无法解析 tests/ 下的验收项路径：{item}") from error
+    if not target.is_relative_to(root / "tests"):
+        raise SelectionError(f"验收项路径解析后超出本仓 tests/ 目录：{item}")
+    if not target.is_file():
+        raise SelectionError(f"PR 正文点名的验收项用例不存在：{item}")
+
+
 def select(
     root: Path,
     config: dict,
@@ -504,9 +520,7 @@ def select(
             if not ACCEPTANCE_ITEM_RE.fullmatch(item):
                 result.skipped_acceptance.append(item)
                 continue
-            test_path = item.split("::", 1)[0]
-            if not (root / test_path).is_file():
-                raise SelectionError(f"PR 正文点名的验收项用例不存在：{item}")
+            _check_acceptance_path(root, item)
             result.acceptance.append(item)
         _add_unique(result.selected, result.acceptance)
 
