@@ -37,8 +37,13 @@ from starlette.concurrency import run_in_threadpool
 
 from lore_library import frontmatter
 from lore_library.citations import (
+    KEY as CITATION_KEY,
+)
+from lore_library.citations import (
     CitationError,
     check_citation,
+    footnote_keys,
+    locate_quote,
     make_citation,
     parse_article,
     render_definition,
@@ -72,6 +77,7 @@ CATEGORY_DIRS = {"concept": "concepts", "topic": "topics", "reference": "referen
 CONFIDENCE = ("high", "medium-high", "medium", "medium-low", "low")
 VOLATILITY = ("hot", "warm", "cold")
 SLUG = re.compile(r"[a-z][a-z0-9-]{0,59}")
+LINE_LABEL = re.compile(r"^L[0-9]+\|", re.MULTILINE)
 WRITE_ATTEMPTS = 2  # one write and one repair, no more
 # The plan keeps its 16000-token budget. A write asks up to the output ceiling and the model
 # setting bounds it: 16384 by default, 32768 when configured for a model that supports it.
@@ -399,11 +405,26 @@ def _check_plan(plan, uncovered, forced, readable, records, limit, shown_chars):
                 }
             )
         covered_by.update(path for path in sources if isinstance(path, str))
-    dropped = {
-        item.get("slug")
-        for item in plan["drop"]
-        if isinstance(item, dict) and isinstance(item.get("slug"), str)
-    }
+    dropped = set()
+    for index, item in enumerate(plan["drop"]):
+        where = f"drop[{index}]"
+        if not isinstance(item, dict) or not isinstance(item.get("slug"), str):
+            errors.append(
+                {
+                    "path": where,
+                    "code": "invalid-drop",
+                    "detail": f"an object with a string slug, not {str(item)[:200]}",
+                }
+            )
+            continue
+        slug = item["slug"]
+        if slug in dropped:
+            errors.append({"path": f"{where}.slug", "code": "duplicate-drop", "detail": slug})
+        dropped.add(slug)
+        if slug not in readable:
+            errors.append({"path": f"{where}.slug", "code": "drop-not-found", "detail": slug})
+        if slug in planned:
+            errors.append({"path": f"{where}.slug", "code": "drop-and-update", "detail": slug})
     for slug in sorted(forced):
         if slug not in planned and slug not in dropped:
             errors.append({"path": "articles", "code": "flagged-article-missing", "detail": slug})
@@ -445,6 +466,10 @@ PLAN_FAULTS = {
     "source-outside-raw": "sources 里只能写 raw/ 下的路径",
     "source-not-found": "sources 里的路径要在上面给出的来源清单里",
     "input-too-large": "这一篇的来源加起来太长；把其中一些分给别的文章或放进 not_covered",
+    "invalid-drop": "drop 里每一项是一个对象，slug 是一个字符串",
+    "duplicate-drop": "同一次计划的 drop 里每篇文章只能删一次，把重复的去掉",
+    "drop-not-found": "drop 的标识要在“库里现有的文章”那张单子里：要删的文章不在库里，换一个标识或去掉这一项",
+    "drop-and-update": "同一篇文章不能既在 articles 里更新又在 drop 里删除，留其中一项",
 }
 
 
@@ -586,8 +611,9 @@ def write_prompt(config, schema, planned, readable, records, shown, existing_tex
     lines.append(
         "# 任务\n综合着写，解释、串起来，不照抄；来源说法不一致时把分歧写出来，不替人选边。"
         f"每个事实句的句末带一个或几个引用，形如 [^k1]；{CITATION_KEY_RULE}"
-        "citations 里的 quote 从给出的行里照抄，"
-        "start_line、end_line 是这几行。只引用给过的行。来源的状态和有效期照实写；"
+        "citations 里的 quote 从给出的行里照抄原文，只写 L<行号>| 后面的内容，不要带 L<行号>| 前缀；"
+        "start_line、end_line 用这些行前面的 L 标签数字，quote 是 start_line 到 end_line 里连续的一段原文。"
+        "只引用给过的行。来源的状态和有效期照实写；"
         "一份来源被另一份取代的，写明旧的规定到哪天为止、新的从哪天起，新旧都引用。"
         "引用别的文章写 [[slug|名字]]。文章的语言跟着来源走。语气是知识库，不是博客。"
         "回一个 JSON 对象：title、summary、body、citations（key、path、start_line、end_line、quote）、"
@@ -628,22 +654,42 @@ def _wikilinks(body, category, categories_of):
     return re.sub(r"\[\[([a-z0-9-]+)\|([^\]]+)\]\]", replace, body)
 
 
-def _citations_of(given):
-    """A ``Citation`` per entry of the list the model handed back, and one error per entry that
-    cannot be read."""
-    citations, errors = [], []
+def _relation_evidence_keys(given):
+    """Every key named in the ``evidence`` of a relation of the reply, as far as it is text."""
+    relations = given.get("relations") if isinstance(given, dict) else None
+    if not isinstance(relations, list):
+        return set()
+    keys = set()
+    for item in relations:
+        if not isinstance(item, dict):
+            continue
+        evidence = item.get("evidence")
+        if isinstance(evidence, list):
+            keys.update(one for one in evidence if isinstance(one, str))
+        elif isinstance(evidence, str):
+            keys.add(evidence)
+    return keys
+
+
+def _citations_of(given, used_keys):
+    """``(citations, errors, dropped)`` of the list the model handed back: a ``Citation`` per valid
+    entry, one error per invalid entry that is used, and one ``{"key", "detail"}`` per invalid
+    entry that no footnote of the body and no relation evidence names, which may be dropped with a
+    record. An entry whose key is not text cannot be said to be unused and stays an error."""
+    citations, errors, dropped = [], [], []
     if not isinstance(given, list):
-        return [], [{"key": None, "code": "invalid_output", "detail": "citations must be a list"}]
+        return [], [{"key": None, "code": "invalid_output", "detail": "citations must be a list"}], []
     for entry in given:
         if not isinstance(entry, dict):
             errors.append(
                 {"key": None, "code": "invalid_output", "detail": "an entry of citations is an object"}
             )
             continue
+        key = entry.get("key", "")
         try:
             citations.append(
                 make_citation(
-                    entry.get("key", ""),
+                    key,
                     entry.get("path", ""),
                     entry.get("start_line"),
                     entry.get("end_line"),
@@ -652,8 +698,11 @@ def _citations_of(given):
                 )
             )
         except CitationError as error:
-            errors.append({"key": entry.get("key"), "code": "invalid_output", "detail": error.detail})
-    return citations, errors
+            if isinstance(key, str) and key and key not in used_keys:
+                dropped.append({"key": key, "detail": f"{key}: {error.detail}"})
+            else:
+                errors.append({"key": entry.get("key"), "code": "invalid_output", "detail": error.detail})
+    return citations, errors, dropped
 
 
 def _load_for(library):
@@ -697,7 +746,7 @@ def _check_article(library, text, article_dir, shown):
     try:
         article = parse_article(text, article_dir)
     except (CitationError, FrontmatterError) as error:
-        return None, [{"key": None, "code": "invalid_output", "detail": str(error)}]
+        return None, [{"key": getattr(error, "key", None), "code": "invalid_output", "detail": str(error)}]
     check = verify_article(article, _load_for(library), shown=shown)
     for failure in check.errors:
         errors.append({"key": failure.key, "code": failure.code, "detail": failure.detail})
@@ -726,21 +775,41 @@ def _assemble(library, planned, given, existing_text, readable, records, shown, 
     """The file of one article made of what the model gave, checked as a whole.
 
     ``((text, article), errors)``; the first is ``None`` when the check refused the article, and
-    the errors say why. The targets of ``see_also`` that are not in the library are taken out, and
-    one note per one of them goes into ``report['notes']`` through ``_assemble.notes``. A relation
-    that does not pass the rules refuses the article the same way, and the relations that passed go
-    into the front matter; a verb or a type outside the vocabulary is no fault, and comes back as a
-    deviation for the report."""
+    the errors say why. An invalid citation entry the body and relations do not use is dropped and
+    recorded in ``report['notes']`` with its key and reason; one that is used refuses the article.
+    The targets of ``see_also`` that are not in the library are taken out, and one note per one of
+    them goes into ``report['notes']`` through ``_assemble.notes``. A relation that does not pass
+    the rules refuses the article the same way, and the relations that passed go into the front
+    matter; a verb or a type outside the vocabulary is no fault, and comes back as a deviation for
+    the report."""
     slug, category = planned["slug"], planned["category"]
+    _assemble.notes = []
     article_dir = f"{WIKI}/{CATEGORY_DIRS[category]}"
     body = _wikilinks(_strip_sections(str(given.get("body") or "")), category, categories_of)
-    citations, errors = _citations_of(given.get("citations"))
+    body_keys = footnote_keys(body)
+    used_keys = set(body_keys) | _relation_evidence_keys(given)
+    citations, errors, dropped = _citations_of(given.get("citations"), used_keys)
+    for item in dropped:
+        _assemble.notes.append(
+            {"code": "citation-dropped", "key": item["key"], "detail": item["detail"], "slug": slug}
+        )
+    flagged = {error["key"] for error in errors if isinstance(error.get("key"), str)}
+    for key in dict.fromkeys(body_keys):
+        if CITATION_KEY.fullmatch(key) is None and key not in flagged:
+            errors.append(
+                {
+                    "key": key,
+                    "code": "invalid_output",
+                    "detail": f"the key of a footnote is k followed by digits, not {key!r}",
+                }
+            )
+            flagged.add(key)
     header_relations, relation_errors, deviations = check_relations(
         given.get("relations"), {citation.key for citation in citations}, vocabulary
     )
     errors = [*errors, *relation_errors]
-    if relation_errors:
-        return None, errors  # a relation that does not pass refuses the article, the same repair
+    if errors:
+        return None, errors  # a used bad citation or a relation that does not pass, same repair
     titles = {path: records[path]["title"] for path in planned["sources"] if path in records}
     notes = {
         note.get("path"): str(note.get("note") or "")
@@ -1032,14 +1101,20 @@ def generate(
         model=getattr(getattr(model, "settings", None), "model", None),
     )
     if run is not None:
-        try:
-            run.finish(report)
-        except Exception as error:  # the record is lost, the report the caller asked for is not
-            LOGGER.exception("the processing record could not be written")
-            report["notes"].append({"code": "run-record-failed", "detail": _raw_error(error)})
-        else:
-            report["run_id"] = run.run_id
+        _finish_run(run, report)
     return report
+
+
+def _finish_run(run, report):
+    """Write the processing record; a record that cannot be written costs its id and leaves a
+    note, the report the caller asked for is kept all the same."""
+    try:
+        run.finish(report)
+    except Exception as error:
+        LOGGER.exception("the processing record could not be written")
+        report["notes"].append({"code": "run-record-failed", "detail": _raw_error(error)})
+    else:
+        report["run_id"] = run.run_id
 
 
 def compile_library(library: DiskLibrary, scope: CompileScope, runtime: CompileRuntime) -> CompileReport:
@@ -1056,8 +1131,7 @@ def compile_library(library: DiskLibrary, scope: CompileScope, runtime: CompileR
         report = empty_report(wiki_id, scope)
         report.update(status="failed", failure_reason=error.code, failure_detail=error.detail)
         run = new_run(runtime.runtime_dir, "compile", wiki_id)
-        run.finish(report)
-        report["run_id"] = run.run_id
+        _finish_run(run, report)
         return report
 
 
@@ -1093,12 +1167,14 @@ def _compile(library, hooks, scope, report, call, env):
         )
         plan, why = _json_object(reply)
     errors = (
-        _check_plan(plan, uncovered, flagged | stale, readable, records, limit, shown_chars) if plan else []
+        _check_plan(plan, uncovered, flagged | stale, readable, records, limit, shown_chars)
+        if plan is not None
+        else []
     )
-    if not plan or errors:
+    if plan is None or errors:
         detail = (
             "模型的回复两次都不是一个 JSON 对象。"
-            if not plan
+            if plan is None
             else _plan_fault_lines(errors, plan, records, shown_chars, limit)
         )
         report.update(
@@ -1148,6 +1224,62 @@ def _compile(library, hooks, scope, report, call, env):
     _publish(
         library, hooks, report, accepted, not_accepted, drops, readable, records, categories_of, baseline
     )
+
+
+def _citation_entry(given, key):
+    """The entry of ``citations`` in the reply that ``key`` names, or None."""
+    citations = given.get("citations") if isinstance(given, dict) else None
+    if not isinstance(citations, list) or not isinstance(key, str):
+        return None
+    for entry in citations:
+        if isinstance(entry, dict) and entry.get("key") == key:
+            return entry
+    return None
+
+
+def _quote_hint(library, given, error):
+    """The extra sentence of a ``quote_not_found`` error: where the quote of the reply lies in
+    the body of its source, by the numbers the L labels carry, and what to change."""
+    entry = _citation_entry(given, error.get("key"))
+    if entry is None:
+        return ""
+    path, quote = entry.get("path"), entry.get("quote")
+    if not isinstance(path, str) or not isinstance(quote, str):
+        return ""
+    try:
+        source = library.raw_source(path)
+    except Exception:
+        return ""
+    clean = LINE_LABEL.sub("", quote)
+    note = "；quote 里不要带 L<行号>| 前缀，只写行号后面的原文" if clean != quote else ""
+    location = locate_quote(source.body, clean)
+    if location is None:
+        return note + "；quote 在来源正文里找不到，逐字照抄来源里的原文，不要改字或漏字"
+    if location.contiguous:
+        first, last = location.lines[0], location.lines[-1]
+        where = f"L{first}" if first == last else f"L{first}–L{last}"
+        return (
+            f"{note}；这条 quote 实际在来源正文的 {where}（回复里标的是 L{entry.get('start_line')}–"
+            f"L{entry.get('end_line')}）；把 start_line、end_line 改成实际行号，quote 照抄这一段"
+        )
+    named = "、".join(f"L{line}" for line in location.lines)
+    return (
+        f"{note}；这条 quote 不是连续的一段原文：它的各行分别出现在 {named}；"
+        "quote 必须是 start_line 到 end_line 里连续的一段原文，把中间的行也抄上，"
+        "或把行号和 quote 缩到其中一段连续的行"
+    )
+
+
+def _repair_detail(library, given, errors):
+    """One line per error of a reply to repair; a ``quote_not_found`` names the lines of the
+    source the quote it gave actually lies on, and what to write there instead."""
+    lines = []
+    for error in errors:
+        line = f"{error['key'] or '-'}: {error['code']}，{error['detail']}"
+        if error["code"] == "quote_not_found":
+            line += _quote_hint(library, given, error)
+        lines.append(line)
+    return "\n".join(lines)
 
 
 def _write_article(
@@ -1212,13 +1344,18 @@ def _write_article(
         attempts += 1
         if attempts > WRITE_ATTEMPTS:
             break
-        detail = "\n".join(f"{error['key'] or '-'}: {error['code']}，{error['detail']}" for error in errors)
+        detail = _repair_detail(library, given, errors)
         last = f"\n\n# 上一次的回复\n{json.dumps(given, ensure_ascii=False)}"
         guidance = f"\n\n# 正确格式\n{CITATION_KEY_RULE}\n{_relation_instruction(_citation_keys_of(given))}"
+        ask = (
+            f"\n\n# 错误清单\n{detail}\n把每一个错误改掉，再回一个 JSON 对象。"
+            "对每一个被拒的引用，按上面来源的 L<行号>| 重新对照行号和 quote："
+            "行号用 L 标签上的数字，quote 只写 L<行号>| 后面的连续原文。"
+        )
         reply = call(
             f"write:{slug}:repair",
             SYSTEM,
-            prompt + last + f"\n\n# 错误清单\n{detail}\n把每一个错误改掉，再回一个 JSON 对象。" + guidance,
+            prompt + last + ask + guidance,
             variant=LOW,
             max_output_tokens=WRITE_MAX_OUTPUT_TOKENS,
         )
@@ -1274,10 +1411,14 @@ def _publish(
         return baseline.get(path) != _digest_of(library, path)
 
     written = {result["slug"]: result for result in accepted}
-    deleted = {drop["slug"] for drop in drops}
+
+    def skipped_here(slug, path):
+        entry = {"slug": slug, "code": "changed-during-compile", "path": path}
+        if entry not in report["skipped"]:
+            report["skipped"].append(entry)
 
     # -- what moved during the compile is left out ---------------------------------------------
-    kept, backlink_targets = [], set()
+    kept = []
     for result in accepted:
         conflict = None
         if result["action"] == "update":
@@ -1294,45 +1435,48 @@ def _publish(
                     conflict = citation.path
                     break
         if conflict is not None:
-            report["skipped"].append(
-                {"slug": result["slug"], "code": "changed-during-compile", "path": conflict}
-            )
+            skipped_here(result["slug"], conflict)
             written.pop(result["slug"], None)
         else:
             kept.append(result)
-            for entry in result["see_also"]:
-                if entry["slug"] not in deleted:
-                    backlink_targets.add(entry["slug"])
-    for slug in sorted(backlink_targets):
-        if slug in readable and slug not in written and moved(readable[slug]["path"]):
-            backlink_targets.discard(slug)  # its See Also is not touched: it changed while we ran
+    surviving = []
+    for drop in drops:
+        if not drop["path"]:
+            continue
+        if moved(drop["path"]):
+            skipped_here(drop["slug"], drop["path"])
+            continue
+        surviving.append(drop)
+    drops = surviving
     if not kept and not drops:  # a compile that only drops articles still publishes the drops
         report.update(status="failed", failure_reason="none-accepted")
         return
 
     # -- the changes ----------------------------------------------------------------------------
+    deleted = {drop["slug"] for drop in drops}
     changes = {}
     for drop in drops:
-        if drop["path"]:
-            changes[drop["path"]] = None
+        changes[drop["path"]] = None
     # Every link to a deleted article is taken out, of the articles written here and of the others
-    # of the library; an article that moved during the compile is left as it is.
+    # of the library; an article that moved during the compile is left as it is and said in skipped.
     for result in kept:
         if deleted:
             result["text"] = remove_links_to_deleted(result["text"], deleted)
         changes[_path_of(result, readable)] = result["text"].encode("utf-8")
     backlinks = _backlinks(kept, written, readable, deleted, categories_of)
     for slug, entries in backlinks.items():
-        path = _path_of(written[slug], readable) if slug in written else readable[slug]["path"]
         if slug in written:
+            path = _path_of(written[slug], readable)
             text = written[slug]["text"]
         else:
+            path = readable[slug]["path"]
+            if moved(path):
+                skipped_here(slug, path)
+                continue
             text = (library.path / path).read_text(encoding="utf-8")
             if deleted:
                 cleaned = remove_links_to_deleted(text, deleted)
                 if cleaned != text:
-                    if moved(path):
-                        continue  # it moved while we ran: no line is added to it either
                     text = cleaned
         changes[path] = _with_backlinks(text, entries).encode("utf-8")
     if deleted:
@@ -1342,7 +1486,10 @@ def _publish(
             path = held["path"]
             text = (library.path / path).read_text(encoding="utf-8")
             cleaned = remove_links_to_deleted(text, deleted)
-            if cleaned != text and not moved(path):
+            if cleaned != text:
+                if moved(path):
+                    skipped_here(slug, path)
+                    continue
                 changes[path] = cleaned.encode("utf-8")
     _note_dangling_see_also(library, report, deleted)
 
