@@ -676,3 +676,12 @@ def test_an_unreadable_file_in_the_layer_is_skipped_when_splitting_words(searche
     response = client.post(SEARCH.format(library_id=library_id), json={"query": "tendays"})
 
     assert response.status_code == 200, response.text
+
+
+def test_invalid_qmd_hits_do_not_become_empty_or_foreign_results(searched):
+    client, library_id, library, fake, paths = searched
+    name = f"lib-{library.config()['wiki_id']}"
+    for row in (None, {}, replay("foreign", "other.md", 2, 1, 2), replay(name, "a.md", False, 1, 2)):
+        fake.results[(name, "年假")] = [row]
+        body = search(client, library_id)
+        assert body["qmd_unavailable"] and not body["hits"]

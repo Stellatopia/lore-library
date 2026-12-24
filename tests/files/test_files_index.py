@@ -251,7 +251,8 @@ def test_an_update_that_fails_is_503_and_leaves_nothing_recorded(indexed):
     answer = client.post(INDEX.format(library_id=library_id))
     assert answer.status_code == 503, answer.text
     assert answer.json()["type"].endswith("runtime-unavailable")
-    assert "the update failed" in answer.json()["detail"]
+    assert "qmd update failed" in answer.json()["detail"]
+    assert "the update failed" not in answer.text
     assert read_state(client.app.state.qmd_home) == {}
     fake.fail_update = False
     assert refreshed(client, library_id)["current"] is True
@@ -531,3 +532,15 @@ def test_fingerprint_retries_when_head_moves_during_the_scan(tmp_path):
     marks = fingerprint(Racing(), "wiki")
     assert marks["tree"] == git.run("rev-parse", "HEAD:wiki").strip()
     assert marks["count"] == 2 and marks["dirty"] is False
+
+
+def test_bad_qmd_process_output_is_unavailable(tmp_path, monkeypatch):
+    binary = tmp_path / "invalid-output"
+    binary.write_text("#!/bin/sh\nprintf '\\377'\n")
+    binary.chmod(0o700)
+    monkeypatch.setenv("LORE_LIBRARY_QMD_BIN", str(binary))
+    with service(monkeypatch, tmp_path) as client:
+        place = INDEX.format(library_id=a_library(client))
+        status = client.get(place)
+        assert status.status_code == 200 and status.json()["health"] == "unavailable"
+        assert client.post(place).status_code == 503

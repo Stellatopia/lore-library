@@ -887,3 +887,22 @@ def test_answer_schema_constraints_hold_for_the_four_statuses():
     ]:
         with pytest.raises(jsonschema.ValidationError):
             jsonschema.validate(bad, schema)
+
+
+def test_unreadable_qmd_output_is_unavailable_for_search_and_ask(asked, monkeypatch):
+    client, library_id, library, fake, model, paths = asked
+    original = SearchQmd.__call__
+
+    def bad_output(self, *args):
+        if args[0] == "search":
+            return 0, "unexpected diagnostic"
+        return original(self, *args)
+
+    monkeypatch.setattr(SearchQmd, "__call__", bad_output)
+    response = client.post(f"/v1/libraries/{library_id}/search", json={"query": "年假"})
+    assert response.status_code == 200
+    assert response.json()["qmd_unavailable"] and response.json()["hits"] == []
+    body = ask(client, library_id).json()
+    assert body["failure_reason"] == "runtime-unavailable" and body["qmd_unavailable"]
+    assert not model.requests
+    assert "unexpected diagnostic" not in str(read_run(client, body))
