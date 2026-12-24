@@ -18,8 +18,6 @@ import pytest
 from playwright.sync_api import TimeoutError as PlaywrightTimeoutError
 
 from e2e.support import (
-    EXPECTED_STOCK,
-    EXPECTED_UNIT,
     QUESTION,
     SEARCH_WORD,
     SOURCE_FILE,
@@ -27,11 +25,20 @@ from e2e.support import (
     STEPS,
     StepLedger,
     body_lines,
+    check_ask_run,
+    check_cited_by,
+    check_index_status,
+    check_page_answer,
+    check_reference_identity,
+    check_reference_lines,
     count_body_lines,
+    fact_marker,
     library_id_from_url,
+    new_wiki_hits,
     query_of,
     resolve_link,
     run_id_in_page,
+    supported_facts,
 )
 
 
@@ -245,43 +252,36 @@ def test_from_empty_library_to_a_cited_source_line(target, session):
             assert page.locator(".search-query").inner_text() == f"检索词：{SEARCH_WORD}"
             search_run_id = run_id_in_page(page)
             search_run = verifier.run(search_run_id)
-            assert search_run["kind"] == "search"
-            assert search_run["library_id"] == library_id
-            assert search_run["query"] == SEARCH_WORD
             hits = search_run.get("hits") or []
-            assert hits, "检索没有结果"
-            assert page.locator("article.hit").count() == len(hits)
-            wiki_hits = [
-                hit
-                for hit in hits
-                if hit.get("layer") == "wiki"
-                and (hit.get("document") or {}).get("filename") in new_article_paths
-            ]
-            assert wiki_hits, (
-                "检索没有命中这次编译的新文章（只命中原始资料不算通过）："
-                f"{[(hit.get('layer'), (hit.get('document') or {}).get('filename')) for hit in hits]}"
+            wiki_hits = new_wiki_hits(
+                search_run,
+                library_id=library_id,
+                query=SEARCH_WORD,
+                new_article_paths=new_article_paths,
             )
+            assert page.locator("article.hit").count() == len(hits)
             wiki_hit = wiki_hits[0]
             assert wiki_hit["title"] in page.locator("section.search-result").inner_text()
             references = wiki_hit.get("source_refs") or []
             assert references, "检索命中的新文章没有核对到原文出处"
-            matching = [
-                ref
-                for ref in references
-                if ref.get("path") == source_path and ref.get("source_id") == source["id"]
-            ]
-            assert matching, "检索的出处没有落到这次上传的来源"
-            search_ref = matching[0]
+            for ref in references:
+                check_reference_identity(
+                    ref,
+                    library_id=library_id,
+                    source_id=source["id"],
+                    source_path=source_path,
+                    label="检索出处",
+                )
+            search_ref = references[0]
             search_lines = verifier.source_lines(
                 library_id,
                 source["id"],
                 search_ref["start_line"],
                 search_ref["end_line"],
             )
-            assert search_ref["text"] == "\n".join(line["text"] for line in search_lines["lines"])
-            assert search_ref["file_line_start"] == search_lines["lines"][0]["file_line"]
-            assert search_ref["content_sha256"] == search_lines["content_sha256"]
-            assert search_ref["status"] == "current"
+            check_reference_lines(search_ref, search_lines, label="检索出处")
+            index_status = verifier.get_json(f"/v1/libraries/{library_id}/index")
+            check_index_status(index_status, library_id=library_id, article_count=len(after_articles))
 
         with ledger.step(STEPS[5]):
             page.get_by_role("link", name="回到库", exact=True).click()
@@ -301,37 +301,24 @@ def test_from_empty_library_to_a_cited_source_line(target, session):
             assert page.locator(".answer-status").inner_text() == "有原文依据"
             ask_run_id = run_id_in_page(page)
             ask_run = verifier.run(ask_run_id)
-            assert ask_run["kind"] == "ask"
-            assert ask_run["library_id"] == library_id
-            assert ask_run["question"] == QUESTION
-            assert ask_run["run_ok"] is True
-            assert ask_run["grounding_status"] == "grounded", ask_run.get("grounding_status")
+            ask_references = check_ask_run(ask_run, library_id=library_id, question=QUESTION)
             answer = ask_run.get("answer") or ""
-            assert EXPECTED_STOCK in answer and EXPECTED_UNIT in answer
-            ask_references = ask_run.get("references") or []
-            assert ask_references, "答案没有出处"
-            marker_ids = set(re.findall(r"\[(E[0-9]{1,3})\]", answer))
-            reference_ids = {ref["evidence_id"] for ref in ask_references}
-            assert marker_ids == reference_ids, (
-                f"答案里的引用编号 {sorted(marker_ids)} 与出处 {sorted(reference_ids)} 不一致"
-            )
             page_answer = page.locator(".answer").inner_text()
-            assert EXPECTED_STOCK in page_answer and EXPECTED_UNIT in page_answer
-            assert set(re.findall(r"\[(E[0-9]{1,3})\]", page_answer)) == reference_ids
+            check_page_answer(answer, page_answer, ask_references)
 
             for ref in ask_references:
-                assert ref["library_id"] == library_id
-                assert ref["source_id"] == source["id"]
-                assert ref["path"] == source_path
-                assert ref["status"] == "current"
+                label = f"出处 {ref.get('evidence_id')}"
+                check_reference_identity(
+                    ref,
+                    library_id=library_id,
+                    source_id=source["id"],
+                    source_path=source_path,
+                    label=label,
+                )
                 lines = verifier.source_lines(library_id, source["id"], ref["start_line"], ref["end_line"])
-                assert ref["text"] == "\n".join(line["text"] for line in lines["lines"])
-                assert ref["file_line_start"] == lines["lines"][0]["file_line"]
-                assert ref["content_sha256"] == lines["content_sha256"]
-                cited_by = ref.get("cited_by") or []
-                from_new_article = [item for item in cited_by if item.get("path") in new_article_paths]
-                assert from_new_article, f"证据不是来自这次编译的新文章：{cited_by}"
-                for item in from_new_article:
+                check_reference_lines(ref, lines, label=label)
+                cited_by = check_cited_by(ref, new_article_paths=new_article_paths, label=label)
+                for item in cited_by:
                     cited_filename = item["path"].rsplit("/", 1)[-1]
                     cited = verifier.get_json(f"/v1/libraries/{library_id}/wiki/{cited_filename}")
                     assert cited["path"] == item["path"]
@@ -359,10 +346,18 @@ def test_from_empty_library_to_a_cited_source_line(target, session):
                 assert query.get("end") == [str(ref["end_line"])]
                 if ref.get("file_line_start") is not None:
                     assert parts.fragment == f"L{ref['file_line_start']}"
-            clicked_ref = ask_references[0]
+            stock_marker = fact_marker(answer, "stock")
+            assert stock_marker is not None, "答案里的库存结论没有标出处编号"
+            clicked_index = next(
+                (index for index, ref in enumerate(ask_references) if ref.get("evidence_id") == stock_marker),
+                None,
+            )
+            assert clicked_index is not None, f"库存结论的出处 {stock_marker} 不在出处列表里"
+            clicked_ref = ask_references[clicked_index]
+            assert "stock" in supported_facts(clicked_ref.get("text") or ""), "点的出处不支持库存结论"
 
         with ledger.step(STEPS[6]):
-            page.locator("ul.references li.reference a").nth(0).click()
+            page.locator("ul.references li.reference a").nth(clicked_index).click()
             page.wait_for_selector("div.source-line.highlight", timeout=_step_ms())
             parts = urlsplit(page.url)
             assert parts.path == f"/page/libraries/{library_id}/view"
@@ -389,6 +384,7 @@ def test_from_empty_library_to_a_cited_source_line(target, session):
                 clicked_ref["end_line"],
             )
             assert read["path"] == clicked_ref["path"] == source_path
+            check_reference_lines(clicked_ref, read, label="点开的出处")
             assert shown_texts == [line["text"] for line in read["lines"]]
             assert shown_numbers == [line["file_line"] for line in read["lines"]]
             assert "\n".join(shown_texts) == clicked_ref["text"]
