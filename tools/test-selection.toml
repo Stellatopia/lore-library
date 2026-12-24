@@ -280,6 +280,7 @@
 
 "lore_library/files_ask.py" = [
   "tests/files/test_ask.py",
+  "tests/files/test_cross_library.py",
   "tests/files/test_pages_actions.py",
   "tests/files/test_pages_search.py",
   "tests/files/test_versions_remove.py",
@@ -322,6 +323,7 @@
 
 "lore_library/files_search.py" = [
   "tests/files/test_ask.py",
+  "tests/files/test_cross_library.py",
   "tests/files/test_files_search.py",
   "tests/files/test_files_search_multi.py",
   "tests/files/test_files_search_multi_qmd.py",
