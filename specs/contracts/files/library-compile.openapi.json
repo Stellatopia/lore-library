@@ -977,7 +977,7 @@
               "not-run",
               "failed"
             ],
-            "description": "Whether the search index was updated after the release: updated when the collection was registered and the update ran, not-run when there was no update (a failed compile, no collection registered, or nothing to do), failed when the update raised, with the reason in index_error."
+            "description": "Whether the search index was updated after the release: updated when every present layer of the library was registered, the update ran and its marks were recorded, not-run when there was no update (a failed compile, or no layer of the library to update), failed when the update raised, with the reason in index_error."
           },
           "index_error": {
             "type": [

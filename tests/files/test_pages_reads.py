@@ -23,7 +23,7 @@ from test_wiki_generate import (
 )
 from test_wiki_generate import ScriptedModel as CompileModel
 
-from lore_library.files_index import collection_names
+from lore_library.files_index import collection_names, read_state
 from lore_library.page import views
 
 CURRENT = "全职员工每个工作日工作八小时。\n"
@@ -385,13 +385,36 @@ def test_the_compile_page_says_the_index_was_updated_once_the_update_ran(env):
     assert fake.only("update")
 
 
-def test_the_compile_page_says_the_index_was_not_run_without_a_registered_collection(env):
+def test_the_first_compile_registers_both_collections_and_leaves_the_index_current(env):
     client, library_id, library, fake, model = env
     response = compile_two_sources(client, library_id, model)
     assert response.status_code == 200, response.text
-    assert "检索索引：没执行" in response.text
-    assert "检索索引：已更新" not in response.text
-    assert fake.only("update") == []
+    assert "检索索引：已更新" in response.text
+    assert "检索索引：没执行" not in response.text
+    assert len(fake.only("update")) == 1
+    wiki_name, raw_name = collection_names(library.config().get("wiki_id"))
+    assert fake.registered == {
+        wiki_name: str((library.path / "wiki").resolve()),
+        raw_name: str((library.path / "raw").resolve()),
+    }
+    recorded = read_state(client.app.state.qmd_home)
+    assert set(recorded) == {wiki_name, raw_name}
+    assert recorded[wiki_name]["count"] == 6
+    assert recorded[raw_name]["count"] == 8
+    for name, layer in ((wiki_name, "wiki"), (raw_name, "raw")):
+        assert recorded[name]["path"] == str((library.path / layer).resolve())
+        assert set(recorded[name]) == {"path", "tree", "count", "max_mtime", "dirty", "updated_at"}
+        assert recorded[name]["dirty"] is False
+    index = client.get(f"/v1/libraries/{library_id}/index")
+    assert index.status_code == 200, index.text
+    body = index.json()
+    assert body["current"] is True
+    assert body["built"] is True
+    assert body["health"] == "available"
+    assert body["wiki_files"] == 6
+    assert body["raw_files"] == 8
+    assert body["dirty"] is False
+    assert body["last_updated_at"] == max(recorded[wiki_name]["updated_at"], recorded[raw_name]["updated_at"])
 
 
 def test_the_compile_page_says_the_index_failed_when_the_update_fails(env):
@@ -402,6 +425,7 @@ def test_the_compile_page_says_the_index_failed_when_the_update_fails(env):
     assert response.status_code == 200, response.text
     assert "检索索引：失败" in response.text
     assert "检索索引：已更新" not in response.text
+    assert read_state(client.app.state.qmd_home) == {}
 
 
 def test_the_compile_page_says_the_index_failed_when_qmd_is_stopped(env):
