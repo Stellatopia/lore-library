@@ -126,3 +126,13 @@ def test_every_reason_the_modules_raise_is_accounted_for():
         f"give each a kind in files_api.KINDS, or list it in STORAGE_FAILURES: {sorted(unknown)}"
     )
     assert not (set(KINDS) | STORAGE_FAILURES) - raised(), "a reason is listed that no module raises"
+
+
+def test_the_callers_error_reference_lists_every_4xx_problem():
+    """Every 4xx problem in ``PROBLEMS`` has a row in ``docs/technical/error-codes.md``."""
+    reference = Path(__file__).resolve().parents[2] / "docs" / "technical" / "error-codes.md"
+    text = reference.read_text(encoding="utf-8")
+    four_xx = {kind for kind, (status, _) in PROBLEMS.items() if 400 <= status < 500}
+    assert four_xx, "the table has no 4xx problems to document"
+    missing = sorted(kind for kind in four_xx if f"`{kind}`" not in text)
+    assert not missing, f"document these 4xx problems in {reference}: {missing}"

@@ -6,10 +6,13 @@ through the JSON interface and writes its files by hand, committed with ``sync``
 model and no browser.
 """
 
+import asyncio
 import html as html_lib
 import re
+import time
 from urllib.parse import parse_qs, urlencode, urlsplit
 
+import httpx
 import pytest
 from fastapi.testclient import TestClient
 from library_tools import git
@@ -18,6 +21,7 @@ from files.files_tools import library_root, no_database, runtime_dir
 from lore_library import frontmatter
 from lore_library.app import create_app
 from lore_library.config import FILES
+from lore_library.page import routes
 
 COLLECTION = "/v1/libraries"
 RAW1 = "raw/articles/2026-12-20-attendance.md"
@@ -415,3 +419,38 @@ def test_uncommitted_changes_are_counted_and_not_shown(seeded):
     assert "库里有 1 个没提交的改动" in library_page
     source_page = get_view(client, library_id, RAW1).text
     assert "未提交的行" not in source_page
+
+
+def test_two_page_reads_do_not_block_each_other(seeded, monkeypatch):
+    client, library_id, _, _ = seeded
+    delay = 0.8
+    original_init = routes.Snapshot.__init__
+
+    def slow_snapshot(self, library):
+        time.sleep(delay)
+        original_init(self, library)
+
+    monkeypatch.setattr(routes.Snapshot, "__init__", slow_snapshot)
+    paths = ["/page/libraries", f"/page/libraries/{library_id}"]
+
+    async def fetch_pairs():
+        transport = httpx.ASGITransport(app=client.app)
+        async with httpx.AsyncClient(transport=transport, base_url="http://127.0.0.1") as async_client:
+
+            async def fetch(path):
+                started = time.monotonic()
+                response = await async_client.get(path)
+                return response, started, time.monotonic()
+
+            return await asyncio.gather(*(fetch(path) for path in paths for _ in range(2)))
+
+    results = asyncio.run(fetch_pairs())
+    for index, path in enumerate(paths):
+        pair = results[index * 2 : index * 2 + 2]
+        for response, _, _ in pair:
+            assert response.status_code == 200, (path, response.text)
+            assert "员工手册" in response.text
+        durations = [end - started for _, started, end in pair]
+        elapsed = max(end for _, _, end in pair) - min(started for _, started, _ in pair)
+        # Two reads at once take one delay, not the sum of both: they must overlap.
+        assert elapsed < sum(durations) - delay * 0.5, (path, elapsed, durations)

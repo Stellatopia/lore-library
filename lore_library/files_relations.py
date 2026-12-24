@@ -301,7 +301,7 @@ class CompileHooks:
         return relations_bytes(library, changes, skipped)
 
     def refresh_search_index(self, library):
-        pass
+        return "not-run"
 
 
 # -- the route ----------------------------------------------------------------------------------

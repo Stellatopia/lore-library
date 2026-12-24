@@ -153,6 +153,32 @@ def test_a_pdf_uploaded_before_the_field_existed_is_answered_an_empty_list(files
     assert got["textless_pages"] == []
 
 
+@pytest.mark.parametrize(
+    "bad_line,expected",
+    [
+        ("textless_pages: 12", []),
+        ('textless_pages: ["2", "oops"]', [2]),
+    ],
+)
+def test_a_hand_broken_textless_pages_head_is_skipped(files_client, bad_line, expected):
+    library = made(files_client)
+    source = source_of(files_client, library, "annual-report.pdf", pdf(*FOUR_PAGES))
+    root = where(files_client, library)
+    raw = root / source["path"]
+    head, body = split(raw.read_text(encoding="utf-8"))
+    lines = [bad_line if line.startswith("textless_pages:") else line for line in head.split("\n")]
+    raw.write_text("---\n" + "\n".join(lines) + "\n---\n\n" + body, encoding="utf-8")
+    git("add", ".", cwd=root)
+    git("commit", "-m", "break textless_pages", cwd=root)
+
+    got = files_client.get(SOURCES.format(library_id=library["id"]) + f"/{source['id']}")
+    assert got.status_code == 200, got.text
+    assert got.json()["textless_pages"] == expected
+    listed = files_client.get(SOURCES.format(library_id=library["id"]))
+    assert listed.status_code == 200, listed.text
+    assert listed.json()["items"][0]["textless_pages"] == expected
+
+
 SCANS = [("scan.pdf", pdf(picture(), picture())), ("empty.pdf", pdf(blank, blank))]
 
 

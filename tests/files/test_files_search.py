@@ -30,9 +30,13 @@ class SearchQmd:
         self.calls = []
         self.results = {}
         self.fail_search = False
+        self.fail_update = False
+        self.available = True
 
     def __call__(self, *args):
         self.calls.append(args)
+        if not self.available:
+            return 1, "qmd is not running"
         if args[:2] == ("collection", "show"):
             if args[2] in self.registered:
                 return 0, f"collection {args[2]}\n  Path: {self.registered[args[2]]}\n"
@@ -44,6 +48,8 @@ class SearchQmd:
             self.registered.pop(args[2], None)
             return 0, ""
         if args[0] == "update":
+            if self.fail_update:
+                return 1, "the update failed"
             return 0, ""
         if args[0] == "search":
             if self.fail_search:
@@ -556,16 +562,48 @@ def test_bad_input_is_422_and_missing_or_archived_library_is_404_or_409(searched
     assert client.post(place, json={"query": "年假"}).status_code == 409
 
 
-def test_a_qmd_failure_is_503_and_writes_no_record(searched):
+def test_a_qmd_failure_falls_back_with_a_record(searched):
     client, library_id, library, fake, paths = searched
     write_article(library, "wiki/references/annual-leave.md", standard_article(paths))
     fake.fail_search = True
     answer = client.post(SEARCH.format(library_id=library_id), json={"query": "年假"})
-    assert answer.status_code == 503, answer.text
-    assert answer.json()["type"].endswith("runtime-unavailable")
-    assert "search failed" in answer.json()["detail"]
+    assert answer.status_code == 200, answer.text
+    body = answer.json()
+    assert body["fallback"] is True
+    assert body["qmd_unavailable"] is True
+    assert body["index_missing"] is False
+    assert body["hits"] == []
+    assert body["run_id"]
     runs = client.app.state.settings.runtime_dir / "runs"
-    assert not runs.exists() or not list(runs.glob("search-*.json"))
+    record = json.loads((runs / f"search-{body['run_id']}.json").read_text(encoding="utf-8"))
+    assert any("search failed" in warning for warning in record["retrieval"]["warnings"])
+
+
+def test_a_stopped_qmd_falls_back_with_markers(searched):
+    client, library_id, library, fake, paths = searched
+    write_article(library, "wiki/references/annual-leave.md", standard_article(paths))
+    fake.available = False
+    body = search(client, library_id, "年假")
+    assert body["fallback"] is True
+    assert body["qmd_unavailable"] is True
+    assert body["index_missing"] is False
+    assert body["hits"] == []
+
+
+def test_index_missing_is_marked_and_cleared_after_it_is_built(searched):
+    client, library_id, library, fake, paths = searched
+    write_article(library, "wiki/references/annual-leave.md", standard_article(paths))
+    wiki_id = str(library.config().get("wiki_id"))
+    collection = f"lib-{wiki_id}"
+    fake.results[(collection, "年假")] = [
+        replay(collection, "references/annual-leave.md", 10, 10, 3, body="全职员工每年享有十天年假")
+    ]
+    first = search(client, library_id, "年假")
+    assert first["index_missing"] is True
+    assert first["qmd_unavailable"] is False
+    second = search(client, library_id, "年假")
+    assert second["index_missing"] is False
+    assert second["fallback"] is False
 
 
 # -- one bad file does not sink the search (LL-188-5) -------------------------------------------

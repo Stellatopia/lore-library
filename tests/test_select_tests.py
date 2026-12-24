@@ -9,6 +9,7 @@ from pathlib import Path
 
 import pytest
 
+from tools import select_tests
 from tools.select_tests import REAL_MODEL_TESTS, SelectionError, load_map, parse_acceptance
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -262,6 +263,44 @@ def test_deleting_a_module_selects_its_tests_and_old_direct_importers(repo):
     assert "lore_library/c.py" in result.stdout
 
 
+def test_deleting_several_modules_builds_the_old_source_graph_once(repo, monkeypatch):
+    repo, map_path = repo
+    git(repo, "rm", "-q", "lore_library/a.py", "lore_library/b.py")
+    git(repo, "commit", "-qm", "delete a and b")
+    graph_calls = []
+    original = select_tests._source_graph
+
+    def counting_source_graph(root, ref=None):
+        graph_calls.append(ref)
+        return original(root, ref)
+
+    monkeypatch.setattr(select_tests, "_source_graph", counting_source_graph)
+    result = select_tests.select(repo, load_map(map_path), "HEAD~1...HEAD")
+    assert len(graph_calls) == 1
+    assert graph_calls[0] == select_tests.old_ref(repo, "HEAD~1...HEAD")
+    assert result.selected == ["tests/test_a.py", "tests/test_b.py", "tests/test_c.py"]
+
+
+def test_batch_deleting_modules_selects_the_same_tests_as_deleting_them_one_by_one(repo):
+    repo, map_path = repo
+    config = load_map(map_path)
+    modules = ["lore_library/a.py", "lore_library/b.py"]
+
+    git(repo, "rm", "-q", *modules)
+    git(repo, "commit", "-qm", "delete together")
+    batch = select_tests.select(repo, config, "HEAD~1...HEAD")
+
+    git(repo, "reset", "--hard", "-q", "HEAD~1")
+    one_by_one = set()
+    for module in modules:
+        git(repo, "rm", "-q", module)
+        git(repo, "commit", "-qm", f"delete {module}")
+        one_by_one.update(select_tests.select(repo, config, "HEAD~1...HEAD").selected)
+        git(repo, "reset", "--hard", "-q", "HEAD~1")
+
+    assert batch.selected == sorted(one_by_one)
+
+
 def test_renaming_a_module_across_directories_selects_old_and_new_locations(repo):
     repo, map_path = repo
     git(repo, "mv", "lore_library/a.py", "lore_library/pkg/a.py")
@@ -353,6 +392,29 @@ def test_a_missing_acceptance_test_is_a_usage_error(repo, tmp_path):
     result = run(repo, map_path, "HEAD~1...HEAD", "--pr-body-file", str(path))
     assert result.returncode == 2
     assert "验收项用例不存在" in result.stderr
+
+
+@pytest.mark.parametrize(
+    "bad",
+    ["tests/test_b.py::test_two; touch /tmp/x", "tests/test_b.py::test_two$(id)"],
+)
+def test_an_acceptance_item_with_disallowed_characters_is_skipped_and_named(repo, tmp_path, bad):
+    repo, map_path = repo
+    commit(repo, "lore_library/a.py", "def one():\n    return 15\n")
+    path = tmp_path / "pr-body.md"
+    path.write_text(
+        f"<!-- lorelibrary-acceptance-tests\ntests/test_b.py::test_two\n{bad}\n-->\n",
+        encoding="utf-8",
+    )
+    result = run(repo, map_path, "HEAD~1...HEAD", "--pr-body-file", str(path))
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert selected_lines(result.stdout) == [
+        "tests/test_a.py",
+        "tests/test_b.py::test_two",
+        "tests/test_c.py",
+    ]
+    assert f"  {bad}（不在白名单 [A-Za-z0-9_./:-] 内）" in result.stdout
+    assert "已跳过" in result.stdout
 
 
 def test_smoke_lists_and_runs_its_own_set(repo, tmp_path):

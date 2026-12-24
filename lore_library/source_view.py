@@ -6,10 +6,11 @@ Reading the bytes and the position map of a PDF is ``DiskLibrary.read_source``; 
 ``files`` storage call that and then the two functions of this module. Retrieval, asking and the
 network of issues read lines the same way.
 
-A ``Line`` gives a line four numbers: ``line``, counted in the body from 1; ``file_line``, the
+A ``Line`` gives a line its numbers: ``line``, counted in the body from 1; ``file_line``, the
 line an editor shows, which is the line of the body plus the front matter and the empty line after
-it; ``page``, the page of a PDF the position map names, ``None`` for a source without pages; and
-``text``, the line as it is.
+it; ``page``, the page of a PDF the position map names, ``None`` for a source without pages;
+``source_line``, the line of the original HTML source, ``None`` for other sources; and ``text``,
+the line as it is.
 """
 
 from bisect import bisect_right
@@ -33,6 +34,7 @@ class Line:
     file_line: int  # the line an editor shows: the line of the body plus the front matter
     page: int | None  # the page of a PDF; None for a source without pages
     text: str
+    source_line: int | None = None  # the line of the original HTML source; None otherwise
 
 
 class PageMap(Mapping):
@@ -61,14 +63,20 @@ class PageMap(Mapping):
 
 
 def make_raw_source(
-    path: str, data: bytes, pages: Mapping[int, int] | None = None, page_starts: tuple[int, ...] | None = None
+    path: str,
+    data: bytes,
+    pages: Mapping[int, int] | None = None,
+    page_starts: tuple[int, ...] | None = None,
+    source_lines: tuple[int | None, ...] | None = None,
 ) -> RawSource:
     """The raw file at ``path``, whose bytes are ``data``, as ``citations`` checks it.
 
     ``pages`` is the position map of a PDF, a body line to its page; a source without pages takes
-    none. The line an editor shows is counted from the front matter and the empty line after it. A
-    file that recorded no digest of its body is checked without rule 5, and one that recorded no
-    line count is counted as it is: what llm-wiki or a hand stored without the ``lore_`` fields.
+    none. ``source_lines`` is the position map of an HTML source: the line of the original source
+    of each body line, by body line from 1. The line an editor shows is counted from the front
+    matter and the empty line after it. A file that recorded no digest of its body is checked
+    without rule 5, and one that recorded no line count is counted as it is: what llm-wiki or a hand
+    stored without the ``lore_`` fields.
 
     Raises ``SourceFileError`` when the front matter cannot be read, or when the line count it
     recorded is not the count of the body as it is on disk now.
@@ -85,6 +93,12 @@ def make_raw_source(
         raise SourceFileError(f"{path}: lore_line_count says {recorded}, the body has {counted} lines")
     digest = fields.get("lore_body_sha256")
     page_of_line = (lambda line: pages.get(line)) if pages is not None else None  # noqa: E731 - what a lambda is for
+    if source_lines is not None:
+
+        def source_line_of_line(line):
+            return source_lines[line - 1] if 1 <= line <= len(source_lines) else None
+    else:
+        source_line_of_line = None
     return RawSource(
         path,
         body,
@@ -94,6 +108,7 @@ def make_raw_source(
         text.count("\n", 0, len(text) - len(body)),
         page_of_line,
         tuple(page_starts) if page_starts is not None else None,
+        source_line_of_line,
     )
 
 
@@ -115,6 +130,7 @@ def read_lines(source: RawSource, start_line: int, end_line: int) -> list[Line]:
             number + source.line_offset,
             source.page_of_line(number) if source.page_of_line is not None else None,
             lines[number - 1],
+            source.source_line_of_line(number) if source.source_line_of_line is not None else None,
         )
         for number in range(start_line, end_line + 1)
     ]

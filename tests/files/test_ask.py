@@ -14,6 +14,7 @@ from test_files_search import SearchQmd, replay, upload
 
 from files.files_tools import service
 from lore_library import files_ask
+from lore_library.files_index import collection_names
 from lore_library.knowledge.llm import ModelResponse
 from lore_library.library_git import LibraryError
 from lore_library.runtime_locks import LOCKS
@@ -89,7 +90,7 @@ def read_run(client, body):
 
 def wiki_hit(library, fake, query="年假", *, line=11, body="全职员工每年享有十天年假，按入职日期折算。"):
     wiki_id = str(library.config().get("wiki_id"))
-    collection = f"lib-{wiki_id}"
+    collection, _ = collection_names(wiki_id)
     fake.results[(collection, query)] = [
         replay(collection, "references/annual-leave.md", line, line, 1, body=body)
     ]
@@ -638,9 +639,41 @@ def test_a_qmd_failure_is_a_failed_answer_with_a_record(asked):
     assert body["grounding_status"] == "failed"
     assert body["failure_reason"] == "runtime-unavailable"
     assert body["run_ok"] is False
+    assert body["fallback"] is True
+    assert body["qmd_unavailable"] is True
+    assert body["index_missing"] is False
     assert model.requests == []
     run = read_run(client, body)
     assert run["kind"] == "ask"
+
+
+def test_a_stopped_qmd_is_marked_unavailable_in_the_answer(asked):
+    client, library_id, library, fake, model, paths = asked
+    fake.available = False
+    model.replies = []
+
+    body = ask(client, library_id).json()
+
+    assert body["grounding_status"] == "failed"
+    assert body["failure_reason"] == "runtime-unavailable"
+    assert body["qmd_unavailable"] is True
+    assert body["fallback"] is True
+    assert body["index_missing"] is False
+    assert model.requests == []
+
+
+def test_the_index_missing_marker_is_cleared_once_the_index_is_built(asked):
+    client, library_id, library, fake, model, paths = asked
+    model.replies = [answer_json("answered", "全职员工每年享有十天年假。[E1]")]
+    first = ask(client, library_id).json()
+    assert first["grounding_status"] == "grounded"
+    assert first["index_missing"] is True
+    assert first["qmd_unavailable"] is False
+    assert first["fallback"] is False
+    model.replies = [answer_json("answered", "全职员工每年享有十天年假。[E1]")]
+    second = ask(client, library_id).json()
+    assert second["grounding_status"] == "grounded"
+    assert second["index_missing"] is False
 
 
 def test_a_library_error_while_assembling_is_internal_error_with_a_record(asked):
@@ -803,6 +836,10 @@ def test_answer_schema_constraints_hold_for_the_four_statuses():
             "source": "provider",
         },
         "duration_s": 0.0,
+        "run_ok": True,
+        "fallback": False,
+        "qmd_unavailable": False,
+        "index_missing": False,
         "run_id": "r",
     }
     reference_item = {

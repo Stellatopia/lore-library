@@ -53,6 +53,8 @@ EXIT_EMPTY = 4
 REAL_MODEL_TESTS = ("tests/test_llm_pipeline.py", "tests/files/test_llm_live.py")
 ACCEPTANCE_OPEN = "<!-- lorelibrary-acceptance-tests"
 ACCEPTANCE_RE = re.compile(r"<!--\s*lorelibrary-acceptance-tests\s*\n(.*?)-->", re.DOTALL)
+ACCEPTANCE_ITEM_RE = re.compile(r"^[A-Za-z0-9_./:-]+$")
+ACCEPTANCE_WHITELIST = "[A-Za-z0-9_./:-]"
 
 
 class SelectionError(Exception):
@@ -74,6 +76,7 @@ class Selection:
     mapped: dict[str, list[str]] = field(default_factory=dict)
     callers: list[tuple[str, str, list[str]]] = field(default_factory=list)
     acceptance: list[str] = field(default_factory=list)
+    skipped_acceptance: list[str] = field(default_factory=list)
     all_reason: str | None = None
     docs: list[str] = field(default_factory=list)
     doc_reason: str = ""
@@ -440,6 +443,7 @@ def select(
     result.doc_commands = [list(cmd) for cmd in doc_cfg.get("commands", [])]
 
     source_callers: dict[str, set[str]] | None = None
+    old_source_callers: dict[str, set[str]] | None = None
     for path in changed:
         if path.endswith(".py") and _python_code_unchanged(root, range_spec, path):
             result.docs.append(path)
@@ -461,7 +465,9 @@ def select(
             _add_unique(result.selected, tests)
             if path.startswith("lore_library/") and path.endswith(".py"):
                 if path in deleted:
-                    callers = _source_graph(root, old_ref(root, range_spec)).get(path, set())
+                    if old_source_callers is None:
+                        old_source_callers = _source_graph(root, old_ref(root, range_spec))
+                    callers = old_source_callers.get(path, set())
                 else:
                     if source_callers is None:
                         source_callers = _source_graph(root)
@@ -494,11 +500,14 @@ def select(
         result.unmatched.append(path)
 
     if pr_body:
-        result.acceptance = parse_acceptance(pr_body)
-        for item in result.acceptance:
+        for item in parse_acceptance(pr_body):
+            if not ACCEPTANCE_ITEM_RE.fullmatch(item):
+                result.skipped_acceptance.append(item)
+                continue
             test_path = item.split("::", 1)[0]
             if not (root / test_path).is_file():
                 raise SelectionError(f"PR 正文点名的验收项用例不存在：{item}")
+            result.acceptance.append(item)
         _add_unique(result.selected, result.acceptance)
 
     if result.unmatched:
@@ -717,6 +726,10 @@ def _print_report(selection: Selection, selected: list[str]) -> None:
         print("PR 正文点名的验收项用例：")
         for item in selection.acceptance:
             print(f"  {item}")
+    if selection.skipped_acceptance:
+        print("PR 正文验收项里字符不合法、已跳过的：")
+        for item in selection.skipped_acceptance:
+            print(f"  {item}（不在白名单 {ACCEPTANCE_WHITELIST} 内）")
     if selection.docs:
         print(f"文档改动（{len(selection.docs)}）：理由：{selection.doc_reason}")
         for path in selection.docs:

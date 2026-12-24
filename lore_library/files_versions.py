@@ -946,15 +946,16 @@ def _raw_or_none(library, path):
         return None
 
 
-def _pdf_sidefiles(library, source_path: str, fields: dict) -> dict[str, None]:
-    """The original of a PDF and its position map, to delete with the raw file; files that are not
-    there are left out."""
-    if fields.get("lore_format") != "pdf":
+def _sidefiles(library, source_path: str, fields: dict) -> dict[str, None]:
+    """The original of a PDF or HTML source and its position map, to delete with the raw file; files
+    that are not there are left out."""
+    kind_of = fields.get("lore_format")
+    if kind_of not in ("pdf", "html"):
         return {}
     candidates = []
     digest = fields.get("lore_sha256")
     if isinstance(digest, str) and digest:
-        candidates.append(f"{LORE}/originals/{digest}.pdf")
+        candidates.append(f"{LORE}/originals/{digest}.{kind_of}")
     name = source_path.rsplit("/", 1)[-1].removesuffix(".md")
     kind = source_path.split("/")[1]
     candidates.append(f"{LORE}/sources/{kind}/{name}.json")
@@ -992,7 +993,7 @@ def remove_source_with(request, library_id, source_id, library, *, reason=None) 
         )
         changes.update(source_changes)
         changes[path] = None
-        changes.update(_pdf_sidefiles(library, path, fields))
+        changes.update(_sidefiles(library, path, fields))
         summary = f"{path} removed"
         clean_reason = reason.replace("\n", " ") if reason is not None else None
         if clean_reason is not None:
@@ -1082,7 +1083,12 @@ def history_content(library: DiskLibrary, path: str, token: str):
         raise Problem("path-not-found", detail=f"{path} in revision {token}")
     data = shown.stdout
     if path.startswith("lore/originals/"):
-        media = "application/pdf" if path.endswith(".pdf") else "application/octet-stream"
+        if path.endswith(".pdf"):
+            media = "application/pdf"
+        elif path.endswith(".html"):
+            media = "text/html"
+        else:
+            media = "application/octet-stream"
         return PlainTextResponse(data, media_type=media)
     try:
         content = data.decode("utf-8")

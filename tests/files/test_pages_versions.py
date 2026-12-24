@@ -235,6 +235,28 @@ def test_a_busy_service_is_answered_as_an_error_page(tmp_path, monkeypatch):
         assert "runtime-busy" in busy.text
 
 
+class NoLibraries:
+    """A library store that knows none: a route asking for one gets ``None``."""
+
+    def get(self, library_id):
+        return None
+
+    def close(self):
+        pass
+
+
+def test_the_version_actions_answer_a_missing_library_as_404(tmp_path, monkeypatch):
+    with make_client(tmp_path, monkeypatch, model=CompileModel({}), libraries=NoLibraries()) as client:
+        for action in ("expire", "reinstate", "validity"):
+            response = post(
+                client,
+                f"/page/libraries/missing/sources/missing/{action}",
+                data={"valid_until": "2027-01-01", "reason": "坏链接"},
+            )
+            assert response.status_code == 404, (action, response.text)
+            assert "状态码：404" in response.text and "library-not-found" in response.text
+
+
 # -- removing a source from the pages (LL-207) ---------------------------------------------------
 
 
