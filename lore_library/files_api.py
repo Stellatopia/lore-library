@@ -1205,7 +1205,10 @@ def integer_query(request, name):
         return None
     if not re.fullmatch(r"[0-9]+", raw):
         raise invalid()
-    return int(raw)
+    try:
+        return int(raw)
+    except ValueError:
+        raise invalid() from None  # more digits than Python converts: not a number it reads
 
 
 def original_bytes(library, record):

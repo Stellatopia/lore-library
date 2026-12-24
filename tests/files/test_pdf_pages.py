@@ -135,8 +135,8 @@ def test_a_context_pages_that_is_not_one_whole_number_from_0_to_5_is_422(files_c
 
 @pytest.mark.parametrize(
     "given",
-    ["abc", "-1", "99999999999999999999"],
-    ids=["text", "negative", "huge"],
+    ["abc", "-1", "99999999999999999999", "9" * 5000],
+    ids=["text", "negative", "huge", "too-many-digits"],
 )
 def test_a_content_context_pages_that_is_not_0_to_5_is_422(files_client, given):
     library = made(files_client)
