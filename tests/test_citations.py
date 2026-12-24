@@ -19,6 +19,7 @@ from lore_library.citations import (
     RawSource,
     check_citation,
     clean_quote,
+    footnote_keys,
     locate_quote,
     make_citation,
     normalize,
@@ -442,6 +443,12 @@ def test_a_range_of_exactly_50_lines_and_a_quote_of_exactly_6_characters_pass():
     )
     assert check_citation(citation(quote="每个工作日工"), source()).ok
     assert check_citation(citation(quote="每个工作日"), source()).code == "quote_too_short"
+
+
+def test_footnote_keys_are_read_by_the_rules_of_parse_article():
+    body = '正文[^k1] 和 `代码 [^k2]`。\n```\n[^k3]\n```\n[^k4]: "引文" — [标题](x)\n又一句[^k18b]。\n'
+
+    assert footnote_keys(body) == ("k1", "k18b")
 
 
 @pytest.mark.parametrize(

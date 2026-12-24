@@ -2355,3 +2355,265 @@ def test_an_empty_plan_with_a_drop_that_matches_nothing_makes_no_commit(compiled
         {"path": "drop[0].slug", "code": "drop-not-found", "detail": "no-such-article"}
     ]
     assert library.revision() == before_revision and library.git.head() == before_commit
+
+
+# -- #356: invalid citations of a write are reported, never silently dropped -----------------
+
+
+def relation_reply(paths, evidence):
+    return {
+        "subject": "考勤制度",
+        "subject_type": "policy",
+        "verb": "applies-to",
+        "object": "全职员工",
+        "object_type": "employee",
+        "evidence": evidence,
+    }
+
+
+def test_an_unused_invalid_citation_is_dropped_with_its_key_and_the_valid_ones_publish(compiled):
+    client, library_id, model, paths = compiled
+    reply = json.loads(write_reply(paths))
+    reply["citations"].append(
+        {
+            "key": "k18b",
+            "path": paths[0],
+            "start_line": 1,
+            "end_line": 1,
+            "quote": "全职员工每个工作日工作八小时。",
+        }
+    )
+    reply["relations"] = [relation_reply(paths, ["k1"])]
+    model.replies = {"plan": plan_reply(paths), f"write:{SLUG}": json.dumps(reply, ensure_ascii=False)}
+
+    report = generate(client, library_id).json()
+
+    assert report["status"] == "completed"
+    assert report["published"] is True
+    assert report["articles"] == [
+        {
+            "slug": SLUG,
+            "action": "create",
+            "path": f"wiki/references/{SLUG}.md",
+            "attempts": 1,
+            "citations": 2,
+            "relations": 1,
+        }
+    ]
+    assert model.labels == ["plan", f"write:{SLUG}"]  # a spare bad entry is no reason for a repair
+    assert [note for note in report["notes"] if note.get("code") == "citation-dropped"] == [
+        {
+            "code": "citation-dropped",
+            "key": "k18b",
+            "detail": "k18b: the key of a footnote is k followed by digits, not 'k18b'",
+            "slug": SLUG,
+        }
+    ]
+    library = library_of(client, library_id)
+    article = library.read_bytes(f"wiki/references/{SLUG}.md").decode("utf-8")
+    assert "[^k1]" in article and "[^k2]" in article
+    assert "k18b" not in article
+    fields = frontmatter.load(frontmatter.split(article)[0])
+    assert fields["sources"] == paths
+    assert fields["lore_relations"][0]["evidence"] == "k1"
+    rows = [
+        json.loads(line)
+        for line in library.read_bytes("lore/relations.jsonl").decode("utf-8").splitlines()
+        if line
+    ]
+    assert [row["kind"] for row in rows] == [
+        "article-cites-source",
+        "article-cites-source",
+        "concept-relation",
+    ]
+    assert rows[2]["evidence"][0]["key"] == "k1"
+    assert "k18b" not in library.read_bytes("lore/relations.jsonl").decode("utf-8")
+
+
+def test_an_unused_citation_with_a_bad_path_is_dropped_with_a_note(compiled):
+    client, library_id, model, paths = compiled
+    reply = json.loads(write_reply(paths))
+    reply["citations"].append(
+        {
+            "key": "k3",
+            "path": "../../concepts/overtime-rules.md",
+            "start_line": 1,
+            "end_line": 1,
+            "quote": "全职员工每个工作日工作八小时。",
+        }
+    )
+    model.replies = {"plan": plan_reply(paths), f"write:{SLUG}": json.dumps(reply, ensure_ascii=False)}
+
+    report = generate(client, library_id).json()
+
+    assert report["status"] == "completed"
+    assert report["published"] is True
+    assert report["articles"][0]["attempts"] == 1
+    dropped = [note for note in report["notes"] if note.get("code") == "citation-dropped"]
+    assert len(dropped) == 1
+    assert dropped[0]["key"] == "k3"
+    assert "does not name a file below raw/" in dropped[0]["detail"]
+    library = library_of(client, library_id)
+    assert "k3" not in library.read_bytes(f"wiki/references/{SLUG}.md").decode("utf-8")
+
+
+def test_a_used_invalid_key_that_never_repairs_keeps_the_article_out(compiled):
+    client, library_id, model, paths = compiled
+    bad = json.loads(write_reply(paths))
+    bad["citations"][0]["key"] = "k18b"
+    bad["body"] = bad["body"].replace("[^k1]", "[^k18b]")
+    reply = json.dumps(bad, ensure_ascii=False)
+    model.replies = {
+        "plan": plan_reply(paths),
+        f"write:{SLUG}": reply,
+        f"write:{SLUG}:repair": reply,
+    }
+
+    report = generate(client, library_id).json()
+
+    assert report["status"] == "failed"
+    assert report["published"] is False
+    assert report["failure_reason"] == "none-accepted"
+    assert model.labels == ["plan", f"write:{SLUG}", f"write:{SLUG}:repair"]
+    refused = report["not_accepted"][0]
+    assert refused["attempts"] == 2
+    assert refused["errors"][0] == {
+        "key": "k18b",
+        "code": "invalid_output",
+        "detail": "the key of a footnote is k followed by digits, not 'k18b'",
+    }
+    assert not any(note.get("code") == "citation-dropped" for note in report["notes"])
+    library = library_of(client, library_id)
+    assert not (library.path / f"wiki/references/{SLUG}.md").exists()
+
+
+def test_a_body_footnote_key_of_another_form_is_located_without_a_citation_entry(compiled):
+    client, library_id, model, paths = compiled
+    bad = json.loads(write_reply(paths))
+    bad["body"] = bad["body"].replace("[^k1]", "[^k18b]")
+    reply = json.dumps(bad, ensure_ascii=False)
+    model.replies = {
+        "plan": plan_reply(paths),
+        f"write:{SLUG}": reply,
+        f"write:{SLUG}:repair": reply,
+    }
+
+    report = generate(client, library_id).json()
+
+    assert report["status"] == "failed"
+    assert report["published"] is False
+    errors = report["not_accepted"][0]["errors"]
+    assert {
+        "key": "k18b",
+        "code": "invalid_output",
+        "detail": "the key of a footnote is k followed by digits, not 'k18b'",
+    } in errors
+
+
+def test_a_relation_that_names_an_invalid_citation_key_is_not_pruned(compiled):
+    client, library_id, model, paths = compiled
+    reply = json.loads(write_reply(paths))
+    reply["citations"].append(
+        {
+            "key": "k18b",
+            "path": paths[0],
+            "start_line": 1,
+            "end_line": 1,
+            "quote": "全职员工每个工作日工作八小时。",
+        }
+    )
+    reply["relations"] = [relation_reply(paths, ["k18b"])]
+    response = json.dumps(reply, ensure_ascii=False)
+    model.replies = {
+        "plan": plan_reply(paths),
+        f"write:{SLUG}": response,
+        f"write:{SLUG}:repair": response,
+    }
+
+    report = generate(client, library_id).json()
+
+    assert report["status"] == "failed"
+    assert report["published"] is False
+    assert not any(note.get("code") == "citation-dropped" for note in report["notes"])
+    errors = report["not_accepted"][0]["errors"]
+    assert {
+        "key": "k18b",
+        "code": "invalid_output",
+        "detail": "the key of a footnote is k followed by digits, not 'k18b'",
+    } in errors
+    assert any(error["key"] == "k18b" and error["code"] == "relation-invalid" for error in errors)
+    library = library_of(client, library_id)
+    assert not (library.path / f"wiki/references/{SLUG}.md").exists()
+
+
+@pytest.mark.parametrize(
+    ("path", "code", "detail"),
+    [
+        (
+            "../../concepts/overtime-rules.md",
+            "invalid_output",
+            "does not name a file below raw/ of this library",
+        ),
+        ("raw/articles/nowhere.md", "source_not_found", "the raw file does not exist in this library"),
+    ],
+)
+def test_a_used_citation_with_a_wrong_path_that_never_repairs_keeps_the_article_out(
+    compiled, path, code, detail
+):
+    client, library_id, model, paths = compiled
+    bad = json.loads(write_reply(paths))
+    bad["citations"][0]["path"] = path
+    reply = json.dumps(bad, ensure_ascii=False)
+    model.replies = {
+        "plan": plan_reply(paths),
+        f"write:{SLUG}": reply,
+        f"write:{SLUG}:repair": reply,
+    }
+
+    report = generate(client, library_id).json()
+
+    assert report["status"] == "failed"
+    assert report["published"] is False
+    assert report["failure_reason"] == "none-accepted"
+    error = next(error for error in report["not_accepted"][0]["errors"] if error["key"] == "k1")
+    assert error["code"] == code
+    assert detail in error["detail"]
+    library = library_of(client, library_id)
+    assert not (library.path / f"wiki/references/{SLUG}.md").exists()
+
+
+def test_repeated_source_text_is_not_guessed_to_another_line(compiled):
+    client, library_id, model, paths = compiled
+    repeated = upload_source(
+        client, library_id, "repeated.md", "重复的一句规定。\n中间的一行。\n重复的一句规定。\n"
+    )
+    plan = json.loads(plan_reply([repeated]))
+    plan["not_covered"] = [
+        {"path": paths[0], "reason": "先不覆盖"},
+        {"path": paths[1], "reason": "先不覆盖"},
+    ]
+    bad = json.loads(
+        one_article_reply(
+            repeated,
+            "重复的一句规定。",
+            body="重复的一句规定。[^k1]\n",
+            start_line=2,
+            end_line=2,
+        )
+    )
+    reply = json.dumps(bad, ensure_ascii=False)
+    model.replies = {
+        "plan": json.dumps(plan, ensure_ascii=False),
+        f"write:{SLUG}": reply,
+        f"write:{SLUG}:repair": reply,
+    }
+
+    report = generate(client, library_id).json()
+
+    assert report["status"] == "failed"
+    assert report["published"] is False
+    errors = report["not_accepted"][0]["errors"]
+    assert any(error["key"] == "k1" and error["code"] == "quote_not_found" for error in errors)
+    assert "实际在来源正文的 L1" in model.prompts[f"write:{SLUG}:repair"]
+    library = library_of(client, library_id)
+    assert not (library.path / f"wiki/references/{SLUG}.md").exists()

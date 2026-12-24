@@ -37,8 +37,12 @@ from starlette.concurrency import run_in_threadpool
 
 from lore_library import frontmatter
 from lore_library.citations import (
+    KEY as CITATION_KEY,
+)
+from lore_library.citations import (
     CitationError,
     check_citation,
+    footnote_keys,
     locate_quote,
     make_citation,
     parse_article,
@@ -650,22 +654,42 @@ def _wikilinks(body, category, categories_of):
     return re.sub(r"\[\[([a-z0-9-]+)\|([^\]]+)\]\]", replace, body)
 
 
-def _citations_of(given):
-    """A ``Citation`` per entry of the list the model handed back, and one error per entry that
-    cannot be read."""
-    citations, errors = [], []
+def _relation_evidence_keys(given):
+    """Every key named in the ``evidence`` of a relation of the reply, as far as it is text."""
+    relations = given.get("relations") if isinstance(given, dict) else None
+    if not isinstance(relations, list):
+        return set()
+    keys = set()
+    for item in relations:
+        if not isinstance(item, dict):
+            continue
+        evidence = item.get("evidence")
+        if isinstance(evidence, list):
+            keys.update(one for one in evidence if isinstance(one, str))
+        elif isinstance(evidence, str):
+            keys.add(evidence)
+    return keys
+
+
+def _citations_of(given, used_keys):
+    """``(citations, errors, dropped)`` of the list the model handed back: a ``Citation`` per valid
+    entry, one error per invalid entry that is used, and one ``{"key", "detail"}`` per invalid
+    entry that no footnote of the body and no relation evidence names, which may be dropped with a
+    record. An entry whose key is not text cannot be said to be unused and stays an error."""
+    citations, errors, dropped = [], [], []
     if not isinstance(given, list):
-        return [], [{"key": None, "code": "invalid_output", "detail": "citations must be a list"}]
+        return [], [{"key": None, "code": "invalid_output", "detail": "citations must be a list"}], []
     for entry in given:
         if not isinstance(entry, dict):
             errors.append(
                 {"key": None, "code": "invalid_output", "detail": "an entry of citations is an object"}
             )
             continue
+        key = entry.get("key", "")
         try:
             citations.append(
                 make_citation(
-                    entry.get("key", ""),
+                    key,
                     entry.get("path", ""),
                     entry.get("start_line"),
                     entry.get("end_line"),
@@ -674,8 +698,11 @@ def _citations_of(given):
                 )
             )
         except CitationError as error:
-            errors.append({"key": entry.get("key"), "code": "invalid_output", "detail": error.detail})
-    return citations, errors
+            if isinstance(key, str) and key and key not in used_keys:
+                dropped.append({"key": key, "detail": f"{key}: {error.detail}"})
+            else:
+                errors.append({"key": entry.get("key"), "code": "invalid_output", "detail": error.detail})
+    return citations, errors, dropped
 
 
 def _load_for(library):
@@ -719,7 +746,7 @@ def _check_article(library, text, article_dir, shown):
     try:
         article = parse_article(text, article_dir)
     except (CitationError, FrontmatterError) as error:
-        return None, [{"key": None, "code": "invalid_output", "detail": str(error)}]
+        return None, [{"key": getattr(error, "key", None), "code": "invalid_output", "detail": str(error)}]
     check = verify_article(article, _load_for(library), shown=shown)
     for failure in check.errors:
         errors.append({"key": failure.key, "code": failure.code, "detail": failure.detail})
@@ -748,21 +775,41 @@ def _assemble(library, planned, given, existing_text, readable, records, shown, 
     """The file of one article made of what the model gave, checked as a whole.
 
     ``((text, article), errors)``; the first is ``None`` when the check refused the article, and
-    the errors say why. The targets of ``see_also`` that are not in the library are taken out, and
-    one note per one of them goes into ``report['notes']`` through ``_assemble.notes``. A relation
-    that does not pass the rules refuses the article the same way, and the relations that passed go
-    into the front matter; a verb or a type outside the vocabulary is no fault, and comes back as a
-    deviation for the report."""
+    the errors say why. An invalid citation entry the body and relations do not use is dropped and
+    recorded in ``report['notes']`` with its key and reason; one that is used refuses the article.
+    The targets of ``see_also`` that are not in the library are taken out, and one note per one of
+    them goes into ``report['notes']`` through ``_assemble.notes``. A relation that does not pass
+    the rules refuses the article the same way, and the relations that passed go into the front
+    matter; a verb or a type outside the vocabulary is no fault, and comes back as a deviation for
+    the report."""
     slug, category = planned["slug"], planned["category"]
+    _assemble.notes = []
     article_dir = f"{WIKI}/{CATEGORY_DIRS[category]}"
     body = _wikilinks(_strip_sections(str(given.get("body") or "")), category, categories_of)
-    citations, errors = _citations_of(given.get("citations"))
+    body_keys = footnote_keys(body)
+    used_keys = set(body_keys) | _relation_evidence_keys(given)
+    citations, errors, dropped = _citations_of(given.get("citations"), used_keys)
+    for item in dropped:
+        _assemble.notes.append(
+            {"code": "citation-dropped", "key": item["key"], "detail": item["detail"], "slug": slug}
+        )
+    flagged = {error["key"] for error in errors if isinstance(error.get("key"), str)}
+    for key in dict.fromkeys(body_keys):
+        if CITATION_KEY.fullmatch(key) is None and key not in flagged:
+            errors.append(
+                {
+                    "key": key,
+                    "code": "invalid_output",
+                    "detail": f"the key of a footnote is k followed by digits, not {key!r}",
+                }
+            )
+            flagged.add(key)
     header_relations, relation_errors, deviations = check_relations(
         given.get("relations"), {citation.key for citation in citations}, vocabulary
     )
     errors = [*errors, *relation_errors]
-    if relation_errors:
-        return None, errors  # a relation that does not pass refuses the article, the same repair
+    if errors:
+        return None, errors  # a used bad citation or a relation that does not pass, same repair
     titles = {path: records[path]["title"] for path in planned["sources"] if path in records}
     notes = {
         note.get("path"): str(note.get("note") or "")
