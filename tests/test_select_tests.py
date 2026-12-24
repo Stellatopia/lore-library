@@ -518,6 +518,14 @@ def test_the_repository_map_covers_the_tree_and_names_existing_tests():
     assert not missing, f"test files not referenced by the map: {missing}"
 
 
+@pytest.mark.parametrize("source", ["lore_library/files_ask.py", "lore_library/files_search.py"])
+def test_cross_library_tests_are_selected_for_each_source(repo, source):
+    repo, _ = repo
+    commit(repo, source, "X = 1\n")
+    result = select_tests.select(repo, load_map(MAP), "HEAD~1...HEAD")
+    assert "tests/files/test_cross_library.py" in result.selected
+
+
 def test_the_repository_spec_selects_contract_and_conformance_tests(repo):
     config = load_map(MAP)
     assert config["paths"]["specs/"] == [
