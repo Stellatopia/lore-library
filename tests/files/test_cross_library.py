@@ -116,7 +116,7 @@ def run_files(client, kind):
 
 
 def search_calls(fake):
-    return [(call[3], call[1], int(call[5])) for call in fake.only("search")]
+    return [(call[2], call[8], int(call[4])) for call in fake.only("search")]
 
 
 # -- two libraries, a source of the same name ----------------------------------------------

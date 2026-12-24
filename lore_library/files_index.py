@@ -67,8 +67,10 @@ def qmd(home, *args):
             )
         except subprocess.TimeoutExpired:
             raise Problem("runtime-unavailable", detail=f"qmd {args[0]} ran past {TIMEOUT} seconds") from None
-        except OSError as error:
-            raise Problem("runtime-unavailable", detail=f"qmd did not start: {error}") from None
+        except UnicodeDecodeError:
+            raise Problem("runtime-unavailable", detail="qmd returned invalid text") from None
+        except OSError:
+            raise Problem("runtime-unavailable", detail="qmd did not start") from None
     return process.returncode, process.stdout
 
 
@@ -76,7 +78,7 @@ def ran(call, *args):
     """One QMD process that has to succeed: its output, or 503 ``runtime-unavailable``."""
     code, out = call(*args)
     if code != 0:
-        raise Problem("runtime-unavailable", detail=f"qmd {args[0]} failed: {out.strip()[-400:]}")
+        raise Problem("runtime-unavailable", detail=f"qmd {args[0]} failed (exit {code})")
     return out
 
 
@@ -272,7 +274,9 @@ def registered_path(call, name):
     if code != 0:
         return None
     found = PATH_LINE.search(out)
-    return found.group(1).strip() if found else None
+    if not found:
+        raise Problem("runtime-unavailable", detail="invalid qmd collection output")
+    return found.group(1).strip()
 
 
 def ensure_collection(call, name, directory):

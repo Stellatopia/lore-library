@@ -11,6 +11,7 @@ it is; nothing calls ``sync()``.
 
 import hashlib
 import json
+import math
 import posixpath
 import re
 import unicodedata
@@ -194,6 +195,35 @@ def _line_count(path: Path) -> int | None:
         return None
 
 
+def _qmd_results(raw, name):
+    """Validate the CLI response before using its file paths or recording hits."""
+    invalid = Problem("runtime-unavailable", detail="invalid qmd search output")
+    try:
+        rows = json.loads(raw)
+    except (ValueError, RecursionError):
+        raise invalid from None
+    if not isinstance(rows, list):
+        raise invalid
+    prefix = f"qmd://{name}/"
+    for row in rows:
+        if not isinstance(row, dict):
+            raise invalid
+        uri, line, score = row.get("file"), row.get("line"), row.get("score", 0)
+        if (
+            not isinstance(uri, str)
+            or not uri.startswith(prefix)
+            or "\0" in uri
+            or any(part in {"", ".", ".."} for part in uri[len(prefix) :].split("/"))
+            or type(line) is not int
+            or line < 1
+            or type(score) not in (int, float)
+            or (isinstance(score, float) and not math.isfinite(score))
+            or not isinstance(row.get("snippet", ""), str)
+        ):
+            raise invalid
+    return rows
+
+
 def qmd_search(call, query, collections, top_k, root=None) -> list[dict]:
     """One QMD search of one collection, its results parsed: ``filename``, ``match_line``,
     ``start_line``, ``end_line``, ``score``, ``snippet`` and ``qmd_title``."""
@@ -201,12 +231,12 @@ def qmd_search(call, query, collections, top_k, root=None) -> list[dict]:
     name = collections[0]
     from lore_library.files_index import ran
 
-    raw = ran(call, "search", query, "-c", name, "-n", str(top_k), "--format", "json")
-    results = json.loads(raw) if raw.strip() else []
+    raw = ran(call, "search", "-c", name, "-n", str(top_k), "--format", "json", "--", query)
+    results = _qmd_results(raw, name)
     layer = "raw" if name.startswith("raw-") else "wiki"
     hits = []
     for result in results:
-        filename = result["file"].split(f"//{name}/", 1)[-1]
+        filename = result["file"].removeprefix(f"qmd://{name}/")
         snippet = result.get("snippet") or ""
         hunk = HUNK.search(snippet)
         match_line = int(result["line"])

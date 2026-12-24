@@ -911,6 +911,8 @@ def _validate(text: str, e_count: int, a_count: int):
     if payload is None:
         return None, errors, [], []
     marker_errors, used_e, used_a = _markers(payload["answer"], e_count, a_count)
+    if not marker_errors and not MARKER_VALID.sub("", payload["answer"]).strip():
+        return payload, [], [], []
     errors = marker_errors
     if payload["status"] == "answered" and not used_e and not used_a and not marker_errors:
         errors.append("no-marker: 回答里没有 [E<n>] 或 [A<n>] 记号")
