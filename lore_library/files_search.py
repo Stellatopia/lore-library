@@ -201,7 +201,7 @@ def qmd_search(call, query, collections, top_k, root=None) -> list[dict]:
     name = collections[0]
     from lore_library.files_index import ran
 
-    raw = ran(call, "search", query, "-c", name, "-n", str(top_k), "--format", "json")
+    raw = ran(call, "search", "-c", name, "-n", str(top_k), "--format", "json", "--", query)
     results = json.loads(raw) if raw.strip() else []
     layer = "raw" if name.startswith("raw-") else "wiki"
     hits = []

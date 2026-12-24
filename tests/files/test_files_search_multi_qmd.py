@@ -91,3 +91,25 @@ def test_one_qmd_call_over_two_collections_is_capped_and_both_libraries_are_sear
             assert "@@" not in hit["snippet"]
         assert first.git.command(["status", "--porcelain"]).stdout.strip() == b""
         assert second.git.command(["status", "--porcelain"]).stdout.strip() == b""
+
+
+def test_option_shaped_queries_do_not_change_the_selected_collection(tmp_path, monkeypatch, qmd_bin):
+    monkeypatch.setenv("LORE_LIBRARY_QMD_BIN", qmd_bin)
+    with service(monkeypatch, tmp_path) as client:
+        first, _ = compiled_library(client, "attendance", "考勤", "a.md", SOURCE_A, "年假规定")
+        second, _ = compiled_library(client, "overtime", "加班", "b.md", SOURCE_B, "休假规定")
+        for library_id in (first, second):
+            assert client.post(f"/v1/libraries/{library_id}/index").status_code == 200
+        home = client.app.state.qmd_home
+        original = {path for path in home.rglob("*") if path.is_file()}
+        for query in ("--help", "--version", "--index=qa47probe", "-带薪休假", "五天", "带薪休假"):
+            response = client.post(f"/v1/libraries/{first}/search", json={"query": query, "top_k": 1})
+            assert response.status_code == 200, query
+            body = response.json()
+            assert not body["qmd_unavailable"], query
+            assert "五天" not in str(body["hits"])
+            if query == "五天":
+                assert body["hits"] == []
+            if query == "带薪休假":
+                assert len(body["hits"]) == 1 and "十天" in str(body["hits"])
+        assert {path for path in home.rglob("*") if path.is_file()} == original
