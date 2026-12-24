@@ -383,32 +383,50 @@ class RefreshHooks:
         return self.wrapped.relations_bytes(library, changes, **keywords)
 
     def refresh_search_index(self, library):
-        """One update after the release, for the ``wiki`` collection alone: nothing is done for a
-        collection that was never registered — the first search registers and builds it. A
-        collection registered under a path the library is no longer at is removed and added again
+        """One update after the release, for every layer of the library that is there: each
+        collection is registered at the path the library is at now, the update runs once, and the
+        fresh marks of every layer are recorded. A collection that was never registered is added
+        here; one registered under a path the library is no longer at is removed and added again
         first, so the update does not run against the old path (LL-188-4).
 
-        Answers ``"updated"`` when the update ran and its marks were recorded, or ``"not-run"``
-        when there is no registered collection to update. A QMD that does not answer raises 503
-        ``runtime-unavailable`` rather than looking like an unregistered collection."""
-        name, _ = collection_names(library.config().get("wiki_id"))
+        Answers ``"updated"`` when the update ran and every present layer's marks were recorded,
+        or ``"not-run"`` when no layer is there to update. A QMD that does not answer, or a layer
+        that changes while the update runs, raises 503 ``runtime-unavailable`` and leaves nothing
+        recorded."""
         if not qmd_reachable(self.call):
             raise Problem("runtime-unavailable", detail="qmd is not available")
-        if registered_path(self.call, name) is None:
+        wiki_name, raw_name = collection_names(library.config().get("wiki_id"))
+        candidates = [("wiki", wiki_name, library.path / "wiki")]
+        raw_directory = library.path / "raw"
+        if raw_directory.is_dir():
+            candidates.append(("raw", raw_name, raw_directory))
+        layers = []
+        for layer, name, directory in candidates:
+            if ensure_collection(self.call, name, directory):
+                layers.append((layer, name, directory))
+        if not layers:
             return "not-run"
-        directory = library.path / "wiki"
-        ensure_collection(self.call, name, directory)
-        before = marks_of(library.git, "wiki")
-        ran(self.call, "update")
-        after = marks_of(library.git, "wiki")
-        if (
-            before != after
-            or after.get("count", 0) <= 0
-            or registered_path(self.call, name) != str(directory.resolve())
-        ):
+        before = {name: marks_of(library.git, layer) for layer, name, _directory in layers}
+        for _layer, name, _directory in layers:
             drop_marks(self.home, name)
-            raise Problem("runtime-unavailable", detail="the wiki changed while the index was updated")
-        record_marks(self.home, name, directory, after)
+        ran(self.call, "update")  # QMD updates every collection it knows; the paths were made right first
+        after = {}
+        for layer, name, directory in layers:
+            marks = marks_of(library.git, layer)
+            registered = registered_path(self.call, name)
+            if (
+                before[name] != marks
+                or marks.get("count", 0) <= 0
+                or registered != str(Path(directory).resolve())
+            ):
+                for _layer, other, _directory in layers:
+                    drop_marks(self.home, other)
+                raise Problem(
+                    "runtime-unavailable", detail=f"the {layer} changed while the index was updated"
+                )
+            after[name] = marks
+        for _layer, name, directory in layers:
+            record_marks(self.home, name, directory, after[name])
         return "updated"
 
 
