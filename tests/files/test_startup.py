@@ -43,6 +43,7 @@ LIBRARY_PATHS = {  # the libraries (LL-L2d-1b) and the sources (LL-L2d-1c); cont
     "/v1/libraries/{library_id}/sources/{source_id}",
     "/v1/libraries/{library_id}/sources/{source_id}/content",
     "/v1/libraries/{library_id}/sources/resolve",
+    "/v1/libraries/{library_id}/sources/url",  # the URL import (Issue 281)
     "/v1/libraries/{library_id}/citations/verify",
     "/v1/libraries/{library_id}/wiki",  # the reads of the Wiki and the run records are LL-L4b-1's
     "/v1/libraries/{library_id}/wiki/{filename}",

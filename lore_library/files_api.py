@@ -45,6 +45,7 @@ from lore_library.library_git import LibraryError
 from lore_library.library_hub import HUB, STATUSES, TOPICS, LibraryHub
 from lore_library.pdf_extract import PDF_MAGIC, PdfRejected, extract_pdf
 from lore_library.problems import Problem
+from lore_library.source_url import fetch, filename_for, media_supported, validate_url
 from lore_library.source_view import page_around, read_lines
 from lore_library.sources import FORMATS, MAX_BYTES, check_text, count_lines, validate_name
 
@@ -623,9 +624,11 @@ SOURCE_COLLECTION = ITEM + "/sources"
 SOURCE_ITEM = SOURCE_COLLECTION + "/{source_id}"
 SOURCE_CONTENT = SOURCE_ITEM + "/content"
 SOURCE_RESOLVE = SOURCE_COLLECTION + "/resolve"
+SOURCE_URL = SOURCE_COLLECTION + "/url"
 CITATIONS = ITEM + "/citations/verify"
 UPLOAD_DEADLINE = 15  # seconds for receiving one upload body, counted from request admission
 UPLOAD_FORMATS = {**FORMATS, ".pdf": "pdf", ".html": "html"}  # the suffix of an upload, its format
+URL_FIELDS = {"url", "filename", "type", "valid_from", "valid_until", "status", "reason"}
 LINE_MOST = 400  # lines of a body one request to the lines of a source reads
 CONTEXT_MOST = 20  # lines of context around a range a resolve gives, as under ``postgres``
 KEY = "k1"  # the key of the one citation a resolve or a verify makes of the request
@@ -853,14 +856,15 @@ def html_changes(filename, data, kind, taken, lore=None):
     return path, changes, count_lines(body)
 
 
-def pdf_changes(filename, data, kind, taken, lore=None):
+def pdf_changes(filename, data, kind, taken, lore=None, *, origin=None, fetched_at=None):
     """The three files one PDF upload adds to the library, by path: the original as it was sent,
     below ``lore/originals/``; the raw file, whose body is the text that was extracted; and the
     position map of its pages, below ``lore/sources/``.
 
     A PDF the extraction refuses raises 415, the reason of the refusal in ``detail``; nothing is
     written. ``taken`` are the names the directory below ``raw/`` holds already. ``lore`` is the
-    validity of the upload, what ``raw_file`` writes into its front matter. What comes back is
+    validity of the upload, what ``raw_file`` writes into its front matter; ``origin`` and
+    ``fetched_at`` mark a source imported from a URL as ``raw_file`` does. What comes back is
     the path of the raw file, the three files, and how many lines the body of the raw file has.
     """
     try:
@@ -875,6 +879,8 @@ def pdf_changes(filename, data, kind, taken, lore=None):
         taken=taken,
         body=extracted.text.encode("utf-8"),
         lore=lore,
+        origin=origin,
+        fetched_at=fetched_at,
         more={
             "content_format": "pdf",
             "page_count": extracted.page_count,
@@ -993,6 +999,158 @@ def said(library, library_id, record):
 sources = APIRouter()
 
 
+def url_values(values):
+    """``(url, filename, type, lore)`` of one URL import: ``url`` required, ``filename`` and
+    ``type`` optional, the four validity fields as an upload takes them. An unknown field, a
+    missing url or a field of another type is 422; ``validate_url`` refuses a URL that is not
+    http or https."""
+    if not isinstance(values, dict) or set(values) - URL_FIELDS or "url" not in values:
+        raise invalid()
+    filename = values.get("filename")
+    if filename is not None and (not isinstance(filename, str) or not filename):
+        raise invalid()
+    kind = values.get("type")
+    if kind is not None and kind not in RAW_TYPES:
+        raise invalid()
+    for name in VALIDITY:
+        value = values.get(name)
+        if value is not None and not isinstance(value, str):
+            raise invalid()
+    return (
+        validate_url(values["url"]),
+        filename,
+        kind,
+        tuple(values.get(name) for name in VALIDITY),
+    )
+
+
+async def url_body(request: Request):
+    """The JSON object of a URL import: ``url`` and the optional ``filename``, ``type`` and
+    validity fields. Not JSON is 400; not an object or any other field is 422."""
+    media = request.headers.get("content-type", "").split(";", 1)[0].strip().lower()
+    if media not in ("", "application/json"):
+        raise invalid()
+    raw = await request.body()
+    if not raw and not media:
+        raise invalid()
+    try:
+        values = json.loads(raw.decode("utf-8"), parse_constant=reject_constant)
+    except ValueError:
+        raise Problem("malformed-json") from None
+    return url_values(values)
+
+
+UrlImport = Annotated[tuple, Depends(url_body)]
+
+
+def checked_fetched(url, filename, kind, data, max_upload_bytes):
+    """The bytes fetched from ``url`` checked the way an upload is: the name well formed, the
+    extension one the library takes, the size within the shared limit of that extension, text that
+    is UTF-8 without a BOM or NUL, or a PDF that begins with ``%PDF-``. A refusal names the URL and
+    the reason. The shared ``check_upload`` is called as well: the rules are an upload's."""
+    validate_name(filename)
+    suffix = suffix_of(filename)
+    if suffix not in UPLOAD_FORMATS or suffix == ".html":
+        raise Problem(
+            "unsupported-media-type",
+            detail=f"抓取 {url} 的内容格式不受支持：{filename} 不是 .md、.csv、.jsonl 或 .pdf",
+        )
+    limit = upload_byte_limit(filename, max_upload_bytes)
+    if len(data) > limit:
+        raise Problem(
+            "source-too-large",
+            detail=f"抓取 {url} 的内容有 {len(data)} 字节，超过上限 {limit} 字节",
+        )
+    if suffix == ".pdf":
+        if not data.startswith(PDF_MAGIC):
+            raise Problem("unsupported-media-type", detail=f"抓取 {url} 的内容不是 PDF：缺少 %PDF- 文件头")
+    else:
+        try:
+            text = data.decode("utf-8")
+        except UnicodeDecodeError:
+            raise Problem("unsupported-media-type", detail=f"抓取 {url} 的内容不是文本：不是 UTF-8") from None
+        if "\0" in text or text.startswith("\ufeff"):
+            raise Problem("unsupported-media-type", detail=f"抓取 {url} 的内容不是文本：含 NUL 或 BOM")
+        if not text.strip():
+            raise Problem("invalid-input", detail=f"抓取 {url} 的内容是空的")
+    check_upload(filename, kind, data, max_upload_bytes)
+
+
+def ingest_source(
+    library, *, filename, kind, data, lore_values, max_upload_bytes, origin=None, fetched_at=None
+):
+    """One source into the library under the common rules of an upload: check it, answer the bytes
+    the library holds already, check the validity only once the bytes are new, then one ``apply``
+    commit. ``origin`` and ``fetched_at`` mark a URL import in the raw file. Returns
+    ``(record, created)``."""
+    check_upload(filename, kind, data, max_upload_bytes)
+    digest = hashlib.sha256(data).hexdigest()
+    record = held_source(library, digest)
+    if record is not None:
+        return record, False
+    lore = check_validity(*lore_values)
+    taken = library.raw_names(kind)  # every name of the directory, readable or not
+    if suffix_of(filename) == ".pdf":
+        path, changes, lines = pdf_changes(
+            filename, data, kind, taken, lore=lore, origin=origin, fetched_at=fetched_at
+        )
+        summary = f"{path} ({lines} lines)"  # the ingest of a PDF names its raw file and its lines
+    elif suffix_of(filename) == ".html":
+        path, changes, lines = html_changes(filename, data, kind, taken, lore=lore)
+        summary = f"{path} ({lines} lines)"  # the ingest of an HTML names its raw file and its lines
+    else:
+        path, content = raw_file(
+            filename,
+            data,
+            ingested=today(),
+            taken=taken,
+            kind=kind,
+            lore=lore,
+            origin=origin,
+            fetched_at=fetched_at,
+        )
+        changes, summary = {path: content}, filename
+    library.sync()
+    library.apply(changes, "ingest", summary)
+    record = held_source(library, digest)  # the commit carries the files: they are there now
+    return record, True
+
+
+def source_response(library, library_id, record, created):
+    """The answer of a source ingest: 201 with ``Location`` when it was written, else 200."""
+    body = said(library, library_id, record)
+    headers = (
+        {"Location": f"{SOURCE_COLLECTION.format(library_id=library_id)}/{body['id']}"} if created else {}
+    )
+    return JSONResponse(body, status_code=201 if created else 200, headers=headers)
+
+
+def import_url(library, values, max_upload_bytes):
+    """Fetch one public URL and ingest it as a source: ``values`` is what ``url_values`` returns.
+    The fetched bytes go through the shared upload checks and the shared dedup rule; the URL and
+    the fetch time are written into the raw file. Returns ``(record, created)``."""
+    url, filename, kind, lore_values = values
+    fetched = fetch(url, max_bytes=max_upload_bytes)
+    if not media_supported(fetched.content_type):
+        shown = fetched.content_type or "未声明"
+        raise Problem(
+            "unsupported-media-type",
+            detail=f"抓取 {url} 的内容不是文本或 PDF：Content-Type 是 {shown}",
+        )
+    name = filename_for(fetched.final_url, filename, fetched.content_type)
+    checked_fetched(url, name, kind, fetched.data, max_upload_bytes)
+    return ingest_source(
+        library,
+        filename=name,
+        kind=kind,
+        data=fetched.data,
+        lore_values=lore_values,
+        max_upload_bytes=max_upload_bytes,
+        origin=url,
+        fetched_at=fetched.fetched_at,
+    )
+
+
 @sources.post(SOURCE_COLLECTION, status_code=201, operation_id="createSource")
 def create_source(
     request: Request,
@@ -1014,29 +1172,38 @@ def create_source(
     and its position map.
     """
     filename, kind, data, lore = upload
-    check_upload(filename, kind, data, request.app.state.settings.max_upload_bytes)
-    digest = hashlib.sha256(data).hexdigest()
-    if (record := held_source(library, digest)) is None:
-        lore = check_validity(*(upload[3][name] for name in VALIDITY))
-        taken = library.raw_names(kind)  # every name of the directory, readable or not
-        if suffix_of(filename) == ".pdf":
-            path, changes, lines = pdf_changes(filename, data, kind, taken, lore=lore)
-            summary = f"{path} ({lines} lines)"  # the ingest of a PDF names its raw file and its lines
-        elif suffix_of(filename) == ".html":
-            path, changes, lines = html_changes(filename, data, kind, taken, lore=lore)
-            summary = f"{path} ({lines} lines)"  # the ingest of an HTML names its raw file and its lines
-        else:
-            path, content = raw_file(filename, data, ingested=today(), taken=taken, kind=kind, lore=lore)
-            changes, summary = {path: content}, filename
-        library.sync()
-        library.apply(changes, "ingest", summary)
-        record = held_source(library, digest)  # the commit carries the files: they are there now
-        created, location = True, {"Location": f"{SOURCE_COLLECTION.format(library_id=library_id)}/{digest}"}
-    else:
-        created, location = False, {}
-    return JSONResponse(
-        said(library, library_id, record), status_code=201 if created else 200, headers=location
+    record, created = ingest_source(
+        library,
+        filename=filename,
+        kind=kind,
+        data=data,
+        lore_values=tuple(lore[name] for name in VALIDITY),
+        max_upload_bytes=request.app.state.settings.max_upload_bytes,
     )
+    return source_response(library, library_id, record, created)
+
+
+@sources.post(SOURCE_URL, status_code=201, operation_id="createSourceFromUrl")
+def create_source_from_url(
+    request: Request,
+    library_id: str,
+    values: UrlImport,
+    library: DiskLibrary = Depends(opened_library),  # noqa: B008 - as the design writes it
+):
+    """Fetch one public http(s) URL and ingest its content as a source.
+
+    The content goes through the same checks as an upload: the shared size limit, the formats the
+    library takes (Markdown, CSV, JSONL in UTF-8, or a PDF with a text layer), the shared dedup rule
+    (the same bytes already held answer 200 and nothing is written), and the same one-commit
+    ``ingest``. The raw file is marked with the URL and the fetch time. A host that is or resolves
+    to a loopback, private, link-local (including the cloud metadata address 169.254.169.254) or
+    otherwise non-public address is refused 422 before it is fetched, on every redirect hop too. A
+    URL that cannot be fetched is 502 ``source-unreachable``, a fetch that takes too long 504
+    ``source-fetch-timeout``, a body over the limit 413, non-text content 415; every detail names
+    the URL and the reason.
+    """
+    record, created = import_url(library, values, request.app.state.settings.max_upload_bytes)
+    return source_response(library, library_id, record, created)
 
 
 def mistyped_sentence(record):
