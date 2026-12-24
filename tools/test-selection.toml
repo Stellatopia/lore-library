@@ -201,6 +201,7 @@
 # -- personal library on disk -----------------------------------------------------
 
 "lore_library/library_disk.py" = [
+  "tests/files/test_cross_library.py",
   "tests/files/test_library_reads.py",
   "tests/files/test_library_routes.py",
   "tests/files/test_problems.py",
@@ -270,6 +271,7 @@
 "lore_library/files_api.py" = [
   "tests/files/test_citations_verify.py",
   "tests/files/test_contract.py",
+  "tests/files/test_cross_library.py",
   "tests/files/test_libraries.py",
   "tests/files/test_library_reads.py",
   "tests/files/test_library_routes.py",
@@ -286,6 +288,7 @@
 
 "lore_library/files_ask.py" = [
   "tests/files/test_ask.py",
+  "tests/files/test_cross_library.py",
   "tests/files/test_pages_actions.py",
   "tests/files/test_pages_search.py",
   "tests/files/test_versions_remove.py",
@@ -328,6 +331,7 @@
 
 "lore_library/files_search.py" = [
   "tests/files/test_ask.py",
+  "tests/files/test_cross_library.py",
   "tests/files/test_files_search.py",
   "tests/files/test_files_search_multi.py",
   "tests/files/test_files_search_multi_qmd.py",
@@ -338,6 +342,7 @@
 ]
 
 "lore_library/files_versions.py" = [
+  "tests/files/test_cross_library.py",
   "tests/files/test_pages_history.py",
   "tests/files/test_pages_sources.py",
   "tests/files/test_pages_versions.py",
