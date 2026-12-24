@@ -7,7 +7,9 @@ asked about like a file source.
 """
 
 import hashlib
+import ipaddress
 import re
+import socket
 import threading
 import time
 from contextlib import contextmanager
@@ -22,6 +24,9 @@ from lore_library import frontmatter, source_url
 from lore_library.clock import today
 from lore_library.config import LEAST_UPLOAD_BYTES
 from lore_library.sources import MAX_BYTES
+
+REAL_ADDRESS_BLOCKED = source_url.address_blocked
+BLOCKED_URL = "不允许导入内网或本机地址的 URL"
 
 COLLECTION = "/v1/libraries"
 SOURCES = COLLECTION + "/{library_id}/sources"
@@ -58,6 +63,8 @@ class _Handler(BaseHTTPRequestHandler):
         body = route["body"]
         self.send_response(route["status"])
         self.send_header("Content-Type", route["media"])
+        if route.get("location"):
+            self.send_header("Location", route["location"])
         self.send_header("Content-Length", str(len(body)))
         self.end_headers()
         self.wfile.write(body)
@@ -90,13 +97,22 @@ def synthetic_server():
 
 
 @pytest.fixture
-def web():
+def web(monkeypatch):
+    # The synthetic server listens on loopback, which a real import refuses: these tests belong
+    # to the fetch itself, so the address rule is turned off here; it has tests of its own below.
+    monkeypatch.setattr(source_url, "address_blocked", lambda address: False)
     with synthetic_server() as (base, routes):
         yield base, routes
 
 
-def serve(routes, path, body, *, status=200, media="text/markdown", delay=0.0):
-    routes[path] = {"body": body, "status": status, "media": media, "delay": delay}
+def serve(routes, path, body, *, status=200, media="text/markdown", delay=0.0, location=None):
+    routes[path] = {
+        "body": body,
+        "status": status,
+        "media": media,
+        "delay": delay,
+        "location": location,
+    }
 
 
 def made(client, name="handbook"):
@@ -275,9 +291,7 @@ def test_a_url_that_does_not_answer_in_time_is_a_clear_timeout(files_client, web
     assert files_client.get(SOURCES.format(library_id=library["id"])).json()["items"] == []
 
 
-def test_an_unreachable_url_is_a_clear_problem(files_client):
-    import socket
-
+def test_an_unreachable_url_is_a_clear_problem(files_client, web):
     with socket.socket() as probe:
         probe.bind(("127.0.0.1", 0))
         port = probe.getsockname()[1]
@@ -395,6 +409,165 @@ def test_a_malformed_or_unknown_json_field_is_refused(files_client):
     problem(unknown, 422, "invalid-input")
 
 
+# ---- loopback, private, link-local and other non-public hosts are refused --------------------
+
+
+@pytest.mark.parametrize(
+    "url",
+    [
+        "http://127.0.0.1/handbook.md",
+        "http://127.9.9.9/handbook.md",
+        "http://0.0.0.0/handbook.md",
+        "http://10.0.0.1/handbook.md",
+        "http://172.16.0.1/handbook.md",
+        "http://172.31.255.255/handbook.md",
+        "http://192.168.1.10/handbook.md",
+        "http://169.254.169.254/latest/meta-data/",
+        "http://100.64.0.1/handbook.md",
+        "http://224.0.0.1/handbook.md",
+        "http://[::1]/handbook.md",
+        "http://[::]/handbook.md",
+        "http://[fc00::1]/handbook.md",
+        "http://[fd12:3456::1]/handbook.md",
+        "http://[fe80::1]/handbook.md",
+        "http://[::ffff:127.0.0.1]/handbook.md",
+        "http://localhost/handbook.md",
+        "http://LOCALHOST./handbook.md",
+        "http://sub.localhost/handbook.md",
+    ],
+)
+def test_a_loopback_private_or_link_local_url_is_refused(files_client, url):
+    library = made(files_client)
+    before = files_client.app.state.libraries.get(library["id"]).revision()
+
+    response = import_url(files_client, library["id"], url)
+
+    answered = problem(response, 422, "invalid-input")
+    assert BLOCKED_URL in answered["detail"]
+    assert url in answered["detail"]
+    library_open = files_client.app.state.libraries.get(library["id"])
+    assert library_open.revision() == before
+    assert files_client.get(SOURCES.format(library_id=library["id"])).json()["items"] == []
+
+
+@pytest.mark.parametrize(
+    "addresses",
+    [
+        ["10.0.0.5"],
+        ["172.16.1.9"],
+        ["192.168.1.20"],
+        ["169.254.169.254"],
+        ["127.0.0.1"],
+        ["::1"],
+        ["fd00::10"],
+        ["fe80::1"],
+        ["93.184.216.34", "10.0.0.5"],
+    ],
+    ids=[
+        "rfc1918-10",
+        "rfc1918-172",
+        "rfc1918-192",
+        "link-local-metadata",
+        "loopback-v4",
+        "loopback-v6",
+        "ula",
+        "link-local-v6",
+        "mixed-public-and-private",
+    ],
+)
+def test_a_name_resolving_to_a_blocked_address_is_refused(files_client, monkeypatch, addresses):
+    def resolve(host, port):
+        return [ipaddress.ip_address(address) for address in addresses]
+
+    monkeypatch.setattr(source_url, "resolved_addresses", resolve)
+    library = made(files_client)
+    url = "http://intranet.example/handbook.md"
+
+    response = import_url(files_client, library["id"], url)
+
+    answered = problem(response, 422, "invalid-input")
+    assert BLOCKED_URL in answered["detail"]
+    assert url in answered["detail"]
+    assert files_client.get(SOURCES.format(library_id=library["id"])).json()["items"] == []
+
+
+def test_a_name_that_does_not_resolve_is_unreachable(files_client, monkeypatch):
+    def fail(host, port):
+        raise socket.gaierror("nodename nor servname provided, or not known")
+
+    monkeypatch.setattr(source_url, "resolved_addresses", fail)
+    library = made(files_client)
+    url = "http://nowhere.example/handbook.md"
+
+    response = import_url(files_client, library["id"], url)
+
+    answered = problem(response, 502, "source-unreachable")
+    assert url in answered["detail"]
+    assert "无法解析主机" in answered["detail"]
+
+
+def test_a_redirect_is_followed_and_the_original_url_is_kept(files_client, web):
+    base, routes = web
+    serve(routes, "/old.md", b"", status=302, location="/docs/leave.md")
+    serve(routes, "/docs/leave.md", LEAVE.encode("utf-8"))
+    library = made(files_client)
+    url = f"{base}/old.md"
+
+    response = import_url(files_client, library["id"], url)
+
+    assert response.status_code == 201, response.text
+    source = response.json()
+    assert source["filename"] == "leave.md"
+    raw = (where(files_client, library) / source["path"]).read_text(encoding="utf-8")
+    head, _ = frontmatter.split(raw)
+    fields = frontmatter.load(head)
+    assert fields["lore_url"] == url
+    assert fields["source"] == url
+
+
+def test_a_redirect_to_a_blocked_address_is_refused(files_client, web, monkeypatch):
+    def allow_only_loopback(address):
+        return REAL_ADDRESS_BLOCKED(address) and not address.is_loopback
+
+    monkeypatch.setattr(source_url, "address_blocked", allow_only_loopback)
+    base, routes = web
+    serve(routes, "/go", b"", status=302, location="http://169.254.169.254/latest/meta-data/")
+    library = made(files_client)
+
+    response = import_url(files_client, library["id"], f"{base}/go")
+
+    answered = problem(response, 422, "invalid-input")
+    assert BLOCKED_URL in answered["detail"]
+    assert "169.254.169.254" in answered["detail"]
+    assert files_client.get(SOURCES.format(library_id=library["id"])).json()["items"] == []
+
+
+def test_a_redirect_to_another_scheme_is_unreachable(files_client, web):
+    base, routes = web
+    serve(routes, "/go", b"", status=302, location="file:///etc/passwd")
+    library = made(files_client)
+    url = f"{base}/go"
+
+    response = import_url(files_client, library["id"], url)
+
+    answered = problem(response, 502, "source-unreachable")
+    assert url in answered["detail"]
+    assert "重定向地址无效" in answered["detail"]
+
+
+def test_more_than_five_redirects_is_a_clear_problem(files_client, web):
+    base, routes = web
+    serve(routes, "/loop.md", b"", status=302, location="/loop.md")
+    library = made(files_client)
+    url = f"{base}/loop.md"
+
+    response = import_url(files_client, library["id"], url)
+
+    answered = problem(response, 502, "source-unreachable")
+    assert url in answered["detail"]
+    assert "重定向超过 5 次" in answered["detail"]
+
+
 # ---- the page entry ----------------------------------------------------------------------------
 
 
@@ -467,6 +640,26 @@ def test_the_page_shows_a_url_fetch_error_with_the_url_and_reason(page_env, web)
     assert "source-unreachable" in response.text
     assert url in response.text
     assert "404" in response.text
+
+
+def test_the_page_refuses_a_blocked_address_with_the_reason(tmp_path, monkeypatch):
+    from test_pages_actions import make_client, post
+
+    with make_client(tmp_path, monkeypatch) as client:
+        library_id = client.post("/v1/libraries", json={"name": "handbook"}).json()["id"]
+        url = "http://169.254.169.254/latest/meta-data/"
+
+        response = post(
+            client,
+            f"/page/libraries/{library_id}/sources/url",
+            data={"url": url},
+        )
+
+        assert response.status_code == 422, response.text
+        assert BLOCKED_URL in response.text
+        assert url in response.text
+        items = client.get(SOURCES.format(library_id=library_id)).json()["items"]
+        assert items == []
 
 
 # ---- listed, compiled and asked about like a file source ---------------------------------------

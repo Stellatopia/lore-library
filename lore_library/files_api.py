@@ -1144,9 +1144,12 @@ def create_source_from_url(
     The content goes through the same checks as an upload: the shared size limit, the formats the
     library takes (Markdown, CSV, JSONL in UTF-8, or a PDF with a text layer), the shared dedup rule
     (the same bytes already held answer 200 and nothing is written), and the same one-commit
-    ``ingest``. The raw file is marked with the URL and the fetch time. A URL that cannot be
-    fetched is 502 ``source-unreachable``, a fetch that takes too long 504 ``source-fetch-timeout``,
-    a body over the limit 413, non-text content 415; every detail names the URL and the reason.
+    ``ingest``. The raw file is marked with the URL and the fetch time. A host that is or resolves
+    to a loopback, private, link-local (including the cloud metadata address 169.254.169.254) or
+    otherwise non-public address is refused 422 before it is fetched, on every redirect hop too. A
+    URL that cannot be fetched is 502 ``source-unreachable``, a fetch that takes too long 504
+    ``source-fetch-timeout``, a body over the limit 413, non-text content 415; every detail names
+    the URL and the reason.
     """
     record, created = import_url(library, values, request.app.state.settings.max_upload_bytes)
     return source_response(library, library_id, record, created)

@@ -2,11 +2,15 @@
 
 The fetch is one bounded GET: at most ``FETCH_DEADLINE`` seconds in all, at most ``max_bytes`` of
 bytes, at most ``MAX_REDIRECTS`` redirects, and no credentials from the environment (``.netrc``,
-proxy variables) or from the URL. Every failure is a ``Problem`` whose detail names the URL and the
-reason; nothing here writes a library.
+proxy variables) or from the URL. Before the URL and before every redirect hop, its host is
+resolved and refused when any address is loopback, private, link-local (including the cloud
+metadata address 169.254.169.254), unspecified, multicast or otherwise not globally routable. Every
+failure is a ``Problem`` whose detail names the URL and the reason; nothing here writes a library.
 """
 
+import ipaddress
 import posixpath
+import socket
 import time
 import unicodedata
 from dataclasses import dataclass
@@ -22,6 +26,8 @@ FETCH_CHUNK = 64 * 1024  # bytes read from the response at a time
 MAX_REDIRECTS = 5  # redirects followed for one URL
 URL_LONGEST = 2048  # characters of one URL
 USER_AGENT = "LoreLibrary/0.1"
+REDIRECT_STATUSES = frozenset({301, 302, 303, 307, 308})
+BLOCKED_URL = "不允许导入内网或本机地址的 URL"
 
 # Content types a URL import may take; a text one is checked as UTF-8 text, a PDF as a PDF.
 TEXT_MEDIA = {
@@ -85,6 +91,54 @@ def validate_url(value):
     return url
 
 
+def address_blocked(address):
+    """Whether ``address`` is not a public, globally routable one: loopback (127.0.0.0/8, ::1),
+    private (RFC1918, ULA fc00::/7), link-local (169.254.0.0/16 incl. the cloud metadata address
+    169.254.169.254, fe80::/10), unspecified, multicast, reserved, or a transition address that
+    wraps another one (6to4, Teredo)."""
+    if not address.is_global or address.is_multicast:
+        return True
+    return getattr(address, "sixtofour", None) is not None or getattr(address, "teredo", None) is not None
+
+
+def resolved_addresses(host, port):
+    """Every address ``host`` names at ``port``, as ``ipaddress`` objects: an IP literal is
+    itself; a name is looked up with ``getaddrinfo``. A failed lookup raises ``OSError``."""
+    try:
+        return [ipaddress.ip_address(host.split("%", 1)[0])]
+    except ValueError:
+        pass
+    addresses = []
+    for info in socket.getaddrinfo(host, port, type=socket.SOCK_STREAM):
+        raw = info[4][0].split("%", 1)[0]
+        try:
+            addresses.append(ipaddress.ip_address(raw))
+        except ValueError:
+            raise socket.gaierror(f"无法解析地址 {raw}") from None
+    return addresses
+
+
+def check_host(url):
+    """Refuse ``url`` before it is fetched when its host is or resolves to any blocked address
+    (``address_blocked``). A lookup is made for every hop, so DNS answers are checked again on
+    every redirect. An unresolvable host is 502 ``source-unreachable``; a blocked one is 422
+    ``invalid-input`` with the message ``BLOCKED_URL`` and the URL."""
+    parts = urlsplit(url)
+    host = (parts.hostname or "").rstrip(".")
+    if host == "localhost" or host.endswith(".localhost"):
+        raise Problem("invalid-input", detail=f"{BLOCKED_URL}：{url}")
+    port = parts.port or (443 if parts.scheme.lower() == "https" else 80)
+    try:
+        addresses = resolved_addresses(host, port)
+    except (OSError, UnicodeError) as error:
+        reason = f"{type(error).__name__}: {error}" if str(error) else type(error).__name__
+        raise Problem(
+            "source-unreachable", detail=f"抓取 {url} 失败：无法解析主机 {host}（{reason}）"
+        ) from None
+    if not addresses or any(address_blocked(address) for address in addresses):
+        raise Problem("invalid-input", detail=f"{BLOCKED_URL}：{url}")
+
+
 def media_supported(media):
     """Whether ``media`` (a media type without parameters) can be a source: text, PDF, JSON as
     JSONL, or an unnamed/octet-stream body whose bytes still have to pass the format checks."""
@@ -126,47 +180,60 @@ def fetched_at_now():
 
 def fetch(url, *, max_bytes, timeout=None):
     """The response of one GET of ``url`` within ``timeout`` seconds (``FETCH_DEADLINE`` by
-    default) and ``max_bytes`` of body. A non-2xx response or a transport failure is 502
-    ``source-unreachable``; a timeout is 504 ``source-fetch-timeout``; too many bytes is 413
-    ``source-too-large``. The detail of each names the URL and the reason."""
+    default) and ``max_bytes`` of body. The host of ``url`` and of every redirect target is
+    checked with ``check_host`` before that hop is requested. A non-2xx response or a transport
+    failure is 502 ``source-unreachable``; a timeout is 504 ``source-fetch-timeout``; too many
+    bytes is 413 ``source-too-large``; a blocked host is 422 ``invalid-input``. The detail of each
+    names the URL and the reason."""
     seconds = FETCH_DEADLINE if timeout is None else timeout
     deadline = time.monotonic() + seconds
     limits = httpx.Timeout(seconds)
+    current = validate_url(url)
+    followed = 0
     try:
         with httpx.Client(
-            follow_redirects=True,
-            max_redirects=MAX_REDIRECTS,
+            follow_redirects=False,
             timeout=limits,
             trust_env=False,  # no proxy variable or .netrc credential of the process
             headers={"User-Agent": USER_AGENT},
         ) as client:
-            with client.stream("GET", url) as response:
-                final_url = str(response.url)
-                if not 200 <= response.status_code < 300:
-                    raise Problem(
-                        "source-unreachable",
-                        detail=(
-                            f"抓取 {url} 失败：HTTP {response.status_code} {response.reason_phrase}".rstrip()
-                        ),
+            while True:
+                check_host(current)
+                with client.stream("GET", current) as response:
+                    status = response.status_code
+                    location = response.headers.get("location")
+                    if status in REDIRECT_STATUSES and location:
+                        if followed >= MAX_REDIRECTS:
+                            raise Problem(
+                                "source-unreachable",
+                                detail=f"抓取 {url} 失败：重定向超过 {MAX_REDIRECTS} 次",
+                            )
+                        current = redirect_target(url, response, location)
+                        followed += 1
+                        continue
+                    if not 200 <= status < 300:
+                        raise Problem(
+                            "source-unreachable",
+                            detail=(f"抓取 {url} 失败：HTTP {status} {response.reason_phrase}".rstrip()),
+                        )
+                    declared = response.headers.get("content-length")
+                    if declared and declared.strip().isdigit() and int(declared) > max_bytes:
+                        raise Problem("source-too-large", detail=too_large(url, int(declared), max_bytes))
+                    media = response.headers.get("content-type", "").split(";", 1)[0].strip().lower()
+                    chunks = bytearray()
+                    for chunk in response.iter_bytes(chunk_size=FETCH_CHUNK):
+                        if time.monotonic() > deadline:
+                            raise timeout_problem(url, seconds)
+                        chunks.extend(chunk)
+                        if len(chunks) > max_bytes:
+                            raise Problem("source-too-large", detail=too_large(url, len(chunks), max_bytes))
+                    return Fetched(
+                        url=url,
+                        final_url=str(response.url),
+                        data=bytes(chunks),
+                        content_type=media,
+                        fetched_at=fetched_at_now(),
                     )
-                declared = response.headers.get("content-length")
-                if declared and declared.strip().isdigit() and int(declared) > max_bytes:
-                    raise Problem("source-too-large", detail=too_large(url, int(declared), max_bytes))
-                media = response.headers.get("content-type", "").split(";", 1)[0].strip().lower()
-                chunks = bytearray()
-                for chunk in response.iter_bytes(chunk_size=FETCH_CHUNK):
-                    if time.monotonic() > deadline:
-                        raise timeout_problem(url, seconds)
-                    chunks.extend(chunk)
-                    if len(chunks) > max_bytes:
-                        raise Problem("source-too-large", detail=too_large(url, len(chunks), max_bytes))
-                return Fetched(
-                    url=url,
-                    final_url=final_url,
-                    data=bytes(chunks),
-                    content_type=media,
-                    fetched_at=fetched_at_now(),
-                )
     except Problem:
         raise
     except httpx.TimeoutException as error:
@@ -179,6 +246,24 @@ def fetch(url, *, max_bytes, timeout=None):
     except (httpx.HTTPError, httpx.InvalidURL, ValueError) as error:
         reason = f"{type(error).__name__}: {error}" if str(error) else type(error).__name__
         raise Problem("source-unreachable", detail=f"抓取 {url} 失败：{reason}") from None
+
+
+def redirect_target(url, response, location):
+    """The absolute http(s) URL ``location`` of one redirect answers, validated the way the
+    imported URL was; a target that is not a plain http(s) URL is 502 ``source-unreachable``."""
+    try:
+        return validate_url(str(response.url.join(location)))
+    except Problem as error:
+        raise Problem(
+            "source-unreachable",
+            detail=f"抓取 {url} 失败：重定向地址无效（{error.detail}）",
+        ) from None
+    except (httpx.InvalidURL, ValueError) as error:
+        reason = f"{type(error).__name__}: {error}" if str(error) else type(error).__name__
+        raise Problem(
+            "source-unreachable",
+            detail=f"抓取 {url} 失败：重定向地址无效（{reason}）",
+        ) from None
 
 
 def timeout_problem(url, seconds, error=None):
