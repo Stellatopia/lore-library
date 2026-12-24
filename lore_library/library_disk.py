@@ -752,6 +752,12 @@ class DiskLibrary:
 
     # -- reads -------------------------------------------------------------------------
 
+    @property
+    def wiki_id(self):
+        """The identity of the library the object was opened for: the ``wiki_id`` of
+        ``config.md`` at the open; no write changes it."""
+        return self._wiki_id
+
     def config(self):
         """The front matter of ``config.md``: title, description, created, wiki_id, whatever was added."""
         self._usable()

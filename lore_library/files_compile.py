@@ -177,14 +177,19 @@ def empty_report(library_id, scope):
     }
 
 
-def usage_of(responses):
+def failed_usage(error):
+    """The same normalized usage as a successful reply, when a failed reply was readable."""
+    return ((error.record or {}).get("response") or {}).get("usage")
+
+
+def usage_of(usages):
     """The usage keys of every call added up. A call that reported none of a key puts ``null``
     there; no call at all is ``null``."""
-    if not responses:
+    if not usages:
         return None
     totals = {}
     for key in USAGE_KEYS:
-        values = [(response.usage or {}).get(key) for response in responses]
+        values = [(usage or {}).get(key) for usage in usages]
         totals[key] = None if any(value is None for value in values) else sum(values)
     totals["source"] = "provider"
     return totals
@@ -193,11 +198,21 @@ def usage_of(responses):
 # -- the survey ---------------------------------------------------------------------------------
 
 
+def _read_text(library, path):
+    """The UTF-8 text of ``path`` below the library. A file that is not UTF-8 raises the
+    ``UnicodeDecodeError`` with the library path on it, so the report can name the file."""
+    try:
+        return (library.path / path).read_text(encoding="utf-8")
+    except UnicodeDecodeError as error:
+        error.library_path = path
+        raise
+
+
 def _read_root(library, path):
     """The text of a file of the library root itself (``config.md``, ``schema.md``).
     TODO(主路径外): [L2d-2] #138 exposes no reader for the root files; this reads the path
     directly."""
-    return (library.path / path).read_text(encoding="utf-8")
+    return _read_text(library, path)
 
 
 def _schema_state(library, report):
@@ -238,9 +253,7 @@ def _survey(library, scope, warnings):
         path, fields = record["path"], record["frontmatter"]
         article_paths.append(path)
         try:
-            article = parse_article(
-                (library.path / path).read_text(encoding="utf-8"), posixpath.dirname(path)
-            )
+            article = parse_article(_read_text(library, path), posixpath.dirname(path))
         except (CitationError, FrontmatterError, UnicodeDecodeError):
             warnings.append(path)
             continue
@@ -318,14 +331,15 @@ def _json_object(text):
 # -- the plan -----------------------------------------------------------------------------------
 
 
-def plan_prompt(config, schema, uncovered, forced, readable, records):
+def plan_prompt(config, schema, uncovered, forced, readable, records, shown_chars, limit):
     """The prompt of the plan: the two root files in full, one line per item of the three lists,
     and the articles of the library as they are."""
     lines = [config, "", schema, "", "# 未被覆盖的来源"]
     for path in uncovered:
         record = records[path]
         lines.append(
-            f"- {path}，{record['title']}，{record['type']}，{record['line_count']} 行，{record['status']}"
+            f"- {path}，{record['title']}，{record['type']}，{record['line_count']} 行，"
+            f"{shown_chars[path]} 个字符，{record['status']}"
         )
     lines.append("# 被标记或过时的文章")
     for slug in sorted(forced):
@@ -346,6 +360,8 @@ def plan_prompt(config, schema, uncovered, forced, readable, records):
         "同一次计划里两篇文章的 slug 不能一样，也不能和上面“库里现有的文章”里的任何一个一样："
         "create 的 slug 是新的，update 的 slug 要在那张单子里。"
         "每一份未覆盖的来源要么在某篇文章的 sources 里，要么在 not_covered 里。"
+        f"一篇文章的 sources 加起来不超过 {limit} 个字符，按上面每个来源后面写的字符数相加；"
+        "超了就把其中一些分给别的文章，分不出去的放进 not_covered。"
         "被标记或过时的文章要么以 action=update 出现在 articles 里，要么在 drop 里。"
     )
     return "\n".join(lines)
@@ -1015,7 +1031,9 @@ def _failure_detail(library, error):
         strerror = error.strerror or str(error)
         return f"读写库里的文件失败（{where}：{strerror}）。看这个文件在不在、权限对不对。（原始错误：{raw}）"
     if isinstance(error, UnicodeDecodeError):
-        return f"库里的一个文件不是 UTF-8 文本。把它存成 UTF-8 再编译。（原始错误：{raw}）"
+        where = getattr(error, "library_path", None)
+        named = f"（{where}）" if where else ""
+        return f"库里的一个文件不是 UTF-8 文本{named}。把它存成 UTF-8 再编译。（原始错误：{raw}）"
     return f"编译程序自己出错了。（原始错误：{raw}）"
 
 
@@ -1026,7 +1044,8 @@ def _wiki_id_of(library, fallback=None):
     try:
         return str(library.config().get("wiki_id"))
     except LibraryError:
-        return str(fallback if fallback is not None else getattr(library, "_wiki_id", None))
+        held = fallback if fallback is not None else library.wiki_id
+        return "" if held is None else str(held)
 
 
 def generate(
@@ -1044,12 +1063,10 @@ def generate(
     is published, and the report says the code and the one sentence of the model module."""
     started = time.monotonic()
     report = empty_report(_wiki_id_of(library), scope)
-    responses = []
-    taken = 0  # every call, the failed ones included: ``model_calls`` is said of them all
+    usages = []
 
     def call(label, system, prompt, *, variant="", max_output_tokens=PLAN_MAX_OUTPUT_TOKENS):
-        nonlocal taken
-        taken += 1
+        usages.append(None)  # Count a failed call even if it returns no usage.
         try:
             response = model.complete(
                 ModelRequest(
@@ -1061,10 +1078,14 @@ def generate(
                 )
             )
         except ModelError as error:  # the failed call is recorded all the same
+            usages[-1] = failed_usage(error)
             if error.record is not None and run is not None:
                 run.add_call(error.record)
             raise
-        responses.append(response)
+        if response.record.get("outcome") == "replayed":
+            usages.pop()  # Keep the replay in the audit log, outside provider totals.
+        else:
+            usages[-1] = response.usage
         if run is not None:
             run.add_call(response.record)
         _note_model_mismatch(report, response.record)
@@ -1093,8 +1114,8 @@ def generate(
     except Exception:
         commit = None
     report.update(
-        model_calls=taken,
-        usage=usage_of(responses),
+        model_calls=len(usages),
+        usage=usage_of(usages),
         duration_s=round(time.monotonic() - started, 1),
         revision=revision,
         commit=commit,
@@ -1156,7 +1177,7 @@ def _compile(library, hooks, scope, report, call, env):
         shown_chars[path] = len(shown[path][0])
 
     # -- step 2: the plan ----------------------------------------------------------------------
-    prompt = plan_prompt(config, schema, uncovered, flagged | stale, readable, records)
+    prompt = plan_prompt(config, schema, uncovered, flagged | stale, readable, records, shown_chars, limit)
     reply = call("plan", SYSTEM, prompt)
     plan, why = _json_object(reply)
     if plan is None:
@@ -1291,7 +1312,7 @@ def _write_article(
     existing = None
     if planned["action"] == "update":
         held = readable.get(slug)
-        existing = (library.path / held["path"]).read_text(encoding="utf-8") if held else None
+        existing = _read_text(library, held["path"]) if held else None
     prompt = write_prompt(config, schema, planned, readable, records, shown, existing)
     _assemble.notes = []
     reply = call(
@@ -1473,7 +1494,7 @@ def _publish(
             if moved(path):
                 skipped_here(slug, path)
                 continue
-            text = (library.path / path).read_text(encoding="utf-8")
+            text = _read_text(library, path)
             if deleted:
                 cleaned = remove_links_to_deleted(text, deleted)
                 if cleaned != text:
@@ -1484,7 +1505,7 @@ def _publish(
             if slug in deleted or slug in written or slug in backlinks:
                 continue
             path = held["path"]
-            text = (library.path / path).read_text(encoding="utf-8")
+            text = _read_text(library, path)
             cleaned = remove_links_to_deleted(text, deleted)
             if cleaned != text:
                 if moved(path):

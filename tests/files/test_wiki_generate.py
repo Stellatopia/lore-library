@@ -1232,6 +1232,22 @@ def test_the_plan_prompt_tells_how_to_write_a_slug(compiled):
     assert "也不能和上面“库里现有的文章”里的任何一个一样" in prompt
 
 
+def test_the_plan_prompt_tells_how_long_the_sources_of_one_article_may_be(compiled, monkeypatch):
+    client, library_id, model, paths = compiled
+    monkeypatch.setenv("LORE_LIBRARY_COMPILE_INPUT_CHARS", "123456")
+    model.replies = {"plan": plan_reply(paths), f"write:{SLUG}": write_reply(paths)}
+
+    report = generate(client, library_id).json()
+
+    assert report["published"] is True
+    prompt = model.prompts["plan"]
+    library = client.app.state.libraries.get(library_id)
+    line = [item for item in prompt.splitlines() if item.startswith(f"- {paths[0]}，")][0]
+    assert f"{shown_chars_of(library, [paths[0]])} 个字符" in line  # the size the check counts
+    assert "一篇文章的 sources 加起来不超过 123456 个字符" in prompt  # and the limit itself
+    assert "分给别的文章" in prompt and "分不出去的放进 not_covered" in prompt
+
+
 def test_a_report_of_a_duplicate_slug_names_both_articles(compiled):
     client, library_id, model, paths = compiled
     plan = json.loads(plan_reply(paths))
@@ -1527,6 +1543,36 @@ def test_a_failed_write_keeps_the_old_article_and_publishes_nothing(monkeypatch,
 # -- a call to the model that fails -------------------------------------------------------------
 
 
+@pytest.mark.parametrize("reported", [True, False])
+def test_failed_write_usage_is_included_or_left_unknown(monkeypatch, tmp_path, reported):
+    def reply(text, finish, usage):
+        return say(
+            {
+                "choices": [{"message": {"content": text}, "finish_reason": finish}],
+                "usage": usage,
+            }
+        )
+
+    with http_compiled(monkeypatch, tmp_path) as (client, library_id, server, paths):
+        server.script.extend(
+            [
+                reply(plan_reply(paths), "stop", {"prompt_tokens": 10, "completion_tokens": 5}),
+                reply(
+                    "partial", "length", {"prompt_tokens": 17, "completion_tokens": 23} if reported else None
+                ),
+            ]
+        )
+        report = generate(client, library_id).json()
+        assert report["failure_reason"] == "runtime-failed"
+        assert report["model_calls"] == 2
+        assert report["usage"]["input_tokens"] == (27 if reported else None)
+        assert report["usage"]["output_tokens"] == (28 if reported else None)
+        assert report["usage"]["cached_tokens"] is None
+        run = client.get(f"/v1/runs/{report['run_id']}").json()
+        assert run["usage"] == report["usage"]
+        assert [row["outcome"] for row in run["calls"]] == ["ok", "failed"]
+
+
 @pytest.mark.parametrize("code", ["runtime-rejected", "runtime-failed", "runtime-unavailable"])
 def test_a_failing_model_fails_the_compile_without_publishing(monkeypatch, tmp_path, code):
     failing = ErroringModel(code)
@@ -1697,6 +1743,52 @@ def test_generate_says_in_chinese_what_broke_when_schema_md_is_missing(compiled)
     assert "schema.md" in detail
     assert "文件" in detail
     assert "FileNotFoundError" in detail
+
+
+def test_generate_names_the_file_that_is_not_utf8_and_the_encoding_problem(compiled):
+    client, library_id, model, paths = compiled
+    library = library_of(client, library_id)
+    (library.path / "schema.md").write_bytes(b"\xff\xfe not utf-8\n")
+
+    report = generate(client, library_id).json()
+
+    assert report["status"] == "failed"
+    assert report["failure_reason"] == "internal-error"
+    detail = report["failure_detail"]
+    assert detail[0] >= "\u4e00"
+    assert "不是 UTF-8 文本" in detail
+    assert str(library.path) not in detail
+    assert "schema.md" in detail
+    assert "UnicodeDecodeError" in detail
+    assert "can't decode" in detail
+
+
+def test_the_library_object_exposes_the_wiki_id_it_was_opened_for(compiled):
+    client, library_id, model, paths = compiled
+    library = library_of(client, library_id)
+
+    assert library.wiki_id == library_id
+    with pytest.raises(AttributeError):
+        library.wiki_id = "another"
+
+
+def test_the_compile_falls_back_to_the_public_wiki_id_and_leaves_an_unknown_one_empty():
+    from lore_library.files_compile import _wiki_id_of
+    from lore_library.library_git import LibraryError
+
+    class UnreadableConfig:
+        wiki_id = "the-opened-library"
+
+        def config(self):
+            raise LibraryError("not-a-library", "config.md cannot be read")
+
+    assert _wiki_id_of(UnreadableConfig()) == "the-opened-library"
+    assert _wiki_id_of(UnreadableConfig(), fallback="from-the-path") == "from-the-path"
+
+    class NeverOpened(UnreadableConfig):
+        wiki_id = None
+
+    assert _wiki_id_of(NeverOpened()) == ""  # not the string "None"
 
 
 def test_generate_says_in_chinese_when_git_sync_fails(compiled, monkeypatch):
