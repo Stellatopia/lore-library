@@ -906,3 +906,17 @@ def test_unreadable_qmd_output_is_unavailable_for_search_and_ask(asked, monkeypa
     assert body["failure_reason"] == "runtime-unavailable" and body["qmd_unavailable"]
     assert not model.requests
     assert "unexpected diagnostic" not in str(read_run(client, body))
+
+
+@pytest.mark.parametrize("answer", ["", None, "  ", "[E1]", "[A1]", " [A1] [E1] "])
+def test_empty_or_marker_only_answer_has_no_references(asked, answer):
+    client, library_id, library, fake, model, paths = asked
+    model.replies = [answer_json("answered", answer)]
+
+    body = ask(client, library_id).json()
+
+    assert body["grounding_status"] == "insufficient_evidence"
+    assert body["answer"] == files_ask.INSUFFICIENT_ANSWER
+    assert body["references"] == body["articles"] == []
+    assert body["run_ok"] and body["model_calls"] == 1
+    assert read_run(client, body)["grounding_status"] == "insufficient_evidence"
