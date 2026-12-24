@@ -48,9 +48,10 @@ class SearchQmd:
         if args[0] == "search":
             if self.fail_search:
                 return 1, "search failed"
-            query = args[1]
-            collection = args[3]
-            top_k = int(args[5])
+            assert args[7] == "--"
+            query = args[8]
+            collection = args[2]
+            top_k = int(args[4])
             self.searches.append((collection, query, top_k))
             value = self.results.get((collection, query), [])
             value = value() if callable(value) else value
