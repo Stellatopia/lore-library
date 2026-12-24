@@ -275,6 +275,114 @@ def test_a_citation_that_does_not_verify_is_repaired_once(compiled):
     assert model.labels == ["plan", f"write:{SLUG}", f"write:{SLUG}:repair"]
 
 
+def test_the_write_prompt_says_how_to_turn_shown_lines_into_a_quote(compiled):
+    client, library_id, model, paths = compiled
+    model.replies = {"plan": plan_reply(paths), f"write:{SLUG}": write_reply(paths)}
+
+    assert generate(client, library_id).json()["published"] is True
+
+    prompt = model.prompts[f"write:{SLUG}"]
+    assert "只写 L<行号>| 后面的内容，不要带 L<行号>| 前缀" in prompt
+    assert "quote 是 start_line 到 end_line 里连续的一段原文" in prompt
+
+
+def test_a_quote_whose_line_is_off_by_one_is_repaired_with_the_line_it_is_on(compiled):
+    client, library_id, model, paths = compiled
+    model.replies = {
+        "plan": plan_reply(paths),
+        f"write:{SLUG}": one_article_reply(
+            paths[0], "全职员工每个工作日工作八小时。", body="八小时工作制。[^k1]\n", start_line=2
+        ),
+        f"write:{SLUG}:repair": write_reply(paths),
+    }
+
+    report = generate(client, library_id).json()
+
+    assert report["status"] == "completed"
+    assert report["articles"][0]["attempts"] == 2
+    repair_prompt = model.prompts[f"write:{SLUG}:repair"]
+    assert "k1: quote_not_found，the quote is not in the cited lines；" in repair_prompt
+    assert "这条 quote 实际在来源正文的 L1（回复里标的是 L2–L2）" in repair_prompt
+    assert "按上面来源的 L<行号>| 重新对照行号和 quote" in repair_prompt
+
+
+def test_a_quote_that_skips_a_line_is_repaired_with_the_lines_it_lies_on(compiled):
+    client, library_id, model, paths = compiled
+    rules = upload_source(
+        client, library_id, "rules.md", "第一条 考勤制度。\n第二条 中间的一行。\n第三条 加班规定。\n"
+    )
+    plan = json.loads(plan_reply([rules]))
+    plan["not_covered"] = [
+        {"path": paths[0], "reason": "先不覆盖"},
+        {"path": paths[1], "reason": "先不覆盖"},
+    ]
+    whole = "第一条 考勤制度。\n第二条 中间的一行。\n第三条 加班规定。"
+    model.replies = {
+        "plan": json.dumps(plan, ensure_ascii=False),
+        f"write:{SLUG}": one_article_reply(
+            rules,
+            "第一条 考勤制度。\n第三条 加班规定。",
+            body="考勤与加班。[^k1]\n",
+            start_line=1,
+            end_line=3,
+        ),
+        f"write:{SLUG}:repair": one_article_reply(
+            rules, whole, body="考勤与加班。[^k1]\n", start_line=1, end_line=3
+        ),
+    }
+
+    report = generate(client, library_id).json()
+
+    assert report["status"] == "completed"
+    assert report["articles"][0]["attempts"] == 2
+    repair_prompt = model.prompts[f"write:{SLUG}:repair"]
+    assert "这条 quote 不是连续的一段原文：它的各行分别出现在 L1、L3" in repair_prompt
+    assert "quote 必须是 start_line 到 end_line 里连续的一段原文" in repair_prompt
+
+
+def test_a_quote_with_l_line_labels_is_repaired_by_dropping_them(compiled):
+    client, library_id, model, paths = compiled
+    model.replies = {
+        "plan": plan_reply(paths),
+        f"write:{SLUG}": one_article_reply(
+            paths[0], "L1|全职员工每个工作日工作八小时。", body="八小时工作制。[^k1]\n"
+        ),
+        f"write:{SLUG}:repair": write_reply(paths),
+    }
+
+    report = generate(client, library_id).json()
+
+    assert report["status"] == "completed"
+    repair_prompt = model.prompts[f"write:{SLUG}:repair"]
+    assert "这条 quote 实际在来源正文的 L1（回复里标的是 L1–L1）" in repair_prompt
+    assert "quote 里不要带 L<行号>| 前缀，只写行号后面的原文" in repair_prompt
+
+
+def test_a_citation_names_body_lines_after_the_lore_front_matter(compiled):
+    client, library_id, model, paths = compiled
+    rules = upload_source(
+        client, library_id, "rules.md", "第一条 考勤制度。\n第二条 中间的一行。\n第三条 加班规定。\n"
+    )
+    plan = json.loads(plan_reply([rules]))
+    plan["not_covered"] = [
+        {"path": paths[0], "reason": "先不覆盖"},
+        {"path": paths[1], "reason": "先不覆盖"},
+    ]
+    model.replies = {
+        "plan": json.dumps(plan, ensure_ascii=False),
+        f"write:{SLUG}": one_article_reply(
+            rules, "第三条 加班规定。", body="加班规定。[^k1]\n", start_line=3, end_line=3
+        ),
+    }
+
+    report = generate(client, library_id).json()
+
+    assert report["status"] == "completed"
+    assert report["articles"][0]["attempts"] == 1
+    library = client.app.state.libraries.get(library_id)
+    assert library.read_source(rules).line_offset > 0  # the lore front matter is above the body
+
+
 def test_a_citation_that_never_verifies_leaves_the_article_out(compiled):
     client, library_id, model, paths = compiled
     model.replies = {
@@ -585,13 +693,23 @@ def two_article_plan(paths):
     }
 
 
-def one_article_reply(path, quote, title="加班规定", summary="加班的批准。", body=None):
+def one_article_reply(
+    path, quote, title="加班规定", summary="加班的批准。", body=None, start_line=1, end_line=None
+):
     return json.dumps(
         {
             "title": title,
             "summary": summary,
             "body": body or "加班需要部门负责人批准。[^k1]\n",
-            "citations": [{"key": "k1", "path": path, "start_line": 1, "end_line": 1, "quote": quote}],
+            "citations": [
+                {
+                    "key": "k1",
+                    "path": path,
+                    "start_line": start_line,
+                    "end_line": start_line if end_line is None else end_line,
+                    "quote": quote,
+                }
+            ],
             "tags": [],
             "aliases": [],
             "confidence": "high",

@@ -39,6 +39,7 @@ from lore_library import frontmatter
 from lore_library.citations import (
     CitationError,
     check_citation,
+    locate_quote,
     make_citation,
     parse_article,
     render_definition,
@@ -72,6 +73,7 @@ CATEGORY_DIRS = {"concept": "concepts", "topic": "topics", "reference": "referen
 CONFIDENCE = ("high", "medium-high", "medium", "medium-low", "low")
 VOLATILITY = ("hot", "warm", "cold")
 SLUG = re.compile(r"[a-z][a-z0-9-]{0,59}")
+LINE_LABEL = re.compile(r"^L[0-9]+\|", re.MULTILINE)
 WRITE_ATTEMPTS = 2  # one write and one repair, no more
 # The plan keeps its 16000-token budget. A write asks up to the output ceiling and the model
 # setting bounds it: 16384 by default, 32768 when configured for a model that supports it.
@@ -586,8 +588,9 @@ def write_prompt(config, schema, planned, readable, records, shown, existing_tex
     lines.append(
         "# 任务\n综合着写，解释、串起来，不照抄；来源说法不一致时把分歧写出来，不替人选边。"
         f"每个事实句的句末带一个或几个引用，形如 [^k1]；{CITATION_KEY_RULE}"
-        "citations 里的 quote 从给出的行里照抄，"
-        "start_line、end_line 是这几行。只引用给过的行。来源的状态和有效期照实写；"
+        "citations 里的 quote 从给出的行里照抄原文，只写 L<行号>| 后面的内容，不要带 L<行号>| 前缀；"
+        "start_line、end_line 用这些行前面的 L 标签数字，quote 是 start_line 到 end_line 里连续的一段原文。"
+        "只引用给过的行。来源的状态和有效期照实写；"
         "一份来源被另一份取代的，写明旧的规定到哪天为止、新的从哪天起，新旧都引用。"
         "引用别的文章写 [[slug|名字]]。文章的语言跟着来源走。语气是知识库，不是博客。"
         "回一个 JSON 对象：title、summary、body、citations（key、path、start_line、end_line、quote）、"
@@ -1150,6 +1153,62 @@ def _compile(library, hooks, scope, report, call, env):
     )
 
 
+def _citation_entry(given, key):
+    """The entry of ``citations`` in the reply that ``key`` names, or None."""
+    citations = given.get("citations") if isinstance(given, dict) else None
+    if not isinstance(citations, list) or not isinstance(key, str):
+        return None
+    for entry in citations:
+        if isinstance(entry, dict) and entry.get("key") == key:
+            return entry
+    return None
+
+
+def _quote_hint(library, given, error):
+    """The extra sentence of a ``quote_not_found`` error: where the quote of the reply lies in
+    the body of its source, by the numbers the L labels carry, and what to change."""
+    entry = _citation_entry(given, error.get("key"))
+    if entry is None:
+        return ""
+    path, quote = entry.get("path"), entry.get("quote")
+    if not isinstance(path, str) or not isinstance(quote, str):
+        return ""
+    try:
+        source = library.raw_source(path)
+    except Exception:
+        return ""
+    clean = LINE_LABEL.sub("", quote)
+    note = "；quote 里不要带 L<行号>| 前缀，只写行号后面的原文" if clean != quote else ""
+    location = locate_quote(source.body, clean)
+    if location is None:
+        return note + "；quote 在来源正文里找不到，逐字照抄来源里的原文，不要改字或漏字"
+    if location.contiguous:
+        first, last = location.lines[0], location.lines[-1]
+        where = f"L{first}" if first == last else f"L{first}–L{last}"
+        return (
+            f"{note}；这条 quote 实际在来源正文的 {where}（回复里标的是 L{entry.get('start_line')}–"
+            f"L{entry.get('end_line')}）；把 start_line、end_line 改成实际行号，quote 照抄这一段"
+        )
+    named = "、".join(f"L{line}" for line in location.lines)
+    return (
+        f"{note}；这条 quote 不是连续的一段原文：它的各行分别出现在 {named}；"
+        "quote 必须是 start_line 到 end_line 里连续的一段原文，把中间的行也抄上，"
+        "或把行号和 quote 缩到其中一段连续的行"
+    )
+
+
+def _repair_detail(library, given, errors):
+    """One line per error of a reply to repair; a ``quote_not_found`` names the lines of the
+    source the quote it gave actually lies on, and what to write there instead."""
+    lines = []
+    for error in errors:
+        line = f"{error['key'] or '-'}: {error['code']}，{error['detail']}"
+        if error["code"] == "quote_not_found":
+            line += _quote_hint(library, given, error)
+        lines.append(line)
+    return "\n".join(lines)
+
+
 def _write_article(
     library, planned, readable, records, shown, categories_of, call, config, schema, vocabulary
 ):
@@ -1212,13 +1271,18 @@ def _write_article(
         attempts += 1
         if attempts > WRITE_ATTEMPTS:
             break
-        detail = "\n".join(f"{error['key'] or '-'}: {error['code']}，{error['detail']}" for error in errors)
+        detail = _repair_detail(library, given, errors)
         last = f"\n\n# 上一次的回复\n{json.dumps(given, ensure_ascii=False)}"
         guidance = f"\n\n# 正确格式\n{CITATION_KEY_RULE}\n{_relation_instruction(_citation_keys_of(given))}"
+        ask = (
+            f"\n\n# 错误清单\n{detail}\n把每一个错误改掉，再回一个 JSON 对象。"
+            "对每一个被拒的引用，按上面来源的 L<行号>| 重新对照行号和 quote："
+            "行号用 L 标签上的数字，quote 只写 L<行号>| 后面的连续原文。"
+        )
         reply = call(
             f"write:{slug}:repair",
             SYSTEM,
-            prompt + last + f"\n\n# 错误清单\n{detail}\n把每一个错误改掉，再回一个 JSON 对象。" + guidance,
+            prompt + last + ask + guidance,
             variant=LOW,
             max_output_tokens=WRITE_MAX_OUTPUT_TOKENS,
         )
