@@ -284,6 +284,96 @@ def test_the_write_prompt_says_how_to_turn_shown_lines_into_a_quote(compiled):
     prompt = model.prompts[f"write:{SLUG}"]
     assert "只写 L<行号>| 后面的内容，不要带 L<行号>| 前缀" in prompt
     assert "quote 是 start_line 到 end_line 里连续的一段原文" in prompt
+    assert "quote 必须从给出的 L<行号>| 行逐字照抄，覆盖 start_line 到 end_line 里连续的一段" in prompt
+    assert "不要截断跨行句子或只取其中部分行" in prompt
+    assert "PDF 断行处保留来源里的行尾连字符原样，不要去掉、添加连字符或合并断词" in prompt
+    assert "遇到 ## Page N 页面标记等中间行" in prompt
+    assert "要么把该行原样包含在 quote 里，要么把引用缩到不含标记的连续一段" in prompt
+    assert "不要跳过中间行拼接" in prompt
+    assert "回复必须是合法 JSON；字符串里的换行写成转义 \\n，不要直接放原始换行" in prompt
+
+
+def test_the_repair_prompt_keeps_the_quote_rules_and_the_not_found_hint(compiled):
+    client, library_id, model, paths = compiled
+    model.replies = {
+        "plan": plan_reply(paths),
+        f"write:{SLUG}": write_reply(paths, quote_ok=False),
+        f"write:{SLUG}:repair": write_reply(paths),
+    }
+
+    report = generate(client, library_id).json()
+
+    assert report["status"] == "completed"
+    assert report["articles"][0]["attempts"] == 2
+    repair_prompt = model.prompts[f"write:{SLUG}:repair"]
+    rules = [
+        "回复必须是合法 JSON；字符串里的换行写成转义 \\n，不要直接放原始换行",
+        "quote 必须从给出的 L<行号>| 行逐字照抄，覆盖 start_line 到 end_line 里连续的一段",
+        "不要截断跨行句子或只取其中部分行",
+        "PDF 断行处保留来源里的行尾连字符原样，不要去掉、添加连字符或合并断词",
+        "遇到 ## Page N 页面标记等中间行",
+        "要么把该行原样包含在 quote 里，要么把引用缩到不含标记的连续一段",
+        "不要跳过中间行拼接",
+    ]
+    for rule in rules:
+        assert rule in repair_prompt
+    hint = repair_prompt.split("# 错误清单", 1)[1]
+    assert "quote 在来源正文里找不到，逐字照抄来源里的原文，不要改字或漏字" in hint
+    for rule in rules[1:]:
+        assert rule in hint
+
+
+def test_a_quote_that_drops_the_line_break_hyphen_is_refused_and_told_why(compiled):
+    client, library_id, model, paths = compiled
+    paper = upload_source(client, library_id, "paper.md", "PDF 断行保留 perfor-\nmance 这个词。\n")
+    plan = json.loads(plan_reply([paper]))
+    plan["not_covered"] = [{"path": path, "reason": "先不覆盖"} for path in paths]
+    model.replies = {
+        "plan": json.dumps(plan, ensure_ascii=False),
+        f"write:{SLUG}": one_article_reply(
+            paper, "PDF 断行保留 performance 这个词。", start_line=1, end_line=2
+        ),
+        f"write:{SLUG}:repair": one_article_reply(
+            paper, "PDF 断行保留 perfor-\nmance 这个词。", start_line=1, end_line=2
+        ),
+    }
+
+    report = generate(client, library_id).json()
+
+    assert report["status"] == "completed"
+    assert report["articles"][0]["attempts"] == 2
+    repair_prompt = model.prompts[f"write:{SLUG}:repair"]
+    assert "k1: quote_not_found，the quote is not in the cited lines" in repair_prompt
+    assert "PDF 断行处保留来源里的行尾连字符原样" in repair_prompt.split("# 错误清单", 1)[1]
+
+
+def test_a_quote_that_skips_a_page_marker_is_refused_and_told_why(compiled):
+    client, library_id, model, paths = compiled
+    pages = upload_source(
+        client,
+        library_id,
+        "report.md",
+        "## Page 1\n第一页的规定。\n## Page 2\n第二页的规定。\n",
+    )
+    plan = json.loads(plan_reply([pages]))
+    plan["not_covered"] = [{"path": path, "reason": "先不覆盖"} for path in paths]
+    model.replies = {
+        "plan": json.dumps(plan, ensure_ascii=False),
+        f"write:{SLUG}": one_article_reply(pages, "第一页的规定。第二页的规定。", start_line=2, end_line=4),
+        f"write:{SLUG}:repair": one_article_reply(
+            pages, "第一页的规定。## Page 2 第二页的规定。", start_line=2, end_line=4
+        ),
+    }
+
+    report = generate(client, library_id).json()
+
+    assert report["status"] == "completed"
+    assert report["articles"][0]["attempts"] == 2
+    repair_prompt = model.prompts[f"write:{SLUG}:repair"]
+    assert "k1: quote_not_found，the quote is not in the cited lines" in repair_prompt
+    hint = repair_prompt.split("# 错误清单", 1)[1]
+    assert "遇到 ## Page N 页面标记等中间行" in hint
+    assert "不要跳过中间行拼接" in hint
 
 
 def test_a_quote_whose_line_is_off_by_one_is_repaired_with_the_line_it_is_on(compiled):
