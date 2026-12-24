@@ -238,6 +238,7 @@ STOCK_CLAIM = re.compile(
     r"(?<![\d.])(\d+(?:\.\d+)?)\s*(罐|瓶|箱|斤|件|袋|盒|桶|吨|克|千克|公斤|升|个)(?![\dA-Za-z])"
 )
 DATE_CLAIM = re.compile(r"(?<![\d-])(\d{4}-\d{2}-\d{2})(?![\d-])")
+DATE_PREFIX = re.compile(r"\A\s*(\d{4}-\d{2}-\d{2})[:：]")
 WAREHOUSE_CLAIM = re.compile(r"(?<![A-Za-z0-9])b(\d+)(?![A-Za-z0-9])", re.IGNORECASE)
 MARKER = re.compile(r"\[E([0-9]{1,3})\]")
 SENTENCE_BREAK = re.compile(r"[。！？!?；;\n]")
@@ -247,8 +248,17 @@ def _stock_claims(text):
     return [(match.group(1), match.group(2)) for match in STOCK_CLAIM.finditer(text)]
 
 
+def _date_matches(text):
+    """DATE_CLAIM matches outside an answer-date prefix ``YYYY-MM-DD:`` at the start."""
+    prefix = DATE_PREFIX.match(text)
+    prefix_span = prefix.span(1) if prefix else None
+    for match in DATE_CLAIM.finditer(text):
+        if match.span(1) != prefix_span:
+            yield match
+
+
 def _date_claims(text):
-    return DATE_CLAIM.findall(text)
+    return [match.group(1) for match in _date_matches(text)]
 
 
 def _warehouse_claims(text):
@@ -256,7 +266,11 @@ def _warehouse_claims(text):
 
 
 def check_answer_facts(answer, *, label="答案"):
-    """The answer states exactly the stock, the date and the warehouse of the synthetic source."""
+    """The answer states exactly the stock, the date and the warehouse of the synthetic source.
+
+    An answer-date prefix ``YYYY-MM-DD:`` (or ``YYYY-MM-DD：``) at the start is an answer
+    timestamp, not the stocktake date; the body must still state the stocktake date.
+    """
     if not isinstance(answer, str) or not answer.strip():
         raise AssertionError(f"{label}为空")
     stock = _stock_claims(answer)
@@ -300,7 +314,7 @@ def _fact_occurrences(text):
     for match in STOCK_CLAIM.finditer(text):
         if (match.group(1), match.group(2)) == (EXPECTED_STOCK, EXPECTED_UNIT):
             occurrences.append((match.start(), match.end(), "stock"))
-    for match in DATE_CLAIM.finditer(text):
+    for match in _date_matches(text):
         if match.group(1) == EXPECTED_DATE:
             occurrences.append((match.start(), match.end(), "date"))
     for match in WAREHOUSE_CLAIM.finditer(text):
