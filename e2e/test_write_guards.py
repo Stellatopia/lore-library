@@ -164,7 +164,11 @@ def test_pdf_limit_accepts_exact_bytes_and_refuses_one_more(target, session):
     document = Canvas(buffer)
     document.drawString(72, 720, "Synthetic ledger 286: 92 packs")
     document.save()
-    data = (buffer.getvalue() + b"\n%").ljust(limit, b"x")
+    # Whitespace inside the trailer dictionary changes neither xref offsets nor the EOF marker.
+    prefix, marker, tail = buffer.getvalue().rpartition(b"trailer\n<<")
+    assert marker and tail.endswith(b"%%EOF\n")
+    padded = (prefix + marker).ljust(limit - len(tail), b" ")
+    data = padded + tail
     assert len(data) == limit
     original = git.head()
     item = _upload(page, read, api, "exact.pdf", data)
@@ -176,5 +180,5 @@ def test_pdf_limit_accepts_exact_bytes_and_refuses_one_more(target, session):
     assert Path("lore/sources/papers", Path(item["path"]).stem + ".json") in before["attachments"]
 
     _back_to_library(page, name)
-    _upload(page, read, api, "over.pdf", data + b"x", reject=True)
+    _upload(page, read, api, "over.pdf", padded + b" " + tail, reject=True)
     assert _snapshot(read, api, git) == before
