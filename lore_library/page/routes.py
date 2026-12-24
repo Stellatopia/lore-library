@@ -882,7 +882,7 @@ async def rebuild_index_page(request: Request, library_id: str):
 async def compile_page(request: Request, library_id: str):
     library = request.app.state.libraries.get(library_id)
     form = await form_text(request)
-    scope = form.get("scope") or "incremental"
+    scope = form.get("scope", "incremental")
     if scope not in ("incremental", "all"):
         raise Problem("invalid-input")
     report = await run_in_threadpool(
