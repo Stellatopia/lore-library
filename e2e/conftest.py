@@ -56,12 +56,14 @@ class BrowserSession:
                 self._trace_stopped = True
 
 
-@pytest.fixture
-def target():
+@pytest.fixture(scope="session")
+def target(request):
     """The gate, loopback address and isolation of the service, checked before any write."""
     reason = skip_reason()
     if reason is not None:
         pytest.skip(reason)
+    if hasattr(request.config, "workerinput"):
+        pytest.fail("真实页面测试只允许串行执行，请传 -n 0")
     try:
         base_url = validate_base_url(os.environ.get(BASE_URL_ENV, ""))
     except IsolationError as error:
