@@ -57,6 +57,11 @@ SOURCE_PATH = "raw/articles/2032-04-18-zheron252q-stock.md"
 ARTICLE_PATH = "wiki/references/zheron252q-stock.md"
 SOURCE_TEXT = "# 测试仓库存量记录\n\nzheron252q 的库存是 37 罐。\n\n盘点日期是 2032-04-18，库房代号是 b7。\n"
 GOOD_ANSWER = "zheron252q 的库存是 37 罐 [E1]；盘点日期是 2032-04-18，库房代号是 b7 [E2]。"
+DATED_ANSWER = "2026-12-25：" + GOOD_ANSWER
+REPORTED_DATED_ANSWER = (
+    "2026-12-25：zheron252q 的库存是 37 罐 [E1]，盘点日期是 2032-04-18，"
+    "库房代号是 b7 [E2]。来源状态均为现行 [E1][E2]。"
+)
 
 
 def source_read(start_line, end_line):
@@ -203,6 +208,75 @@ def test_a_wrong_answer_fact_is_refused_on_the_backend_and_the_page(answer):
         check_page_answer(GOOD_ANSWER, answer, good_references())
     assert "stock" not in supported_facts("库存是 137 罐。")
     assert supported_facts("库存是 137 罐。") == set()
+
+
+@pytest.mark.parametrize(
+    "prefix",
+    [
+        pytest.param("2026-12-25：", id="fullwidth-colon"),
+        pytest.param("2026-12-25:", id="ascii-colon"),
+        pytest.param("  2026-12-25：", id="leading-spaces"),
+        pytest.param("\n2026-12-25:", id="leading-newline"),
+    ],
+)
+def test_an_answer_date_prefix_passes_with_the_body_stocktake_date(prefix):
+    answer = prefix + GOOD_ANSWER
+    check_answer_facts(answer)
+    assert supported_facts(answer) == {"stock", "date", "warehouse"}
+    assert fact_marker(answer, "stock") == "E1"
+    assert fact_marker(answer, "date") == "E2"
+    assert fact_marker(answer, "warehouse") == "E2"
+    check_page_answer(answer, answer, good_references())
+    check_page_answer(answer, GOOD_ANSWER, good_references())
+
+
+def test_the_reported_answer_with_a_date_prefix_passes_and_keeps_its_fact_markers():
+    check_answer_facts(REPORTED_DATED_ANSWER)
+    assert supported_facts(REPORTED_DATED_ANSWER) == {"stock", "date", "warehouse"}
+    assert fact_marker(REPORTED_DATED_ANSWER, "stock") == "E1"
+    assert fact_marker(REPORTED_DATED_ANSWER, "date") == "E2"
+    assert fact_marker(REPORTED_DATED_ANSWER, "warehouse") == "E2"
+    check_page_answer(REPORTED_DATED_ANSWER, REPORTED_DATED_ANSWER, good_references())
+
+
+def test_a_date_prefix_alone_does_not_count_as_the_stocktake_date():
+    answer = "2026-12-25：zheron252q 的库存是 37 罐 [E1]，库房代号是 b7 [E2]。"
+    assert supported_facts("2026-12-25：") == set()
+    with pytest.raises(AssertionError, match="没有写明盘点日期"):
+        check_answer_facts(answer)
+    with pytest.raises(AssertionError, match="没有写明盘点日期"):
+        check_page_answer(answer, GOOD_ANSWER, good_references())
+    with pytest.raises(AssertionError, match="没有写明盘点日期"):
+        check_page_answer(GOOD_ANSWER, answer, good_references())
+
+
+def test_a_prefix_with_the_expected_date_is_still_only_a_timestamp():
+    answer = "2032-04-18：zheron252q 的库存是 37 罐 [E1]，库房代号是 b7 [E2]。"
+    assert supported_facts(answer) == {"stock", "warehouse"}
+    with pytest.raises(AssertionError, match="没有写明盘点日期"):
+        check_answer_facts(answer)
+    dated = "2032-04-18：" + GOOD_ANSWER
+    check_answer_facts(dated)
+    assert fact_marker(dated, "date") == "E2"
+
+
+@pytest.mark.parametrize(
+    "answer",
+    [
+        pytest.param(DATED_ANSWER.replace("2032-04-18", "2032-04-19"), id="wrong-body-date"),
+        pytest.param(DATED_ANSWER + "复核日期 2032-04-19。", id="extra-wrong-date"),
+        pytest.param(DATED_ANSWER + "复核日期 2032-04-19，再次确认 2032-04-19。", id="duplicate-wrong-date"),
+        pytest.param("2026-12-25 " + GOOD_ANSWER, id="start-date-without-colon"),
+        pytest.param("盘点记录 2026-12-25：" + GOOD_ANSWER, id="date-colon-outside-start"),
+    ],
+)
+def test_a_date_prefix_does_not_allow_a_wrong_stocktake_date(answer):
+    with pytest.raises(AssertionError, match="盘点日期不对"):
+        check_answer_facts(answer)
+    with pytest.raises(AssertionError, match="盘点日期不对"):
+        check_page_answer(answer, GOOD_ANSWER, good_references())
+    with pytest.raises(AssertionError, match="盘点日期不对"):
+        check_page_answer(GOOD_ANSWER, answer, good_references())
 
 
 def test_a_title_only_reference_is_refused_even_when_it_is_the_source_heading():
