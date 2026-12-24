@@ -544,9 +544,7 @@ def test_a_listing_that_asks_what_the_root_does_not_list_is_invalid_input(files_
 
 
 @pytest.mark.parametrize("parameter", ["limit", "offset"])
-def test_a_listing_parameter_of_too_many_digits_is_invalid_input_and_writes_nothing(
-    files_client, parameter
-):
+def test_a_listing_parameter_of_too_many_digits_is_invalid_input_and_writes_nothing(files_client, parameter):
     """#344: a decimal string beyond what Python parses as an int is 422, never 500."""
     body = made(files_client, title=TITLE)
     response = files_client.get(COLLECTION, params={parameter: TOO_MANY_DIGITS})

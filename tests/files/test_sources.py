@@ -225,9 +225,7 @@ def test_a_listing_is_paged_as_under_postgres(files_client):
 
 
 @pytest.mark.parametrize("parameter", ["limit", "offset"])
-def test_a_listing_parameter_of_too_many_digits_is_invalid_input_and_writes_nothing(
-    files_client, parameter
-):
+def test_a_listing_parameter_of_too_many_digits_is_invalid_input_and_writes_nothing(files_client, parameter):
     """#344: a decimal string beyond what Python parses as an int is 422, never 500."""
     library = made(files_client)
     source = ingested(files_client, library["id"], "rules.md", FIRST)
