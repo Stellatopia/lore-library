@@ -108,6 +108,16 @@ class Citation:
 
 
 @dataclass(frozen=True)
+class QuoteLocation:
+    """Where a quote that failed rule 7 is found in the body of its source, by the same
+    normalization: the body lines its pieces lie on, from 1, in order, and whether those pieces
+    are one continuous passage."""
+
+    lines: tuple[int, ...]
+    contiguous: bool
+
+
+@dataclass(frozen=True)
 class Check:
     citation: Citation
     ok: bool
@@ -206,6 +216,24 @@ def make_citation(
     if not isinstance(quote, str):
         raise CitationError("the quote of a citation is text", key)
     return Citation(key, _path_of(path, article_dir, key), start_line, end_line, clean_quote(quote))
+
+
+def footnote_keys(body: str) -> tuple[str, ...]:
+    """Every key of a footnote marker in the body of an article, in order, read by the same rules
+    as ``parse_article``: code blocks, inline code, headings and footnote definitions say none. A
+    key of another form is given as it is."""
+    keys: list[str] = []
+    fence: tuple[str, int] | None = None
+    for line in split_lines(body):
+        line = line.rstrip()
+        inside = fence is not None
+        fence = _fence(fence, line)
+        if inside or fence is not None:
+            continue
+        if HEADING.fullmatch(line) or DEFINITION_START.match(line):
+            continue
+        keys += [match[1] for match in MARKER.finditer(_outside_code(line))]
+    return tuple(keys)
 
 
 def parse_article(text: str, article_dir: str) -> Article:
@@ -334,6 +362,51 @@ def verify_article(
     )
     errors = (*_footnote_errors(article), *_sources_errors(article))
     return ArticleCheck(not errors and all(check.ok for check in checks), checks, errors)
+
+
+def locate_quote(body: str, quote: str) -> QuoteLocation | None:
+    """Where ``quote`` is found in ``body``, by the normalization rule 7 uses, for repair
+    feedback.
+
+    A quote that is one continuous passage gives every line it crosses and ``contiguous`` true.
+    A quote written over several lines that skips lines of the body gives the body line of each
+    non-empty line of the quote, in order, and ``contiguous`` false. ``None`` when the quote is
+    not found this way.
+    """
+    target = normalize(quote)
+    if not target:
+        return None
+    pieces = [normalize(line) for line in split_lines(body)]
+    whole = "".join(pieces)
+    at = whole.find(target)
+    if at >= 0:
+        first = _line_at(pieces, at)
+        last = _line_at(pieces, at + len(target) - 1)
+        return QuoteLocation(tuple(range(first, last + 1)), True)
+    segments = [normalize(part) for part in quote.split("\n") if normalize(part)]
+    if len(segments) < 2:
+        return None
+    found, after = [], 0
+    for segment in segments:
+        for number in range(after, len(pieces)):
+            if segment in pieces[number]:
+                found.append(number + 1)
+                after = number + 1
+                break
+        else:
+            return None
+    return QuoteLocation(tuple(found), False)
+
+
+def _line_at(pieces: list[str], offset: int) -> int:
+    """The body line, from 1, that holds the normalized character at ``offset`` of ``pieces``
+    joined together."""
+    seen = 0
+    for number, piece in enumerate(pieces, 1):
+        seen += len(piece)
+        if offset < seen:
+            return number
+    return len(pieces)
 
 
 def _failure(citation: Citation, source: RawSource | None, shown) -> tuple[str, str] | None:

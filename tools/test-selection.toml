@@ -13,6 +13,14 @@
 
 # -- HTTP layer, service assembly and library persistence (PostgreSQL) -------------
 
+"scripts/e2e-smoke.sh" = [
+  "tests/test_e2e_scripts.py",
+]
+
+"scripts/e2e/" = [
+  "tests/test_e2e_scripts.py",
+]
+
 "lore_library/app.py" = [
   "tests/test_f18_sources.py",
   "tests/test_t08_failures.py",
@@ -280,6 +288,7 @@
 
 "lore_library/files_ask.py" = [
   "tests/files/test_ask.py",
+  "tests/files/test_cross_library.py",
   "tests/files/test_pages_actions.py",
   "tests/files/test_pages_search.py",
   "tests/files/test_versions_remove.py",
@@ -322,6 +331,7 @@
 
 "lore_library/files_search.py" = [
   "tests/files/test_ask.py",
+  "tests/files/test_cross_library.py",
   "tests/files/test_files_search.py",
   "tests/files/test_files_search_multi.py",
   "tests/files/test_files_search_multi_qmd.py",

@@ -11,15 +11,19 @@ import json
 import posixpath
 import re
 import time
+from contextlib import aclosing
 from pathlib import Path
+from tempfile import SpooledTemporaryFile
 from typing import cast
 from urllib.parse import urlencode, urlsplit
 
 from fastapi import APIRouter, Request
 from fastapi.responses import HTMLResponse, RedirectResponse, Response
 from fastapi.routing import APIRoute
+from python_multipart.exceptions import FormParserError
+from python_multipart.multipart import MultipartParser, parse_options_header
 from starlette.concurrency import run_in_threadpool
-from starlette.datastructures import UploadFile
+from starlette.datastructures import Headers, UploadFile
 
 from lore_library import frontmatter
 from lore_library.citations import CitationError, parse_article, split_lines, verify_article
@@ -72,6 +76,8 @@ STATIC_DIR = Path(__file__).resolve().parent / "static"
 STATIC_FILES = {"page.css": "text/css", "app.js": "text/javascript"}
 SCHEME = re.compile(r"^[A-Za-z][A-Za-z0-9+.-]*:")
 UPLOAD_CHUNK = 64 * 1024
+SPOOL_MAX = 1024 * 1024  # bytes of a staged upload kept in memory before a temporary file
+FIELD_MOST = 1024 * 1024  # bytes one text field of an upload form may hold
 
 
 def loopback_host(host):
@@ -130,6 +136,157 @@ async def form_text(request):
     """The text fields of a page form."""
     form = await request.form()
     return {name: value for name, value in form.items() if isinstance(value, str)}
+
+
+class UploadForm:
+    """The form of one page upload, taken from the multipart stream itself: every file part is
+    staged at most ``limit + 1`` bytes for its own filename, and once one reaches that the rest
+    of the request body is not pulled, so a large upload is refused before it is all received.
+    The staged files are closed with ``close``."""
+
+    def __init__(self, max_upload_bytes, charset="utf-8"):
+        self.max_upload_bytes = max_upload_bytes
+        self.charset = charset
+        self.fields = {}
+        self.uploads = {}
+        self.all_uploads = []
+        self.pending = []
+        self.over_limit = False
+        self._headers = []
+        self._header_name = bytearray()
+        self._header_value = bytearray()
+        self._field_name = ""
+        self._field = bytearray()
+        self._upload = None
+        self._limit = 0
+        self._size = 0
+
+    def _decode(self, value):
+        try:
+            return value.decode(self.charset)
+        except (UnicodeDecodeError, LookupError):
+            return value.decode("latin-1")
+
+    def on_part_begin(self):
+        self._headers = []
+        self._header_name.clear()
+        self._header_value.clear()
+        self._field_name = ""
+        self._field = bytearray()
+        self._upload = None
+        self._limit = 0
+        self._size = 0
+
+    def on_header_field(self, data, start, end):
+        self._header_name += data[start:end]
+
+    def on_header_value(self, data, start, end):
+        self._header_value += data[start:end]
+
+    def on_header_end(self):
+        self._headers.append((bytes(self._header_name), bytes(self._header_value)))
+        self._header_name.clear()
+        self._header_value.clear()
+
+    def on_headers_finished(self):
+        values = {name.lower(): value for name, value in self._headers}
+        _, options = parse_options_header(values.get(b"content-disposition", b""))
+        self._field_name = self._decode(options.get(b"name", b""))
+        if b"filename" not in options:
+            return
+        filename = self._decode(options[b"filename"])
+        self._limit = upload_byte_limit(filename, self.max_upload_bytes)
+        self._upload = UploadFile(
+            file=SpooledTemporaryFile(max_size=SPOOL_MAX),
+            size=0,
+            filename=filename,
+            headers=Headers(raw=self._headers),
+        )
+        self.uploads[self._field_name] = self._upload
+        self.all_uploads.append(self._upload)
+
+    def on_part_data(self, data, start, end):
+        if self.over_limit:
+            return
+        piece = data[start:end]
+        if self._upload is not None:
+            room = self._limit + 1 - self._size
+            take = piece[:room]
+            if take:
+                self.pending.append((self._upload, take))
+                self._size += len(take)
+            if len(piece) >= room:
+                self.over_limit = True
+            return
+        if len(self._field) + len(piece) > FIELD_MOST:
+            raise Problem("invalid-input", detail="表单字段太长")
+        self._field += piece
+
+    def on_part_end(self):
+        if self._upload is None:
+            self.fields[self._field_name] = self._decode(bytes(self._field))
+
+    def on_end(self):
+        pass
+
+    async def flush(self):
+        pending, self.pending = self.pending, []
+        for upload, piece in pending:
+            await upload.write(piece)
+
+    async def ready(self):
+        for upload in self.all_uploads:
+            await upload.seek(0)
+
+    async def close(self):
+        for upload in self.all_uploads:
+            await upload.close()
+
+
+def parser_callbacks(form):
+    return {
+        "on_part_begin": form.on_part_begin,
+        "on_part_data": form.on_part_data,
+        "on_part_end": form.on_part_end,
+        "on_header_field": form.on_header_field,
+        "on_header_value": form.on_header_value,
+        "on_header_end": form.on_header_end,
+        "on_headers_finished": form.on_headers_finished,
+        "on_end": form.on_end,
+    }
+
+
+async def streamed_form(request: Request, max_upload_bytes):
+    """The form of one page upload, read from the request stream in multipart callbacks: the
+    body is pulled chunk by chunk and the loop stops as soon as a file part has ``limit + 1``
+    bytes. The caller closes the result."""
+    media, params = parse_options_header(request.headers.get("content-type", ""))
+    boundary = params.get(b"boundary")
+    if media != b"multipart/form-data" or not boundary:
+        raise Problem("invalid-input")
+    charset = params.get(b"charset", b"utf-8")
+    if isinstance(charset, bytes):
+        charset = charset.decode("latin-1")
+    form = UploadForm(max_upload_bytes, charset)
+    parser = MultipartParser(boundary, parser_callbacks(form))
+    try:
+        async with aclosing(request.stream()) as stream:
+            try:
+                async for chunk in stream:
+                    parser.write(chunk)
+                    await form.flush()
+                    if form.over_limit:
+                        break
+                else:
+                    parser.finalize()
+                    await form.flush()
+            except FormParserError:
+                raise Problem("invalid-input") from None
+        await form.ready()
+    except BaseException:
+        await form.close()
+        raise
+    return form
 
 
 async def read_upload(upload, limit):
@@ -558,31 +715,36 @@ async def original_page(request: Request, library_id: str, source_id: str):
 @pages.post("/page/libraries/{library_id}/sources")
 async def upload_page(request: Request, library_id: str):
     library = request.app.state.libraries.get(library_id)
-    form = await request.form()
-    upload = form.get("file")
-    if not isinstance(upload, UploadFile) or not upload.filename:
-        raise Problem("invalid-input")
-    limit = upload_byte_limit(upload.filename, request.app.state.settings.max_upload_bytes)
-    data = await read_upload(upload, limit)
-    kind = form.get("type") or None
-    if kind is not None and (not isinstance(kind, str) or kind not in RAW_TYPES):
-        raise Problem("invalid-input")
+    form = await streamed_form(request, request.app.state.settings.max_upload_bytes)
+    try:
+        upload = form.uploads.get("file")
+        if not isinstance(upload, UploadFile) or not upload.filename:
+            raise Problem("invalid-input")
+        limit = upload_byte_limit(upload.filename, request.app.state.settings.max_upload_bytes)
+        data = await read_upload(upload, limit)
+        if form.over_limit:
+            raise Problem("source-too-large")
+        kind = form.fields.get("type") or None
+        if kind is not None and (not isinstance(kind, str) or kind not in RAW_TYPES):
+            raise Problem("invalid-input")
 
-    def given(name):
-        value = form.get(name)
-        return value if isinstance(value, str) and value.strip() else None
+        def given(name):
+            value = form.fields.get(name)
+            return value if isinstance(value, str) and value.strip() else None
 
-    # The same fields the API takes of its query parameters, passed as they were given:
-    # create_source checks them, only once it knows the bytes are new.
-    given_fields = {
-        "valid_from": given("valid_from"),
-        "valid_until": given("valid_until"),
-        "status": None,
-        "reason": given("reason"),
-    }
-    response = await run_in_threadpool(
-        create_source, request, library_id, (upload.filename, kind, data, given_fields), library
-    )
+        # The same fields the API takes of its query parameters, passed as they were given:
+        # create_source checks them, only once it knows the bytes are new.
+        given_fields = {
+            "valid_from": given("valid_from"),
+            "valid_until": given("valid_until"),
+            "status": None,
+            "reason": given("reason"),
+        }
+        response = await run_in_threadpool(
+            create_source, request, library_id, (upload.filename, kind, data, given_fields), library
+        )
+    finally:
+        await form.close()
     record = json.loads(response.body)
     return RedirectResponse(views.view_url(library_id, record["path"]), status_code=303)
 
@@ -720,7 +882,7 @@ async def rebuild_index_page(request: Request, library_id: str):
 async def compile_page(request: Request, library_id: str):
     library = request.app.state.libraries.get(library_id)
     form = await form_text(request)
-    scope = form.get("scope") or "incremental"
+    scope = form.get("scope", "incremental")
     if scope not in ("incremental", "all"):
         raise Problem("invalid-input")
     report = await run_in_threadpool(

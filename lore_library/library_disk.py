@@ -901,8 +901,11 @@ class DiskLibrary:
         try:
             text = data.decode("utf-8")
             head, body = frontmatter.split(text)
+            fields = frontmatter.load(head)
+            if "lore_sha256" in fields and not isinstance(fields["lore_sha256"], str):
+                raise FrontmatterError("lore_sha256: the source id is not text")
             return (
-                frontmatter.load(head),
+                fields,
                 body,
                 text.count("\n", 0, len(text) - len(body)),
                 len(data),
@@ -1185,17 +1188,27 @@ class DiskLibrary:
 
     def _ids_of(self, path):
         """The ids the raw file at ``path`` may be known by although its front matter cannot be read:
-        the digest its front matter names in the line of ``lore_sha256``, and the digest of its body,
-        which is the id of a file that names none. A file that is not text names none."""
+        the digest its front matter names in the line of ``lore_sha256``, every string when that
+        field is written as a list, and the digest of its body, which is the id of a file that names
+        none. A file that is not text names none."""
         data = _load(self._root, path)
         try:
             head, body = frontmatter.split(data.decode("utf-8"))
         except (AttributeError, UnicodeDecodeError, FrontmatterError):
             return set()
-        named = re.search(r"^lore_sha256: (.*)$", head, re.MULTILINE)
         ids = {_digest(body.encode("utf-8"))}
-        if named:
-            ids.add(named[1].strip().strip("\"'"))
+        try:
+            named = frontmatter.load(head).get("lore_sha256")
+        except FrontmatterError:
+            named = None
+        if isinstance(named, str):
+            ids.add(named)
+        elif isinstance(named, list):
+            ids.update(item for item in named if isinstance(item, str))
+        else:
+            written = re.search(r"^lore_sha256: (.*)$", head, re.MULTILINE)
+            if written:
+                ids.add(written[1].strip().strip("\"'"))
         return ids
 
     def articles(self, *, unreadable=None):

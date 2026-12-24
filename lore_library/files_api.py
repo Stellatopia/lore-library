@@ -978,7 +978,9 @@ def source_body(library_id, record, versions, revision):
         superseded_by=fields.get("lore_superseded_by") or None,
     )
     if said["format"] == "pdf" and "page_count" in record["frontmatter"]:
-        said["page_count"] = int(record["frontmatter"]["page_count"])  # a PDF says the pages it has
+        count = _page_number(record["frontmatter"]["page_count"])
+        if count is not None and count >= 1:
+            said["page_count"] = count  # a PDF says the pages it has
         said["textless_pages"] = textless_pages_of(record["frontmatter"])  # the pages without text
     return said
 
