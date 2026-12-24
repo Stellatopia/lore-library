@@ -606,3 +606,28 @@ def test_the_repository_spec_selects_contract_and_conformance_tests(repo):
         "tests/test_pipeline_conformance.py",
         "tests/test_t10_contract.py",
     ]
+
+
+def test_the_repository_acceptance_required_items_are_bound_and_exist():
+    config = load_map(MAP)
+    acceptance = config["acceptance"]
+    files = acceptance["files"]
+    database = acceptance["database"]
+    assert files and database
+    assert set(config["smoke"]["tests"]) <= set(files)
+    assert len(set(files)) == len(files)
+    assert len(set(database)) == len(database)
+    for group in (files, database):
+        for item in group:
+            test_path, name = item.split("::", 1)
+            assert test_path.startswith("tests/")
+            assert test_path not in REAL_MODEL_TESTS
+            target = ROOT / test_path
+            assert target.is_file(), item
+            tree = ast.parse(target.read_text(encoding="utf-8"))
+            functions = {
+                node.name for node in tree.body if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
+            }
+            assert name in functions, f"required acceptance test not found: {item}"
+    all_paths = set(config["all"]["paths"])
+    assert {"lore_library/__init__.py", "pyproject.toml", "uv.lock", "tests/conftest.py"} <= all_paths

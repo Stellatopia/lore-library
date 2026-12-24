@@ -507,6 +507,11 @@
   "tests/test_local_acceptance.py",
 ]
 
+"tools/acceptance_candidate.py" = [
+  "tests/test_local_acceptance.py",
+  "tests/test_ci_workflow.py",
+]
+
 "tools/freeze_snapshot.py" = [
   "tests/test_freeze_snapshot.py",
 ]
@@ -610,4 +615,26 @@ tests = [
   "tests/files/test_files_search.py::test_a_wiki_hit_follows_its_citations_to_the_lines_of_the_original",
   # ask
   "tests/files/test_ask.py::test_the_main_path_answers_grounded_with_checked_references",
+]
+
+# -- required tests in the final acceptance entry --------------------------------
+# `tools/local_acceptance.py` (and the workflow's full entry) must collect and pass
+# these tests in a full run. A missing, skipped or failed required test is not a
+# pass, even when pytest exits 0. The files list includes the main-path smoke set;
+# the database list proves the isolated PostgreSQL migration and regressions ran.
+
+[acceptance]
+
+files = [
+  "tests/files/test_sources.py::test_the_shortest_way_from_making_a_library_to_reading_a_source",
+  "tests/files/test_wiki_generate.py::test_the_main_path_compiles_two_sources_into_one_article",
+  "tests/files/test_relations.py::test_a_relation_reaches_the_header_and_the_jsonl",
+  "tests/files/test_files_search.py::test_a_wiki_hit_follows_its_citations_to_the_lines_of_the_original",
+  "tests/files/test_ask.py::test_the_main_path_answers_grounded_with_checked_references",
+]
+
+database = [
+  "tests/test_t01_create.py::test_duplicate_names_distinct_stable_ids",
+  "tests/test_t08_failures.py::test_statement_failure_before_commit_is_not_success",
+  "tests/test_t09_migration.py::test_fresh_migration_repeat_and_runtime_authority",
 ]
