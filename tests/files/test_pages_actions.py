@@ -297,3 +297,104 @@ def test_a_cleared_valid_until_shows_the_day_that_is_left(tmp_path, monkeypatch)
         page = view_of(client, library_id, source)
         assert "没填" in page
         assert "2026-12-31" not in page.split('<details class="frontmatter"', 1)[0]
+
+
+def _git_state(path):
+    import subprocess
+
+    def git(*args):
+        return subprocess.run(
+            ["git", *args],
+            cwd=str(path),
+            check=True,
+            capture_output=True,
+            text=True,
+        ).stdout.strip()
+
+    return (
+        git("rev-parse", "HEAD"),
+        git("status", "--porcelain"),
+        git("for-each-ref", "--format=%(refname) %(objectname)"),
+    )
+
+
+def _compile_page(client, library_id, data=None):
+    if data is None:
+        return post(client, f"/page/libraries/{library_id}/compile")
+    return post(client, f"/page/libraries/{library_id}/compile", data=data)
+
+
+def _compile_api(client, library_id, body):
+    return client.post(f"/v1/libraries/{library_id}/wiki/generate", json=body)
+
+
+@pytest.mark.parametrize(
+    ("page_data", "api_body", "page_range", "api_scope"),
+    [
+        pytest.param(None, {}, "范围：增量", "incremental", id="missing-scope"),
+        pytest.param(
+            {"scope": "incremental"},
+            {"scope": "incremental"},
+            "范围：增量",
+            "incremental",
+            id="explicit-incremental",
+        ),
+        pytest.param(
+            {"scope": "all"},
+            {"scope": "all"},
+            "范围：全量",
+            "all",
+            id="explicit-all",
+        ),
+    ],
+)
+def test_compile_scope_agrees_on_the_page_and_the_api(
+    tmp_path, monkeypatch, page_data, api_body, page_range, api_scope
+):
+    model = CompileModel({})
+    with make_client(tmp_path, monkeypatch, model=model) as client:
+        page_id = client.post("/v1/libraries", json={"name": "page"}).json()["id"]
+        page = _compile_page(client, page_id, page_data)
+        assert page.status_code == 200, page.text
+        assert page_range in page.text
+        assert model.labels == []
+
+        api_id = client.post("/v1/libraries", json={"name": "api"}).json()["id"]
+        api = _compile_api(client, api_id, api_body)
+        assert api.status_code == 200, api.text
+        assert api.json()["scope"] == api_scope
+        assert model.labels == []
+
+
+@pytest.mark.parametrize(
+    "bad_scope",
+    [
+        pytest.param("", id="empty"),
+        pytest.param("   ", id="whitespace"),
+        pytest.param("partial", id="illegal"),
+    ],
+)
+@pytest.mark.parametrize("entry", ["page", "api"])
+def test_bad_scope_is_refused_before_compile_starts(tmp_path, monkeypatch, entry, bad_scope):
+    model = CompileModel({})
+    with make_client(tmp_path, monkeypatch, model=model) as client:
+        library_id = client.post("/v1/libraries", json={"name": "handbook"}).json()["id"]
+        upload(client, library_id, "leave.md", LEAVE)
+        library = client.app.state.libraries.get(library_id)
+        before = _git_state(library.path)
+        assert before[1] == "", before
+
+        try:
+            if entry == "page":
+                response = post(
+                    client,
+                    f"/page/libraries/{library_id}/compile",
+                    data={"scope": bad_scope},
+                )
+            else:
+                response = _compile_api(client, library_id, {"scope": bad_scope})
+        finally:
+            assert model.labels == [], f"scope check let the model run: {model.labels}"
+
+        assert response.status_code == 422, response.text
+        assert _git_state(library.path) == before
