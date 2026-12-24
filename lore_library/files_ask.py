@@ -24,7 +24,7 @@ from lore_library import frontmatter
 from lore_library.citations import CitationError, check_citation, parse_article, split_lines
 from lore_library.clock import today
 from lore_library.files_api import invalid
-from lore_library.files_compile import _json_object, usage_of
+from lore_library.files_compile import _json_object, failed_usage, usage_of
 from lore_library.files_relations import relations_of
 from lore_library.files_search import LIBRARY_IDS_MOST, search_library
 from lore_library.frontmatter import FrontmatterError
@@ -917,8 +917,8 @@ def _validate(text: str, e_count: int, a_count: int):
     return payload, errors, used_e, used_a
 
 
-def _usage(responses):
-    if not responses:
+def _usage(usages):
+    if not usages:
         return {
             "input_tokens": None,
             "output_tokens": None,
@@ -926,7 +926,7 @@ def _usage(responses):
             "cached_tokens": None,
             "source": "provider",
         }
-    return usage_of([response.usage for response in responses])
+    return usage_of(usages)
 
 
 def _response(
@@ -1140,7 +1140,7 @@ def _ask_body(
         )
         return _store(run, response, retrieval, [], skipped, [])
 
-    responses = []
+    usages = []
     calls = []
     notes: list[str] = []
     call_count = 0
@@ -1163,11 +1163,12 @@ def _ask_body(
                 )
             )
         except ModelError as error:
+            usages.append(failed_usage(error))
             if error.record is not None:
                 calls.append(error.record)
             failure = (error.code, error.detail)
             break
-        responses.append(response)
+        usages.append(response.usage)
         calls.append(response.record)
         text = response.text
         payload, errors, used_e, used_a = _validate(text, len(e_by_number), len(a_by_number))
@@ -1205,7 +1206,7 @@ def _ask_body(
             failure[0],
             failure[1],
             call_count,
-            _usage(responses),
+            _usage(usages),
             duration_s,
             False,
             fallback=fallback,
@@ -1253,7 +1254,7 @@ def _ask_body(
         None,
         None,
         call_count,
-        _usage(responses),
+        _usage(usages),
         duration_s,
         True,
         fallback=fallback,
