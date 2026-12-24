@@ -234,17 +234,16 @@ def test_a_listing_parameter_of_too_many_digits_is_invalid_input_and_writes_noth
     assert page == {"items": [source], "next_offset": None}
     revision = files_client.get(f"{COLLECTION}/{library['id']}").json()["revision"]
     history = commits(files_client, library)
-    response = files_client.get(
-        SOURCES.format(library_id=library["id"]), params={parameter: TOO_MANY_DIGITS}
-    )
+    response = files_client.get(SOURCES.format(library_id=library["id"]), params={parameter: TOO_MANY_DIGITS})
     problem(response, 422, "invalid-input")
     assert listed(files_client, library) == page
     assert files_client.get(f"{COLLECTION}/{library['id']}").json()["revision"] == revision
     assert commits(files_client, library) == history
     assert git("status", "--porcelain", cwd=where(files_client, library)) == ""
-    assert listed(
-        files_client, library, **{parameter: "1" if parameter == "limit" else "0"}
-    ) == {"items": [source], "next_offset": None}
+    assert listed(files_client, library, **{parameter: "1" if parameter == "limit" else "0"}) == {
+        "items": [source],
+        "next_offset": None,
+    }
     assert listed(files_client, library, limit=100, offset=2147483647) == {
         "items": [],
         "next_offset": None,
