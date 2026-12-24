@@ -218,6 +218,24 @@ def make_citation(
     return Citation(key, _path_of(path, article_dir, key), start_line, end_line, clean_quote(quote))
 
 
+def footnote_keys(body: str) -> tuple[str, ...]:
+    """Every key of a footnote marker in the body of an article, in order, read by the same rules
+    as ``parse_article``: code blocks, inline code, headings and footnote definitions say none. A
+    key of another form is given as it is."""
+    keys: list[str] = []
+    fence: tuple[str, int] | None = None
+    for line in split_lines(body):
+        line = line.rstrip()
+        inside = fence is not None
+        fence = _fence(fence, line)
+        if inside or fence is not None:
+            continue
+        if HEADING.fullmatch(line) or DEFINITION_START.match(line):
+            continue
+        keys += [match[1] for match in MARKER.finditer(_outside_code(line))]
+    return tuple(keys)
+
+
 def parse_article(text: str, article_dir: str) -> Article:
     """Everything this module reads in the file of an article.
 
