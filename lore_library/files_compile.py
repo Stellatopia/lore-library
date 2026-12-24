@@ -629,6 +629,12 @@ def write_prompt(config, schema, planned, readable, records, shown, existing_tex
         f"每个事实句的句末带一个或几个引用，形如 [^k1]；{CITATION_KEY_RULE}"
         "citations 里的 quote 从给出的行里照抄原文，只写 L<行号>| 后面的内容，不要带 L<行号>| 前缀；"
         "start_line、end_line 用这些行前面的 L 标签数字，quote 是 start_line 到 end_line 里连续的一段原文。"
+        "quote 必须从给出的 L<行号>| 行逐字照抄，覆盖 start_line 到 end_line 里连续的一段；"
+        "不要截断跨行句子或只取其中部分行。"
+        "PDF 断行处保留来源里的行尾连字符原样，不要去掉、添加连字符或合并断词。"
+        "遇到 ## Page N 页面标记等中间行，要么把该行原样包含在 quote 里，"
+        "要么把引用缩到不含标记的连续一段；不要跳过中间行拼接。"
+        "回复必须是合法 JSON；字符串里的换行写成转义 \\n，不要直接放原始换行。"
         "只引用给过的行。来源的状态和有效期照实写；"
         "一份来源被另一份取代的，写明旧的规定到哪天为止、新的从哪天起，新旧都引用。"
         "引用别的文章写 [[slug|名字]]。文章的语言跟着来源走。语气是知识库，不是博客。"
@@ -1275,7 +1281,14 @@ def _quote_hint(library, given, error):
     note = "；quote 里不要带 L<行号>| 前缀，只写行号后面的原文" if clean != quote else ""
     location = locate_quote(source.body, clean)
     if location is None:
-        return note + "；quote 在来源正文里找不到，逐字照抄来源里的原文，不要改字或漏字"
+        return (
+            note + "；quote 在来源正文里找不到，逐字照抄来源里的原文，不要改字或漏字；"
+            "quote 必须从给出的 L<行号>| 行逐字照抄，覆盖 start_line 到 end_line 里连续的一段；"
+            "不要截断跨行句子或只取其中部分行；"
+            "PDF 断行处保留来源里的行尾连字符原样，不要去掉、添加连字符或合并断词；"
+            "遇到 ## Page N 页面标记等中间行，要么把该行原样包含在 quote 里，"
+            "要么把引用缩到不含标记的连续一段，不要跳过中间行拼接"
+        )
     if location.contiguous:
         first, last = location.lines[0], location.lines[-1]
         where = f"L{first}" if first == last else f"L{first}–L{last}"
