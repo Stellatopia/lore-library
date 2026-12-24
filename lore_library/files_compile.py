@@ -1101,14 +1101,20 @@ def generate(
         model=getattr(getattr(model, "settings", None), "model", None),
     )
     if run is not None:
-        try:
-            run.finish(report)
-        except Exception as error:  # the record is lost, the report the caller asked for is not
-            LOGGER.exception("the processing record could not be written")
-            report["notes"].append({"code": "run-record-failed", "detail": _raw_error(error)})
-        else:
-            report["run_id"] = run.run_id
+        _finish_run(run, report)
     return report
+
+
+def _finish_run(run, report):
+    """Write the processing record; a record that cannot be written costs its id and leaves a
+    note, the report the caller asked for is kept all the same."""
+    try:
+        run.finish(report)
+    except Exception as error:
+        LOGGER.exception("the processing record could not be written")
+        report["notes"].append({"code": "run-record-failed", "detail": _raw_error(error)})
+    else:
+        report["run_id"] = run.run_id
 
 
 def compile_library(library: DiskLibrary, scope: CompileScope, runtime: CompileRuntime) -> CompileReport:
@@ -1125,8 +1131,7 @@ def compile_library(library: DiskLibrary, scope: CompileScope, runtime: CompileR
         report = empty_report(wiki_id, scope)
         report.update(status="failed", failure_reason=error.code, failure_detail=error.detail)
         run = new_run(runtime.runtime_dir, "compile", wiki_id)
-        run.finish(report)
-        report["run_id"] = run.run_id
+        _finish_run(run, report)
         return report
 
 
@@ -1162,12 +1167,14 @@ def _compile(library, hooks, scope, report, call, env):
         )
         plan, why = _json_object(reply)
     errors = (
-        _check_plan(plan, uncovered, flagged | stale, readable, records, limit, shown_chars) if plan else []
+        _check_plan(plan, uncovered, flagged | stale, readable, records, limit, shown_chars)
+        if plan is not None
+        else []
     )
-    if not plan or errors:
+    if plan is None or errors:
         detail = (
             "模型的回复两次都不是一个 JSON 对象。"
-            if not plan
+            if plan is None
             else _plan_fault_lines(errors, plan, records, shown_chars, limit)
         )
         report.update(
