@@ -1745,6 +1745,52 @@ def test_generate_says_in_chinese_what_broke_when_schema_md_is_missing(compiled)
     assert "FileNotFoundError" in detail
 
 
+def test_generate_names_the_file_that_is_not_utf8_and_the_encoding_problem(compiled):
+    client, library_id, model, paths = compiled
+    library = library_of(client, library_id)
+    (library.path / "schema.md").write_bytes(b"\xff\xfe not utf-8\n")
+
+    report = generate(client, library_id).json()
+
+    assert report["status"] == "failed"
+    assert report["failure_reason"] == "internal-error"
+    detail = report["failure_detail"]
+    assert detail[0] >= "\u4e00"
+    assert "不是 UTF-8 文本" in detail
+    assert str(library.path) not in detail
+    assert "schema.md" in detail
+    assert "UnicodeDecodeError" in detail
+    assert "can't decode" in detail
+
+
+def test_the_library_object_exposes_the_wiki_id_it_was_opened_for(compiled):
+    client, library_id, model, paths = compiled
+    library = library_of(client, library_id)
+
+    assert library.wiki_id == library_id
+    with pytest.raises(AttributeError):
+        library.wiki_id = "another"
+
+
+def test_the_compile_falls_back_to_the_public_wiki_id_and_leaves_an_unknown_one_empty():
+    from lore_library.files_compile import _wiki_id_of
+    from lore_library.library_git import LibraryError
+
+    class UnreadableConfig:
+        wiki_id = "the-opened-library"
+
+        def config(self):
+            raise LibraryError("not-a-library", "config.md cannot be read")
+
+    assert _wiki_id_of(UnreadableConfig()) == "the-opened-library"
+    assert _wiki_id_of(UnreadableConfig(), fallback="from-the-path") == "from-the-path"
+
+    class NeverOpened(UnreadableConfig):
+        wiki_id = None
+
+    assert _wiki_id_of(NeverOpened()) == ""  # not the string "None"
+
+
 def test_generate_says_in_chinese_when_git_sync_fails(compiled, monkeypatch):
     import lore_library.library_disk as library_disk
     from lore_library.library_git import LibraryError
