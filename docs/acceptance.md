@@ -79,10 +79,13 @@ uv run python tools/freeze_snapshot.py --from-json <本次归档目录>/<快照 
 uv sync --frozen
 uv run ruff check .
 uv run ruff format --check .
+LORELIBRARY_ACCEPTANCE_PR=<PR号> \
+LORELIBRARY_ACCEPTANCE_SOURCE_SHA=<源 feature/library-on-disk SHA> \
+LORELIBRARY_ACCEPTANCE_TARGET_SHA=<目标 main SHA> \
 python3 tools/local_acceptance.py
 ```
 
-`tools/local_acceptance.py` 会按工作流执行同样的非模型步骤：`uv sync --frozen`、两项 Ruff 检查、`uv run pytest -q tests/files`，并在显式配置了测试数据库时先运行 `uv run python -m lore_library.migrate` 再运行 `tests` 全量（含隔离 PostgreSQL 的迁移和黑盒用例）。运行前在当前 shell 按本机授权方式设好这三个测试数据库变量，不把它们的值写进仓库或记录：
+脚本不接受多余参数，且必须先绑定指定候选：它核对本仓 PR、源分支 `feature/library-on-disk`、目标分支 `main`、固定的源/目标 SHA、`git merge-tree` 的实际临时合并结果、HEAD 的两父合并提交和干净工作区，并在全部步骤后复查候选和远端分支；缺候选或任一不符以退出码 2 拒绝，运行中变化以退出码 1 拒绝。`tools/local_acceptance.py` 会按工作流执行同样的非模型步骤：`uv sync --frozen`、两项 Ruff 检查、`uv run pytest -q tests/files`，并在显式配置了测试数据库时先运行 `uv run python -m lore_library.migrate` 再运行 `tests` 全量（含隔离 PostgreSQL 的迁移和黑盒用例）。每个 pytest 阶段产生 JUnit 证据，`tools/test-selection.toml` 的 `[acceptance]` 列出的必需用例必须被收集且通过；缺少或跳过必需项即失败。运行前在当前 shell 按本机授权方式设好这三个测试数据库变量，不把它们的值写进仓库或记录：
 
 - `LORELIBRARY_TEST_DATABASE_URL`：只指向本机回环地址、`lore_library_test` 库和 `lore_library_test` 登录。
 - `LORELIBRARY_TEST_ADMIN_URL`：只指向本机 Unix socket 或本机回环地址的 `postgres` 迁移授权。
@@ -90,9 +93,10 @@ python3 tools/local_acceptance.py
 
 脚本的输出自带验收信息，必须原样保存：
 
-- 开头和结尾的 `候选提交: <完整 SHA>（工作区干净）`；工作区不干净或 SHA 不是固定候选时记未验。
+- 开头和结尾的 `候选提交: <完整 SHA>（工作区干净）` 与 `候选绑定:`（PR 号、源/目标/合并 SHA、合并树）；工作区不干净、SHA 不是固定候选或候选在运行中变化时记未验。
+- 版本行（Python、git、uv）和实际执行项各自的返回码、pytest 收集/通过/失败/跳过数与必需项结果。
 - 结尾的 `通过:`、`没跑:`、`失败:` 清单和 `退出码: <0/1/2/3>`。
-- `退出码 0` 才是全部步骤都跑了并通过；`1` 有失败；`2` 是配置或用例参数错误；`3` 表示其他步骤通过但数据库全量没跑，属于不完整，不是通过。缺必测项、pytest 有跳过必需项或没有隔离数据库回归时，记未验。
+- `退出码 0` 才是全部步骤都跑了并通过、必需项全部收集并通过且候选复查未变；`1` 有失败、必需项缺失/被跳过或候选在运行中变化；`2` 是配置或用例参数错误（含候选绑定不符）；`3` 表示其他步骤通过但数据库全量没跑，属于不完整，不是通过。缺必测项、pytest 有跳过必需项或没有隔离数据库回归时，记未验。
 
 `tools/local_acceptance.py` 不调真实模型；真实模型和真实 QMD 场景在 3.2 节另跑。记录 pytest 汇总的实际数字，包括通过、失败、跳过和跳过的用例名；跳过必需项不能算通过。
 
