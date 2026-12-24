@@ -443,6 +443,7 @@ def select(
     result.doc_commands = [list(cmd) for cmd in doc_cfg.get("commands", [])]
 
     source_callers: dict[str, set[str]] | None = None
+    old_source_callers: dict[str, set[str]] | None = None
     for path in changed:
         if path.endswith(".py") and _python_code_unchanged(root, range_spec, path):
             result.docs.append(path)
@@ -464,7 +465,9 @@ def select(
             _add_unique(result.selected, tests)
             if path.startswith("lore_library/") and path.endswith(".py"):
                 if path in deleted:
-                    callers = _source_graph(root, old_ref(root, range_spec)).get(path, set())
+                    if old_source_callers is None:
+                        old_source_callers = _source_graph(root, old_ref(root, range_spec))
+                    callers = old_source_callers.get(path, set())
                 else:
                     if source_callers is None:
                         source_callers = _source_graph(root)
