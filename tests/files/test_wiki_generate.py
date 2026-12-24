@@ -1757,6 +1757,7 @@ def test_generate_names_the_file_that_is_not_utf8_and_the_encoding_problem(compi
     detail = report["failure_detail"]
     assert detail[0] >= "\u4e00"
     assert "不是 UTF-8 文本" in detail
+    assert str(library.path) not in detail
     assert "schema.md" in detail
     assert "UnicodeDecodeError" in detail
     assert "can't decode" in detail
