@@ -19,11 +19,13 @@ from files.files_tools import (
     files_client,  # noqa: F401 - the fixture, imported for pytest
     library_root,
     runtime_dir,
+    service,
 )
 from lore_library import contracts
 from lore_library.app import create_app
 from lore_library.config import FILES
 from lore_library.files_api import served_contract
+from lore_library.knowledge.llm import ModelError
 
 CONTRACTS = pathlib.Path(__file__).resolve().parents[2] / "specs/contracts/files"
 DOCUMENTS = [
@@ -122,3 +124,210 @@ def test_an_operation_the_contract_does_not_declare_is_refused(tmp_path):
     }
     with pytest.raises(ValueError, match="Registered operations differ from the API contract"):
         contracts.assert_registered(app, app.openapi())
+
+
+# -- every operation answers the structure its contract declares -------------------------------
+
+
+class QueueQmd:
+    """The QMD of one conformance run: registered collections and no hits."""
+
+    def __init__(self):
+        self.registered = {}
+
+    def __call__(self, *args):
+        if args[:2] == ("collection", "show"):
+            if args[2] in self.registered:
+                return 0, f"collection {args[2]}\n  Path: {self.registered[args[2]]}\n"
+            return 1, "no such collection"
+        if args[:2] == ("collection", "add"):
+            self.registered[args[4]] = args[2]
+            return 0, ""
+        if args[:2] == ("collection", "remove"):
+            self.registered.pop(args[2], None)
+            return 0, ""
+        if args[0] == "search":
+            return 0, "[]"
+        return 0, ""
+
+
+class FailingModel:
+    """A model that answers no call; a compile reports the failure and writes its record."""
+
+    def complete(self, request):
+        raise ModelError("runtime-unavailable", "no model for the contract test")
+
+
+def response_schema(operation, status):
+    content = operation["responses"][str(status)]["content"]
+    assert "application/json" in content, (operation["operationId"], status, list(content))
+    return deref(content["application/json"]["schema"])
+
+
+def matching_branch(schema, body):
+    if "oneOf" not in schema:
+        return schema
+    for branch in schema["oneOf"]:
+        try:
+            jsonschema.validate(body, branch)
+        except jsonschema.ValidationError:
+            continue
+        return branch
+    raise AssertionError(f"a response matches no branch of {list(schema['oneOf'])}: {body}")
+
+
+def test_every_operation_answers_the_fields_its_contract_declares(tmp_path, monkeypatch):
+    """Drive every declared operation through the service once, then hold each answer to its
+    contract: the required fields the schema generates are all in the body, no undeclared field is
+    there when the schema forbids it, and the body validates against the schema."""
+    seen = {}
+    with service(monkeypatch, tmp_path, qmd=QueueQmd(), model=FailingModel()) as client:
+
+        def call(operation_id, method, path, **options):
+            response = client.request(method, path, **options)
+            assert response.status_code in (200, 201), (operation_id, response.status_code, response.text)
+            assert response.headers["content-type"].startswith("application/json"), (
+                operation_id,
+                response.headers.get("content-type"),
+            )
+            seen[operation_id] = (response.status_code, response.json())
+            return response.json()
+
+        library = call("createLibrary", "POST", "/v1/libraries", json={"name": "attendance"})
+        library_id = library["id"]
+        call("listLibraries", "GET", "/v1/libraries")
+        from test_library_hub_adopt import wiki  # noqa: PLC0415 - the llm-wiki layout helper
+
+        wiki(client.app.state.hub.path, "adopted")
+        adopted = call("adoptLibrary", "POST", "/v1/libraries/adopt", json={"name": "adopted"})
+        call("getLibrary", "GET", f"/v1/libraries/{library_id}")
+        call(
+            "updateLibrary",
+            "PATCH",
+            f"/v1/libraries/{library_id}",
+            json={"title": "考勤制度"},
+            headers={"If-Match": f'"{library["revision"]}"'},
+        )
+        archived = call(
+            "archiveLibrary",
+            "POST",
+            f"/v1/libraries/{adopted['id']}/archive",
+            headers={"If-Match": f'"{adopted["revision"]}"'},
+        )
+        call(
+            "restoreLibrary",
+            "POST",
+            f"/v1/libraries/{adopted['id']}/restore",
+            headers={"If-Match": f'"{archived["revision"]}"'},
+        )
+
+        quote = "全职员工每个工作日工作八小时。"
+        source = call(
+            "createSource",
+            "POST",
+            f"/v1/libraries/{library_id}/sources",
+            params={"filename": "rules.md"},
+            content=(quote + "\n每周工作五天。\n").encode("utf-8"),
+            headers={"Content-Type": "application/octet-stream"},
+        )
+        from test_source_url import serve, synthetic_server  # noqa: PLC0415
+
+        from lore_library import source_url  # noqa: PLC0415 - patched for the loopback test server
+
+        monkeypatch.setattr(source_url, "address_blocked", lambda address: False)
+        with synthetic_server() as (base, routes):
+            serve(routes, "/imported.md", "全职员工每年享有十天年假。\n".encode())
+            call(
+                "createSourceFromUrl",
+                "POST",
+                f"/v1/libraries/{library_id}/sources/url",
+                json={"url": f"{base}/imported.md"},
+            )
+        call("listSources", "GET", f"/v1/libraries/{library_id}/sources")
+        call("getSource", "GET", f"/v1/libraries/{library_id}/sources/{source['id']}")
+        call(
+            "readSourceContent",
+            "GET",
+            f"/v1/libraries/{library_id}/sources/{source['id']}/content",
+            params={"start_line": 1, "end_line": 1},
+        )
+        call(
+            "resolveSource",
+            "POST",
+            f"/v1/libraries/{library_id}/sources/resolve",
+            json={
+                "source_ref": {"source_id": source["id"], "start_line": 1, "end_line": 1},
+                "quote": quote,
+            },
+        )
+        call(
+            "verifyCitation",
+            "POST",
+            f"/v1/libraries/{library_id}/citations/verify",
+            json={"path": source["path"], "start_line": 1, "end_line": 1, "quote": quote},
+        )
+
+        article = (
+            "---\n"
+            'title: "考勤制度"\n'
+            'category: "reference"\n'
+            f'sources: ["{source["path"]}"]\n'
+            'updated: "2026-12-20"\n'
+            "---\n\n"
+            "# 考勤制度\n\n"
+            f"{quote}[^k1]\n\n"
+            f'[^k1]: "{quote}" — [考勤制度](<{source["path"]}#L1>)\n'
+        )
+        client.app.state.libraries.get(library_id).apply(
+            {"wiki/references/attendance.md": article.encode("utf-8")}, "compile", "write attendance"
+        )
+        call("listWikiArticles", "GET", f"/v1/libraries/{library_id}/wiki")
+        call("getWikiBacklog", "GET", f"/v1/libraries/{library_id}/wiki/backlog")
+        call("getWikiArticle", "GET", f"/v1/libraries/{library_id}/wiki/attendance.md")
+        call("listRelations", "GET", f"/v1/libraries/{library_id}/relations")
+
+        call("getLibraryIndex", "GET", f"/v1/libraries/{library_id}/index")
+        call("refreshLibraryIndex", "POST", f"/v1/libraries/{library_id}/index")
+        call("searchLibrary", "POST", f"/v1/libraries/{library_id}/search", json={"query": "年假"})
+        call("searchLibraries", "POST", "/v1/search", json={"query": "年假"})
+        call("askLibrary", "POST", f"/v1/libraries/{library_id}/ask", json={"question": "年假有几天？"})
+        call("askLibraries", "POST", "/v1/ask", json={"question": "年假有几天？"})
+        report = call("generateWiki", "POST", f"/v1/libraries/{library_id}/wiki/generate", json={})
+        call("getRun", "GET", f"/v1/runs/{report['run_id']}")
+
+        source_place = f"/v1/libraries/{library_id}/sources/{source['id']}"
+        call("expireSource", "POST", source_place + "/expire", json={"reason": "换版"})
+        call("reinstateSource", "POST", source_place + "/reinstate", json={})
+        call(
+            "updateSourceValidity",
+            "PATCH",
+            source_place,
+            json={"valid_from": "2026-02-01", "reason": "新有效期"},
+        )
+        call("removeSource", "POST", source_place + "/remove", json={})
+        history = call(
+            "listHistory", "GET", f"/v1/libraries/{library_id}/history", params={"path": source["path"]}
+        )
+        call(
+            "readHistoryRevision",
+            "GET",
+            f"/v1/libraries/{library_id}/history/{history['commits'][-1]['revision']}",
+            params={"path": source["path"]},
+        )
+
+    operations = {
+        operation["operationId"]: operation
+        for item in MERGED["paths"].values()
+        for method, operation in item.items()
+        if method in METHODS and isinstance(operation, dict) and "operationId" in operation
+    }
+    assert set(seen) == set(operations), sorted(set(operations) - set(seen))
+    for operation_id, (status, body) in seen.items():
+        schema = response_schema(operations[operation_id], status)
+        branch = matching_branch(schema, body)
+        expected = set(branch.get("required", []))
+        assert expected <= set(body), (operation_id, "missing", sorted(expected - set(body)))
+        if branch.get("additionalProperties") is False:
+            extra = set(body) - set(branch.get("properties", {}))
+            assert not extra, (operation_id, "undeclared", sorted(extra))
+        jsonschema.validate(body, branch)

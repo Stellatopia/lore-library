@@ -20,6 +20,7 @@ dev = [
   "openapi-spec-validator>=0.9.0,<0.10",
   "playwright>=1.66.1,<1.67",
   "pytest>=9.2.0,<10",
+  "pytest-xdist>=3.9,<4",
   "reportlab==4.4.9",
   "ruff>=0.17.6,<0.18",
 ]
@@ -29,7 +30,7 @@ package = false
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
-addopts = "-ra --strict-markers"
+addopts = "-ra --strict-markers -n auto --dist loadgroup"
 pythonpath = ["."]
 markers = [
   "admin: needs LORELIBRARY_TEST_ADMIN_URL (migration authority on the local socket)",

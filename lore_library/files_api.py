@@ -31,7 +31,7 @@ from datetime import UTC, date, datetime
 from typing import Annotated
 
 from fastapi import APIRouter, Depends, Request
-from fastapi.responses import JSONResponse, PlainTextResponse
+from fastapi.responses import JSONResponse, PlainTextResponse, Response
 from starlette.concurrency import run_in_threadpool
 from starlette.requests import ClientDisconnect
 
@@ -39,6 +39,7 @@ from lore_library import contracts
 from lore_library.citations import check_citation, make_citation
 from lore_library.clock import today
 from lore_library.config import FILES, MOST_PAGE_CONTEXT_PAGES, Settings
+from lore_library.html_extract import HtmlRejected, extract_html
 from lore_library.library_disk import LORE, RAW, RAW_TYPES, DiskLibrary, raw_file
 from lore_library.library_git import LibraryError
 from lore_library.library_hub import HUB, STATUSES, TOPICS, LibraryHub
@@ -429,8 +430,10 @@ def described(record, library, revision):
 
 def unopened(record, revision=None):
     """The library in a response when its repository is not opened to answer: an archived library,
-    which no route opens. Its record is all there is, so its revision and its times are null, the
-    revision unless the root has just made one and gave it."""
+    which no route opens. Its record is all there is of the library itself, so its times are null,
+    and its revision is the one the caller gives: a listing counts it on the repository without
+    opening the library (``archived_revision``), archiving gives what the root answered, and it is
+    ``None`` when Git cannot count it."""
     return {**record, "revision": revision, "created_at": None, "updated_at": None}
 
 
@@ -624,7 +627,7 @@ SOURCE_RESOLVE = SOURCE_COLLECTION + "/resolve"
 SOURCE_URL = SOURCE_COLLECTION + "/url"
 CITATIONS = ITEM + "/citations/verify"
 UPLOAD_DEADLINE = 15  # seconds for receiving one upload body, counted from request admission
-UPLOAD_FORMATS = {**FORMATS, ".pdf": "pdf"}  # the suffix of an upload, its format
+UPLOAD_FORMATS = {**FORMATS, ".pdf": "pdf", ".html": "html"}  # the suffix of an upload, its format
 URL_FIELDS = {"url", "filename", "type", "valid_from", "valid_until", "status", "reason"}
 LINE_MOST = 400  # lines of a body one request to the lines of a source reads
 CONTEXT_MOST = 20  # lines of context around a range a resolve gives, as under ``postgres``
@@ -807,6 +810,50 @@ def check_upload(filename, kind, data, max_upload_bytes):
         raise invalid()  # papers is the directory of PDFs: a text upload takes none of it
     else:
         check_text(data)
+
+
+def html_changes(filename, data, kind, taken, lore=None):
+    """The three files one HTML upload adds to the library, by path: the original as it was sent,
+    below ``lore/originals/``; the raw file, whose body is the text that was extracted; and the
+    position map of its lines, below ``lore/sources/``.
+
+    An HTML the extraction refuses raises 415, the reason of the refusal in ``detail``; nothing is
+    written. ``taken`` are the names the directory below ``raw/`` holds already. ``lore`` is the
+    validity of the upload, what ``raw_file`` writes into its front matter. What comes back is
+    the path of the raw file, the three files, and how many lines the body of the raw file has.
+    """
+    try:
+        extracted = extract_html(data)
+    except HtmlRejected as rejected:
+        raise Problem("unsupported-media-type", detail=str(rejected)) from None
+    body = extracted.text.encode("utf-8")
+    path, content = raw_file(
+        filename,
+        data,
+        ingested=today(),
+        kind=kind,
+        taken=taken,
+        body=body,
+        lore=lore,
+        more={
+            "content_format": "html",
+            "extraction_tool": extracted.tool,
+            "extraction_status": "ok",
+        },
+    )
+    name = path.rsplit("/", 1)[-1].removesuffix(".md")
+    positions = f"{LORE}/sources/{path.split('/')[1]}/{name}.json"
+    line_map = {
+        "body_sha256": hashlib.sha256(body).hexdigest(),
+        "tool": extracted.tool,
+        "source_lines": list(extracted.source_lines),
+    }
+    changes = {
+        f"{LORE}/originals/{hashlib.sha256(data).hexdigest()}.html": data,
+        path: content,
+        positions: (json.dumps(line_map, ensure_ascii=False) + "\n").encode("utf-8"),
+    }
+    return path, changes, count_lines(body)
 
 
 def pdf_changes(filename, data, kind, taken, lore=None, *, origin=None, fetched_at=None):
@@ -1003,7 +1050,7 @@ def checked_fetched(url, filename, kind, data, max_upload_bytes):
     the reason. The shared ``check_upload`` is called as well: the rules are an upload's."""
     validate_name(filename)
     suffix = suffix_of(filename)
-    if suffix not in UPLOAD_FORMATS:
+    if suffix not in UPLOAD_FORMATS or suffix == ".html":
         raise Problem(
             "unsupported-media-type",
             detail=f"抓取 {url} 的内容格式不受支持：{filename} 不是 .md、.csv、.jsonl 或 .pdf",
@@ -1048,6 +1095,9 @@ def ingest_source(
             filename, data, kind, taken, lore=lore, origin=origin, fetched_at=fetched_at
         )
         summary = f"{path} ({lines} lines)"  # the ingest of a PDF names its raw file and its lines
+    elif suffix_of(filename) == ".html":
+        path, changes, lines = html_changes(filename, data, kind, taken, lore=lore)
+        summary = f"{path} ({lines} lines)"  # the ingest of an HTML names its raw file and its lines
     else:
         path, content = raw_file(
             filename,
@@ -1115,10 +1165,11 @@ def create_source(
     bytes the library holds already are answered 200, as they were answered the first time, and
     nothing is written — the validity the upload carried is neither checked nor applied. A new
     upload goes where its ``type`` puts it, else where its extension
-    does (``.md`` below ``raw/articles/``, ``.csv`` and ``.jsonl`` below ``raw/data/``, ``.pdf``
-    below ``raw/papers/``): what others left uncommitted is committed by ``sync`` first, then
-    ``apply`` swaps the files in and commits them once, under the lock of the library. A PDF adds
-    three files in that one commit: its original, its raw file and its position map.
+    does (``.md`` and ``.html`` below ``raw/articles/``, ``.csv`` and ``.jsonl`` below
+    ``raw/data/``, ``.pdf`` below ``raw/papers/``): what others left uncommitted is committed by
+    ``sync`` first, then ``apply`` swaps the files in and commits them once, under the lock of the
+    library. A PDF or HTML upload adds three files in that one commit: its original, its raw file
+    and its position map.
     """
     filename, kind, data, lore = upload
     record, created = ingest_source(
@@ -1155,6 +1206,16 @@ def create_source_from_url(
     return source_response(library, library_id, record, created)
 
 
+def mistyped_sentence(record):
+    """The sentence about a source whose ``lore_status`` is none of the three values, as the
+    interface says it (``list_sources``): it is left off the backlog."""
+    return (
+        f"{record['path']}：文件头里 lore_status 写的是 “{record['status']}”，"
+        "不是 current、expired、superseded 之一；这份来源不在待办的任何一张单子里。"
+        "把它改成三个值之一。"
+    )
+
+
 @sources.get(SOURCE_COLLECTION, operation_id="listSources")
 def list_sources(
     request: Request,
@@ -1179,11 +1240,7 @@ def list_sources(
         "next_offset": offset + limit if len(listed) > offset + limit else None,
     }
     warnings = unreadable + [
-        f"{record['path']}：文件头里 lore_status 写的是 “{record['status']}”，"
-        "不是 current、expired、superseded 之一；这份来源不在待办的任何一张单子里。"
-        "把它改成三个值之一。"
-        for record in records
-        if record["path"] in mistyped_paths
+        mistyped_sentence(record) for record in records if record["path"] in mistyped_paths
     ]
     if warnings:
         page["warnings"] = warnings
@@ -1228,8 +1285,11 @@ def whole(value):
 
 def line_of(line):
     """One line of a body as a response says it: its number, the one an editor shows, its page and
-    its text."""
-    return {"line": line.line, "file_line": line.file_line, "page": line.page, "text": line.text}
+    its text, and for an HTML source the line of the original page."""
+    said = {"line": line.line, "file_line": line.file_line, "page": line.page, "text": line.text}
+    if line.source_line is not None:
+        said["source_line"] = line.source_line
+    return said
 
 
 @sources.get(SOURCE_CONTENT, operation_id="readSourceContent")
@@ -1240,8 +1300,9 @@ def read_content(
     library: DiskLibrary = Depends(opened_library),  # noqa: B008 - as the design writes it
 ):
     """A source: the bytes it is of, or, with ``start_line`` and ``end_line``, the lines of its
-    body as JSON. The body of a text source is the upload as it was; of a PDF it is the original
-    below ``lore/originals/``, as ``application/pdf``, checked against the digest its name carries.
+    body as JSON. The body of a text source is the upload as it was; of a PDF or HTML source it is
+    the original below ``lore/originals/``, as ``application/pdf`` or ``text/html``, checked
+    against the digest its name carries.
 
     Lines are counted in the body, from 1. A range that is not within the body, or one that spans
     more than ``LINE_MOST`` lines, one parameter alone, or one that is not a whole number, is 422.
@@ -1319,18 +1380,24 @@ def integer_query(request, name):
         return None
     if not re.fullmatch(r"[0-9]+", raw):
         raise invalid()
-    return int(raw)
+    try:
+        return int(raw)
+    except ValueError:
+        raise invalid() from None  # more digits than Python converts: not a number it reads
 
 
 def original_bytes(library, record):
-    """The bytes of a source: the body of a text one, the original of a PDF, checked against the
-    digest its name carries."""
-    if record["format"] == "pdf":
-        path = f"{LORE}/originals/{record['source_id']}.pdf"
+    """The bytes of a source: the body of a text one, the original of a PDF or HTML upload, checked
+    against the digest its name carries."""
+    if record["format"] in ("pdf", "html"):
+        suffix = record["format"]
+        path = f"{LORE}/originals/{record['source_id']}.{suffix}"
         data = library.read_bytes(path)
         if hashlib.sha256(data).hexdigest() != record["source_id"]:
             raise LibraryError("source-integrity-failure", path)
-        return PlainTextResponse(data, media_type="application/pdf")
+        if suffix == "pdf":
+            return PlainTextResponse(data, media_type="application/pdf")
+        return Response(data, media_type="text/html; charset=utf-8")
     return PlainTextResponse(library.source(record["source_id"]), media_type="application/octet-stream")
 
 
@@ -1551,6 +1618,8 @@ def verified(library, path, start, end, quote):
         status=source.status,
         type=path.split("/")[1],  # only once the source is there: it is null on source_not_found
     )
+    if check.source_line is not None:
+        answer["source_line"] = check.source_line
     return answer
 
 

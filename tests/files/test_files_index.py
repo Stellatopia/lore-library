@@ -15,7 +15,19 @@ from files.files_tools import service
 from lore_library.files_index import fingerprint, read_state
 
 INDEX = "/v1/libraries/{library_id}/index"
-FIELDS = {"engine", "mode", "collections", "wiki_files", "raw_files", "dirty", "current"}
+FIELDS = {
+    "engine",
+    "mode",
+    "collections",
+    "wiki_files",
+    "raw_files",
+    "dirty",
+    "current",
+    "qmd_available",
+    "built",
+    "last_updated_at",
+    "health",
+}
 
 
 class FakeQmd:
@@ -29,9 +41,12 @@ class FakeQmd:
         self.registered = {}
         self.calls = []
         self.fail_update = False
+        self.available = True
 
     def __call__(self, *args):
         self.calls.append(args)
+        if not self.available:
+            return 1, "qmd is not running"
         if args[:2] == ("collection", "show"):
             if args[2] in self.registered:
                 return 0, f"collection {args[2]}\n  Path: {self.registered[args[2]]}\n"
@@ -116,6 +131,10 @@ def test_get_says_what_is_there_before_anything_is_registered(indexed):
     assert body["raw_files"] == counted  # the index of raw/ and one per kind of source
     assert body["dirty"] is False
     assert body["current"] is False  # registered nowhere yet, so by no means current
+    assert body["qmd_available"] is True
+    assert body["built"] is False
+    assert body["last_updated_at"] is None
+    assert body["health"] == "missing"
     assert fake.only("update") == []
 
 
@@ -123,12 +142,24 @@ def test_post_brings_it_current_and_get_says_so(indexed):
     client, library_id, fake = indexed
     body = refreshed(client, library_id)
     assert body["current"] is True
+    assert body["qmd_available"] is True
+    assert body["built"] is True
+    assert body["health"] == "available"
+    assert body["last_updated_at"]
     assert fake.only("update")
     assert said(client, library_id)["current"] is True
     recorded = read_state(client.app.state.qmd_home)
     assert set(recorded) == {body["collections"]["wiki"], body["collections"]["raw"]}
-    assert set(recorded[body["collections"]["wiki"]]) == {"path", "tree", "count", "max_mtime", "dirty"}
+    assert set(recorded[body["collections"]["wiki"]]) == {
+        "path",
+        "tree",
+        "count",
+        "max_mtime",
+        "dirty",
+        "updated_at",
+    }
     assert recorded[body["collections"]["wiki"]]["count"] == 5
+    assert recorded[body["collections"]["wiki"]]["updated_at"] == body["last_updated_at"]
 
 
 def test_a_change_of_the_wiki_makes_it_stale_and_the_post_makes_it_current_again(indexed):
@@ -180,15 +211,36 @@ def test_an_archived_library_is_409(indexed):
     assert client.post(INDEX.format(library_id=library_id)).status_code == 409
 
 
-def test_without_the_binary_of_qmd_everything_of_the_index_is_503(tmp_path, monkeypatch):
+def test_without_the_binary_of_qmd_the_state_says_unavailable_and_a_refresh_is_503(tmp_path, monkeypatch):
     monkeypatch.delenv("LORE_LIBRARY_QMD_BIN", raising=False)
     with service(monkeypatch, tmp_path) as client:
         made = client.post("/v1/libraries", json={"name": "attendance"})
         library_id = made.json()["id"]
-        for method in (client.get, client.post):
-            answer = method(INDEX.format(library_id=library_id))
-            assert answer.status_code == 503, answer.text
-            assert answer.json()["type"].endswith("runtime-unavailable")
+        answer = client.get(INDEX.format(library_id=library_id))
+        assert answer.status_code == 200, answer.text
+        body = answer.json()
+        assert body["qmd_available"] is False
+        assert body["built"] is False
+        assert body["last_updated_at"] is None
+        assert body["health"] == "unavailable"
+        assert body["current"] is False
+        refresh = client.post(INDEX.format(library_id=library_id))
+        assert refresh.status_code == 503, refresh.text
+        assert refresh.json()["type"].endswith("runtime-unavailable")
+
+
+def test_a_stopped_qmd_reports_unavailable_and_keeps_what_was_built(indexed):
+    client, library_id, fake = indexed
+    built = refreshed(client, library_id)
+    fake.available = False
+    body = said(client, library_id)
+    assert body["qmd_available"] is False
+    assert body["health"] == "unavailable"
+    assert body["built"] is True
+    assert body["last_updated_at"] == built["last_updated_at"]
+    assert body["current"] is False
+    answer = client.post(INDEX.format(library_id=library_id))
+    assert answer.status_code == 503, answer.text
 
 
 def test_an_update_that_fails_is_503_and_leaves_nothing_recorded(indexed):

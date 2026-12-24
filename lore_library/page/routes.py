@@ -30,6 +30,7 @@ from lore_library.files_api import (
     create_library,
     create_source,
     import_url,
+    mistyped_sentence,
     original_bytes,
     problem_for,
     restore_library_at,
@@ -143,10 +144,6 @@ async def read_upload(upload, limit):
             raise Problem("source-too-large")
         chunks.append(chunk)
     return b"".join(chunks)
-
-
-async def empty_receive():
-    return {"type": "http.request", "body": b"", "more_body": False}
 
 
 class PageRoute(APIRoute):
@@ -317,13 +314,12 @@ def root():
     return RedirectResponse("/page/libraries", status_code=307)
 
 
-@pages.get("/page/libraries")
-async def libraries(request: Request):
-    hub = request.app.state.hub
+def libraries_page_data(hub, open_libraries):
+    """The active and archived libraries the list shows, read in one block off the event loop."""
     records, warnings = hub.libraries("active")
     items = []
     for record in records:
-        library = request.app.state.libraries.get(record["id"])
+        library = open_libraries.get(record["id"])
         snapshot = Snapshot(library)
         items.append(
             {
@@ -340,16 +336,24 @@ async def libraries(request: Request):
     for record in archived_records:
         # The revision is counted on the repository of the archived library (LL-204): the page
         # takes it from here, it does not open the directory itself.
-        revision = await run_in_threadpool(hub.archived_revision, record["name"])
         archived.append(
             {
                 "id": record["id"],
                 "name": record["name"],
                 "title": record.get("title") or record["name"],
                 "description": record.get("description") or "",
-                "revision": revision,
+                "revision": hub.archived_revision(record["name"]),
             }
         )
+    return items, warnings, archived, archived_warnings
+
+
+@pages.get("/page/libraries")
+async def libraries(request: Request):
+    state = request.app.state
+    items, warnings, archived, archived_warnings = await run_in_threadpool(
+        libraries_page_data, state.hub, state.libraries
+    )
     return html(views.libraries_page(items, warnings, archived=archived, archived_warnings=archived_warnings))
 
 
@@ -394,16 +398,15 @@ async def adopt_submit_page(request: Request):
     return RedirectResponse(f"/page/libraries/{record['id']}", status_code=303)
 
 
-@pages.get("/page/libraries/{library_id}")
-async def library_page(request: Request, library_id: str):
-    library = request.app.state.libraries.get(library_id)
+def library_page_data(hub, open_libraries, library_id):
+    """The library and its tree for the page, read in one block off the event loop."""
+    library = open_libraries.get(library_id)
     snapshot = Snapshot(library)
     config = fields_of(snapshot, "config.md") or {}
     name = library.path.name
     title = str(config.get("title") or name)
     # the description of the registry, as record_held reads it
-    _, entry = request.app.state.hub.entry(library_id)
-    revision = await run_in_threadpool(library.revision)
+    _, entry = hub.entry(library_id)
     paths = snapshot.paths
     articles = article_paths(paths)
     needs = sum(1 for path in articles if (fields := fields_of(snapshot, path)) and needs_recompile(fields))
@@ -413,17 +416,34 @@ async def library_page(request: Request, library_id: str):
         "needs_recompile": needs,
         "last_compile": last_compile_time(library),
     }
-    tree = views.sidebar_html(library_id, paths, marks_of(snapshot))
+    return {
+        "library": library,
+        "title": title,
+        "name": name,
+        "overview": overview,
+        "tree": views.sidebar_html(library_id, paths, marks_of(snapshot)),
+        "description": str(entry.get("description") or ""),
+        "uncommitted": uncommitted_count(library),
+        "revision": library.revision(),
+    }
+
+
+@pages.get("/page/libraries/{library_id}")
+async def library_page(request: Request, library_id: str):
+    state = request.app.state
+    data = await run_in_threadpool(library_page_data, state.hub, state.libraries, library_id)
+    index_status = await run_in_threadpool(status_of, state.qmd, state.qmd_home, data["library"], False)
     return html(
         views.library_page(
-            title,
-            name,
-            overview,
-            tree,
+            data["title"],
+            data["name"],
+            data["overview"],
+            data["tree"],
             library_id=library_id,
-            uncommitted=uncommitted_count(library),
-            revision=revision,
-            description=str(entry.get("description") or ""),
+            uncommitted=data["uncommitted"],
+            revision=data["revision"],
+            description=data["description"],
+            index_status=index_status,
         )
     )
 
@@ -502,16 +522,6 @@ async def create_library_page(request: Request):
     response = await run_in_threadpool(create_library, request, values)
     record = json.loads(response.body)
     return RedirectResponse(f"/page/libraries/{record['id']}", status_code=303)
-
-
-def mistyped_sentence(record):
-    """The sentence about a source whose ``lore_status`` is none of the three values, as the
-    interface says it (``list_sources``): it is left off the backlog."""
-    return (
-        f"{record['path']}：文件头里 lore_status 写的是 “{record['status']}”，"
-        "不是 current、expired、superseded 之一；这份来源不在待办的任何一张单子里。"
-        "把它改成三个值之一。"
-    )
 
 
 @pages.get("/page/libraries/{library_id}/sources")
@@ -605,12 +615,103 @@ async def import_url_page(request: Request, library_id: str):
     return RedirectResponse(views.view_url(library_id, record["path"]), status_code=303)
 
 
+def _latest_compile_report(runtime_dir, library):
+    """The newest compile record of ``library`` below ``runtime_dir``, or None."""
+    try:
+        wiki_id = str(library.config().get("wiki_id"))
+    except LibraryError:
+        return None
+    directory = Path(runtime_dir) / "runs"
+    try:
+        candidates = list(directory.glob("compile-*.json"))
+    except OSError:
+        return None
+    newest = None
+    for path in candidates:
+        try:
+            record = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            continue
+        if not isinstance(record, dict) or record.get("kind") != "compile":
+            continue
+        if str(record.get("library_id")) != wiki_id:
+            continue
+        try:
+            stamp = (str(record.get("ended_at") or ""), path.stat().st_mtime_ns)
+        except OSError:
+            continue
+        if newest is None or stamp > newest[0]:
+            newest = (stamp, record)
+    return newest[1] if newest else None
+
+
+def _note_reason(reasons, key, text):
+    if isinstance(key, str) and key and isinstance(text, str) and text:
+        reasons.setdefault(key, text)
+
+
+def _compile_reasons(report):
+    """The failure reason the compile report records for each item, by source path or article
+    slug. An item the report has no entry for has no key here."""
+    reasons = {}
+    if not isinstance(report, dict):
+        return reasons
+    for item in report.get("not_accepted") or []:
+        if not isinstance(item, dict):
+            continue
+        errors = [error for error in item.get("errors") or [] if isinstance(error, dict)]
+        text = "；".join(views.error_text(error) for error in errors)
+        _note_reason(reasons, item.get("slug"), text)
+        _note_reason(reasons, item.get("path"), text)
+    for item in report.get("skipped") or []:
+        if not isinstance(item, dict):
+            continue
+        path = item.get("path")
+        code = item.get("code") or ""
+        text = f"{code}（{path}）" if path else code
+        _note_reason(reasons, item.get("slug"), text)
+        _note_reason(reasons, path, text)
+    for item in report.get("not_covered") or []:
+        if not isinstance(item, dict):
+            continue
+        _note_reason(reasons, item.get("path"), item.get("reason"))
+    for error in report.get("errors") or []:
+        if not isinstance(error, dict):
+            continue
+        code = error.get("code")
+        detail = error.get("detail")
+        if not isinstance(code, str) or not isinstance(detail, str):
+            continue
+        text = views.error_text(error)
+        if code in (
+            "flagged-article-missing",
+            "slug-not-found",
+            "invalid-slug",
+            "duplicate-slug",
+            "slug-exists",
+        ):
+            _note_reason(reasons, detail, text)
+        elif code in ("uncovered-source-missing", "source-not-found", "source-outside-raw"):
+            _note_reason(reasons, detail, text)
+        elif code == "input-too-large":
+            slug, separated, _ = detail.partition(": ")
+            if separated:
+                _note_reason(reasons, slug, text)
+    return reasons
+
+
 @pages.get("/page/libraries/{library_id}/backlog")
 async def backlog_page(request: Request, library_id: str):
-    """The three lists of the backlog: uncovered sources, flagged articles, stale articles."""
+    """The three lists of the backlog: uncovered sources, flagged articles, stale articles, each
+    with the failure reason of the newest compile report of this library."""
     library = request.app.state.libraries.get(library_id)
-    survey_of = await run_in_threadpool(survey, library)
-    return html(views.backlog_page(library_id, survey_of))
+
+    def read():
+        report = _latest_compile_report(request.app.state.runtime_dir, library)
+        return survey(library), _compile_reasons(report)
+
+    survey_results, reasons = await run_in_threadpool(read)
+    return html(views.backlog_page(library_id, survey_results, reasons))
 
 
 @pages.get("/page/libraries/{library_id}/relations")
@@ -998,6 +1099,115 @@ async def history_page(request: Request, library_id: str, path: str | None = Non
     back = safe_back(back)
     listing = await run_in_threadpool(history_listing, library, path, 100)
     return html(views.history_page(library_id, path, back, listing))
+
+
+HISTORY_DIFF_LIMIT = 1000
+HEX_TOKEN = re.compile(r"[0-9a-fA-F]{4,40}")
+
+
+def _commit_index(commits, token):
+    """The index in ``commits`` (newest first) of the commit ``token`` names, or None."""
+    if re.fullmatch(r"[0-9]+", token):
+        number = int(token)
+        for index, entry in enumerate(commits):
+            if entry.get("revision") == number:
+                return index
+    if HEX_TOKEN.fullmatch(token):
+        lowered = token.lower()
+        hits = [
+            index for index, entry in enumerate(commits) if str(entry.get("commit") or "").startswith(lowered)
+        ]
+        if len(hits) == 1:
+            return hits[0]
+    return None
+
+
+def _revision_label(entry):
+    revision = entry.get("revision")
+    if revision is not None:
+        return f"第 {revision} 版"
+    return f"提交 {str(entry.get('commit') or '')[:7]}"
+
+
+def _revision_text(library, path, token):
+    """The UTF-8 text of ``path`` at ``token``: empty when the file is not there at that
+    revision, None when the file is not text."""
+    try:
+        answer = history_content(library, path, token)
+    except Problem as error:
+        if error.kind == "path-not-found":
+            return ""
+        raise
+    if not isinstance(answer, dict):
+        return None
+    return answer.get("content") or ""
+
+
+@pages.get("/page/libraries/{library_id}/history/diff")
+async def history_diff_page(
+    request: Request,
+    library_id: str,
+    path: str | None = None,
+    revision: str | None = None,
+    back: str | None = None,
+):
+    """The difference between one revision of one file and the revision before it, as plain
+    text, computed from the two versions of the file."""
+    library = request.app.state.libraries.get(library_id)
+    path = checked_path(path)
+    back = safe_back(back)
+    if not revision:
+        raise Problem("invalid-input")
+    listing = await run_in_threadpool(history_listing, library, path, HISTORY_DIFF_LIMIT)
+    commits = listing.get("commits") or []
+    index = _commit_index(commits, revision)
+    if index is not None:
+        current = commits[index]
+        after = await run_in_threadpool(_revision_text, library, path, current["commit"])
+        previous = commits[index + 1] if index + 1 < len(commits) else None
+    else:
+        # A revision that did not change this file still has content; let history_content resolve
+        # the token and answer the errors of a bad, missing or absent revision as its API does.
+        answer = await run_in_threadpool(history_content, library, path, revision)
+        if not isinstance(answer, dict):
+            current, previous, after = {"revision": None, "commit": revision}, None, None
+        else:
+            current = {
+                "revision": answer.get("revision"),
+                "commit": answer.get("commit"),
+                "committed_at": answer.get("committed_at"),
+            }
+            after = answer.get("content") or ""
+            earlier = [
+                entry
+                for entry in commits
+                if entry.get("revision") is not None
+                and answer.get("revision") is not None
+                and entry["revision"] < answer["revision"]
+            ]
+            previous = earlier[0] if earlier else None
+    before = ""
+    if after is not None and previous is not None:
+        before = await run_in_threadpool(_revision_text, library, path, previous["commit"])
+    if after is None or before is None:
+        return html(
+            views.history_diff_page(
+                library_id,
+                path,
+                back,
+                _revision_label(previous) if previous else "",
+                _revision_label(current),
+                "",
+                note="这是二进制文件，不显示文本差异",
+            )
+        )
+    current_label = _revision_label(current)
+    previous_label = _revision_label(previous) if previous else "之前没有这个文件"
+    diff_text = views.text_diff(before, after, previous_label, current_label)
+    note = None if previous is not None else "这是最早的一版，之前没有这个文件。"
+    return html(
+        views.history_diff_page(library_id, path, back, previous_label, current_label, diff_text, note=note)
+    )
 
 
 @pages.get("/page/libraries/{library_id}/history/view")

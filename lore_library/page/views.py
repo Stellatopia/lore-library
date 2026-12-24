@@ -4,6 +4,7 @@ No template engine: each function returns one complete document as text. Every v
 from a library, the registry or a request is escaped.
 """
 
+import difflib
 from urllib.parse import urlencode
 
 from lore_library import frontmatter
@@ -226,7 +227,45 @@ def _search_form(action, waiting_id, query=None):
     )
 
 
-def library_page(title, name, overview, tree, *, library_id, uncommitted=0, revision=None, description=""):
+def _index_health_fields(status):
+    """The health lines shared by the library page and the index status pages: whether QMD is
+    reachable, whether the index was built for this library, and when it last succeeded."""
+    health = status.get("health")
+    if health is None:
+        if status.get("qmd_available") is False:
+            health = "unavailable"
+        elif status.get("built") is False:
+            health = "missing"
+        elif status.get("built") is True:
+            health = "available"
+    if health == "unavailable":
+        qmd, index = "不可用", "不可用"
+    elif health == "missing":
+        qmd, index = "可用", "缺失"
+    elif health == "available":
+        qmd, index = "可用", "已建过"
+    else:
+        qmd, index = "未知", "未知"
+    last = status.get("last_updated_at")
+    return [
+        f'<p class="index-qmd">QMD：{qmd}</p>',
+        f'<p class="index-built">索引：{index}</p>',
+        f'<p class="index-updated">上次成功更新：{escape(last) if last else "没有"}</p>',
+    ]
+
+
+def library_page(
+    title,
+    name,
+    overview,
+    tree,
+    *,
+    library_id,
+    uncommitted=0,
+    revision=None,
+    description="",
+    index_status=None,
+):
     """The page of one library: the tree on the left, the overview on the right, the form that
     changes the title and the description (LL-204) and the link to the archive confirmation."""
     notice = ""
@@ -288,9 +327,10 @@ def library_page(title, name, overview, tree, *, library_id, uncommitted=0, revi
         '<button type="submit">全量编译</button>\n'
         '<span id="compile-all-waiting" class="waiting"></span>\n'
         "</form>\n"
-        '<p class="form-note">全量编译把每份来源都当作没覆盖、每篇文章都当作待重写，比平时慢得多。</p>\n'
+        f'<p class="form-note">全量编译把每份来源都当作没覆盖、每篇文章都当作待重写，比平时慢得多。</p>\n'
         "<h2>索引</h2>\n"
-        f'<form method="post" action="{base}/index" data-waiting="#index-rebuild-waiting">\n'
+        + ("".join(_index_health_fields(index_status)) + "\n" if index_status is not None else "")
+        + f'<form method="post" action="{base}/index" data-waiting="#index-rebuild-waiting">\n'
         '<button type="submit">重建索引</button>\n'
         '<span id="index-rebuild-waiting" class="waiting"></span>\n'
         "</form>\n"
@@ -386,17 +426,19 @@ def history_page(library_id, path, back, listing):
             if back:
                 query["back"] = back
             href = f"/page/libraries/{library_id}/history/view?{urlencode(query)}"
+            diff_href = f"/page/libraries/{library_id}/history/diff?{urlencode(query)}"
             rows.append(
                 '<tr class="history-row">'
                 f'<td class="history-revision">{_link(entry.get("revision"), href)}</td>'
                 f'<td class="history-time">{escape(entry.get("committed_at") or "")}</td>'
                 f'<td class="history-operation">{escape(entry.get("operation") or "")}</td>'
                 f'<td class="history-summary">{escape(entry.get("summary") or "")}</td>'
+                f'<td class="history-diff-link">{_link("查看改动", diff_href)}</td>'
                 "</tr>"
             )
         parts.append(
             '<table class="history-table">\n<thead><tr>'
-            "<th>版本</th><th>时间</th><th>操作</th><th>说明</th>"
+            "<th>版本</th><th>时间</th><th>操作</th><th>说明</th><th>改动</th>"
             "</tr></thead>\n<tbody>\n" + "\n".join(rows) + "\n</tbody>\n</table>"
         )
     backs = []
@@ -406,6 +448,41 @@ def history_page(library_id, path, back, listing):
     parts.append(f'<p class="back-row">{"　".join(backs)}</p>')
     parts.append("</section>")
     return document(f"历史：{filename}", "\n".join(parts))
+
+
+def text_diff(before, after, before_label, after_label):
+    """The plain unified diff of two versions of a text file, without color."""
+    lines = difflib.unified_diff(
+        before.splitlines(),
+        after.splitlines(),
+        fromfile=before_label,
+        tofile=after_label,
+        lineterm="",
+    )
+    return "\n".join(lines)
+
+
+def history_diff_page(library_id, path, back, before_label, after_label, diff_text, note=None):
+    """The difference between one revision of a file and the one before it, as plain text."""
+    base = f"/page/libraries/{escape(library_id)}"
+    filename = path.rsplit("/", 1)[-1]
+    parts = ['<section class="history-diff">', f"<h1>版本差异：{escape(filename)}</h1>"]
+    parts.append(f'<p class="diff-summary">对比 {escape(before_label)} 和 {escape(after_label)}</p>')
+    if note:
+        parts.append(f'<p class="diff-note">{escape(note)}</p>')
+    if diff_text:
+        parts.append(f'<pre class="diff-text">{escape(diff_text)}</pre>')
+    elif not note:
+        parts.append('<p class="empty">两版内容没有不同</p>')
+    history_href = f"{base}/history?{urlencode({'path': path})}"
+    backs = []
+    if back:
+        backs.append(_link("返回", back))
+    backs.append(_link("回到历史", history_href))
+    backs.append(_link("回到库", base))
+    parts.append(f'<p class="back-row">{"　".join(backs)}</p>')
+    parts.append("</section>")
+    return document(f"版本差异：{filename}", "\n".join(parts))
 
 
 def revision_body(answer):
@@ -853,16 +930,28 @@ ANSWER_STATUS = {
 }
 
 
-def _error_text(error):
+def error_text(error):
     code = error.get("code") or ""
     detail = error.get("detail") or ""
     return f"{code}: {detail}" if detail else code
 
 
-def backlog_page(library_id, survey):
+MISSING_COMPILE_REASON = "报告里没有记"
+
+
+def _backlog_reason(item, reasons):
+    for key in (item.get("slug"), item.get("path")):
+        if key and reasons and reasons.get(key):
+            return reasons[key]
+    return MISSING_COMPILE_REASON
+
+
+def backlog_page(library_id, survey, reasons=None):
     """The three lists of the backlog of a library, as ``survey`` holds them: a current source no
     article covers, an article flagged for a rewrite, an article whose stale sources went out of
-    step with what its front matter records. ``warnings`` are the articles that cannot be read."""
+    step with what its front matter records. Each row carries the failure reason the compile
+    report records for it, or says the report does not record one. ``warnings`` are the articles
+    that cannot be read."""
     base = f"/page/libraries/{escape(library_id)}"
     parts = ['<section class="backlog">', "<h1>积压清单</h1>"]
     sections = (
@@ -870,8 +959,11 @@ def backlog_page(library_id, survey):
             "没覆盖的来源",
             "现行、却没有任何文章引用它的来源。给它们写文章，或者等下一次全量编译。",
             [
-                f"{_link(item.get('title') or item['path'], view_url(library_id, item['path']))}"
-                f"（{escape(item.get('type') or '')}）"
+                (
+                    item,
+                    f"{_link(item.get('title') or item['path'], view_url(library_id, item['path']))}"
+                    f"（{escape(item.get('type') or '')}）",
+                )
                 for item in survey.get("uncovered") or []
             ],
         ),
@@ -879,7 +971,10 @@ def backlog_page(library_id, survey):
             "待重写的文章",
             "文件头里记着待重写的文章。",
             [
-                _link(item.get("title") or item["path"], view_url(library_id, item["path"]))
+                (
+                    item,
+                    _link(item.get("title") or item["path"], view_url(library_id, item["path"])),
+                )
                 for item in survey.get("flagged") or []
             ],
         ),
@@ -887,7 +982,10 @@ def backlog_page(library_id, survey):
             "过时的文章",
             "引用了过期或被取代的来源、文件头里记的却对不上的文章。",
             [
-                _link(item.get("title") or item["path"], view_url(library_id, item["path"]))
+                (
+                    item,
+                    _link(item.get("title") or item["path"], view_url(library_id, item["path"])),
+                )
                 for item in survey.get("stale") or []
             ],
         ),
@@ -898,9 +996,17 @@ def backlog_page(library_id, survey):
         if not items:
             parts.append('<p class="empty">没有</p>')
         else:
-            parts.append('<ul class="backlog-list">')
-            parts += [f"<li>{item}</li>" for item in items]
-            parts.append("</ul>")
+            rows = [
+                '<tr class="backlog-row">'
+                f'<td class="backlog-item">{item_html}</td>'
+                f'<td class="backlog-reason">{escape(_backlog_reason(item, reasons))}</td>'
+                "</tr>"
+                for item, item_html in items
+            ]
+            parts.append(
+                '<table class="backlog-table">\n<thead><tr><th>篇目</th><th>原因</th></tr></thead>\n'
+                "<tbody>\n" + "\n".join(rows) + "\n</tbody>\n</table>"
+            )
     warnings = survey.get("warnings") or []
     if warnings:
         parts.append('<ul class="warnings">')
@@ -967,6 +1073,7 @@ def _index_fields(status, duration=None):
     wiki, raw = collections.get("wiki"), collections.get("raw")
     raw_files = status.get("raw_files")
     parts = [
+        *_index_health_fields(status),
         '<p class="index-engine">引擎：'
         f"{escape(status.get('engine') or '')}，方式：{escape(status.get('mode') or '')}</p>",
         '<p class="index-collection">wiki collection：'
@@ -1036,7 +1143,7 @@ def compile_result_page(library_id, report):
     if not_accepted or skipped or plan_errors:
         parts.append('<ul class="compile-errors">')
         for item in not_accepted:
-            reasons = "；".join(_error_text(error) for error in item.get("errors") or [])
+            reasons = "；".join(error_text(error) for error in item.get("errors") or [])
             parts.append(f'<li><span class="slug">{escape(item.get("slug"))}</span>：{escape(reasons)}</li>')
         for item in skipped:
             parts.append(
@@ -1044,7 +1151,7 @@ def compile_result_page(library_id, report):
                 f"{escape(item.get('code'))}（{escape(item.get('path'))}）</li>"
             )
         for error in plan_errors:
-            parts.append(f"<li>{escape(_error_text(error))}</li>")
+            parts.append(f"<li>{escape(error_text(error))}</li>")
         parts.append("</ul>")
     survey = report.get("survey") or {}
     parts.append(f'<p class="compile-uncovered">没覆盖的来源：{int(survey.get("uncovered") or 0)} 份</p>')
@@ -1208,8 +1315,13 @@ def search_result_page(library_id, body):
         f'<p class="search-queries">实际查的词：{escape("、".join(str(word) for word in queries))}</p>',
         f'<p class="search-count">找到 {len(hits)} 条</p>',
     ]
-    if body.get("fallback"):
-        parts.append('<p class="fallback-note">文章里没找到对得上原文的，改在原文里找了。</p>')
+    if body.get("qmd_unavailable"):
+        parts.append('<p class="fallback-note qmd-unavailable">QMD 不可用，这次检索回退了。</p>')
+    else:
+        if body.get("fallback"):
+            parts.append('<p class="fallback-note">文章里没找到对得上原文的，改在原文里找了。</p>')
+        if body.get("index_missing"):
+            parts.append('<p class="fallback-note index-missing">索引还没建过，这次先建了再查。</p>')
     for hit in hits:
         parts.append(
             '<article class="hit">\n'

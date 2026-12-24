@@ -528,6 +528,37 @@ def _plan_fault_lines(errors, plan, records=None, shown_chars=None, limit=None):
 # -- the write of one article -------------------------------------------------------------------
 
 
+CITATION_KEY_RULE = "citations 的 key 和正文脚注都只用 k 加数字（如 k1、k2），不要用别的写法。"
+
+
+def _citation_keys_of(given):
+    """The ``key`` of every entry of ``citations`` the model gave, as far as it is text."""
+    citations = given.get("citations") if isinstance(given, dict) else None
+    if not isinstance(citations, list):
+        return []
+    return [
+        entry["key"] for entry in citations if isinstance(entry, dict) and isinstance(entry.get("key"), str)
+    ]
+
+
+def _relation_instruction(citation_keys=()):
+    """The rule of one relation of the write prompt and of its repair, with an example whose
+    ``evidence`` names a verified-format citation key of this article when the model gave one."""
+    valid = [key for key in citation_keys if re.fullmatch(r"k[0-9]+", key)]
+    example = (
+        '{"subject": "考勤制度", "subject_type": "policy", "verb": "applies-to", '
+        '"object": "全职员工", "object_type": "employee", "evidence": '
+        + json.dumps([valid[0] if valid else "k1"])
+        + "}"
+    )
+    return (
+        "relations 是数组，可以为空；每项是对象，必须包含非空的 subject、subject_type、verb、object、"
+        "object_type 和 evidence。subject、object 是不超过 200 字的非空文本；subject_type、object_type、"
+        "verb 是小写字母、数字和连字符组成、以字母开头的词；evidence 必须是本篇 citations 里出现过的 "
+        f"key 列表，不能为空，也不能写别的字串。示例：{example}。"
+    )
+
+
 def write_prompt(config, schema, planned, readable, records, shown, existing_text):
     """The prompt of one article: the two root files, the article to write (an update carries the
     existing article in full), the articles of the library, and every source of it in full, one
@@ -554,14 +585,17 @@ def write_prompt(config, schema, planned, readable, records, shown, existing_tex
         lines.append(shown[path][0].rstrip("\n"))
     lines.append(
         "# 任务\n综合着写，解释、串起来，不照抄；来源说法不一致时把分歧写出来，不替人选边。"
-        "每个事实句的句末带一个或几个引用，形如 [^k1]；citations 里的 quote 从给出的行里照抄，"
+        f"每个事实句的句末带一个或几个引用，形如 [^k1]；{CITATION_KEY_RULE}"
+        "citations 里的 quote 从给出的行里照抄，"
         "start_line、end_line 是这几行。只引用给过的行。来源的状态和有效期照实写；"
         "一份来源被另一份取代的，写明旧的规定到哪天为止、新的从哪天起，新旧都引用。"
         "引用别的文章写 [[slug|名字]]。文章的语言跟着来源走。语气是知识库，不是博客。"
         "回一个 JSON 对象：title、summary、body、citations（key、path、start_line、end_line、quote）、"
         "tags、aliases、confidence（high、medium-high、medium、medium-low、low 之一）、"
         "volatility（hot、warm、cold 之一）、see_also（slug、note、back_note）、"
-        "source_notes（path、note）、relations。不要写 ## See Also 和 ## Sources 两节，程序自己生成。"
+        "source_notes（path、note）、relations（格式见下）。\n"
+        f"{_relation_instruction()}\n"
+        "不要写 ## See Also 和 ## Sources 两节，程序自己生成。"
     )
     return "\n".join(lines)
 
@@ -1180,10 +1214,11 @@ def _write_article(
             break
         detail = "\n".join(f"{error['key'] or '-'}: {error['code']}，{error['detail']}" for error in errors)
         last = f"\n\n# 上一次的回复\n{json.dumps(given, ensure_ascii=False)}"
+        guidance = f"\n\n# 正确格式\n{CITATION_KEY_RULE}\n{_relation_instruction(_citation_keys_of(given))}"
         reply = call(
             f"write:{slug}:repair",
             SYSTEM,
-            prompt + last + f"\n\n# 错误清单\n{detail}\n把每一个错误改掉，再回一个 JSON 对象。",
+            prompt + last + f"\n\n# 错误清单\n{detail}\n把每一个错误改掉，再回一个 JSON 对象。" + guidance,
             variant=LOW,
             max_output_tokens=WRITE_MAX_OUTPUT_TOKENS,
         )
@@ -1607,7 +1642,7 @@ def check_of(citation, library):
     """One citation of an article as the route answers it: the lines it names in the body of the
     raw file, and where they are in the file an editor shows, with the page."""
     check = check_citation(citation, load_source(library)(citation.path))
-    return {
+    said = {
         "key": citation.key,
         "path": citation.path,
         "start_line": citation.start_line,
@@ -1620,6 +1655,9 @@ def check_of(citation, library):
         "file_line_end": check.file_line_end,
         "page": check.page,
     }
+    if check.source_line is not None:
+        said["source_line"] = check.source_line
+    return said
 
 
 def said_article(item, library):
