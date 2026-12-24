@@ -2617,3 +2617,72 @@ def test_repeated_source_text_is_not_guessed_to_another_line(compiled):
     assert "实际在来源正文的 L1" in model.prompts[f"write:{SLUG}:repair"]
     library = library_of(client, library_id)
     assert not (library.path / f"wiki/references/{SLUG}.md").exists()
+
+
+# -- #198: compile failures keep the original reason and report an empty plan -------------------
+
+
+def test_model_unconfigured_and_a_record_that_cannot_be_written_still_answers(tmp_path, monkeypatch):
+    """The model is not configured and the record cannot be written: the caller still gets the
+    report of the configuration failure and the note of the lost record, no 500, no publish and
+    no record on disk."""
+    import lore_library.runs as runs
+    from lore_library.knowledge.llm import UNAVAILABLE, HttpModel
+
+    def unconfigured(env=None):
+        raise ModelError(UNAVAILABLE, "LORE_LIBRARY_MODEL must name an llm/model")
+
+    def broken_finish(self, fields):
+        raise OSError("No space left on device")
+
+    monkeypatch.setattr(HttpModel, "from_env", unconfigured)
+    monkeypatch.setattr(runs.Run, "finish", broken_finish)
+    with service(monkeypatch, tmp_path) as client:
+        made = client.post("/v1/libraries", json={"name": "attendance"})
+        assert made.status_code == 201
+        library_id = made.json()["id"]
+        uploaded = client.post(
+            f"/v1/libraries/{library_id}/sources",
+            params={"filename": "attendance.md"},
+            content=ATTENDANCE.encode("utf-8"),
+            headers={"Content-Type": "application/octet-stream"},
+        )
+        assert uploaded.status_code == 201
+        revision = client.get(f"/v1/libraries/{library_id}").json()["revision"]
+
+        answer = client.post(f"/v1/libraries/{library_id}/wiki/generate", json={})
+
+        assert answer.status_code == 200
+        report = answer.json()
+        assert report["status"] == "failed"
+        assert report["published"] is False
+        assert report["failure_reason"] == "runtime-unavailable"
+        assert report["failure_detail"] == "LORE_LIBRARY_MODEL must name an llm/model"
+        assert report["run_id"] is None
+        assert [note["code"] for note in report["notes"]] == ["run-record-failed"]
+        assert "OSError" in report["notes"][0]["detail"]
+        assert client.get(f"/v1/libraries/{library_id}").json()["revision"] == revision
+        assert client.get(f"/v1/libraries/{library_id}/wiki").json()["items"] == []
+        runs_dir = client.app.state.runtime_dir / "runs"
+        assert not runs_dir.exists() or not list(runs_dir.glob("compile-*.json"))
+
+
+def test_a_plan_that_is_an_empty_object_reports_the_missing_fields_and_one_call(compiled):
+    """An empty JSON object is a legal object with missing fields: it is a structural fault of the
+    plan, reported with the fields it lacks and the one call that was made (no plan retry)."""
+    client, library_id, model, paths = compiled
+    model.replies = {"plan": "{}"}
+
+    report = generate(client, library_id).json()
+
+    assert report["status"] == "failed"
+    assert report["published"] is False
+    assert report["failure_reason"] == "compile-plan-invalid"
+    assert report["errors"] == [
+        {"path": "", "code": "invalid-plan", "detail": "articles, drop, not_covered must be lists"}
+    ]
+    assert report["model_calls"] == 1
+    assert model.labels == ["plan"]
+    for field in ("articles", "drop", "not_covered"):
+        assert field in report["failure_detail"]
+    assert "两次" not in report["failure_detail"]
