@@ -9,15 +9,15 @@
 #   sh scripts/e2e-smoke.sh http://127.0.0.1:8000 <库编号> \
 #     ~/.local/share/stellatopia/e2e/sources /tmp/e2e-smoke-out
 #
-# 不启动服务，不读任何环境文件。JSON 解析用 python3 -I。
+# 不启动服务，不读任何环境文件。JSON 解析固定使用 UTF-8。
 # 来源目录下每个一级子目录里的文件都会上传（预期其中扫描件 F12 返回 415，记录不算失败）。
 #
-# 编译没成功（请求失败、报告读不到、status 不是 completed、没发布、文章零篇）时脚本
+# 编译没成功（请求失败、报告读不到、status 不是 completed、没发布、新增文章零篇）时脚本
 # 以非零退出，报告原样留在结果目录里，提问一步不做（#210）：编译失败以后再提问只会
 # 白耗 token，答案也没有依据。
 #
 # 题目清单（#229）：QUESTIONS 与 expected.md 的编号一一对应，改 expected.md 时要一起改；
-# 题目文本写在 question_text() 里，按编号给出。清单放在一处，IFS 只在拆分时局部改。
+# 题目文本写在 question_text() 里，按编号给出。题目内容不参与分隔符拆分。
 set -eu
 
 BASE=${1:?用法: e2e-smoke.sh <服务地址> <库编号> <来源目录> <结果目录>}
@@ -28,7 +28,7 @@ OUT=${4:?缺结果目录}
 mkdir -p "$OUT"
 
 # 提问的题目清单（题号=expected.md 的编号）
-QUESTIONS='Q01|Q06|Q09|Q11|Q13|Q15|Q18|Q20'
+QUESTIONS='Q01 Q06 Q09 Q11 Q13 Q15 Q18 Q20'
 
 question_text() {
   case "$1" in
@@ -45,7 +45,7 @@ question_text() {
 }
 
 urlencode() {
-  python3 -I -c 'import sys,urllib.parse; print(urllib.parse.quote(sys.argv[1]))' "$1"
+  python3 -I -X utf8 -c 'import sys,urllib.parse; print(urllib.parse.quote(sys.argv[1]))' "$1"
 }
 
 echo "== 上传来源 ==" > "$OUT/upload.log"
@@ -69,38 +69,59 @@ done
 echo "上传汇总：201=$n201 415=$n415 其他=$nother（明细见 upload.log）"
 
 echo "== 编译（同步，可能要十几分钟到半小时以上）=="
-compile_code=$(curl -s -w '%{http_code}' -X POST "$BASE/v1/libraries/$LIB/wiki/generate" \
-  -H 'Content-Type: application/json' -d '{}' -o "$OUT/compile-1.json")
-fail_compile() {  # 编译没成：报告保留在结果目录，非零退出，提问不做（#210）
-  echo "编译没成：$1（HTTP $compile_code；报告在 $OUT/compile-1.json）" >&2
+compile="$OUT/compile-1.json"
+: > "$compile"
+if ! compile_code=$(curl -sS -w '%{http_code}' -X POST "$BASE/v1/libraries/$LIB/wiki/generate" \
+  -H 'Content-Type: application/json' -d '{}' -o "$compile"); then
+  echo "编译请求失败，已收到的内容保存在 $compile" >&2
   exit 1
-}
-[ "$compile_code" = "200" ] || fail_compile "编译请求返回了 $compile_code"
-[ -s "$OUT/compile-1.json" ] || fail_compile "报告是空的"
-compile_summary=$(python3 -I -c '
+fi
+if [ "$compile_code" != "200" ]; then
+  echo "编译请求返回 HTTP $compile_code，报告在 $compile" >&2
+  exit 1
+fi
+python3 -I -X utf8 -c '
 import json, sys
 try:
-    r = json.load(open(sys.argv[1]))
+    with open(sys.argv[1], encoding="utf-8") as stream:
+        report = json.load(stream)
 except (ValueError, OSError):
-    print("report-unreadable"); sys.exit()
-print(r.get("status"), "published" if r.get("published") else "not-published",
-      len(r.get("articles") or []), r.get("duration_s"), r.get("model_calls"), r.get("run_id"))
-' "$OUT/compile-1.json")
-echo "$compile_summary"
-[ "$compile_summary" != "report-unreadable" ] || fail_compile "报告不是合法的 JSON"
-# shellcheck disable=SC2086
-set -- $compile_summary
-status=$1; published=$2; articles=$3
-[ "$status" = "completed" ] || fail_compile "status=$status（failure_reason=$(python3 -I -c 'import json,sys; print(json.load(open(sys.argv[1])).get("failure_reason"))' "$OUT/compile-1.json" 2>/dev/null)）"
-[ "$published" = "published" ] || fail_compile "编译完成但没有发布"
-[ "$articles" -ge 1 ] || fail_compile "编译完成但文章零篇"
+    sys.exit("编译报告不可读：" + sys.argv[1])
+if not isinstance(report, dict) or not isinstance(report.get("articles"), list):
+    sys.exit("无法识别编译报告：" + sys.argv[1])
+created = sum(isinstance(row, dict) and row.get("action") == "create" for row in report["articles"])
+print(report.get("status"), "新增文章", created, "run", report.get("run_id"))
+if report.get("status") != "completed" or report.get("published") is not True or not created:
+    sys.exit("编译未成功发布新文章：" + str(report.get("failure_reason") or sys.argv[1]))
+' "$compile"
 
 echo "== 提问 =="
-for q in $(echo "$QUESTIONS" | tr '|' ' '); do
-  text=$(question_text "$q") || continue
-  curl -s -X POST "$BASE/v1/libraries/$LIB/ask" \
-    -H 'Content-Type: application/json' \
-    -d "$(python3 -I -c 'import json,sys; print(json.dumps({"question": sys.argv[1]}, ensure_ascii=False))' "$text")" \
-    -o "$OUT/ask-$q.json"
-  python3 -I -c 'import json,sys; r=json.load(open(sys.argv[1])); print(sys.argv[2], r.get("grounding_status"), len(r.get("references") or []))' "$OUT/ask-$q.json" "$q"
+failed=0
+for q in $QUESTIONS; do
+  text=$(question_text "$q")
+  payload=$(python3 -I -X utf8 -c 'import json,sys; print(json.dumps({"question": sys.argv[1]}))' "$text")
+  answer="$OUT/ask-$q.json"
+  : > "$answer"
+  if ! code=$(curl -sS -w '%{http_code}' -X POST "$BASE/v1/libraries/$LIB/ask" \
+      -H 'Content-Type: application/json' -d "$payload" -o "$answer") || [ "$code" != "200" ]; then
+    echo "$q 提问请求失败，HTTP $code，报告在 $answer" >&2
+    failed=1
+    continue
+  fi
+  if ! python3 -I -X utf8 -c '
+import json, sys
+with open(sys.argv[1], encoding="utf-8") as stream:
+    row = json.load(stream)
+if not isinstance(row, dict):
+    sys.exit("未知问答报告")
+refs = row.get("references")
+print(sys.argv[2], row.get("grounding_status"), len(refs) if isinstance(refs, list) else 0)
+if not (row.get("grounding_status") == "grounded" and row.get("run_ok") is True
+        and isinstance(row.get("answer"), str) and row["answer"].strip()
+        and isinstance(refs, list) and refs):
+    sys.exit("未得到有依据的回答：" + sys.argv[1])
+' "$answer" "$q"; then
+    failed=1
+  fi
 done
+exit "$failed"
