@@ -68,16 +68,18 @@ class _FakeResponse:
 
 
 def main(argv):
-    if len(argv) != 5:
+    if len(argv) != 4:
         print(__doc__)
         return 2
-    root, library_id, plan_file, out = (Path(p) for p in argv[1:])
-    plan_text = plan_file.read_text(encoding="utf-8")
+    root, out = Path(argv[0]), Path(argv[3])
+    library_id, plan_file = argv[1], argv[2]
+    plan_text = Path(plan_file).read_text(encoding="utf-8")
     try:  # 计划必须是 JSON 对象：核对过 ≠ 合法，先挡一下
         json.loads(plan_text)
     except ValueError as error:
         print(f"计划文件不是合法 JSON：{error}", file=sys.stderr)
         return 2
+    out = Path(out)
     out.mkdir(parents=True, exist_ok=True)
 
     from lore_library.files_index import RefreshHooks, home_of, qmd_factory
