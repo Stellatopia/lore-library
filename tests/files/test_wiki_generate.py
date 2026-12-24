@@ -1930,3 +1930,428 @@ def test_compile_skips_the_unparsable_article_and_rebuilds_the_relations(compile
     rows = rows_of(library)
     assert all(row.get("article") != bad_path for row in rows)
     assert any(row.get("article") == "wiki/references/leave-policy.md" for row in rows)
+
+
+# -- #355: compile publish protects hand edits and refuses false drops -------------------------
+
+
+def compile_single_article(client, library_id, model, paths):
+    model.replies = {"plan": plan_reply(paths), f"write:{SLUG}": write_reply(paths)}
+    report = generate(client, library_id).json()
+    assert report["status"] == "completed" and report["published"] is True
+    return library_of(client, library_id)
+
+
+def compile_linked_pair(client, library_id, model, paths):
+    """Two articles, the first one naming the second in See Also, so the release also writes a
+    backlink into the second."""
+    model.replies = {
+        "plan": json.dumps(two_article_plan(paths), ensure_ascii=False),
+        f"write:{SLUG}": write_reply(
+            paths[:1], see_also=[{"slug": "overtime-rules", "note": "加班", "back_note": "考勤的规定"}]
+        ),
+        "write:overtime-rules": one_article_reply(paths[1], "加班需要部门负责人批准。"),
+    }
+    report = generate(client, library_id).json()
+    assert report["status"] == "completed" and report["published"] is True
+    return library_of(client, library_id)
+
+
+def flag_article(library, path):
+    text = library.read_bytes(path).decode("utf-8")
+    library.apply(
+        {path: frontmatter.replace(text, {"lore_needs_recompile": "true"}).encode("utf-8")},
+        "ingest",
+        "a hand edit",
+    )
+    return library.read_bytes(path).decode("utf-8")
+
+
+def commit_subjects(library, since):
+    return library.git.run("log", "--format=%s", f"{since}..HEAD").splitlines()
+
+
+def changed_paths(library, before, after):
+    return set(library.git.run("diff", "--name-only", f"{before}..{after}").splitlines())
+
+
+def test_a_plain_update_publishes_and_rebuilds_relations(compiled):
+    client, library_id, model, paths = compiled
+    library = compile_single_article(client, library_id, model, paths)
+    article = f"wiki/references/{SLUG}.md"
+    flag_article(library, article)
+    before_revision = library.revision()
+    before_commit = library.git.head()
+    plan = {
+        "articles": [
+            {
+                "slug": SLUG,
+                "action": "update",
+                "title": "考勤制度",
+                "category": "reference",
+                "sources": [paths[0]],
+                "reason": "来源减少，重写这一篇",
+            }
+        ],
+        "drop": [],
+        "not_covered": [],
+    }
+    model.replies = {
+        "plan": json.dumps(plan, ensure_ascii=False),
+        f"write:{SLUG}": write_reply(paths[:1]),
+    }
+
+    report = generate(client, library_id).json()
+
+    assert report["status"] == "completed"
+    assert report["published"] is True
+    assert report["skipped"] == [] and report["dropped"] == []
+    assert report["revision"] == before_revision + 1
+    assert report["commit"] == library.git.head() != before_commit
+    assert [(item["slug"], item["action"]) for item in report["articles"]] == [(SLUG, "update")]
+    fields = frontmatter.load(frontmatter.split(library.read_bytes(article).decode("utf-8"))[0])
+    assert fields["sources"] == [paths[0]]
+    assert "lore_needs_recompile" not in fields
+    rows = [
+        json.loads(line)
+        for line in library.read_bytes("lore/relations.jsonl").decode("utf-8").splitlines()
+        if line
+    ]
+    assert any(
+        row["kind"] == "article-cites-source" and row["article"] == article and row["path"] == paths[0]
+        for row in rows
+    )
+    assert all(row.get("path") != paths[1] for row in rows)
+    diff = changed_paths(library, before_commit, report["commit"])
+    assert {article, "lore/relations.jsonl", "log.md"} <= diff
+    assert not any(path.startswith("raw/") for path in diff)
+
+
+def test_a_plain_delete_publishes_the_removal_and_cleans_the_links(compiled):
+    client, library_id, model, paths = compiled
+    library = compile_linked_pair(client, library_id, model, paths)
+    kept = f"wiki/references/{SLUG}.md"
+    dropped = "wiki/references/overtime-rules.md"
+    assert "[[overtime-rules" in library.read_bytes(kept).decode("utf-8")
+    flag_article(library, dropped)
+    before_revision = library.revision()
+    before_commit = library.git.head()
+    plan = {
+        "articles": [],
+        "drop": [{"slug": "overtime-rules", "reason": "来源没有了"}],
+        "not_covered": [],
+    }
+    model.replies = {"plan": json.dumps(plan, ensure_ascii=False)}
+
+    report = generate(client, library_id).json()
+
+    assert report["status"] == "completed"
+    assert report["published"] is True
+    assert report["articles"] == []
+    assert report["skipped"] == []
+    assert report["dropped"] == [{"slug": "overtime-rules", "path": dropped, "reason": "来源没有了"}]
+    assert report["revision"] == before_revision + 1
+    assert report["commit"] == library.git.head() != before_commit
+    assert not (library.path / dropped).exists()
+    text = library.read_bytes(kept).decode("utf-8")
+    assert "[[overtime-rules" not in text
+    assert "## See Also" not in text
+    rows = [
+        json.loads(line)
+        for line in library.read_bytes("lore/relations.jsonl").decode("utf-8").splitlines()
+        if line
+    ]
+    assert all(row.get("article") != dropped for row in rows)
+    assert all(row.get("path") != paths[1] for row in rows)
+    diff = changed_paths(library, before_commit, report["commit"])
+    assert {kept, dropped, "lore/relations.jsonl", "log.md"} <= diff
+    assert not any(path.startswith("raw/") for path in diff)
+
+
+def test_a_plain_delete_is_not_an_empty_commit(compiled):
+    client, library_id, model, paths = compiled
+    library = compile_linked_pair(client, library_id, model, paths)
+    dropped = "wiki/references/overtime-rules.md"
+    flag_article(library, dropped)
+    before_commit = library.git.head()
+    model.replies = {
+        "plan": json.dumps(
+            {
+                "articles": [],
+                "drop": [{"slug": "overtime-rules", "reason": "来源没有了"}],
+                "not_covered": [],
+            },
+            ensure_ascii=False,
+        )
+    }
+
+    report = generate(client, library_id).json()
+
+    assert report["published"] is True
+    subjects = commit_subjects(library, before_commit)
+    assert len(subjects) == 1 and subjects[0].startswith("compile:")
+    assert report["commit"] == library.git.head()
+
+
+def test_a_drop_changed_during_the_compile_keeps_the_article_and_is_skipped(compiled):
+    client, library_id, model, paths = compiled
+    library = compile_single_article(client, library_id, model, paths)
+    article = f"wiki/references/{SLUG}.md"
+    flag_article(library, article)
+    before_revision = library.revision()
+    before_commit = library.git.head()
+    edited = library.read_bytes(article).decode("utf-8") + "\n用户手改的一段。\n"
+    model.hand = {"plan": lambda: overwrite(library, article, edited)}
+    model.replies = {
+        "plan": json.dumps(
+            {
+                "articles": [],
+                "drop": [{"slug": SLUG, "reason": "来源没有了"}],
+                "not_covered": [],
+            },
+            ensure_ascii=False,
+        )
+    }
+
+    report = generate(client, library_id).json()
+
+    assert report["status"] == "failed"
+    assert report["failure_reason"] == "none-accepted"
+    assert report["published"] is False
+    assert report["dropped"] == []
+    assert report["articles"] == []
+    assert report["skipped"] == [{"slug": SLUG, "code": "changed-during-compile", "path": article}]
+    assert library.read_bytes(article) == edited.encode("utf-8")
+    assert [
+        subject for subject in commit_subjects(library, before_commit) if subject.startswith("compile:")
+    ] == []
+    assert library.revision() == before_revision + 1  # only the sync committing the hand edit
+
+
+def compile_pair(client, library_id, model, paths):
+    model.replies = {
+        "plan": json.dumps(two_article_plan(paths), ensure_ascii=False),
+        f"write:{SLUG}": write_reply(paths[:1]),
+        "write:overtime-rules": one_article_reply(paths[1], "加班需要部门负责人批准。"),
+    }
+    report = generate(client, library_id).json()
+    assert report["status"] == "completed" and report["published"] is True
+    return library_of(client, library_id)
+
+
+def test_a_backlink_target_changed_during_the_compile_is_skipped_and_not_touched(compiled):
+    client, library_id, model, paths = compiled
+    library = compile_pair(client, library_id, model, paths)
+    origin = f"wiki/references/{SLUG}.md"
+    target = "wiki/references/overtime-rules.md"
+    flag_article(library, origin)
+    edited = library.read_bytes(target).decode("utf-8") + "\n用户手改的一段。\n"
+    model.hand = {f"write:{SLUG}": lambda: overwrite(library, target, edited)}
+    plan = {
+        "articles": [
+            {
+                "slug": SLUG,
+                "action": "update",
+                "title": "考勤制度",
+                "category": "reference",
+                "sources": [paths[0]],
+                "reason": "重写这一篇",
+            }
+        ],
+        "drop": [],
+        "not_covered": [],
+    }
+    model.replies = {
+        "plan": json.dumps(plan, ensure_ascii=False),
+        f"write:{SLUG}": write_reply(
+            paths[:1], see_also=[{"slug": "overtime-rules", "note": "加班", "back_note": "考勤的规定"}]
+        ),
+    }
+
+    report = generate(client, library_id).json()
+
+    assert report["status"] == "partial"
+    assert report["published"] is True
+    assert report["skipped"] == [{"slug": "overtime-rules", "code": "changed-during-compile", "path": target}]
+    assert [(item["slug"], item["action"]) for item in report["articles"]] == [(SLUG, "update")]
+    assert report["dropped"] == []
+    assert library.read_bytes(target) == edited.encode("utf-8")  # no backlink line was added
+    assert "[[attendance-policy" not in edited
+    latest = library.git.head()
+    assert latest == report["commit"]
+    diff = changed_paths(library, latest + "~1", latest)
+    assert target not in diff
+    assert origin in diff and "lore/relations.jsonl" in diff
+
+
+def test_an_article_with_a_link_to_a_dropped_one_changed_during_the_compile_is_skipped(compiled):
+    client, library_id, model, paths = compiled
+    library = compile_linked_pair(client, library_id, model, paths)
+    kept = f"wiki/references/{SLUG}.md"
+    dropped = "wiki/references/overtime-rules.md"
+    flag_article(library, dropped)
+    edited = library.read_bytes(kept).decode("utf-8") + "\n用户手改的一段。\n"
+    model.hand = {"plan": lambda: overwrite(library, kept, edited)}
+    model.replies = {
+        "plan": json.dumps(
+            {
+                "articles": [],
+                "drop": [{"slug": "overtime-rules", "reason": "来源没有了"}],
+                "not_covered": [],
+            },
+            ensure_ascii=False,
+        )
+    }
+
+    report = generate(client, library_id).json()
+
+    assert report["status"] == "partial"
+    assert report["published"] is True
+    assert report["skipped"] == [{"slug": SLUG, "code": "changed-during-compile", "path": kept}]
+    assert report["dropped"] == [{"slug": "overtime-rules", "path": dropped, "reason": "来源没有了"}]
+    assert not (library.path / dropped).exists()
+    assert library.read_bytes(kept) == edited.encode("utf-8")
+    assert "[[overtime-rules" in edited  # the user's link was not cleaned out by the compile
+
+
+def test_a_drop_of_an_article_that_is_not_there_is_refused(compiled):
+    client, library_id, model, paths = compiled
+    library = compile_single_article(client, library_id, model, paths)
+    article = f"wiki/references/{SLUG}.md"
+    flag_article(library, article)
+    before_revision, before_commit = library.revision(), library.git.head()
+    plan = {
+        "articles": [
+            {
+                "slug": SLUG,
+                "action": "update",
+                "title": "考勤制度",
+                "category": "reference",
+                "sources": paths,
+                "reason": "重写这一篇",
+            }
+        ],
+        "drop": [{"slug": "no-such-article", "reason": "来源没有了"}],
+        "not_covered": [],
+    }
+    model.replies = {
+        "plan": json.dumps(plan, ensure_ascii=False),
+        f"write:{SLUG}": write_reply(paths),
+    }
+    model.labels.clear()
+
+    report = generate(client, library_id).json()
+
+    assert report["status"] == "failed"
+    assert report["published"] is False
+    assert report["failure_reason"] == "compile-plan-invalid"
+    assert report["errors"] == [
+        {"path": "drop[0].slug", "code": "drop-not-found", "detail": "no-such-article"}
+    ]
+    assert model.labels == ["plan"]
+    assert library.revision() == before_revision and library.git.head() == before_commit
+
+
+def test_a_drop_of_the_same_article_twice_is_refused(compiled):
+    client, library_id, model, paths = compiled
+    library = compile_single_article(client, library_id, model, paths)
+    article = f"wiki/references/{SLUG}.md"
+    original = flag_article(library, article)
+    before_revision, before_commit = library.revision(), library.git.head()
+    plan = {
+        "articles": [],
+        "drop": [
+            {"slug": SLUG, "reason": "来源没有了"},
+            {"slug": SLUG, "reason": "又说了一遍"},
+        ],
+        "not_covered": [],
+    }
+    model.replies = {"plan": json.dumps(plan, ensure_ascii=False)}
+
+    report = generate(client, library_id).json()
+
+    assert report["status"] == "failed"
+    assert report["published"] is False
+    assert report["failure_reason"] == "compile-plan-invalid"
+    assert report["errors"] == [{"path": "drop[1].slug", "code": "duplicate-drop", "detail": SLUG}]
+    assert library.read_bytes(article) == original.encode("utf-8")
+    assert library.revision() == before_revision and library.git.head() == before_commit
+
+
+def test_an_article_updated_and_dropped_in_one_plan_is_refused(compiled):
+    client, library_id, model, paths = compiled
+    library = compile_single_article(client, library_id, model, paths)
+    article = f"wiki/references/{SLUG}.md"
+    original = flag_article(library, article)
+    before_revision, before_commit = library.revision(), library.git.head()
+    plan = {
+        "articles": [
+            {
+                "slug": SLUG,
+                "action": "update",
+                "title": "考勤制度",
+                "category": "reference",
+                "sources": paths,
+                "reason": "重写这一篇",
+            }
+        ],
+        "drop": [{"slug": SLUG, "reason": "来源没有了"}],
+        "not_covered": [],
+    }
+    model.replies = {
+        "plan": json.dumps(plan, ensure_ascii=False),
+        f"write:{SLUG}": write_reply(paths),
+    }
+    model.labels.clear()
+
+    report = generate(client, library_id).json()
+
+    assert report["status"] == "failed"
+    assert report["published"] is False
+    assert report["failure_reason"] == "compile-plan-invalid"
+    assert report["errors"] == [{"path": "drop[0].slug", "code": "drop-and-update", "detail": SLUG}]
+    assert model.labels == ["plan"]
+    assert library.read_bytes(article) == original.encode("utf-8")
+    assert library.revision() == before_revision and library.git.head() == before_commit
+
+
+def test_an_empty_plan_publishes_nothing_and_makes_no_commit(compiled):
+    client, library_id, model, paths = compiled
+    library = library_of(client, library_id)
+    before_revision, before_commit = library.revision(), library.git.head()
+    plan = {
+        "articles": [],
+        "drop": [],
+        "not_covered": [{"path": path, "reason": "先不覆盖"} for path in paths],
+    }
+    model.replies = {"plan": json.dumps(plan, ensure_ascii=False)}
+
+    report = generate(client, library_id).json()
+
+    assert report["status"] == "failed"
+    assert report["published"] is False
+    assert report["articles"] == [] and report["dropped"] == []
+    assert report["failure_reason"] == "none-accepted"
+    assert library.revision() == before_revision and library.git.head() == before_commit
+
+
+def test_an_empty_plan_with_a_drop_that_matches_nothing_makes_no_commit(compiled):
+    client, library_id, model, paths = compiled
+    library = library_of(client, library_id)
+    before_revision, before_commit = library.revision(), library.git.head()
+    plan = {
+        "articles": [],
+        "drop": [{"slug": "no-such-article", "reason": "来源没有了"}],
+        "not_covered": [{"path": path, "reason": "先不覆盖"} for path in paths],
+    }
+    model.replies = {"plan": json.dumps(plan, ensure_ascii=False)}
+
+    report = generate(client, library_id).json()
+
+    assert report["status"] == "failed"
+    assert report["published"] is False
+    assert report["failure_reason"] == "compile-plan-invalid"
+    assert report["errors"] == [
+        {"path": "drop[0].slug", "code": "drop-not-found", "detail": "no-such-article"}
+    ]
+    assert library.revision() == before_revision and library.git.head() == before_commit

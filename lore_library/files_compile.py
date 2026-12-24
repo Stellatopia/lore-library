@@ -401,11 +401,26 @@ def _check_plan(plan, uncovered, forced, readable, records, limit, shown_chars):
                 }
             )
         covered_by.update(path for path in sources if isinstance(path, str))
-    dropped = {
-        item.get("slug")
-        for item in plan["drop"]
-        if isinstance(item, dict) and isinstance(item.get("slug"), str)
-    }
+    dropped = set()
+    for index, item in enumerate(plan["drop"]):
+        where = f"drop[{index}]"
+        if not isinstance(item, dict) or not isinstance(item.get("slug"), str):
+            errors.append(
+                {
+                    "path": where,
+                    "code": "invalid-drop",
+                    "detail": f"an object with a string slug, not {str(item)[:200]}",
+                }
+            )
+            continue
+        slug = item["slug"]
+        if slug in dropped:
+            errors.append({"path": f"{where}.slug", "code": "duplicate-drop", "detail": slug})
+        dropped.add(slug)
+        if slug not in readable:
+            errors.append({"path": f"{where}.slug", "code": "drop-not-found", "detail": slug})
+        if slug in planned:
+            errors.append({"path": f"{where}.slug", "code": "drop-and-update", "detail": slug})
     for slug in sorted(forced):
         if slug not in planned and slug not in dropped:
             errors.append({"path": "articles", "code": "flagged-article-missing", "detail": slug})
@@ -447,6 +462,10 @@ PLAN_FAULTS = {
     "source-outside-raw": "sources 里只能写 raw/ 下的路径",
     "source-not-found": "sources 里的路径要在上面给出的来源清单里",
     "input-too-large": "这一篇的来源加起来太长；把其中一些分给别的文章或放进 not_covered",
+    "invalid-drop": "drop 里每一项是一个对象，slug 是一个字符串",
+    "duplicate-drop": "同一次计划的 drop 里每篇文章只能删一次，把重复的去掉",
+    "drop-not-found": "drop 的标识要在“库里现有的文章”那张单子里：要删的文章不在库里，换一个标识或去掉这一项",
+    "drop-and-update": "同一篇文章不能既在 articles 里更新又在 drop 里删除，留其中一项",
 }
 
 
@@ -1338,10 +1357,14 @@ def _publish(
         return baseline.get(path) != _digest_of(library, path)
 
     written = {result["slug"]: result for result in accepted}
-    deleted = {drop["slug"] for drop in drops}
+
+    def skipped_here(slug, path):
+        entry = {"slug": slug, "code": "changed-during-compile", "path": path}
+        if entry not in report["skipped"]:
+            report["skipped"].append(entry)
 
     # -- what moved during the compile is left out ---------------------------------------------
-    kept, backlink_targets = [], set()
+    kept = []
     for result in accepted:
         conflict = None
         if result["action"] == "update":
@@ -1358,45 +1381,48 @@ def _publish(
                     conflict = citation.path
                     break
         if conflict is not None:
-            report["skipped"].append(
-                {"slug": result["slug"], "code": "changed-during-compile", "path": conflict}
-            )
+            skipped_here(result["slug"], conflict)
             written.pop(result["slug"], None)
         else:
             kept.append(result)
-            for entry in result["see_also"]:
-                if entry["slug"] not in deleted:
-                    backlink_targets.add(entry["slug"])
-    for slug in sorted(backlink_targets):
-        if slug in readable and slug not in written and moved(readable[slug]["path"]):
-            backlink_targets.discard(slug)  # its See Also is not touched: it changed while we ran
+    surviving = []
+    for drop in drops:
+        if not drop["path"]:
+            continue
+        if moved(drop["path"]):
+            skipped_here(drop["slug"], drop["path"])
+            continue
+        surviving.append(drop)
+    drops = surviving
     if not kept and not drops:  # a compile that only drops articles still publishes the drops
         report.update(status="failed", failure_reason="none-accepted")
         return
 
     # -- the changes ----------------------------------------------------------------------------
+    deleted = {drop["slug"] for drop in drops}
     changes = {}
     for drop in drops:
-        if drop["path"]:
-            changes[drop["path"]] = None
+        changes[drop["path"]] = None
     # Every link to a deleted article is taken out, of the articles written here and of the others
-    # of the library; an article that moved during the compile is left as it is.
+    # of the library; an article that moved during the compile is left as it is and said in skipped.
     for result in kept:
         if deleted:
             result["text"] = remove_links_to_deleted(result["text"], deleted)
         changes[_path_of(result, readable)] = result["text"].encode("utf-8")
     backlinks = _backlinks(kept, written, readable, deleted, categories_of)
     for slug, entries in backlinks.items():
-        path = _path_of(written[slug], readable) if slug in written else readable[slug]["path"]
         if slug in written:
+            path = _path_of(written[slug], readable)
             text = written[slug]["text"]
         else:
+            path = readable[slug]["path"]
+            if moved(path):
+                skipped_here(slug, path)
+                continue
             text = (library.path / path).read_text(encoding="utf-8")
             if deleted:
                 cleaned = remove_links_to_deleted(text, deleted)
                 if cleaned != text:
-                    if moved(path):
-                        continue  # it moved while we ran: no line is added to it either
                     text = cleaned
         changes[path] = _with_backlinks(text, entries).encode("utf-8")
     if deleted:
@@ -1406,7 +1432,10 @@ def _publish(
             path = held["path"]
             text = (library.path / path).read_text(encoding="utf-8")
             cleaned = remove_links_to_deleted(text, deleted)
-            if cleaned != text and not moved(path):
+            if cleaned != text:
+                if moved(path):
+                    skipped_here(slug, path)
+                    continue
                 changes[path] = cleaned.encode("utf-8")
     _note_dangling_see_also(library, report, deleted)
 
