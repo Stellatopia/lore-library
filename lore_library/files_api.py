@@ -429,8 +429,10 @@ def described(record, library, revision):
 
 def unopened(record, revision=None):
     """The library in a response when its repository is not opened to answer: an archived library,
-    which no route opens. Its record is all there is, so its revision and its times are null, the
-    revision unless the root has just made one and gave it."""
+    which no route opens. Its record is all there is of the library itself, so its times are null,
+    and its revision is the one the caller gives: a listing counts it on the repository without
+    opening the library (``archived_revision``), archiving gives what the root answered, and it is
+    ``None`` when Git cannot count it."""
     return {**record, "revision": revision, "created_at": None, "updated_at": None}
 
 
@@ -1037,6 +1039,16 @@ def create_source(
     )
 
 
+def mistyped_sentence(record):
+    """The sentence about a source whose ``lore_status`` is none of the three values, as the
+    interface says it (``list_sources``): it is left off the backlog."""
+    return (
+        f"{record['path']}：文件头里 lore_status 写的是 “{record['status']}”，"
+        "不是 current、expired、superseded 之一；这份来源不在待办的任何一张单子里。"
+        "把它改成三个值之一。"
+    )
+
+
 @sources.get(SOURCE_COLLECTION, operation_id="listSources")
 def list_sources(
     request: Request,
@@ -1061,11 +1073,7 @@ def list_sources(
         "next_offset": offset + limit if len(listed) > offset + limit else None,
     }
     warnings = unreadable + [
-        f"{record['path']}：文件头里 lore_status 写的是 “{record['status']}”，"
-        "不是 current、expired、superseded 之一；这份来源不在待办的任何一张单子里。"
-        "把它改成三个值之一。"
-        for record in records
-        if record["path"] in mistyped_paths
+        mistyped_sentence(record) for record in records if record["path"] in mistyped_paths
     ]
     if warnings:
         page["warnings"] = warnings

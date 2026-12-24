@@ -1068,13 +1068,21 @@ class DiskLibrary:
 
     def read_source(self, path):
         """A raw file as ``source_view`` reads it: the bytes of the file and, for a PDF, the page
-        of every line of its body, from the position map beside it. The original of a PDF is
-        checked against the digest it is named by first: one that no longer matches is
-        ``source-integrity-failure``. A file that is not there or cannot be read is
-        ``invalid-source-file``; so is one whose recorded line count is not the count of its body.
+        of every line of its body and for an HTML source the line of the original page of every
+        line, from the position map beside it. A path outside ``raw/``, ``wiki/`` or ``lore/``, or
+        one that walks out through ``..``, stands still on ``.`` or carries an empty segment, is
+        ``invalid-source-file``. A file that is not there is ``source-not-found``; one that is not
+        a regular file is ``not-a-regular-file``, and a directory on the way that is not one is
+        ``not-a-directory``. A file whose bytes are not UTF-8, whose front matter cannot be read,
+        or whose recorded line count is not the count of its body is ``invalid-source-file``.
 
-        The map is read from the file beside the raw file, which carries the name of it: a raw file
-        named ``…-2.md`` keeps its map beside it, under ``lore/sources/<type>/``.
+        For a PDF or HTML source the original is checked against the digest it is named by first:
+        one that is not there or no longer matches is ``source-integrity-failure``. A position
+        map that cannot be read or is stale is ``invalid-source-file``; a source without a map is
+        read without pages or source lines.
+
+        The map is read from the file named after the raw file, which carries the name of it: a
+        raw file named ``…-2.md`` keeps its map under ``lore/sources/<type>/``, named ``…-2.json``.
         """
         with self._lock:
             _within(path)
