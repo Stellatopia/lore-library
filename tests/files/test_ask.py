@@ -142,6 +142,7 @@ def test_the_main_path_answers_grounded_with_checked_references(asked):
     assert body["evidence_layer"] == "wiki"
     assert body["missing"] is None and body["failure_reason"] is None
     assert body["model_calls"] == 1 and body["run_ok"] is True
+    assert body["usage"]["input_tokens"] == 10 and body["usage"]["output_tokens"] == 5
     assert body["articles"] == []
     assert len(body["references"]) == 1
     reference = body["references"][0]
@@ -442,6 +443,34 @@ def test_an_unknown_marker_is_asked_once_more(asked):
     retry_prompt = model.requests[1].prompt
     assert "[E99]" in retry_prompt and "unknown-marker" in retry_prompt
     assert model.requests[1].label == "ask:retry"
+
+
+@pytest.mark.parametrize("reported", [True, False])
+def test_failed_retry_keeps_the_provider_usage_or_unknown(asked, monkeypatch, reported):
+    client, library_id, _, _, model, _ = asked
+    model.replies = [answer_json("answered", "年假十天。[E99]")]
+    first = model.complete
+
+    def complete(request):
+        if request.label == "ask":
+            return first(request)
+        assert request.label == "ask:retry"
+        usage = {"input_tokens": 17, "output_tokens": 23} if reported else None
+        raise files_ask.ModelError(
+            "runtime-failed",
+            "truncated",
+            record={"label": request.label, "outcome": "failed", "response": {"usage": usage}},
+        )
+
+    monkeypatch.setattr(model, "complete", complete)
+    body = ask(client, library_id).json()
+    assert body["grounding_status"] == "failed"
+    assert body["failure_reason"] == "runtime-failed"
+    assert body["model_calls"] == 2
+    assert body["usage"]["input_tokens"] == (27 if reported else None)
+    assert body["usage"]["output_tokens"] == (28 if reported else None)
+    assert body["usage"]["reasoning_tokens"] is None
+    assert [row["outcome"] for row in read_run(client, body)["calls"]] == ["ok", "failed"]
 
 
 def test_a_second_bad_answer_is_failed(asked):
