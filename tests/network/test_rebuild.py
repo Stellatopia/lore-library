@@ -2095,6 +2095,198 @@ def test_cleanup_after_reassociation_spares_the_new_documents(
         }
 
 
+def test_cleanup_records_busy_failures_and_recovers_with_retry_only_remaining(
+    tmp_path, monkeypatch, network_db, fake_lightrag
+):
+    """A remote that stays busy is recorded per item with its error and duration, nothing is
+    deleted, and the retry after the remote recovers deletes only the remaining items, each
+    exactly once (issue #464)."""
+    assert network_db.migrate() == MIGRATIONS
+    with prepared_world(tmp_path, monkeypatch) as world:
+        _service, network, index, _pending, _marker = prepare_network(world, network_db, fake_lightrag)
+        library_b = world.libraries["b"]["id"]
+        assert index.rebuild(network["id"])["status"] == "succeeded"
+        index.lightrag.poll_timeout = 0.5  # keep the busy loop short
+
+        fake_lightrag.busy_delete_responses = 10**6
+        removed = index.remove_library(network["id"], library_b)
+        assert removed["removed"] is True
+        assert len(removed["cleanup"]) == 4
+        assert all(
+            entry["status"] == "failed" and "busy" in entry["error"] and entry["elapsed_ms"] >= 0
+            for entry in removed["cleanup"]
+        )
+        assert fake_lightrag.deleted == []
+        rows = _document_rows(network_db, network["id"], library_b)
+        assert all(row[2] is None and row[3] and "busy" in row[3] and row[4] is not None for row in rows)
+
+        fake_lightrag.busy_delete_responses = 0
+        retried = index.cleanup_removed_library(network["id"], library_b)
+        assert len(retried) == 4
+        assert all(entry["status"] == "deleted" for entry in retried)
+        assert sorted(fake_lightrag.deleted) == sorted(set(fake_lightrag.deleted))
+        assert len(fake_lightrag.deleted) == 4
+        rows = _document_rows(network_db, network["id"], library_b)
+        assert all(row[2] is not None and row[3] is None for row in rows)
+
+
+def test_cleanup_deletion_started_but_confirmation_timeout_is_retryable(
+    tmp_path, monkeypatch, network_db, fake_lightrag
+):
+    """A delete that started but whose confirmation times out is recorded as failed with the
+    document still listed; once the remote no longer lists it, the retry marks the item
+    deleted without repeating any delete call (issue #464)."""
+    assert network_db.migrate() == MIGRATIONS
+    with prepared_world(tmp_path, monkeypatch) as world:
+        _service, network, index, _pending, _marker = prepare_network(world, network_db, fake_lightrag)
+        library_b = world.libraries["b"]["id"]
+        assert index.rebuild(network["id"])["status"] == "succeeded"
+        index.lightrag.poll_timeout = 0.5
+        target_sources = {
+            document["file_source"] for document in _library_documents(index, network["id"], library_b)
+        }
+
+        original_delete = fake_lightrag._delete
+
+        def delete_stuck(request):
+            # The delete starts, but LightRAG keeps listing the document under its track.
+            payload = fake_lightrag._body(request)
+            doc_ids = payload.get("doc_ids")
+            if not isinstance(doc_ids, list) or not doc_ids:
+                fake_lightrag._send(request, 422, {"detail": "doc_ids is required"})
+                return
+            snapshot = {doc_id: fake_lightrag.docs.get(doc_id) for doc_id in doc_ids}
+            for doc_id in doc_ids:
+                if fake_lightrag.docs.pop(doc_id, None) is not None:
+                    fake_lightrag.deleted.append(doc_id)
+            fake_lightrag._send(
+                request,
+                200,
+                {"status": "deletion_started", "message": "deletion started", "doc_id": doc_ids[0]},
+            )
+            for doc_id, doc in snapshot.items():
+                if doc is not None:
+                    fake_lightrag.docs[doc_id] = doc
+
+        fake_lightrag._delete = delete_stuck
+        removed = index.remove_library(network["id"], library_b)
+        assert removed["removed"] is True
+        assert len(removed["cleanup"]) == 4
+        assert all(
+            entry["status"] == "failed" and "timed out" in entry["error"] for entry in removed["cleanup"]
+        )
+        assert len(fake_lightrag.deleted) == 4
+        assert all(doc_id in fake_lightrag.docs for doc_id in fake_lightrag.deleted)
+        rows = _document_rows(network_db, network["id"], library_b)
+        assert all(row[2] is None and row[3] and "timed out" in row[3] and row[4] is not None for row in rows)
+
+        # The deletion actually completed on the remote side; the retry must not delete again.
+        fake_lightrag._delete = original_delete
+        for doc_id in [
+            doc_id for doc_id, doc in fake_lightrag.docs.items() if doc["file_source"] in target_sources
+        ]:
+            fake_lightrag.remove_doc(doc_id)
+        deleted_before = list(fake_lightrag.deleted)
+        retried = index.cleanup_removed_library(network["id"], library_b)
+        assert len(retried) == 4
+        assert all(entry["status"] == "deleted" for entry in retried)
+        assert fake_lightrag.deleted == deleted_before
+        rows = _document_rows(network_db, network["id"], library_b)
+        assert all(row[2] is not None and row[3] is None for row in rows)
+
+
+def test_combined_removal_entry_keeps_both_refusals_and_cleans_nothing(
+    tmp_path, monkeypatch, network_db, fake_lightrag
+):
+    """The combined entry refuses the network's own default upload library and a removal while
+    a build runs exactly like the service, and in both cases inserts and deletes nothing
+    (issue #464); a retry entry for a still selected library deletes nothing."""
+    assert network_db.migrate() == MIGRATIONS
+    with prepared_world(tmp_path, monkeypatch) as world:
+        service, network, index, _pending, _marker = prepare_network(world, network_db, fake_lightrag)
+        library_a = world.libraries["a"]["id"]
+        library_b = world.libraries["b"]["id"]
+        assert index.rebuild(network["id"])["status"] == "succeeded"
+        docs_before = sorted(fake_lightrag.docs)
+        inserted_before = len(fake_lightrag.inserted)
+
+        service.register_default_upload_library(network["id"], library_b)
+        with network_db.admin_connect() as conn:
+            members_before = conn.execute(
+                "SELECT * FROM public.network_library WHERE network_id = %s ORDER BY library_id",
+                (network["id"],),
+            ).fetchall()
+            sources_before = conn.execute(
+                "SELECT * FROM public.network_source WHERE network_id = %s ORDER BY library_id, source_id",
+                (network["id"],),
+            ).fetchall()
+        with pytest.raises(NetworkError) as refused:
+            index.remove_library(network["id"], library_b)
+        assert refused.value.reason == "default-upload-library"
+        assert refused.value.detail == library_b
+        assert fake_lightrag.deleted == []
+        assert len(fake_lightrag.inserted) == inserted_before == 8
+        assert sorted(fake_lightrag.docs) == docs_before
+        with network_db.admin_connect() as conn:
+            assert (
+                conn.execute(
+                    "SELECT * FROM public.network_library WHERE network_id = %s ORDER BY library_id",
+                    (network["id"],),
+                ).fetchall()
+                == members_before
+            )
+            assert (
+                conn.execute(
+                    "SELECT * FROM public.network_source WHERE network_id = %s "
+                    "ORDER BY library_id, source_id",
+                    (network["id"],),
+                ).fetchall()
+                == sources_before
+            )
+        assert index.cleanup_removed_library(network["id"], library_b) == [
+            {
+                "library_id": library_b,
+                "status": "skipped",
+                "error": "library is selected again; its documents are kept",
+            }
+        ]
+        assert fake_lightrag.deleted == []
+
+        fake_lightrag.delay = 0.05
+
+        def rebuild_with_signal(network_id, started):
+            started.set()
+            return index.rebuild(network_id)
+
+        started = threading.Event()
+        try:
+            with ThreadPoolExecutor(max_workers=1) as pool:
+                future = pool.submit(rebuild_with_signal, network["id"], started)
+                assert started.wait(timeout=10)
+                deadline = time.monotonic() + 10
+                while True:
+                    status = index.status(network["id"])
+                    if status["latest_build"] and status["latest_build"]["status"] == "running":
+                        break
+                    assert time.monotonic() < deadline, "rebuild did not start"
+                    time.sleep(0.005)
+                with pytest.raises(NetworkError) as conflict:
+                    index.remove_library(network["id"], library_a)
+                assert conflict.value.reason == "build-in-progress"
+                assert [
+                    (row["library_id"], row["is_default"]) for row in service.list_libraries(network["id"])
+                ] == [
+                    (library_a, False),
+                    (library_b, True),
+                ]
+                assert service.default_upload_library(network["id"])["library_id"] == library_b
+                fake_lightrag.delay = 0.0
+                report = future.result(timeout=15)
+        finally:
+            fake_lightrag.delay = 0.0
+        assert report["status"] == "succeeded", report
+
+
 # -- LightRAG client error, timeout and configuration handling ---------------------------
 
 

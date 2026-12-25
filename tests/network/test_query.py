@@ -1212,6 +1212,7 @@ def test_graph_verifier_drops_expired_source_with_its_wiki_and_relations(
         "0004_network_source_pending",
         "0005_network_source_joined_via",
         "0006_network_source_approval",
+        "0007_network_index_cleanup",
     ]
     with prepared_world(tmp_path, monkeypatch) as world:
         add_shared_topic(world.client, world.libraries["a"]["id"], world.sources["a"]["shared-notes.md"], "a")

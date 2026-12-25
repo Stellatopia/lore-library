@@ -1704,6 +1704,7 @@ def test_graph_page_hides_expired_source_content_without_rebuild(tmp_path, netwo
         "0004_network_source_pending",
         "0005_network_source_joined_via",
         "0006_network_source_approval",
+        "0007_network_index_cleanup",
     ]
     fake = FakeLightRAG().start()
     root, runtime = tmp_path / "libraries", tmp_path / "runtime"
