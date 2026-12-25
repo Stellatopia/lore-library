@@ -27,7 +27,7 @@ from lore_library.config import FILES
 from lore_library.network.graph import assemble_graph
 from lore_library.network.lightrag import LightRAGClient
 from lore_library.network.page_runtime import NetworkRuntime
-from lore_library.network.rebuild import NetworkIndexService
+from lore_library.network.rebuild import NetworkIndexService, file_source
 from lore_library.network.service import NetworkService
 
 COLLECTION = "/v1/libraries"
@@ -1035,3 +1035,551 @@ def test_graph_assembly_drops_edges_without_their_own_approved_provenance():
     graph = assemble_graph(documents, mappings, payload)
     assert {node["id"] for node in graph["nodes"]} == {"na", "nb"}
     assert graph["adjacency"] == {"na": [], "nb": []}
+
+
+def test_graph_assembly_rejects_mixed_items_with_any_untrusted_or_unresolved_segment():
+    def document(name):
+        return {
+            "status": "processed",
+            "deleted_at": None,
+            "file_source": f"fs-{name}",
+            "document_id": f"doc-{name}",
+            "kind": "raw",
+            "library_id": "lib-1",
+            "source_id": name,
+            "path": f"raw/{name}.md",
+        }
+
+    documents = [document("a"), document("b"), document("pending"), document("changed")]
+    mappings = [
+        {"library_id": "lib-1", "source_id": "a", "path": "raw/a.md", "status": "approved"},
+        {"library_id": "lib-1", "source_id": "b", "path": "raw/b.md", "status": "approved"},
+        {"library_id": "lib-1", "source_id": "pending", "path": "raw/pending.md", "status": "pending"},
+        # The approved mapping's path no longer matches the current-build document.
+        {"library_id": "lib-1", "source_id": "changed", "path": "raw/old-changed.md", "status": "approved"},
+    ]
+    unknown_path = "stellatopia-item-000000000000000000000000-g1"
+    old_path = "stellatopia-item-111111111111111111111111-g0"
+    payload = {
+        "nodes": [
+            {
+                "id": "ok",
+                "labels": [],
+                "properties": {
+                    "entity_name": "TrustedNode",
+                    "file_path": "fs-a<SEP>fs-b",
+                    "source_id": "doc-a-chunk-000<SEP>doc-b-chunk-000",
+                },
+            },
+            {
+                "id": "chunk",
+                "labels": [],
+                "properties": {"entity_name": "ChunkNode", "source_id": "doc-b-chunk-000"},
+            },
+            {
+                "id": "mixed-unknown",
+                "labels": [],
+                "properties": {
+                    "entity_name": "LeakedUnknown",
+                    "description": "leaked-unknown-node",
+                    "file_path": f"fs-a<SEP>{unknown_path}",
+                },
+            },
+            {
+                "id": "mixed-pending",
+                "labels": [],
+                "properties": {
+                    "entity_name": "LeakedPending",
+                    "description": "leaked-pending-node",
+                    "file_path": "fs-a<SEP>fs-pending",
+                },
+            },
+            {
+                "id": "mixed-old",
+                "labels": [],
+                "properties": {
+                    "entity_name": "LeakedOld",
+                    "description": "leaked-old-node",
+                    "file_path": f"fs-a<SEP>{old_path}",
+                },
+            },
+            {
+                "id": "mixed-changed",
+                "labels": [],
+                "properties": {
+                    "entity_name": "LeakedChanged",
+                    "description": "leaked-changed-node",
+                    "file_path": "fs-a<SEP>fs-changed",
+                },
+            },
+            {
+                "id": "mixed-chunk",
+                "labels": [],
+                "properties": {
+                    "entity_name": "LeakedChunk",
+                    "description": "leaked-chunk-node",
+                    "source_id": "doc-a-chunk-000<SEP>doc-unknown-chunk-000",
+                },
+            },
+        ],
+        "edges": [
+            {
+                "source": "ok",
+                "target": "chunk",
+                "properties": {
+                    "description": "trusted relation",
+                    "file_path": "fs-a<SEP>fs-b",
+                    "source_id": "doc-a-chunk-000<SEP>doc-b-chunk-000",
+                },
+            },
+            {
+                "source": "ok",
+                "target": "chunk",
+                "properties": {
+                    "description": "leaked-unknown-edge",
+                    "file_path": f"fs-a<SEP>{unknown_path}",
+                },
+            },
+            {
+                "source": "ok",
+                "target": "chunk",
+                "properties": {
+                    "description": "leaked-pending-edge",
+                    "file_path": "fs-a<SEP>fs-pending",
+                },
+            },
+            {
+                "source": "ok",
+                "target": "chunk",
+                "properties": {
+                    "description": "leaked-old-edge",
+                    "file_path": f"fs-a<SEP>{old_path}",
+                },
+            },
+            {
+                "source": "ok",
+                "target": "chunk",
+                "properties": {
+                    "description": "leaked-changed-edge",
+                    "file_path": "fs-a<SEP>fs-changed",
+                },
+            },
+            {
+                "source": "ok",
+                "target": "chunk",
+                "properties": {
+                    "description": "leaked-chunk-edge",
+                    "source_id": "doc-a-chunk-000<SEP>doc-unknown-chunk-000",
+                },
+            },
+            {
+                "source": "ok",
+                "target": "mixed-unknown",
+                "properties": {"description": "leaked-dead-end-edge", "file_path": "fs-a"},
+            },
+        ],
+        "truncated": False,
+    }
+    graph = assemble_graph(documents, mappings, payload)
+    leaked = [node["description"] for node in graph["nodes"] if "leaked" in node["description"]]
+    leaked.extend(
+        edge["description"]
+        for edges in graph["adjacency"].values()
+        for edge in edges
+        if "leaked" in edge["description"]
+    )
+    assert leaked == []
+    nodes = {node["id"]: node for node in graph["nodes"]}
+    assert set(nodes) == {"ok", "chunk"}
+    assert [source["path"] for source in nodes["ok"]["sources"]] == ["raw/a.md", "raw/b.md"]
+    assert [source["path"] for source in nodes["chunk"]["sources"]] == ["raw/b.md"]
+    assert [edge["description"] for edge in graph["adjacency"]["ok"]] == ["trusted relation"]
+    assert [edge["description"] for edge in graph["adjacency"]["chunk"]] == ["trusted relation"]
+    assert [source["path"] for source in graph["adjacency"]["chunk"][0]["sources"]] == [
+        "raw/a.md",
+        "raw/b.md",
+    ]
+
+
+def test_graph_assembly_rejects_mixed_source_lists_with_any_bad_segment():
+    def document(name):
+        return {
+            "status": "processed",
+            "deleted_at": None,
+            "file_source": f"fs-{name}",
+            "document_id": f"doc-{name}",
+            "kind": "raw",
+            "library_id": "lib-1",
+            "source_id": name,
+            "path": f"raw/{name}.md",
+        }
+
+    documents = [document("a"), document("b"), document("pending")]
+    mappings = [
+        {"library_id": "lib-1", "source_id": "a", "path": "raw/a.md", "status": "approved"},
+        {"library_id": "lib-1", "source_id": "b", "path": "raw/b.md", "status": "approved"},
+        {"library_id": "lib-1", "source_id": "pending", "path": "raw/pending.md", "status": "pending"},
+    ]
+    unknown_path = "stellatopia-item-000000000000000000000000-g1"
+    old_path = "stellatopia-item-111111111111111111111111-g0"
+    payload = {
+        "nodes": [
+            {
+                "id": "ok",
+                "labels": [],
+                "properties": {
+                    "entity_name": "TrustedList",
+                    "file_path": ["fs-a", "fs-b"],
+                    "source_id": ["doc-a-chunk-000<SEP>doc-b-chunk-000"],
+                },
+            },
+            {
+                "id": "ids",
+                "labels": [],
+                "properties": {
+                    "entity_name": "IdList",
+                    "source_id": ["doc-a-chunk-000", "doc-b"],
+                },
+            },
+            {
+                "id": "mixed-unknown",
+                "labels": [],
+                "properties": {
+                    "entity_name": "LeakedListUnknown",
+                    "description": "leaked-list-unknown-node",
+                    "file_path": ["fs-a", unknown_path],
+                },
+            },
+            {
+                "id": "mixed-pending",
+                "labels": [],
+                "properties": {
+                    "entity_name": "LeakedListPending",
+                    "description": "leaked-list-pending-node",
+                    "file_path": ["fs-a", "fs-pending"],
+                },
+            },
+            {
+                "id": "mixed-old",
+                "labels": [],
+                "properties": {
+                    "entity_name": "LeakedListOld",
+                    "description": "leaked-list-old-node",
+                    "file_path": ["fs-a", old_path],
+                },
+            },
+            {
+                "id": "mixed-chunk",
+                "labels": [],
+                "properties": {
+                    "entity_name": "LeakedListChunk",
+                    "description": "leaked-list-chunk-node",
+                    "source_id": ["doc-a-chunk-000", "doc-unknown-chunk-000"],
+                },
+            },
+        ],
+        "edges": [
+            {
+                "source": "ok",
+                "target": "ids",
+                "properties": {
+                    "description": "trusted list relation",
+                    "file_path": ["fs-a", "fs-b"],
+                    "source_id": ["doc-a-chunk-000", "doc-b-chunk-000"],
+                },
+            },
+            {
+                "source": "ok",
+                "target": "ids",
+                "properties": {
+                    "description": "leaked-list-unknown-edge",
+                    "file_path": ["fs-a", unknown_path],
+                },
+            },
+            {
+                "source": "ok",
+                "target": "ids",
+                "properties": {
+                    "description": "leaked-list-pending-edge",
+                    "source_id": ["doc-a-chunk-000", "doc-pending-chunk-000"],
+                },
+            },
+            {
+                "source": "ok",
+                "target": "ids",
+                "properties": {
+                    "description": "leaked-list-old-edge",
+                    "source_id": ["doc-a-chunk-000", "doc-old-chunk-000"],
+                },
+            },
+            {
+                "source": "ok",
+                "target": "mixed-unknown",
+                "properties": {
+                    "description": "leaked-list-dead-end-edge",
+                    "file_path": ["fs-a", "fs-b"],
+                },
+            },
+        ],
+        "truncated": False,
+    }
+    graph = assemble_graph(documents, mappings, payload)
+    leaked = [node["description"] for node in graph["nodes"] if "leaked" in node["description"]]
+    leaked.extend(
+        edge["description"]
+        for edges in graph["adjacency"].values()
+        for edge in edges
+        if "leaked" in edge["description"]
+    )
+    assert leaked == []
+    nodes = {node["id"]: node for node in graph["nodes"]}
+    assert set(nodes) == {"ok", "ids"}
+    assert [source["path"] for source in nodes["ok"]["sources"]] == ["raw/a.md", "raw/b.md"]
+    assert [source["path"] for source in nodes["ids"]["sources"]] == ["raw/a.md", "raw/b.md"]
+    assert [edge["description"] for edge in graph["adjacency"]["ok"]] == ["trusted list relation"]
+    assert [edge["description"] for edge in graph["adjacency"]["ids"]] == ["trusted list relation"]
+
+
+def test_graph_page_real_response_hides_mixed_untrusted_segments_and_keeps_valid_ones(tmp_path, network_db):
+    assert network_db.migrate() == ["0001_network", "0002_network_index"]
+    fake = FakeLightRAG().start()
+    root, runtime = tmp_path / "libraries", tmp_path / "runtime"
+    try:
+        with files_service(root, runtime) as client:
+            service, _index = attach_network(client, network_db, fake)
+            library = create_library(client, "real-shape", "真实格式库")
+            upload(client, library["id"], "note-a.md", "# Note A\n\nalpha-token-one.\n")
+            upload(client, library["id"], "note-b.md", "# Note B\n\nbeta-token-two.\n")
+            network = service.create_network("real-shape-net")
+            service.select_library(network["id"], library["id"])
+            base = f"/page/networks/{network['id']}"
+            page = client.get(base)
+            action, _form = form_of(page.text, f"{base}/rebuild")
+            assert post(client, action, follow_redirects=False).status_code == 303
+            first = next(doc for doc in fake.docs.values() if "alpha-token-one" in doc["text"])
+            second = next(doc for doc in fake.docs.values() if "beta-token-two" in doc["text"])
+
+            # A later upload stays pending; its next-generation file_source is never in this build.
+            pending_source = upload(
+                client, library["id"], "pending-c.md", "# Pending C\n\npending-token-three.\n"
+            )
+            page = client.get(base)
+            action, _form = form_of(page.text, f"{base}/refresh")
+            assert post(client, action, follow_redirects=False).status_code == 303
+            assert [m["source_id"] for m in service.list_pending(network["id"])] == [pending_source["id"]]
+            pending_path = file_source(network["id"], f"raw:{library['id']}:{pending_source['id']}", 2)
+            old_path = file_source(network["id"], f"raw:{library['id']}:{first['id']}", 0)
+            unknown_path = "stellatopia-item-000000000000000000000000-g1"
+            chunk_a = f"{first['id']}-chunk-000"
+            chunk_b = f"{second['id']}-chunk-000"
+
+            fake.graph_nodes = [
+                {
+                    "id": "entity-trusted",
+                    "labels": ["entity"],
+                    "properties": {
+                        "entity_id": "entity-trusted",
+                        "entity_type": "概念",
+                        "description": "trusted-merged-node<SEP>trusted-second-node",
+                        "file_path": f"{first['file_source']}<SEP>{second['file_source']}",
+                        "source_id": f"{chunk_a}<SEP>{chunk_b}",
+                        "created_at": 1766000000,
+                        "truncate": "false",
+                    },
+                },
+                {
+                    "id": "entity-chunk",
+                    "labels": ["entity"],
+                    "properties": {
+                        "entity_id": "entity-chunk",
+                        "entity_type": "概念",
+                        "description": "trusted-chunk-node",
+                        "file_path": second["file_source"],
+                        "source_id": chunk_b,
+                        "created_at": 1766000000,
+                        "truncate": "false",
+                    },
+                },
+                {
+                    "id": "entity-by-id",
+                    "labels": ["entity"],
+                    "properties": {
+                        "entity_id": "entity-by-id",
+                        "entity_type": "概念",
+                        "description": "trusted-only-id-node",
+                        "source_id": chunk_a,
+                        "created_at": 1766000000,
+                        "truncate": "false",
+                    },
+                },
+                {
+                    "id": "node-leaked-unknown",
+                    "labels": ["entity"],
+                    "properties": {
+                        "entity_id": "node-leaked-unknown",
+                        "entity_type": "概念",
+                        "description": "leaked-unknown-node-marker",
+                        "file_path": f"{first['file_source']}<SEP>{unknown_path}",
+                        "source_id": chunk_a,
+                        "created_at": 1766000000,
+                        "truncate": "false",
+                    },
+                },
+                {
+                    "id": "node-leaked-pending",
+                    "labels": ["entity"],
+                    "properties": {
+                        "entity_id": "node-leaked-pending",
+                        "entity_type": "概念",
+                        "description": "leaked-pending-node-marker",
+                        "file_path": f"{first['file_source']}<SEP>{pending_path}",
+                        "source_id": chunk_a,
+                        "created_at": 1766000000,
+                        "truncate": "false",
+                    },
+                },
+                {
+                    "id": "node-leaked-old",
+                    "labels": ["entity"],
+                    "properties": {
+                        "entity_id": "node-leaked-old",
+                        "entity_type": "概念",
+                        "description": "leaked-old-node-marker",
+                        "file_path": f"{first['file_source']}<SEP>{old_path}",
+                        "source_id": chunk_a,
+                        "created_at": 1766000000,
+                        "truncate": "false",
+                    },
+                },
+                {
+                    "id": "node-leaked-list",
+                    "labels": ["entity"],
+                    "properties": {
+                        "entity_id": "node-leaked-list",
+                        "entity_type": "概念",
+                        "description": "leaked-list-node-marker",
+                        "file_path": [first["file_source"], "other-net-doc.md"],
+                        "source_id": [chunk_a, "doc-other-net-chunk-000"],
+                        "created_at": 1766000000,
+                        "truncate": "false",
+                    },
+                },
+                {
+                    "id": "node-leaked-chunk",
+                    "labels": ["entity"],
+                    "properties": {
+                        "entity_id": "node-leaked-chunk",
+                        "entity_type": "概念",
+                        "description": "leaked-chunk-node-marker",
+                        "source_id": f"{chunk_a}<SEP>doc-rogue-chunk-000",
+                        "created_at": 1766000000,
+                        "truncate": "false",
+                    },
+                },
+            ]
+            fake.graph_edges = [
+                {
+                    "source": "entity-trusted",
+                    "target": "entity-chunk",
+                    "properties": {
+                        "source_id": f"{chunk_a}<SEP>{chunk_b}",
+                        "file_path": f"{first['file_source']}<SEP>{second['file_source']}",
+                        "description": "trusted-edge-marker",
+                        "keywords": "trusted-edge-keywords",
+                        "weight": 2.0,
+                        "created_at": 1766000000,
+                        "truncate": "false",
+                    },
+                },
+                {
+                    "source": "entity-trusted",
+                    "target": "entity-chunk",
+                    "properties": {
+                        "source_id": chunk_a,
+                        "file_path": f"{first['file_source']}<SEP>{unknown_path}",
+                        "description": "leaked-unknown-edge-marker",
+                        "weight": 1.0,
+                    },
+                },
+                {
+                    "source": "entity-trusted",
+                    "target": "entity-chunk",
+                    "properties": {
+                        "source_id": chunk_a,
+                        "file_path": f"{first['file_source']}<SEP>{pending_path}",
+                        "description": "leaked-pending-edge-marker",
+                        "weight": 1.0,
+                    },
+                },
+                {
+                    "source": "entity-trusted",
+                    "target": "entity-chunk",
+                    "properties": {
+                        "source_id": chunk_a,
+                        "file_path": f"{first['file_source']}<SEP>{old_path}",
+                        "description": "leaked-old-edge-marker",
+                        "weight": 1.0,
+                    },
+                },
+                {
+                    "source": "entity-trusted",
+                    "target": "entity-chunk",
+                    "properties": {
+                        "source_id": [chunk_a, "doc-other-net-chunk-000"],
+                        "file_path": [first["file_source"], "other-net-doc.md"],
+                        "description": "leaked-list-edge-marker",
+                        "weight": 1.0,
+                    },
+                },
+                {
+                    "source": "entity-trusted",
+                    "target": "entity-chunk",
+                    "properties": {
+                        "source_id": f"{chunk_a}<SEP>doc-rogue-chunk-000",
+                        "file_path": first["file_source"],
+                        "description": "leaked-chunk-edge-marker",
+                        "weight": 1.0,
+                    },
+                },
+                {
+                    "source": "entity-trusted",
+                    "target": "node-leaked-unknown",
+                    "properties": {
+                        "source_id": chunk_a,
+                        "file_path": first["file_source"],
+                        "description": "leaked-dead-end-edge-marker",
+                        "weight": 1.0,
+                    },
+                },
+            ]
+
+            graph = client.get(f"{base}/graph")
+            assert graph.status_code == 200, graph.text
+            assert "&lt;SEP&gt;" not in graph.text and "<SEP>" not in graph.text
+            assert graph.text.count('class="graph-node"') == 3
+            for marker in (
+                "leaked-unknown-node-marker",
+                "leaked-pending-node-marker",
+                "leaked-old-node-marker",
+                "leaked-list-node-marker",
+                "leaked-chunk-node-marker",
+                "leaked-unknown-edge-marker",
+                "leaked-pending-edge-marker",
+                "leaked-old-edge-marker",
+                "leaked-list-edge-marker",
+                "leaked-chunk-edge-marker",
+                "leaked-dead-end-edge-marker",
+            ):
+                assert marker not in graph.text
+
+            trusted = node_card(graph.text, "entity-trusted")
+            assert "trusted-merged-node；trusted-second-node" in trusted
+            assert "note-a.md" in trusted and "note-b.md" in trusted
+            assert "trusted-edge-marker" in trusted
+            chunk = node_card(graph.text, "entity-chunk")
+            assert "trusted-chunk-node" in chunk and "note-b.md" in chunk
+            assert "trusted-edge-marker" in chunk
+            by_id = node_card(graph.text, "entity-by-id")
+            assert "trusted-only-id-node" in by_id and "note-a.md" in by_id
+    finally:
+        fake.close()
