@@ -11,6 +11,7 @@ source.
 import re
 
 CHUNK_MARK = "-chunk-"
+SEP = "<SEP>"
 NODE_PAGE = 10  # nodes shown at first, and added per expansion
 NEIGHBOR_PAGE = 10  # adjacent nodes shown under one node at first
 MOST_PAGE = 200  # the most a page shows of either
@@ -18,6 +19,14 @@ MOST_PAGE = 200  # the most a page shows of either
 
 def _text(value):
     return value if isinstance(value, str) else ""
+
+
+def _display_text(value):
+    """Display text of a description or keyword field, with LightRAG's separator as '；'."""
+    text = _text(value)
+    if SEP not in text:
+        return text
+    return "；".join(part.strip() for part in text.split(SEP) if part.strip())
 
 
 def _pieces(value, *, split_on_space):
@@ -118,14 +127,16 @@ def assemble_graph(documents, mappings, payload):
         sources = provenance(properties)
         if not sources:
             continue
-        labels = raw["labels"] or (
-            [_text(properties.get("entity_type"))] if properties.get("entity_type") else []
-        )
+        name = _text(properties.get("entity_name")) or _text(properties.get("name")) or raw["id"]
+        labels = [label for label in raw["labels"] or [] if label and label not in (name, raw["id"])]
+        if not labels:
+            entity_type = _text(properties.get("entity_type"))
+            labels = [entity_type] if entity_type else []
         node = {
             "id": raw["id"],
-            "name": _text(properties.get("entity_name")) or _text(properties.get("name")) or raw["id"],
-            "labels": [label for label in labels if label],
-            "description": _text(properties.get("description")),
+            "name": name,
+            "labels": labels,
+            "description": _display_text(properties.get("description")),
             "sources": _sources(sources),
         }
         nodes.append(node)
@@ -159,8 +170,8 @@ def assemble_graph(documents, mappings, payload):
             {
                 "source": source,
                 "target": target,
-                "description": _text(properties.get("description")),
-                "keywords": _text(properties.get("keywords")),
+                "description": _display_text(properties.get("description")),
+                "keywords": _display_text(properties.get("keywords")),
                 "weight": properties.get("weight"),
                 "sources": sources,
             }

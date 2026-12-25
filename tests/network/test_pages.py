@@ -731,6 +731,140 @@ def test_network_pages_refuse_bad_input_and_cross_origin_requests(tmp_path, netw
         fake.close()
 
 
+# -- graph display: entity type labels and LightRAG's <SEP> text -------------------------
+
+
+def test_graph_page_shows_entity_type_instead_of_a_repeated_node_name_label(tmp_path, network_db):
+    assert network_db.migrate() == ["0001_network", "0002_network_index"]
+    fake = FakeLightRAG().start()
+    root, runtime = tmp_path / "libraries", tmp_path / "runtime"
+    try:
+        with files_service(root, runtime) as client:
+            service, _index = attach_network(client, network_db, fake)
+            library = create_library(client, "labels", "标签库")
+            upload(client, library["id"], "note.md", "# Note\n\nlabel-token appears here.\n")
+            network = service.create_network("labels-net")
+            service.select_library(network["id"], library["id"])
+            base = f"/page/networks/{network['id']}"
+            page = client.get(base)
+            action, _form = form_of(page.text, f"{base}/rebuild")
+            assert post(client, action, follow_redirects=False).status_code == 303
+            doc = next(iter(fake.docs.values()))
+
+            def node(node_id, labels, entity_type=None):
+                properties = {
+                    "description": f"{node_id} description",
+                    "source_id": f"{doc['id']}-chunk-000",
+                    "file_path": doc["file_source"],
+                }
+                if entity_type is not None:
+                    properties["entity_type"] = entity_type
+                return {"id": node_id, "labels": labels, "properties": properties}
+
+            fake.graph_nodes = [
+                node("蓝鲸计划", ["蓝鲸计划"], entity_type="event"),
+                node("multi", ["multi", "organization"], entity_type="event"),
+                node("untyped", [], entity_type=None),
+            ]
+            fake.graph_edges = []
+            graph = client.get(f"{base}/graph")
+            assert graph.status_code == 200, graph.text
+
+            # The title keeps the entity name; the badge shows its type instead of repeating it.
+            named = node_card(graph.text, "蓝鲸计划")
+            assert "<h3>蓝鲸计划</h3>" in named
+            assert '<span class="badge label">event</span>' in named
+            assert '<span class="badge label">蓝鲸计划</span>' not in named
+
+            # Labels that differ from the name are kept, even alongside one that repeats it.
+            multi = node_card(graph.text, "multi")
+            assert '<span class="badge label">organization</span>' in multi
+            assert '<span class="badge label">multi</span>' not in multi
+
+            # Empty labels under a node without an entity type stay without a badge.
+            untyped = node_card(graph.text, "untyped")
+            assert 'class="badge label"' not in untyped
+    finally:
+        fake.close()
+
+
+def test_graph_page_joins_sep_text_and_keeps_sep_source_paths(tmp_path, network_db):
+    assert network_db.migrate() == ["0001_network", "0002_network_index"]
+    fake = FakeLightRAG().start()
+    root, runtime = tmp_path / "libraries", tmp_path / "runtime"
+    try:
+        with files_service(root, runtime) as client:
+            service, _index = attach_network(client, network_db, fake)
+            library = create_library(client, "sep", "分隔符库")
+            upload(client, library["id"], "note-one.md", "# One\n\nsep-token-one appears here.\n")
+            upload(client, library["id"], "note-two.md", "# Two\n\nsep-token-two appears here.\n")
+            network = service.create_network("sep-net")
+            service.select_library(network["id"], library["id"])
+            base = f"/page/networks/{network['id']}"
+            page = client.get(base)
+            action, _form = form_of(page.text, f"{base}/rebuild")
+            assert post(client, action, follow_redirects=False).status_code == 303
+            first, second = sorted(fake.docs.values(), key=lambda doc: doc["file_source"])
+
+            fake.graph_nodes = [
+                {
+                    "id": "na",
+                    "labels": [],
+                    "properties": {
+                        "entity_name": "A-node",
+                        "description": "first part<SEP>second part",
+                        "file_path": f"{first['file_source']}<SEP>{second['file_source']}",
+                    },
+                },
+                {
+                    "id": "nb",
+                    "labels": [],
+                    "properties": {
+                        "entity_name": "B-node",
+                        "description": "single description",
+                        "source_id": f"{second['id']}-chunk-000",
+                        "file_path": second["file_source"],
+                    },
+                },
+            ]
+            fake.graph_edges = [
+                {
+                    "source": "na",
+                    "target": "nb",
+                    "properties": {
+                        "description": "left relation<SEP>right relation",
+                        "keywords": "ignored<SEP>value",
+                        "source_id": f"{first['id']}-chunk-000",
+                        "file_path": first["file_source"],
+                    },
+                },
+                {
+                    "source": "na",
+                    "target": "nb",
+                    "properties": {
+                        "description": "",
+                        "keywords": "key one<SEP>key two",
+                        "source_id": f"{second['id']}-chunk-000",
+                        "file_path": second["file_source"],
+                    },
+                },
+            ]
+            graph = client.get(f"{base}/graph")
+            assert graph.status_code == 200, graph.text
+            assert "&lt;SEP&gt;" not in graph.text and "<SEP>" not in graph.text
+
+            card = node_card(graph.text, "na")
+            assert "first part；second part" in card
+            # Both documents still come from the <SEP>-joined file_path.
+            assert "note-one.md" in card and "note-two.md" in card
+            assert "left relation；right relation" in card
+            assert "key one；key two" in card
+
+            assert "single description" in node_card(graph.text, "nb")
+    finally:
+        fake.close()
+
+
 # -- graph assembly: the real LightRAG response shapes ------------------------------------
 
 
