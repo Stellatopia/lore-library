@@ -35,6 +35,7 @@ from lore_library.files_api import (
     archive_library_at,
     create_library,
     create_source,
+    direct_upload,
     mistyped_sentence,
     original_bytes,
     problem_for,
@@ -907,6 +908,30 @@ async def original_page(request: Request, library_id: str, source_id: str):
     return secure(response)
 
 
+def upload_lore_fields(form):
+    """The validity fields of an upload form, as given: the same fields the API takes of its
+    query parameters, passed to the precheck once it knows the bytes are new."""
+
+    def given(name):
+        value = form.fields.get(name)
+        return value if isinstance(value, str) and value.strip() else None
+
+    return {
+        "valid_from": given("valid_from"),
+        "valid_until": given("valid_until"),
+        "status": None,
+        "reason": given("reason"),
+    }
+
+
+def upload_kind(form):
+    """The optional directory field of an upload form, refused when it is not one RAW_TYPES names."""
+    kind = form.fields.get("type") or None
+    if kind is not None and (not isinstance(kind, str) or kind not in RAW_TYPES):
+        raise Problem("invalid-input")
+    return kind
+
+
 @pages.post("/page/libraries/{library_id}/sources")
 async def upload_page(request: Request, library_id: str):
     library = request.app.state.libraries.get(library_id)
@@ -919,22 +944,8 @@ async def upload_page(request: Request, library_id: str):
         data = await read_upload(upload, limit)
         if form.over_limit:
             raise Problem("source-too-large")
-        kind = form.fields.get("type") or None
-        if kind is not None and (not isinstance(kind, str) or kind not in RAW_TYPES):
-            raise Problem("invalid-input")
-
-        def given(name):
-            value = form.fields.get(name)
-            return value if isinstance(value, str) and value.strip() else None
-
-        # The same fields the API takes of its query parameters, passed as they were given:
-        # create_source checks them, only once it knows the bytes are new.
-        given_fields = {
-            "valid_from": given("valid_from"),
-            "valid_until": given("valid_until"),
-            "status": None,
-            "reason": given("reason"),
-        }
+        kind = upload_kind(form)
+        given_fields = upload_lore_fields(form)
         response = await run_in_threadpool(
             create_source, request, library_id, (upload.filename, kind, data, given_fields), library
         )
@@ -1777,12 +1788,39 @@ async def create_network_page(request: Request):
     return RedirectResponse(f"/page/networks/{network['id']}", status_code=303)
 
 
+def network_upload_feedback(runtime, labels, network_id, params):
+    """The outcome of an upload this page sent here, read from the mapping it names.
+
+    Only a mapping of this network and one of its selected libraries is shown, so the notice
+    states the real status (pending or approved) even when the same upload is repeated.
+    """
+    library_id = params.get("library")
+    source_id = params.get("uploaded")
+    if not library_id or not source_id:
+        return None
+    try:
+        mapping = runtime.service.locate(network_id, library_id, source_id=source_id)
+    except NetworkError:
+        return None
+    if mapping is None:
+        return None
+    return {
+        "library_id": mapping["library_id"],
+        "label": labels.get(mapping["library_id"], mapping["library_id"]),
+        "status": mapping["status"],
+        "saved": params.get("saved") == "1",
+    }
+
+
 @pages.get("/page/networks/{network_id}")
 async def network_management_page(request: Request, network_id: str):
     runtime = await run_in_threadpool(network_runtime, request)
     if runtime is None:
         return network_unavailable()
     data = await run_in_threadpool(network_page_data, runtime, request.app.state.hub, network_id)
+    feedback = await run_in_threadpool(
+        network_upload_feedback, runtime, data["labels"], network_id, request.query_params
+    )
     return html(
         views.network_page(
             data["network"],
@@ -1792,8 +1830,46 @@ async def network_management_page(request: Request, network_id: str):
             data["pending"],
             data["status"],
             index_error=runtime.lightrag_error if runtime.index is None else None,
+            upload_feedback=feedback,
         )
     )
+
+
+@pages.post("/page/networks/{network_id}/upload")
+async def network_upload_page(request: Request, network_id: str):
+    runtime = await run_in_threadpool(network_runtime, request)
+    if runtime is None:
+        return network_unavailable()
+    await run_in_threadpool(runtime.service.get_network, network_id)
+    form = await streamed_form(request, request.app.state.settings.max_upload_bytes)
+    try:
+        upload = form.uploads.get("file")
+        if not isinstance(upload, UploadFile) or not upload.filename:
+            raise Problem("invalid-input")
+        limit = upload_byte_limit(upload.filename, request.app.state.settings.max_upload_bytes)
+        data = await read_upload(upload, limit)
+        if form.over_limit:
+            raise Problem("source-too-large")
+        result = await run_in_threadpool(
+            direct_upload,
+            runtime.service,
+            network_id,
+            upload.filename,
+            upload_kind(form),
+            data,
+            upload_lore_fields(form),
+            max_upload_bytes=request.app.state.settings.max_upload_bytes,
+        )
+    finally:
+        await form.close()
+    query = urlencode(
+        {
+            "uploaded": result["source"]["id"],
+            "library": result["library_id"],
+            "saved": "1" if result["created"] else "0",
+        }
+    )
+    return RedirectResponse(f"/page/networks/{network_id}?{query}", status_code=303)
 
 
 @pages.post("/page/networks/{network_id}/libraries")
