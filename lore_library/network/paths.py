@@ -11,8 +11,8 @@ concept with a different identifier never fills an edge in.
 
 ``one_hop`` reads one explicit step; ``shortest_paths`` walks those same steps layer by layer under
 a hop ceiling, an expansion budget and a result budget. Directions are preserved as the original
-relation wrote them. This module reads no library, builds no index, merges no entities across
-libraries, recurses nowhere, and calls no HTTP endpoint, model or page.
+relation wrote them. This module reads no library, builds no persistent index, merges no entities
+across libraries, recurses nowhere, and calls no HTTP endpoint, model or page.
 """
 
 from collections.abc import Iterable, Mapping
@@ -89,11 +89,20 @@ def shortest_paths(start_ids, relations, *, max_hops, expansion_budget, result_b
     expands nothing. Each path edge keeps the direction, relation fields, qualifiers and merged
     deduplicated evidence of ``one_hop``. Cycles, repeated edges and repeated starts terminate.
 
+    ``relations`` is read once up front to group raw candidates by literal ``subject_id`` (an
+    in-memory O(E) input scan reading only that field, not counted in ``checked_candidates``).
+    Expansion then streams one outgoing candidate at a time, validating it with ``one_hop`` and
+    writing any new target before looking at the next candidate, so no path list is collected
+    before slicing. ``checked_candidates`` counts exactly those candidate validations. Exhausting
+    ``expansion_budget`` stops before validating another candidate; a new target when
+    ``result_budget`` is already full stops with ``result_budget`` before checking further
+    candidates. Filling the result budget exactly is only truncated when a further new target or
+    unexhausted candidate work proves it; the first cause is kept in ``truncated_by``.
+
     The result is ``{"paths", "checked_candidates", "truncated", "truncated_by"}``: ``paths``
     entries are ``{"start_id", "target_id", "hops", "path"}`` where ``path`` is the ordered edge
-    sequence from ``start_id`` to ``target_id``; ``checked_candidates`` is the number of outgoing
-    candidate relations actually examined. If either budget stops the search before it finishes,
-    ``truncated`` is true and ``truncated_by`` names the first exhausted budget
+    sequence from ``start_id`` to ``target_id``. If either budget stops the search before it
+    finishes, ``truncated`` is true and ``truncated_by`` names the first exhausted budget
     (``"expansion_budget"`` or ``"result_budget"``); otherwise they are false and ``None``.
     """
     starts = _start_ids(start_ids)
@@ -103,6 +112,7 @@ def shortest_paths(start_ids, relations, *, max_hops, expansion_budget, result_b
     result = {"paths": [], "checked_candidates": 0, "truncated": False, "truncated_by": None}
     paths = result["paths"]
     seen = set()
+    chosen = {}
     frontier = []
     for start_id in starts:
         if len(paths) >= result_budget:
@@ -118,14 +128,18 @@ def shortest_paths(start_ids, relations, *, max_hops, expansion_budget, result_b
     while frontier and depth < max_hops:
         next_frontier = []
         for node_id, start_id, parent_path in frontier:
-            remaining = expansion_budget - result["checked_candidates"]
-            steps, checked, cut = _outgoing(node_id, grouped.get(node_id, ()), remaining)
-            result["checked_candidates"] += checked
-            if cut:
-                _cut(result, "expansion_budget")
-            for step in steps:
+            for relation in grouped.get(node_id, ()):
+                if result["checked_candidates"] >= expansion_budget:
+                    _cut(result, "expansion_budget")
+                    return result
+                result["checked_candidates"] += 1
+                found = one_hop(node_id, [relation])
+                if not found:
+                    continue
+                step = found[0]
                 target_id = step["object_id"]
                 if target_id in seen:
+                    _merge_step(chosen.get(target_id), step)
                     continue
                 if len(paths) >= result_budget:
                     _cut(result, "result_budget")
@@ -133,10 +147,9 @@ def shortest_paths(start_ids, relations, *, max_hops, expansion_budget, result_b
                 seen.add(target_id)
                 path = parent_path + [step]
                 paths.append({"start_id": start_id, "target_id": target_id, "hops": depth + 1, "path": path})
-                if depth + 1 < max_hops and not cut:
+                chosen[target_id] = step
+                if depth + 1 < max_hops:
                     next_frontier.append((target_id, start_id, path))
-            if cut:
-                return result
         frontier = next_frontier
         depth += 1
     return result
@@ -183,25 +196,10 @@ def _by_subject(relations):
     return grouped
 
 
-def _outgoing(node_id, relations, remaining):
-    """The node's outgoing steps and how many candidate relations were checked in the budget."""
-    steps = {}
-    checked = 0
-    for relation in relations:
-        if checked >= remaining:
-            return list(steps.values()), checked, True
-        checked += 1
-        found = one_hop(node_id, [relation])
-        if not found:
-            continue
-        step = found[0]
-        key = _edge_key(step)
-        existing = steps.get(key)
-        if existing is None:
-            steps[key] = step
-        else:
-            existing["evidence"] = _join_evidence(existing["evidence"], step["evidence"])
-    return list(steps.values()), checked, False
+def _merge_step(existing, step):
+    """Merge duplicate-edge evidence into the already chosen edge, if it is the same edge."""
+    if existing is not None and _edge_key(existing) == _edge_key(step):
+        existing["evidence"] = _join_evidence(existing["evidence"], step["evidence"])
 
 
 def _step(relation, start_id):

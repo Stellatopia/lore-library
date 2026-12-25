@@ -7,6 +7,8 @@ called. Every assertion goes through the public ``one_hop`` or ``shortest_paths`
 
 from __future__ import annotations
 
+from collections.abc import Mapping
+
 import pytest
 
 from lore_library.network.paths import one_hop, shortest_paths
@@ -421,12 +423,13 @@ def test_result_budget_caps_returned_paths_and_marks_result_truncation():
     capped = shortest_paths([A], relations, max_hops=1, expansion_budget=100, result_budget=2)
 
     assert [item["target_id"] for item in capped["paths"]] == [A, B]
-    assert capped["checked_candidates"] <= 100
+    assert capped["checked_candidates"] == 2
     assert capped["truncated"] is True
     assert capped["truncated_by"] == "result_budget"
 
     exact = shortest_paths([A], relations, max_hops=1, expansion_budget=100, result_budget=4)
     assert [item["target_id"] for item in exact["paths"]] == [A, B, C, D]
+    assert exact["checked_candidates"] == 3
     assert exact["truncated"] is False
     assert exact["truncated_by"] is None
 
@@ -435,6 +438,100 @@ def test_result_budget_caps_returned_paths_and_marks_result_truncation():
     assert starts_capped["truncated"] is True
     assert starts_capped["truncated_by"] == "result_budget"
     assert starts_capped["checked_candidates"] == 0
+
+
+def test_result_budget_stops_as_soon_as_a_new_target_has_no_slot():
+    root = "lib:根"
+    branches = [edge(root, f"lib:叶{n}") for n in range(60)]
+
+    capped = shortest_paths([root], branches, max_hops=1, expansion_budget=1000, result_budget=2)
+
+    assert [item["target_id"] for item in capped["paths"]] == [root, "lib:叶0"]
+    assert capped["checked_candidates"] == 2
+    assert capped["truncated"] is True
+    assert capped["truncated_by"] == "result_budget"
+
+    one_slot = shortest_paths([root], branches, max_hops=1, expansion_budget=1000, result_budget=1)
+    assert [item["target_id"] for item in one_slot["paths"]] == [root]
+    assert one_slot["checked_candidates"] == 1
+    assert one_slot["truncated"] is True
+    assert one_slot["truncated_by"] == "result_budget"
+
+
+def test_result_budget_wins_when_both_budgets_would_stop_on_the_same_target():
+    relations = [edge(A, B), edge(A, C), edge(A, D)]
+
+    both = shortest_paths([A], relations, max_hops=1, expansion_budget=2, result_budget=2)
+    assert [item["target_id"] for item in both["paths"]] == [A, B]
+    assert both["checked_candidates"] == 2
+    assert both["truncated"] is True
+    assert both["truncated_by"] == "result_budget"
+
+    single = shortest_paths([A], relations[:2], max_hops=1, expansion_budget=1, result_budget=1)
+    assert [item["target_id"] for item in single["paths"]] == [A]
+    assert single["checked_candidates"] == 1
+    assert single["truncated"] is True
+    assert single["truncated_by"] == "result_budget"
+
+
+class CountingRelation(Mapping):
+    """A relation that counts reads of fields other than the pre-grouping subject_id."""
+
+    def __init__(self, data):
+        self._data = data
+        self.checked_reads = 0
+
+    def __getitem__(self, key):
+        if key != "subject_id":
+            self.checked_reads += 1
+        return self._data[key]
+
+    def __iter__(self):
+        return iter(self._data)
+
+    def __len__(self):
+        return len(self._data)
+
+
+class CountingRelations:
+    """An iterable that counts how many raw relations were read during input grouping."""
+
+    def __init__(self, items):
+        self.items = items
+        self.grouped_reads = 0
+
+    def __iter__(self):
+        for item in self.items:
+            self.grouped_reads += 1
+            yield item
+
+
+def test_candidate_checks_and_result_writes_are_bounded_independently():
+    root = "lib:根"
+    wrappers = [CountingRelation(edge(root, f"lib:叶{n}")) for n in range(60)]
+    iterable = CountingRelations(wrappers)
+
+    expanded = shortest_paths([root], iterable, max_hops=1, expansion_budget=2, result_budget=1000)
+
+    assert expanded["checked_candidates"] == 2
+    assert expanded["truncated"] is True
+    assert expanded["truncated_by"] == "expansion_budget"
+    assert [item["target_id"] for item in expanded["paths"]] == [root, "lib:叶0", "lib:叶1"]
+    assert [index for index, item in enumerate(wrappers) if item.checked_reads] == [0, 1]
+    assert all(item.checked_reads == 0 for item in wrappers[2:])
+    assert iterable.grouped_reads == 60
+
+    result_wrappers = [CountingRelation(edge(root, f"lib:叶{n}")) for n in range(60)]
+    result_iterable = CountingRelations(result_wrappers)
+    capped = shortest_paths([root], result_iterable, max_hops=1, expansion_budget=1000, result_budget=2)
+
+    assert capped["checked_candidates"] == 2
+    assert capped["truncated"] is True
+    assert capped["truncated_by"] == "result_budget"
+    assert [item["target_id"] for item in capped["paths"]] == [root, "lib:叶0"]
+    assert [index for index, item in enumerate(result_wrappers) if item.checked_reads] == [0, 1]
+    assert all(item.checked_reads == 0 for item in result_wrappers[2:])
+    assert result_iterable.grouped_reads == 60
 
 
 def test_refused_edges_are_checked_but_not_returned():
