@@ -1,6 +1,6 @@
-# 一期最终验收清单与记录模板
+# 发布候选最终验收清单与记录模板
 
-本页是 `feature/library-on-disk` 合入 `main` 的最终验收清单和记录模板。它规定要核什么、怎么核、留下什么证据；**写成本页或交付本页不代表验收已经执行或通过**。
+本页是发布候选合入 `main` 的最终验收清单和记录模板，同时适用于一期源分支 `feature/library-on-disk` 和二期源分支 `feature/knowledge-network`。只有这两条同仓库分支指向 `main` 的 PR 才是允许的发布候选；记录和快照必须写明实际源分支，不能把一期结果标成二期，也不能拿一期报告代替二期（或反之）。它规定要核什么、怎么核、留下什么证据；**写成本页或交付本页不代表验收已经执行或通过**。
 
 - 实际最终验收由主控在最终窗口另行组织，Issue #288 保留到最终验收完成。模板交付不算验收完成。
 - 通过后只提交发布建议；合并需要另外的授权，不得自批自合，未经独立会话按工单复核不关单。
@@ -19,18 +19,18 @@
 开工时先记录实际 SHA，并确认这段时间没有其他写入者。禁止改 `main`、强推或直接写入生产数据。
 
 ```sh
-git fetch --no-tags origin feature/library-on-disk main
-git rev-parse origin/feature/library-on-disk origin/main
+git fetch --no-tags origin <源分支> main
+git rev-parse origin/<源分支> origin/main
 gh pr view <PR号> --repo Stellatopia/lore-library \
   --json number,title,headRefOid,baseRefName,headRefName,mergeable,mergeStateStatus,mergeCommit,reviewDecision,statusCheckRollup,reviews,url
 ```
 
-必须记下：PR 号、源分支 `feature/library-on-disk` 的 SHA、目标分支 `main` 的 SHA、PR 目标分支是 `main`，以及 PR 当前头 SHA 与源 SHA 相同。实际候选的临时合并提交在单独的脱离分支工作区里做，不推送：
+其中 `<源分支>` 只能是 `feature/library-on-disk`（一期）或 `feature/knowledge-network`（二期），并与 PR 的实际源分支一致。必须记下：PR 号、实际源分支的名称和 SHA、目标分支 `main` 的 SHA、PR 目标分支是 `main`，以及 PR 当前头 SHA 与源 SHA 相同。实际候选的临时合并提交在单独的脱离分支工作区里做，不推送：
 
 ```sh
 git worktree add --detach /tmp/lore-acceptance-<编号> <目标 main SHA>
 cd /tmp/lore-acceptance-<编号>
-git -c user.name=acceptance -c user.email=acceptance@local merge --no-ff --no-edit <源 feature/library-on-disk SHA>
+git -c user.name=acceptance -c user.email=acceptance@local merge --no-ff --no-edit <源分支 SHA>
 git rev-parse HEAD
 git status --porcelain
 ```
@@ -61,11 +61,12 @@ shasum -a 256 "$LORE_LIBRARY_QMD_BIN"
 - 冻结快照用 `tools/freeze_snapshot.py` 归档到本次独立目录。脚本的写入文件名是“日期 + 提交前 8 位”，同一天同一提交重跑会覆盖同名文件（#335），所以写入前确认目标 JSON 和摘要不存在；被覆盖的旧归档不算有效证据。需要重新渲染已有 JSON 时用 `--from-json`。
 
 ```sh
-uv run python tools/freeze_snapshot.py --output-dir <本次独立归档目录> --commit <候选提交>
+uv run python tools/freeze_snapshot.py --output-dir <本次独立归档目录> --commit <候选提交> \
+  --integration-branch <实际源分支>
 uv run python tools/freeze_snapshot.py --from-json <本次归档目录>/<快照 JSON>
 ```
 
-记录快照路径、JSON 的 SHA-256、候选提交、分支关系、契约文件哈希、开放单和 PR 数量、收集到的测试数量。快照只读，不写 GitHub。
+记录快照路径、JSON 的 SHA-256、候选提交、实际源分支与阶段、分支关系、契约文件哈希、开放单和 PR 数量、收集到的测试数量。`--integration-branch` 只接受 `feature/library-on-disk`（一期）或 `feature/knowledge-network`（二期），快照 JSON 和摘要会写明实际源分支及其阶段；不能沿用另一期快照或把一期结果标成二期。快照只读，不写 GitHub。
 
 - 记录状态只用：`通过`、`失败`、`没跑`、`未到达`。“没跑”和“未到达”都是未验，不得算通过。失败时记第一个失败点和未到达的后续步骤。
 
@@ -80,12 +81,12 @@ uv sync --frozen
 uv run ruff check .
 uv run ruff format --check .
 LORELIBRARY_ACCEPTANCE_PR=<PR号> \
-LORELIBRARY_ACCEPTANCE_SOURCE_SHA=<源 feature/library-on-disk SHA> \
+LORELIBRARY_ACCEPTANCE_SOURCE_SHA=<实际源分支 SHA> \
 LORELIBRARY_ACCEPTANCE_TARGET_SHA=<目标 main SHA> \
 python3 tools/local_acceptance.py
 ```
 
-脚本不接受多余参数，且必须先绑定指定候选：它核对本仓 PR、源分支 `feature/library-on-disk`、目标分支 `main`、固定的源/目标 SHA、`git merge-tree` 的实际临时合并结果、HEAD 的两父合并提交和干净工作区，并在全部步骤后复查候选和远端分支；缺候选或任一不符以退出码 2 拒绝，运行中变化以退出码 1 拒绝。`tools/local_acceptance.py` 会按工作流执行同样的非模型步骤：`uv sync --frozen`、两项 Ruff 检查、`uv run pytest -q tests/files`，并在显式配置了测试数据库时先运行 `uv run python -m lore_library.migrate` 再运行 `tests` 全量（含隔离 PostgreSQL 的迁移和黑盒用例）。每个 pytest 阶段产生 JUnit 证据，`tools/test-selection.toml` 的 `[acceptance]` 列出的必需用例必须被收集且通过；缺少或跳过必需项即失败。运行前在当前 shell 按本机授权方式设好这三个测试数据库变量，不把它们的值写进仓库或记录：
+脚本不接受多余参数，且必须先绑定指定候选：它核对本仓 PR、PR 的实际源分支（只能是 `feature/library-on-disk` 或 `feature/knowledge-network`）、目标分支 `main`、固定的源/目标 SHA、`git merge-tree` 的实际临时合并结果、HEAD 的两父合并提交和干净工作区，并在全部步骤后复查候选和远端分支；缺候选或任一不符以退出码 2 拒绝，运行中变化以退出码 1 拒绝。输出中的 `候选绑定:` 必须写明实际源分支，不能把一期结果标成二期或反之。`tools/local_acceptance.py` 会按工作流执行同样的非模型步骤：`uv sync --frozen`、两项 Ruff 检查、`uv run pytest -q tests/files`，并在显式配置了测试数据库时先运行 `uv run python -m lore_library.migrate` 再运行 `tests` 全量（含隔离 PostgreSQL 的迁移和黑盒用例）。每个 pytest 阶段产生 JUnit 证据，`tools/test-selection.toml` 的 `[acceptance]` 列出的必需用例必须被收集且通过；缺少或跳过必需项即失败。运行前在当前 shell 按本机授权方式设好这三个测试数据库变量，不把它们的值写进仓库或记录：
 
 - `LORELIBRARY_TEST_DATABASE_URL`：只指向本机回环地址、`lore_library_test` 库和 `lore_library_test` 登录。
 - `LORELIBRARY_TEST_ADMIN_URL`：只指向本机 Unix socket 或本机回环地址的 `postgres` 迁移授权。
@@ -93,7 +94,7 @@ python3 tools/local_acceptance.py
 
 脚本的输出自带验收信息，必须原样保存：
 
-- 开头和结尾的 `候选提交: <完整 SHA>（工作区干净）` 与 `候选绑定:`（PR 号、源/目标/合并 SHA、合并树）；工作区不干净、SHA 不是固定候选或候选在运行中变化时记未验。
+- 开头和结尾的 `候选提交: <完整 SHA>（工作区干净）` 与 `候选绑定:`（PR 号、实际源分支、源/目标/合并 SHA、合并树）；工作区不干净、SHA 不是固定候选或候选在运行中变化时记未验。
 - 版本行（Python、git、uv）和实际执行项各自的返回码、pytest 收集/通过/失败/跳过数与必需项结果。
 - 结尾的 `通过:`、`没跑:`、`失败:` 清单和 `退出码: <0/1/2/3>`。
 - `退出码 0` 才是全部步骤都跑了并通过、必需项全部收集并通过且候选复查未变；`1` 有失败、必需项缺失/被跳过或候选在运行中变化；`2` 是配置或用例参数错误（含候选绑定不符）；`3` 表示其他步骤通过但数据库全量没跑，属于不完整，不是通过。缺必测项、pytest 有跳过必需项或没有隔离数据库回归时，记未验。
@@ -104,7 +105,7 @@ python3 tools/local_acceptance.py
 
 ```sh
 uv run pytest -q tests/test_local_acceptance.py tests/test_freeze_snapshot.py
-uv run python tools/select_tests.py origin/feature/library-on-disk...HEAD --run
+uv run python tools/select_tests.py origin/<实际源分支>...HEAD --run
 ```
 
 CI 与独立审阅也要核对实际提交：
@@ -307,7 +308,7 @@ uv run python tools/backup_library.py restore --from <本次归档>/<库名>-bac
 | 项 | 值 |
 |---|---|
 | 尝试编号与日期 | `<编号 / 日期>` |
-| PR 号与源/目标分支 | `<PR号>` / `feature/library-on-disk` → `main` |
+| PR 号与源/目标分支 | `<PR号>` / `<实际源分支：feature/library-on-disk 或 feature/knowledge-network>` → `main` |
 | 源 SHA / 目标 SHA | `<40 位 SHA>` / `<40 位 SHA>` |
 | 临时合并提交 SHA | `<40 位 SHA>` |
 | 工作区状态 | `git status --porcelain`：`<空 / 输出>` |

@@ -1,11 +1,13 @@
 """Bind the full non-model acceptance run to the designated integration candidate.
 
-The designated candidate is pull request ``<PR>`` in this repository from
-``feature/library-on-disk`` into ``main``. Both branch tips must equal the fixed
-source and target SHAs, the candidate checkout must be the actual merge result
-of source into target, and the worktree must be clean. The checks run again after
-the full suite, so a branch, merge or worktree change during the run is not a
-pass.
+The designated candidate is pull request ``<PR>`` in this repository from one of
+the release source branches ``feature/library-on-disk`` (phase one) or
+``feature/knowledge-network`` (phase two) into ``main``. Both branch tips must
+equal the fixed source and target SHAs, the candidate checkout must be the actual
+merge result of source into target, and the worktree must be clean. The checks
+run again after the full suite, so a branch, merge or worktree change during the
+run is not a pass. The candidate keeps the actual source branch, so a phase-one
+result can never be reported as phase two or the reverse.
 
 The local entry (``tools/local_acceptance.py``) verifies a detached worktree
 that was prepared with ``git merge --no-ff``. The workflow entry runs this file
@@ -31,7 +33,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
-SOURCE_BRANCH = "feature/library-on-disk"
+SOURCE_BRANCHES = ("feature/library-on-disk", "feature/knowledge-network")
 TARGET_BRANCH = "main"
 
 SHA_RE = re.compile(r"[0-9a-f]{40,64}")
@@ -55,6 +57,7 @@ class CandidateError(Exception):
 class Candidate:
     repository: str
     pr: int
+    source_branch: str
     source_sha: str
     target_sha: str
     head_sha: str
@@ -179,15 +182,31 @@ def verify_merge(
     return head, tree
 
 
+def require_source_branch(value: str | None, label: str) -> str:
+    text = (value or "").strip()
+    if text not in SOURCE_BRANCHES:
+        allowed = " 或 ".join(SOURCE_BRANCHES)
+        raise CandidateError(f"{label} 应为 {allowed}，实际为 {text or '（空）'}")
+    return text
+
+
+def matching_source_branches(root: Path, source_sha: str) -> list[str]:
+    refs = {branch: f"refs/heads/{branch}" for branch in SOURCE_BRANCHES}
+    found = ls_remote(root, list(refs.values()))
+    return [branch for branch, ref in refs.items() if found.get(ref) == source_sha]
+
+
 def verify_remote_bindings(
     root: Path,
     pr: int,
+    source_branch: str,
     source_sha: str,
     target_sha: str,
     *,
     require_merge_ref: bool,
 ) -> dict[str, str]:
-    source_ref = f"refs/heads/{SOURCE_BRANCH}"
+    require_source_branch(source_branch, "源分支")
+    source_ref = f"refs/heads/{source_branch}"
     target_ref = f"refs/heads/{TARGET_BRANCH}"
     pull_head = f"refs/pull/{pr}/head"
     pull_merge = f"refs/pull/{pr}/merge"
@@ -203,7 +222,7 @@ def verify_remote_bindings(
     return refs
 
 
-def validate_pr(data: object, repository: str, pr: int, source_sha: str) -> None:
+def validate_pr(data: object, repository: str, pr: int, source_sha: str) -> str:
     if not isinstance(data, dict):
         raise CandidateError("PR 信息不是 JSON 对象")
     if data.get("number") != pr:
@@ -214,8 +233,7 @@ def validate_pr(data: object, repository: str, pr: int, source_sha: str) -> None
     base = data.get("base")
     if not isinstance(head, dict) or not isinstance(base, dict):
         raise CandidateError("PR 信息缺少 head 或 base")
-    if head.get("ref") != SOURCE_BRANCH:
-        raise CandidateError(f"PR 源分支应为 {SOURCE_BRANCH}，实际为 {head.get('ref')}")
+    source_branch = require_source_branch(head.get("ref"), "PR 源分支")
     if base.get("ref") != TARGET_BRANCH:
         raise CandidateError(f"PR 目标分支应为 {TARGET_BRANCH}，实际为 {base.get('ref')}")
     if head.get("sha") != source_sha:
@@ -229,6 +247,7 @@ def validate_pr(data: object, repository: str, pr: int, source_sha: str) -> None
     expected_url = f"https://github.com/{repository}/pull/{pr}"
     if str(data.get("html_url", "")).casefold() != expected_url.casefold():
         raise CandidateError(f"PR 链接不属于本仓：{data.get('html_url')}")
+    return source_branch
 
 
 def fetch_pr_with_gh(root: Path, repository: str, pr: int) -> object:
@@ -261,11 +280,19 @@ def load_local_candidate(root: Path, env: dict[str, str]) -> Candidate:
     repository = repository_from_origin(root)
     head_sha, tree_sha = verify_merge(root, source_sha, target_sha)
     data = fetch_pr_with_gh(root, repository, pr)
-    validate_pr(data, repository, pr, source_sha)
-    verify_remote_bindings(root, pr, source_sha, target_sha, require_merge_ref=False)
+    source_branch = validate_pr(data, repository, pr, source_sha)
+    verify_remote_bindings(
+        root,
+        pr,
+        source_branch,
+        source_sha,
+        target_sha,
+        require_merge_ref=False,
+    )
     return Candidate(
         repository=repository,
         pr=pr,
+        source_branch=source_branch,
         source_sha=source_sha,
         target_sha=target_sha,
         head_sha=head_sha,
@@ -282,10 +309,13 @@ def recheck_local_candidate(root: Path, candidate: Candidate) -> None:
         expected_head=candidate.head_sha,
     )
     data = fetch_pr_with_gh(root, candidate.repository, candidate.pr)
-    validate_pr(data, candidate.repository, candidate.pr, candidate.source_sha)
+    source_branch = validate_pr(data, candidate.repository, candidate.pr, candidate.source_sha)
+    if source_branch != candidate.source_branch:
+        raise CandidateError(f"候选源分支已变化：期望 {candidate.source_branch}，实际 {source_branch}")
     verify_remote_bindings(
         root,
         candidate.pr,
+        candidate.source_branch,
         candidate.source_sha,
         candidate.target_sha,
         require_merge_ref=False,
@@ -306,25 +336,44 @@ def verify_ci(root: Path, env: dict[str, str]) -> Candidate:
     origin_repository = repository_from_origin(root)
     if origin_repository.casefold() != repository.casefold():
         raise CandidateError(f"origin 仓库 {origin_repository} 与 GITHUB_REPOSITORY {repository} 不一致")
+    claimed_branch = (env.get("CANDIDATE_HEAD_REF") or "").strip()
+    if claimed_branch and claimed_branch not in SOURCE_BRANCHES:
+        raise CandidateError(f"PR 源分支应为 {' 或 '.join(SOURCE_BRANCHES)}，实际为 {claimed_branch}")
     if event_name == "pull_request":
         if (env.get("CANDIDATE_STATE") or "").strip() != "open":
             raise CandidateError(f"PR #{pr} 不是打开状态：{env.get('CANDIDATE_STATE')}")
-        if (env.get("CANDIDATE_HEAD_REF") or "").strip() != SOURCE_BRANCH:
-            raise CandidateError(f"PR 源分支应为 {SOURCE_BRANCH}，实际为 {env.get('CANDIDATE_HEAD_REF')}")
+        source_branch = require_source_branch(claimed_branch, "PR 源分支")
         if (env.get("CANDIDATE_BASE_REF") or "").strip() != TARGET_BRANCH:
             raise CandidateError(f"PR 目标分支应为 {TARGET_BRANCH}，实际为 {env.get('CANDIDATE_BASE_REF')}")
         if (env.get("CANDIDATE_HEAD_REPO") or "").strip().casefold() != repository.casefold():
             raise CandidateError(f"PR 源仓库不是本仓 {repository}：{env.get('CANDIDATE_HEAD_REPO')}")
         if (env.get("CANDIDATE_BASE_REPO") or "").strip().casefold() != repository.casefold():
             raise CandidateError(f"PR 目标仓库不是本仓 {repository}：{env.get('CANDIDATE_BASE_REPO')}")
+    else:
+        matches = matching_source_branches(root, source_sha)
+        if not matches:
+            raise CandidateError(f"源 {source_sha} 不在允许的源分支 {' 或 '.join(SOURCE_BRANCHES)} 上")
+        if len(matches) > 1:
+            raise CandidateError(f"源 {source_sha} 同时匹配多个源分支 {'、'.join(matches)}，无法判定实际阶段")
+        source_branch = matches[0]
+        if claimed_branch and claimed_branch != source_branch:
+            raise CandidateError(f"指定源分支 {claimed_branch} 与实际源分支 {source_branch} 不一致")
     head_sha, tree_sha = verify_merge(root, source_sha, target_sha)
-    refs = verify_remote_bindings(root, pr, source_sha, target_sha, require_merge_ref=True)
+    refs = verify_remote_bindings(
+        root,
+        pr,
+        source_branch,
+        source_sha,
+        target_sha,
+        require_merge_ref=True,
+    )
     merge_ref = refs[f"refs/pull/{pr}/merge"]
     if head_sha != merge_ref:
         raise CandidateError(f"检出提交 {head_sha} 不是 PR #{pr} 的实际合并结果 {merge_ref}")
     return Candidate(
         repository=repository,
         pr=pr,
+        source_branch=source_branch,
         source_sha=source_sha,
         target_sha=target_sha,
         head_sha=head_sha,
@@ -354,7 +403,7 @@ def python_version() -> str:
 
 def format_candidate(candidate: Candidate) -> str:
     return (
-        f"候选绑定: PR #{candidate.pr}；源 {SOURCE_BRANCH} {candidate.source_sha}；"
+        f"候选绑定: PR #{candidate.pr}；源 {candidate.source_branch} {candidate.source_sha}；"
         f"目标 {TARGET_BRANCH} {candidate.target_sha}；合并提交 {candidate.head_sha}；"
         f"合并树 {candidate.tree_sha}；工作区干净"
     )

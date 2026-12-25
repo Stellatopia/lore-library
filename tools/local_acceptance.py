@@ -1,14 +1,17 @@
 """Run the full non-model acceptance suite locally in an isolated checkout.
 
 The checkout must be the fixed designated candidate: pull request ``<PR>`` in
-this repository from ``feature/library-on-disk`` into ``main``, merged at fixed
+this repository from ``feature/library-on-disk`` (phase one) or
+``feature/knowledge-network`` (phase two) into ``main``, merged at fixed
 source and target SHAs in a detached worktree with no uncommitted changes. The
-candidate is passed through ``LORELIBRARY_ACCEPTANCE_PR``,
-``LORELIBRARY_ACCEPTANCE_SOURCE_SHA`` and ``LORELIBRARY_ACCEPTANCE_TARGET_SHA``;
-without all three, or when the merge, branches, PR or worktree do not match, the
-script refuses to run any command (exit code 2). The candidate, branches and
-worktree are checked again after the suite; a change during the run is a failure
-(exit code 1).
+actual source branch comes from the PR and is reported with the candidate, so a
+phase-one run can never be presented as phase two or the reverse. The candidate
+is passed through ``LORELIBRARY_ACCEPTANCE_PR``,
+``LORELIBRARY_ACCEPTANCE_SOURCE_SHA`` and
+``LORELIBRARY_ACCEPTANCE_TARGET_SHA``; without all three, or when the merge,
+branches, PR or worktree do not match, the script refuses to run any command
+(exit code 2). The candidate, branches and worktree are checked again after the
+suite; a change during the run is a failure (exit code 1).
 
 Mirrors the workflow's full non-model steps: locked dependencies, Ruff static
 checks and the whole ``tests/files`` suite. The database suite runs only when an
