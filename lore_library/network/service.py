@@ -235,9 +235,19 @@ class NetworkService:
                     "WHERE network_id = %s AND library_id = %s",
                     (network, library_id),
                 ).fetchone()[0]
-            added = self._record_sources(
-                conn, network, library_id, sources, "approved" if first else "pending"
-            )
+            marked = set()
+            if first:
+                marked = {
+                    row[0]
+                    for row in conn.execute(
+                        "SELECT source_id FROM public.network_source_pending WHERE library_id = %s",
+                        (library_id,),
+                    ).fetchall()
+                }
+            added = []
+            for source in sources:
+                status = "pending" if not first or source["source_id"] in marked else "approved"
+                added.extend(self._record_sources(conn, network, library_id, [source], status))
         return {
             "network_id": str(network),
             "library_id": library_id,
@@ -280,6 +290,23 @@ class NetworkService:
 
     # -- admission of later sources -------------------------------------------------------
 
+    def mark_pending_source(self, library_id, source_id):
+        """Record that an upload committed ``source_id`` to ``library_id`` before its pending
+        mappings were recorded.
+
+        Uploads call this before committing the original. ``register_source`` removes the marker
+        in the transaction that records every associated network, so a marker remains only when
+        that registration failed. First selection treats a marked source as ``pending``.
+        """
+        library_id = _library_id(library_id)
+        source_id = _source_id(source_id)
+        with connect_database(self.conninfo) as conn, conn.transaction():
+            conn.execute(
+                "INSERT INTO public.network_source_pending (library_id, source_id) VALUES (%s, %s) "
+                "ON CONFLICT (library_id, source_id) DO NOTHING",
+                (library_id, source_id),
+            )
+
     def register_source(self, library_id, source_id):
         """Record the current source ``source_id`` of ``library_id`` as ``pending`` in every
         network selecting the library.
@@ -309,6 +336,10 @@ class NetworkService:
             ).fetchall()
             for (network_id,) in networks:
                 added.extend(self._record_sources(conn, network_id, library_id, [source], "pending"))
+            conn.execute(
+                "DELETE FROM public.network_source_pending WHERE library_id = %s AND source_id = %s",
+                (library_id, source_id),
+            )
         return added
 
     def list_pending(self, network_id, *, library_id=None):

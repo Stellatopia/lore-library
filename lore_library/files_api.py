@@ -1004,23 +1004,20 @@ def said(library, library_id, record):
 sources = APIRouter()
 
 
-def register_network_pending(request, library_id, source_id):
-    """Record a committed source as pending in the knowledge networks selecting its library.
+def network_service(request):
+    """The knowledge-network service when configured for this app, else None.
 
-    Without a configured network runtime the library keeps the plain personal-library behaviour.
-    A registration failure is not swallowed: the upload answers as failed and repeating the same
-    content retries the idempotent registration without writing the source again.
+    Without one the library keeps the plain personal-library upload behaviour.
     """
     runtime = getattr(request.app.state, "network", None)
-    service = runtime.service if runtime is not None else None
-    if service is None:
-        conninfo = os.environ.get("LORE_LIBRARY_NETWORK_DATABASE_URL", "").strip()
-        if not conninfo:
-            return []
-        from lore_library.network.service import NetworkService
+    if runtime is not None:
+        return runtime.service
+    conninfo = os.environ.get("LORE_LIBRARY_NETWORK_DATABASE_URL", "").strip()
+    if not conninfo:
+        return None
+    from lore_library.network.service import NetworkService
 
-        service = NetworkService(conninfo, request.app.state.libraries)
-    return service.register_source(library_id, source_id)
+    return NetworkService(conninfo, request.app.state.libraries)
 
 
 @sources.post(SOURCE_COLLECTION, status_code=201, operation_id="createSource")
@@ -1046,6 +1043,7 @@ def create_source(
     filename, kind, data, lore = upload
     check_upload(filename, kind, data, request.app.state.settings.max_upload_bytes)
     digest = hashlib.sha256(data).hexdigest()
+    network = network_service(request)
     if (record := held_source(library, digest)) is None:
         lore = check_validity(*(upload[3][name] for name in VALIDITY))
         taken = library.raw_names(kind)  # every name of the directory, readable or not
@@ -1059,12 +1057,15 @@ def create_source(
             path, content = raw_file(filename, data, ingested=today(), taken=taken, kind=kind, lore=lore)
             changes, summary = {path: content}, filename
         library.sync()
+        if network is not None:
+            network.mark_pending_source(library_id, digest)
         library.apply(changes, "ingest", summary)
         record = held_source(library, digest)  # the commit carries the files: they are there now
         created, location = True, {"Location": f"{SOURCE_COLLECTION.format(library_id=library_id)}/{digest}"}
     else:
         created, location = False, {}
-    register_network_pending(request, library_id, record["source_id"])
+    if network is not None:
+        network.register_source(library_id, record["source_id"])
     return JSONResponse(
         said(library, library_id, record), status_code=201 if created else 200, headers=location
     )
