@@ -171,31 +171,25 @@ def test_the_content_read_of_a_pdf_carries_the_pages_around(files_client):
     assert len(said["context"].split("\n")) == 12
 
 
-def test_the_content_read_of_one_page_answers_the_lines_of_that_page(files_client):
+@pytest.mark.parametrize(
+    ("page", "start_line", "end_line", "texts"),
+    [
+        (1, 1, 4, ["## Page 1", "one", "two", "three"]),
+        (2, 5, 8, ["## Page 2", "one", "two", "three"]),
+    ],
+    ids=["first-page", "second-page"],
+)
+def test_a_page_alone_reads_that_page(files_client, page, start_line, end_line, texts):
+    """A ``page`` alone is a read of that page, not of the bytes (LL-212)."""
     library = made(files_client)
     source = ingested(files_client, library["id"], "annual-report.pdf", FIVE_PAGES)
-    response = content(files_client, library, source["id"], page=2)
+    response = content(files_client, library, source["id"], page=page)
     assert response.status_code == 200, response.text
     said = response.json()
     by_the_contract(files_client, said, "SourceLines")
-    assert said["start_line"] == 5 and said["end_line"] == 8
-    assert [line["text"] for line in said["lines"]] == ["## Page 2", "one", "two", "three"]
-    assert [line["page"] for line in said["lines"]] == [2, 2, 2, 2]
-    assert "context" not in said and "context_pages" not in said
-
-
-def test_a_page_alone_reads_that_page(files_client):
-    """A ``page`` of 1 with no other parameter is a read of the first page, not of the bytes: the
-    architect settled it under the PR (LL-212)."""
-    library = made(files_client)
-    source = ingested(files_client, library["id"], "annual-report.pdf", FIVE_PAGES)
-    response = content(files_client, library, source["id"], page=1)
-    assert response.status_code == 200, response.text
-    said = response.json()
-    by_the_contract(files_client, said, "SourceLines")
-    assert said["start_line"] == 1 and said["end_line"] == 4
-    assert [line["text"] for line in said["lines"]] == ["## Page 1", "one", "two", "three"]
-    assert [line["page"] for line in said["lines"]] == [1, 1, 1, 1]
+    assert said["start_line"] == start_line and said["end_line"] == end_line
+    assert [line["text"] for line in said["lines"]] == texts
+    assert [line["page"] for line in said["lines"]] == [page] * 4
     assert "context" not in said and "context_pages" not in said
 
 
