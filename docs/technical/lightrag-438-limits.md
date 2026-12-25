@@ -3,7 +3,8 @@
 日期：2026-12-25。执行：macOS 本地独立实测会话（真实 LightRAG v1.5.8、真实隔离 PostgreSQL、真实 GLM，
 模型调用数用计数包装记录，不是替身模型）。
 只使用本次新设计的合成业务与合成数据（河港渡轮调度），未用真实个人资料、任职经历材料、生产库或密钥值。
-分支 `kn/438-lightrag-limits`，基线 `origin/feature/knowledge-network` `ee08008e86506845d82c0fe849bad1fbb3e3cc0f`。
+分支 `kn/438-lightrag-limits`，分支点 `origin/feature/knowledge-network` `ee08008e86506845d82c0fe849bad1fbb3e3cc0f`。
+审阅时目标分支已到 `9985ba2`（#434 仅改图谱 `graph.py` 与 `test_pages.py`），本次修订 fetch 时已到 `e84c22b`（PR #451/#435，同样只改 `graph.py` 与 `test_pages.py`），均不影响本次查询链路。
 本文为新增文档；未改动产品代码、测试、默认召回、阈值或 #415 QMD。
 
 ## 1. 环境
@@ -76,7 +77,7 @@
   请求体为 `{query, mode, include_references:true, include_chunk_content:true, stream:false}` 加该组参数（`top_k` 和/或临时注入的 `chunk_top_k`）。
 - 参数矩阵：`default`（不传）、`top_k=1`、`chunk_top_k=1`、`top_k=1,chunk_top_k=1`；模式 `naive`、`mix`。
 - 指标口径：
-  - 原始 `chunks/references/entities/relationships` 为 `/query/data` 各节条目数；原始 `chunks 来源`按返回 `file_path` 映射到 5 份文档，实体/关系的 `source_id` 为内部 `chunk_id`，按 `document_id`/`chunk_id → file_path` 还原后只统计 chunks 的来源。
+  - 原始 `chunks/references/entities/relationships` 为 `/query/data` 各节条目数；原始 `chunks 来源`按 chunks 的 `file_path` 映射到 5 份文档；`mix` 的 entities/relationships 同样自带 `file_path`（本次 34/34 实体、50/50 关系），同时带内部 `source_id`（chunk id），来源汇总优先用 `file_path`，缺失时才按 `source_id → chunk_sources` 回退。
   - 原始上下文字符 = chunks `content` 字符 + entities `content/description` 字符 + relationships `content/description` 字符（近似，不含 JSON 结构与引用表）。
   - `materials` 校验后的“接受/拒绝”是 `items` 的 `status` 计数；`evidence` 为通过校验并进入模型材料的片段（只有 chunks 生成证据，entities/relationships 只接受、不生成 E 片段）；“有效出处”为证据片段的 `(library:path)` 集合，evidence 字符为证据片段 `text` 长度之和。
   - `materials` 无跳过阶段，“跳过”在 `ask` 的预算截断阶段记录（本批 18 次 `ask` 的 `skipped` 全为 `[]`）。
@@ -130,7 +131,7 @@
 - 18 组中 6 组 `grounded`（`precise` 两模式 default；`cross` 两模式 default 与 `top_k=1`），12 组 `insufficient_evidence`（全部 `irrelevant` 8 组 + `cross` 的 `chunk_top_k=1` 与 `top_k=1,chunk_top_k=1` 4 组）。
 - 全部 6 组 `grounded` 的引用经库内原文回读：SHA-256、正文行、文件行均一致（`matrix.json` 中 `reference_verifications` 的 `sha256_matches`/`body_lines_match_text`/`file_lines_match_text` 全为 true）。
 - `cross` 的 `chunk_top_k=1`（含与 `top_k=1` 同设）只保留甲 `pier-inventory.md` 一块，丢失乙 `pier-inventory.md`；真实 GLM 在两模式下都返回 `insufficient_evidence`，回答缺乙库缆绳信息、引用 0。对照组 `default` 与 `top_k=1` 两模式均 `grounded` 并同时引用甲/乙两份清单。
-- `cross` 在 `naive`/`mix` 的 `chunk_top_k=1` 组中 `raw` 的实体/关系仍可带出其他文件的 `source_id`，但 chunks 只有 1 块，产品证据只从 chunks 生成，所以有效出处只剩甲 `pier-inventory.md`。
+- `cross` 在 `mix` 的 `chunk_top_k=1` 组中 `raw` 的实体/关系自带 `file_path`、仍可指向其他文件（`naive` 的 entities/relationships 为 0/0，无此现象），但 chunks 只有 1 块，产品证据只从 chunks 生成，所以有效出处只剩甲 `pier-inventory.md`；产品 `materials` 仍凭实体/关系 `file_path` 接受其 86 项（覆盖 5 文档）。
 - 无关题在所有已实测配置（`naive`、`mix` 各 4 组，共 8 组）都返回 1 个以上 chunks / 至少 1 条通过校验的证据片段，因此都调用回答模型 1 次，再由模型返回 `insufficient_evidence`、无引用；没有任何配置做到“无关题 0 次模型调用”或“完全不返回候选”。
 
 ## 6. 判定与是否改客户端的证据建议
@@ -165,7 +166,7 @@
 2. **产品当前没有 `chunk_top_k` 透传**：`LightRAGClient.query_data` 与 `NetworkQueryService.materials/ask` 只有 `top_k`。本次只能在测试脚本包装层注入验证，说明产品即使想用 `chunk_top_k` 也需先补接口。
 3. **`chunk_top_k=1` 丢正确出处且不阻止无关题调用模型**：跨文档题只剩一个来源、答案降为 `insufficient_evidence`；无关题在所有配置下都返回候选并调用模型 1 次。与 #151 §7.1“已建非空网络无关题仍调用模型”一致，阈值/前置过滤需另行设计。
 4. **`mix` 中 `top_k=1` 主要限制 KG 层**：实体/关系数大幅下降、chunks/证据/正确引用保持不变；是否作为成本优化默认值需要更广问题集验证，不能按本单小样本定默认。
-5. **原始 `mix` 响应顶层 `metadata` 才有 `processing_info`**：`data` 内没有 metadata；证据汇总按响应顶部读取。`mix` 的实体/关系 `source_id` 是内部 chunk id，需经 chunks 映射回文件；本次已按 `document_id`/`chunk_id` 还原，不影响产品校验。
+5. **原始 `mix` 的 entities/relationships 都自带 `file_path`，产品优先用它**：本次 `mix` 原始响应 34/34 实体、50/50 关系均带 `file_path`，并同时带内部 `source_id`（chunk id）；产品 `query.py::_entry_sources` 优先用 `file_path`，只有 `file_path` 缺失时才回退 `source_id → chunk_sources`。因此 `mix chunk_top_k=1` 时 chunks 虽只剩 1 块，实体/关系仍凭 `file_path` 指向 5 份文档，`materials` 仍接受全部 86 项。本次证据汇总按同类规则优先 `file_path`，缺失时才按 `document_id`/`chunk_id` 还原，不影响产品校验。另原始 `mix` 响应顶层 `metadata` 才有 `processing_info`，`data` 内没有 metadata；证据汇总按响应顶部读取。
 
 ## 9. 复现命令与证据
 
