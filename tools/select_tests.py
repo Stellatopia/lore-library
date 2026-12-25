@@ -4,7 +4,8 @@ The rules are in ``tools/test-selection.toml``: source path -> test files, the s
 smoke set, and the paths that select the whole non-model suite explicitly.
 
     python3 tools/select_tests.py origin/feature/library-on-disk...HEAD \
-        [--pr-body-file FILE | --pr-body-env VAR] [--run] [--list-file FILE]
+        [--pr-body-file FILE | --pr-body-env VAR] [--run] [--list-file FILE] \
+        [--only-under PREFIX | --exclude-under PREFIX]
 
 The selection is the union of:
 
@@ -15,6 +16,10 @@ The selection is the union of:
 * the acceptance-item tests named in the pull request body between the markers
   ``<!-- lorelibrary-acceptance-tests`` and ``-->``, one pytest node id per line;
 * the tests named on the command line for a smoke run (``--smoke``).
+
+``--only-under PREFIX`` and ``--exclude-under PREFIX`` partition the same selection
+into two disjoint groups (for CI: ``tests/files`` and the remaining tests); an empty
+group is reported as not run (exit code 0, never a fake test pass).
 
 Documentation or comment-only changes select no tests: the doc checks of the map
 are reported with the reason. Real-model tests are never selected.
@@ -635,9 +640,14 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--smoke", action="store_true", help="只选冒烟集")
     parser.add_argument("--run", action="store_true", help="直接执行选中的用例或文档检查")
     parser.add_argument("--list-file", help="把选中的测试逐行写到这个文件")
-    parser.add_argument(
+    filters = parser.add_mutually_exclusive_group()
+    filters.add_argument(
         "--only-under",
-        help="只保留这个路径下的选中用例（例：tests/files）；被过滤为空时跳过且退出 0",
+        help="只保留这个路径下的选中用例（例：tests/files）；被过滤为空时报告未执行且退出 0",
+    )
+    filters.add_argument(
+        "--exclude-under",
+        help="只保留不在这个路径下的选中用例（例：tests/files）；被过滤为空时报告未执行且退出 0",
     )
     return parser
 
@@ -677,6 +687,8 @@ def main(argv: list[str] | None = None) -> int:
     selected = list(selection.selected)
     if args.only_under:
         selected = [item for item in selected if _under_prefix(item, args.only_under)]
+    elif args.exclude_under:
+        selected = [item for item in selected if not _under_prefix(item, args.exclude_under)]
     if args.list_file:
         _write_list(Path(args.list_file), selected)
 
@@ -685,11 +697,12 @@ def main(argv: list[str] | None = None) -> int:
         print("有改动文件未匹配到用例（退出码 3，不会当作通过）")
         return EXIT_UNMATCHED
 
-    if args.only_under and not selected:
+    if (args.only_under or args.exclude_under) and not selected:
+        scope = f"落在 {args.only_under} 下" if args.only_under else f"落在 {args.exclude_under} 之外"
         if selection.smoke or selection.code_changed:
-            print(f"没有落在 {args.only_under} 下的选中用例，跳过（不算运行了测试）")
+            print(f"没有{scope}的选中用例，未执行（不算运行了测试）")
             return EXIT_OK
-        print("只有文档改动；文档检查由不按范围过滤的那次运行负责，这里跳过")
+        print("只有文档改动；文档检查由静态检查负责，这里未执行测试（不算运行了测试）")
         return EXIT_OK
 
     _print_report(selection, selected)

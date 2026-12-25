@@ -605,3 +605,54 @@ def test_repository_url_parsing_requires_a_github_repository(url, expected):
     from tools.acceptance_candidate import parse_repo_url
 
     assert parse_repo_url(url) == expected
+
+
+def test_the_two_jobs_partition_the_same_daily_selection_without_overlap():
+    _, data, _ = load_workflow()
+    verify_job = data["jobs"]["verify"]
+    files_job = data["jobs"]["verify-files"]
+    assert "needs" not in verify_job and "needs" not in files_job, "jobs must run in parallel"
+
+    verify_steps = steps_of(verify_job)
+    files_steps = steps_of(files_job)
+    verify_select = verify_steps["Select tests for this change"]
+    files_select = files_steps["Select tests for this change"]
+    assert "--exclude-under tests/files" in verify_select["run"]
+    assert "--only-under tests/files" in files_select["run"]
+    for select in (verify_select, files_select):
+        assert "selected-tests.txt" in select["run"] or "selected-files.txt" in select["run"]
+        assert "has_tests=true" in select["run"] and "has_tests=false" in select["run"]
+        assert "未执行" in select["run"]
+
+    verify_selected = next(
+        step for name, step in verify_steps.items() if name.startswith("Test the selected")
+    )
+    assert "selected-tests.txt" in verify_selected["run"]
+    assert "--only-under" not in verify_selected["run"]
+    assert "未执行" in verify_selected["run"]
+
+    files_selected = next(step for name, step in files_steps.items() if name.startswith("Test the selected"))
+    assert "selected-files.txt" in files_selected["run"]
+    assert "未执行" in files_selected["run"]
+
+
+def test_postgresql_and_migration_only_run_when_there_is_a_selected_group_to_test():
+    _, data, _ = load_workflow()
+    verify_job = data["jobs"]["verify"]
+    verify_steps = steps_of(verify_job)
+    assert step_index(verify_job, "Select tests for this change") < step_index(verify_job, "Start PostgreSQL")
+    assert step_index(verify_job, "Start PostgreSQL") < step_index(verify_job, "Migrate the test database")
+    for name in ("Start PostgreSQL", "Migrate the test database"):
+        condition = normalize(verify_steps[name]["if"])
+        assert "steps.verify_candidate.outcome == 'success'" in condition
+        assert "steps.select_tests.outputs.has_tests == 'true'" in condition
+        assert normalize(SELECTED_IF) in condition
+
+    files_job = data["jobs"]["verify-files"]
+    files_steps = steps_of(files_job)
+    assert "container" not in files_job
+    assert "services" not in files_job
+    assert "Start PostgreSQL" not in files_steps
+    assert "Migrate the test database" not in files_steps
+    assert "LORE_LIBRARY_MIGRATION_URL" not in str(files_job)
+    assert "LORELIBRARY_TEST_DATABASE_URL" not in str(files_job)

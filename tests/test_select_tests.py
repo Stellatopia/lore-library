@@ -631,3 +631,200 @@ def test_the_repository_acceptance_required_items_are_bound_and_exist():
             assert name in functions, f"required acceptance test not found: {item}"
     all_paths = set(config["all"]["paths"])
     assert {"lore_library/__init__.py", "pyproject.toml", "uv.lock", "tests/conftest.py"} <= all_paths
+
+
+SPLIT_MAP = """\
+[paths]
+"lore_library/files_mod.py" = ["tests/files/test_files_a.py"]
+"lore_library/core_mod.py" = ["tests/test_core.py"]
+"lore_library/mixed.py" = ["tests/files/test_files_b.py", "tests/test_other.py"]
+"lore_library/empty.py" = []
+
+[all]
+paths = ["deps.txt"]
+exclude = ["tests/test_model.py"]
+reason = "all-reason"
+
+[doc]
+extensions = [".md", ".rst", ".txt"]
+paths = ["docs/"]
+files = ["LICENSE"]
+reason = "doc-reason"
+commands = [["sh", "-c", "printf ran > doccheck.out"]]
+
+[support]
+
+[smoke]
+tests = ["tests/test_core.py::test_core"]
+"""
+
+
+@pytest.fixture
+def split_repo(tmp_path):
+    repo = tmp_path / "split"
+    repo.mkdir()
+    files = {
+        "lore_library/__init__.py": "",
+        "lore_library/files_mod.py": "X = 1\n",
+        "lore_library/core_mod.py": "Y = 1\n",
+        "lore_library/mixed.py": "Z = 1\n",
+        "lore_library/empty.py": "E = 1\n",
+        "tests/files/test_files_a.py": "def test_files_a():\n    assert True\n",
+        "tests/files/test_files_b.py": "def test_files_b():\n    assert True\n",
+        "tests/files/test_body_files.py": "def test_body_files():\n    assert True\n",
+        "tests/test_core.py": "def test_core():\n    assert True\n",
+        "tests/test_other.py": "def test_other():\n    assert True\n",
+        "tests/test_body_core.py": "def test_body_core():\n    assert True\n",
+        "README.md": "# Demo\n",
+        "deps.txt": "deps\n",
+        "notes.bin": "opaque\n",
+        "pyproject.toml": '[tool.pytest.ini_options]\ntestpaths = ["tests"]\n',
+    }
+    for rel, text in files.items():
+        write(repo, rel, text)
+    git(repo, "init", "-q")
+    git(repo, "add", "-A")
+    git(repo, "commit", "-qm", "baseline")
+    map_path = tmp_path / "split-map.toml"
+    map_path.write_text(SPLIT_MAP, encoding="utf-8")
+    return repo, map_path
+
+
+def split_run(repo, map_path, *args, env=None):
+    results = {}
+    for name, flags in (
+        ("full", ()),
+        ("files", ("--only-under", "tests/files")),
+        ("rest", ("--exclude-under", "tests/files")),
+    ):
+        listed = repo.parent / f"selected-{name}.txt"
+        if listed.exists():
+            listed.unlink()
+        result = run(repo, map_path, *args, *flags, "--list-file", str(listed), env=env)
+        results[name] = (result, listed.read_text(encoding="utf-8").splitlines() if listed.exists() else None)
+    return results
+
+
+def assert_disjoint_union(results):
+    full = results["full"][1]
+    files = results["files"][1]
+    rest = results["rest"][1]
+    assert set(files).isdisjoint(rest)
+    assert sorted(set(files) | set(rest)) == sorted(set(full))
+    assert len(files) + len(rest) == len(full)
+
+
+def test_a_files_only_change_selects_only_the_files_group_and_marks_the_rest_not_run(split_repo):
+    repo, map_path = split_repo
+    commit(repo, "lore_library/files_mod.py", "X = 2\n")
+    results = split_run(repo, map_path, "HEAD~1...HEAD")
+    assert all(result.returncode == 0 for result, _ in results.values())
+    assert results["full"][1] == ["tests/files/test_files_a.py"]
+    assert results["files"][1] == ["tests/files/test_files_a.py"]
+    assert results["rest"][1] == []
+    assert "未执行" in results["rest"][0].stdout
+    assert_disjoint_union(results)
+
+
+def test_a_non_files_change_selects_only_the_rest_group_and_marks_the_files_group_not_run(split_repo):
+    repo, map_path = split_repo
+    commit(repo, "lore_library/core_mod.py", "Y = 2\n")
+    results = split_run(repo, map_path, "HEAD~1...HEAD")
+    assert all(result.returncode == 0 for result, _ in results.values())
+    assert results["full"][1] == ["tests/test_core.py"]
+    assert results["files"][1] == []
+    assert results["rest"][1] == ["tests/test_core.py"]
+    assert "未执行" in results["files"][0].stdout
+    assert_disjoint_union(results)
+
+
+def test_a_mixed_change_splits_disjoint_groups_whose_union_is_the_old_selection(split_repo):
+    repo, map_path = split_repo
+    write(repo, "lore_library/files_mod.py", "X = 2\n")
+    write(repo, "lore_library/core_mod.py", "Y = 2\n")
+    git(repo, "add", "-A")
+    git(repo, "commit", "-qm", "mixed")
+    results = split_run(repo, map_path, "HEAD~1...HEAD")
+    assert all(result.returncode == 0 for result, _ in results.values())
+    assert results["full"][1] == ["tests/files/test_files_a.py", "tests/test_core.py"]
+    assert results["files"][1] == ["tests/files/test_files_a.py"]
+    assert results["rest"][1] == ["tests/test_core.py"]
+    assert_disjoint_union(results)
+
+
+def test_a_mixed_single_file_mapping_splits_without_overlap(split_repo):
+    repo, map_path = split_repo
+    commit(repo, "lore_library/mixed.py", "Z = 2\n")
+    results = split_run(repo, map_path, "HEAD~1...HEAD")
+    assert all(result.returncode == 0 for result, _ in results.values())
+    assert results["files"][1] == ["tests/files/test_files_b.py"]
+    assert results["rest"][1] == ["tests/test_other.py"]
+    assert_disjoint_union(results)
+
+
+def test_a_doc_only_change_selects_nothing_in_both_groups_and_never_pretends_to_run(split_repo):
+    repo, map_path = split_repo
+    commit(repo, "README.md", "# Demo\n\nMore docs.\n")
+    results = split_run(repo, map_path, "HEAD~1...HEAD")
+    assert all(result.returncode == 0 for result, _ in results.values())
+    assert results["full"][1] == []
+    assert results["files"][1] == []
+    assert results["rest"][1] == []
+    assert "未执行" in results["files"][0].stdout
+    assert "未执行" in results["rest"][0].stdout
+    assert "文档" in results["full"][0].stdout
+
+
+def test_an_unmapped_change_fails_both_groups_with_exit_code_three(split_repo):
+    repo, map_path = split_repo
+    commit(repo, "notes.bin", "opaque 2\n")
+    results = split_run(repo, map_path, "HEAD~1...HEAD")
+    for name in ("full", "files", "rest"):
+        result, listed = results[name]
+        assert result.returncode == 3, (name, result.stdout, result.stderr)
+        assert "notes.bin" in result.stdout
+        assert listed == []
+
+
+def test_acceptance_nodes_in_the_pr_body_go_to_their_own_group(split_repo):
+    repo, map_path = split_repo
+    commit(repo, "lore_library/core_mod.py", "Y = 3\n")
+    body = (
+        "<!-- lorelibrary-acceptance-tests\n"
+        "tests/files/test_body_files.py::test_body_files\n"
+        "tests/test_body_core.py::test_body_core\n"
+        "-->\n"
+    )
+    results = split_run(repo, map_path, "HEAD~1...HEAD", "--pr-body-env", "PR_BODY", env={"PR_BODY": body})
+    assert all(result.returncode == 0 for result, _ in results.values())
+    assert results["files"][1] == ["tests/files/test_body_files.py::test_body_files"]
+    assert results["rest"][1] == ["tests/test_body_core.py::test_body_core", "tests/test_core.py"]
+    assert results["full"][1] == [
+        "tests/files/test_body_files.py::test_body_files",
+        "tests/test_body_core.py::test_body_core",
+        "tests/test_core.py",
+    ]
+    assert_disjoint_union(results)
+
+
+def test_selection_failures_are_not_turned_into_an_empty_group(split_repo, tmp_path):
+    repo, map_path = split_repo
+    commit(repo, "lore_library/empty.py", "E = 2\n")
+    results = split_run(repo, map_path, "HEAD~1...HEAD")
+    for name in ("full", "files", "rest"):
+        result, listed = results[name]
+        assert result.returncode == 4, (name, result.stdout, result.stderr)
+        assert listed == []
+
+    git(repo, "reset", "--hard", "-q", "HEAD~1")
+    commit(repo, "lore_library/core_mod.py", "Y = 4\n")
+    body = tmp_path / "bad-body.md"
+    body.write_text(
+        "<!-- lorelibrary-acceptance-tests\ntests/missing.py::test_missing\n-->\n", encoding="utf-8"
+    )
+    results = split_run(repo, map_path, "HEAD~1...HEAD", "--pr-body-file", str(body))
+    for name in ("full", "files", "rest"):
+        result, listed = results[name]
+        assert result.returncode == 2, (name, result.stdout, result.stderr)
+        assert "验收项" in result.stderr
+        assert listed is None
