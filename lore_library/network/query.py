@@ -162,6 +162,7 @@ class NetworkQueryService:
     ``conninfo``, ``libraries`` and ``lightrag`` are those of ``NetworkIndexService``; ``model``
     is an optional ``Model`` (``HttpModel.from_env()`` when omitted). ``max_hops`` is the service
     limit a request may ask for: the configured ``LORE_LIBRARY_NETWORK_MAX_HOPS`` when omitted.
+    It is a non-negative integer; the service does not impose an upper cap of its own.
     """
 
     def __init__(self, conninfo, libraries, lightrag, model=None, max_hops=None):
@@ -567,7 +568,6 @@ class NetworkQueryService:
     ):
         """Find materials, verify them, let the model answer and check every citation marker."""
         started = time.monotonic()
-        max_hops = self.validate_max_hops(max_hops)
         question = _question(question)
         try:
             found = self.materials(network_id, question, mode=mode, top_k=top_k, max_hops=max_hops)

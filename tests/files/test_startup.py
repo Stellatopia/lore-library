@@ -179,7 +179,7 @@ UNSTARTABLE = [
     ("hub-misconfigured", not_a_root, {}),
     ("LORE_LIBRARY_RUNTIME_DIR is required", empty, {"LORE_LIBRARY_RUNTIME_DIR": None}),
     (
-        "LORE_LIBRARY_NETWORK_MAX_HOPS is one whole number from 0 to 3",
+        "LORE_LIBRARY_NETWORK_MAX_HOPS must be a non-negative integer",
         empty,
         {"LORE_LIBRARY_NETWORK_MAX_HOPS": "-1"},
     ),
@@ -198,8 +198,8 @@ def test_the_process_refuses_to_start_and_says_why(tmp_path, reason, make_root, 
 
 @pytest.mark.parametrize(
     ("given", "expected"),
-    [(None, DEFAULT_NETWORK_MAX_HOPS), ("0", 0), ("1", 1), ("3", 3)],
-    ids=["default", "zero", "custom-one", "custom-three"],
+    [(None, DEFAULT_NETWORK_MAX_HOPS), ("0", 0), ("1", 1), ("3", 3), ("7", 7)],
+    ids=["default", "zero", "custom-one", "custom-three", "custom-seven"],
 )
 def test_the_network_max_hops_setting_is_fixed_at_startup(monkeypatch, tmp_path, given, expected):
     if given is None:
@@ -222,7 +222,7 @@ def test_changing_the_network_max_hops_environment_after_startup_does_not_change
 
 @pytest.mark.parametrize(
     "given",
-    ["", " ", " 1", "1 ", "two", "-1", "1.0", "0x2", "4", "١"],
+    ["", " ", " 1", "1 ", "two", "-1", "1.0", "0x2", "١"],
     ids=[
         "empty",
         "space",
@@ -232,7 +232,6 @@ def test_changing_the_network_max_hops_environment_after_startup_does_not_change
         "negative",
         "float",
         "hex",
-        "over",
         "non-ascii",
     ],
 )

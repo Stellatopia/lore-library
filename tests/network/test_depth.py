@@ -47,7 +47,7 @@ class SpyModel:
         raise _NotReached
 
 
-def make_query(monkeypatch, *, max_hops=None):
+def make_query(*, max_hops=None):
     libraries, lightrag, model = SpyLibraries(), SpyLightRAG(), SpyModel()
     query = NetworkQueryService(
         "postgresql://unused@127.0.0.1:1/unused",
@@ -64,26 +64,28 @@ def _clean_network_hops(monkeypatch):
     monkeypatch.delenv(NETWORK_MAX_HOPS_VARIABLE, raising=False)
 
 
-def test_the_service_limit_defaults_to_three(monkeypatch):
-    query, *_ = make_query(monkeypatch)
+def test_the_service_limit_defaults_to_three():
+    query, *_ = make_query()
     assert query.max_hops == DEFAULT_NETWORK_MAX_HOPS == 3
 
 
 def test_the_service_limit_comes_from_the_environment_and_stays_fixed_on_the_instance(monkeypatch):
-    monkeypatch.setenv(NETWORK_MAX_HOPS_VARIABLE, "2")
-    query, *_ = make_query(monkeypatch)
-    assert query.max_hops == 2
+    monkeypatch.setenv(NETWORK_MAX_HOPS_VARIABLE, "7")
+    query, *_ = make_query()
+    assert query.max_hops == 7
     monkeypatch.setenv(NETWORK_MAX_HOPS_VARIABLE, "0")
-    assert query.max_hops == 2
-    assert query.validate_max_hops(2) == 2
+    assert query.max_hops == 7
+    assert query.validate_max_hops(4) == 4
+    assert query.validate_max_hops(7) == 7
     with pytest.raises(NetworkError) as raised:
-        query.validate_max_hops(3)
+        query.validate_max_hops(8)
     assert raised.value.reason == "invalid-input"
+    assert raised.value.detail == "max_hops must be an integer from 0 to 7"
 
 
 def test_an_explicit_limit_overrides_the_environment(monkeypatch):
     monkeypatch.setenv(NETWORK_MAX_HOPS_VARIABLE, "3")
-    query, *_ = make_query(monkeypatch, max_hops=1)
+    query, *_ = make_query(max_hops=1)
     assert query.max_hops == 1
 
 
@@ -93,6 +95,8 @@ def test_an_explicit_limit_overrides_the_environment(monkeypatch):
         (None, None, 0),
         (None, 0, 0),
         (None, 3, 3),
+        (7, 4, 4),
+        (7, 7, 7),
         (2, 0, 0),
         (2, 2, 2),
         (0, 0, 0),
@@ -101,7 +105,7 @@ def test_an_explicit_limit_overrides_the_environment(monkeypatch):
 def test_requested_depth_default_zero_and_limit_pass_through_the_public_entries(
     monkeypatch, limit, requested, expected
 ):
-    query, *_ = make_query(monkeypatch, max_hops=limit)
+    query, *_ = make_query(max_hops=limit)
     kwargs = {} if requested is None else {"max_hops": requested}
     assert query.validate_max_hops(**kwargs) == expected
 
@@ -131,6 +135,7 @@ def test_requested_depth_default_zero_and_limit_pass_through_the_public_entries(
         (3, "1"),
         (3, None),
         (3, 4),
+        (7, 8),
         (2, 3),
         (0, 1),
     ],
@@ -145,13 +150,14 @@ def test_requested_depth_default_zero_and_limit_pass_through_the_public_entries(
         "string-one",
         "none",
         "over-default",
+        "over-seven",
         "over-custom",
         "over-zero",
     ],
 )
 @pytest.mark.parametrize("entry", ["materials", "ask"])
 def test_an_invalid_depth_is_refused_before_any_build_retrieval_or_model_call(monkeypatch, limit, bad, entry):
-    query, libraries, lightrag, model = make_query(monkeypatch, max_hops=limit)
+    query, libraries, lightrag, model = make_query(max_hops=limit)
     builds = []
 
     def build(network_id):

@@ -28,7 +28,6 @@ DEFAULT_PAGE_CONTEXT_PAGES = 1
 MOST_PAGE_CONTEXT_PAGES = 5
 NETWORK_MAX_HOPS_VARIABLE = "LORE_LIBRARY_NETWORK_MAX_HOPS"  # the most hops one query may ask for
 DEFAULT_NETWORK_MAX_HOPS = 3
-MOST_NETWORK_MAX_HOPS = 3
 
 
 def configured_storage(given=None):
@@ -83,14 +82,12 @@ def page_context_limit(given=None):
 def network_max_hops(given=None):
     """The most hops one knowledge-network query may ask for: what
     ``LORE_LIBRARY_NETWORK_MAX_HOPS`` says, else ``DEFAULT_NETWORK_MAX_HOPS``. ``given`` is what a
-    test passes instead. Anything but one whole number from 0 to 3: the service does not start."""
+    test passes instead. Anything but a non-negative whole number: the service does not start."""
     raw = os.environ.get(NETWORK_MAX_HOPS_VARIABLE) if given is None else str(given)
     if raw is None:
         return DEFAULT_NETWORK_MAX_HOPS
     if not re.fullmatch(r"[0-9]+", raw):
-        raise ValueError(f"{NETWORK_MAX_HOPS_VARIABLE} is one whole number from 0 to {MOST_NETWORK_MAX_HOPS}")
-    if not 0 <= int(raw) <= MOST_NETWORK_MAX_HOPS:
-        raise ValueError(f"{NETWORK_MAX_HOPS_VARIABLE} is one whole number from 0 to {MOST_NETWORK_MAX_HOPS}")
+        raise ValueError(f"{NETWORK_MAX_HOPS_VARIABLE} must be a non-negative integer")
     return int(raw)
 
 
