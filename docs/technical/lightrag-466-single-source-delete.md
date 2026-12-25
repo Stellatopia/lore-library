@@ -22,7 +22,7 @@
 |---|---|
 | 工作树 | `/Users/kover/WorkSpace/Stellatopia/.worktrees/lore-kn-466` |
 | 分支 | `kn/466-single-source-delete-verification` |
-| 基线 / 当前头 | 本次真实实测在 `8e76813b5e11319894bc2895504e8141513c3f2d` 上执行；PR 前先后同步 `origin/feature/knowledge-network-source-selection` 至 `47b005cd6d282d20d72cbc36aaba7a33f1ebfbb0` 与 `2e94a46f3242a4d75135207bb490b0671436fbf5`（#455/#471：默认上传库、共享来源待审登记与迁移 0004 等，未改 `files_versions` 删除、`network/query.py` 或 `graph.py`），同步后复跑必跑测试 `22 passed`（`pytest-synced.log`、`pytest-synced-2e94a46.log`），真实实测未在最新目标头上重跑（见第 8 节未验项） |
+| 基线 / 当前头 | 本次真实实测在 `8e76813b5e11319894bc2895504e8141513c3f2d` 上执行；PR 前先后同步 `origin/feature/knowledge-network-source-selection` 至 `47b005cd6d282d20d72cbc36aaba7a33f1ebfbb0`、`2e94a46f3242a4d75135207bb490b0671436fbf5` 与 `79d2ec9916f0791dd64a35f2a393771501b75e39`（#455/#471/#457：默认上传库、共享来源待审登记、待审失败隔离与迁移 0004 等，未改 `files_versions` 删除、`network/query.py` 或 `graph.py`），同步后复跑必跑测试 `22 passed`（`pytest-synced.log`、`pytest-synced-2e94a46.log`、`pytest-synced-79d2ec9.log`），真实实测未在最新目标头上重跑（见第 8 节未验项） |
 | 隔离 PostgreSQL | 容器 `lore-kn-pg16`，`127.0.0.1:5434`；本次新建独立库 `lore_kn_466`，`python -m lore_library.network_migrate` 输出 `Applied 2 network migration(s)`，退出码 0（`0001_network`、`0002_network_index`；迁移输出为终端观察，未单独保存命令日志） |
 | LightRAG 容器 | 本次新建专用 `lightrag-kn-466`，`127.0.0.1:9629`，镜像 `ghcr.io/hkuds/lightrag:v1.5.8`；`/health` 实测 `core_version: 1.5.8`、`api_version: 0355`、`auth_mode: "disabled"`、`pipeline_busy: false`（终端当场观察，未单独保存响应文件）。未重启/修改/停止其他会话容器（9621–9628） |
 | LightRAG 数据卷 | 本次独立目录 `/private/tmp/lore-kn-466/lightrag/{rag_storage,inputs}`；未复用其他会话数据卷 |
@@ -42,8 +42,9 @@ LORELIBRARY_TEST_ADMIN_URL='postgresql://postgres@127.0.0.1:5434/postgres' \
 
 实际输出：基线 `8e76813` 上 `22 passed, 1 warning in 52.53s`（`pytest-initial.log`）；同步 `47b005c` 后复跑
 `22 passed, 1 warning in 53.93s`（`pytest-synced.log`）；同步 `2e94a46` 后复跑 `22 passed, 1 warning in 48.72s`
-（`pytest-synced-2e94a46.log`）。三次退出码均为 0，0 failed / 0 skipped。
-`uv run ruff check .` 通过（退出码 0，`ruff-check.log`）。未改任何既有断言或产品代码。
+（`pytest-synced-2e94a46.log`）；同步 `79d2ec9` 后复跑 `22 passed, 1 warning in 50.45s`
+（`pytest-synced-79d2ec9.log`）。四次退出码均为 0，0 failed / 0 skipped。
+`uv run ruff check .` 通过（退出码 0，`ruff-check.log`、`ruff-check-79d2ec9.log`）。未改任何既有断言或产品代码。
 
 ## 3. 合成资料与构造方式
 
@@ -207,7 +208,7 @@ Wiki/relations 文档导致候选拒绝）。查询面同样不展示 A 独有�
   - 未测 PDF/HTML 来源及 sidefile 清理、多文件同名、并发删除、删除与重建并发、多个来源映射到同一路径等边界。
   - 未在真实浏览器点击页面；页面层只通过 `TestClient` 抓取 `/page/ask` 与 `/page/networks/{id}/graph` 的 HTTP 响应。
   - 图谱 `GET /graphs` 当前小语料未达深度/节点截断；大语料分页上限未测。
-  - 真实实测在基线 `8e76813` 上完成；PR 前目标分支先后前进到 `47b005c` 与 `2e94a46`（上传默认库、共享来源待审、待审失败隔离与迁移 0004 等，未改删除/查询/图谱模块），已同步并复跑必跑测试，未在最新目标头上重跑真实隔离实验。
+  - 真实实测在基线 `8e76813` 上完成；PR 前目标分支先后前进到 `47b005c`、`2e94a46` 与 `79d2ec9`（上传默认库、共享来源待审、待审失败隔离、创建默认上传库与迁移 0004 等，未改删除/查询/图谱模块），已同步并复跑必跑测试与 ruff，未在最新目标头上重跑真实隔离实验。
 - **观察（非本卡失败项，供参考）**：
   - `NetworkQueryService` 返回的 `items` 字段会携带被拒绝候选的原始 `text`（含已删文件独有内容及 `<SEP>` 混合描述），
     同时明确标记 `status: rejected`、原因与 detail；当前页面不渲染 `items`，但若有调用方直接展示该字段需按状态过滤。
