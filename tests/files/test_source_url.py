@@ -10,6 +10,7 @@ import hashlib
 import ipaddress
 import re
 import socket
+import ssl
 import threading
 import time
 from contextlib import contextmanager
@@ -719,3 +720,334 @@ def test_an_imported_source_is_usable_when_asking(tmp_path, monkeypatch, web):
         assert body["grounding_status"] == "grounded"
         assert [ref["path"] for ref in body["references"]] == [path]
         assert body["references"][0]["text"] == ASK_LEAVE.strip()
+
+
+# ---- every connection stays pinned to the addresses checked for that hop -----------------------
+
+STUB_CERTIFICATE = """-----BEGIN CERTIFICATE-----
+MIIBeTCCASCgAwIBAgIUTuFZl1u0946Z2AsHv5ihZG5b20cwCgYIKoZIzj0EAwIw
+FjEUMBIGA1UEAwwLdGxzLmV4YW1wbGUwIBcNMjYxMjI1MDkzNzEyWhgPMjEyNjEy
+MDEwOTM3MTJaMBYxFDASBgNVBAMMC3Rscy5leGFtcGxlMFkwEwYHKoZIzj0CAQYI
+KoZIzj0DAQcDQgAEOUbSdOrj/oR3QldKDixkoNL/g1VY4LNHcGfZhDkwEEqv4/hI
+cjcNqQH/cFiGsuQZN+qL2FTpyoZruriMmqSvgqNKMEgwHQYDVR0OBBYEFAqhi79H
+1d2VqRU9+e6rfLy3VvTCMA8GA1UdEwEB/wQFMAMBAf8wFgYDVR0RBA8wDYILdGxz
+LmV4YW1wbGUwCgYIKoZIzj0EAwIDRwAwRAIgAr/2Gbr4t/DHWQaX5HsnR2RcmbE7
+2ivkNvYy71T+30sCIG0jjxMmpdJphAbi0I0hgONciOrqNWvsy1h9GEo1nOUH
+-----END CERTIFICATE-----
+"""
+STUB_PRIVATE_KEY = """-----BEGIN PRIVATE KEY-----
+MIGHAgEAMBMGByqGSM49AgEGCCqGSM49AwEHBG0wawIBAQQgb2kQGLKkasf6KJaO
+8SKxqTJqPtlEUW5Z5BVtTmT28PuhRANCAAQ5RtJ06uP+hHdCV0oOLGSg0v+DVVjg
+s0dwZ9mEOTAQSq/j+EhyNw2pAf9wWIay5Bk36ovYVOnKhmu6uIyapK+C
+-----END PRIVATE KEY-----
+"""
+
+
+class _RecordingHandler(_Handler):
+    def answer(self):
+        self.server.hits.append(self.path)
+        return super().answer()
+
+
+class _RecordingServer(ThreadingHTTPServer):
+    daemon_threads = True
+
+    def __init__(self):
+        super().__init__(("127.0.0.1", 0), _RecordingHandler)
+        self.routes = {}
+        self.hits = []
+
+
+class _IPv6RecordingServer(ThreadingHTTPServer):
+    daemon_threads = True
+    address_family = socket.AF_INET6
+
+    def __init__(self):
+        super().__init__(("::1", 0), _RecordingHandler)
+        self.routes = {}
+        self.hits = []
+
+
+class _TLSServer(ThreadingHTTPServer):
+    daemon_threads = True
+
+    def __init__(self, certfile, keyfile):
+        super().__init__(("127.0.0.1", 0), _RecordingHandler)
+        self.routes = {}
+        self.hits = []
+        self.sni = []
+        self.ssl_context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        self.ssl_context.load_cert_chain(certfile, keyfile)
+
+        def record_sni(_ssl_object, server_name, _context):
+            self.sni.append(server_name)
+
+        self.ssl_context.set_servername_callback(record_sni)
+
+    def get_request(self):
+        sock, address = super().get_request()
+        try:
+            sock.settimeout(5)
+            return self.ssl_context.wrap_socket(sock, server_side=True), address
+        except (OSError, ssl.SSLError):
+            sock.close()
+            raise
+
+
+@contextmanager
+def _recorded_server(server):
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        port = server.server_address[1]
+        host = "[::1]" if isinstance(server, _IPv6RecordingServer) else "127.0.0.1"
+        scheme = "https" if isinstance(server, _TLSServer) else "http"
+        yield f"{scheme}://{host}:{port}", server
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=5)
+
+
+@pytest.fixture
+def recording_web(monkeypatch):
+    monkeypatch.setattr(source_url, "address_blocked", lambda address: False)
+    with _recorded_server(_RecordingServer()) as (base, server):
+        yield base, server
+
+
+@contextmanager
+def _tls_stub(tmp_path):
+    certfile = tmp_path / "stub-cert.pem"
+    keyfile = tmp_path / "stub-key.pem"
+    certfile.write_text(STUB_CERTIFICATE, encoding="ascii")
+    keyfile.write_text(STUB_PRIVATE_KEY, encoding="ascii")
+    with _recorded_server(_TLSServer(str(certfile), str(keyfile))) as pair:
+        yield pair
+
+
+def fake_dns(monkeypatch, answers):
+    """Resolve each name to its addresses in order, repeating the last one; return every lookup."""
+    real = socket.getaddrinfo
+    pending = {name: list(addresses) for name, addresses in answers.items()}
+    calls = []
+
+    def lookup(host, port, *args, **kwargs):
+        if host not in pending:
+            return real(host, port, *args, **kwargs)
+        addresses = pending[host]
+        address = addresses.pop(0) if len(addresses) > 1 else addresses[0]
+        calls.append((host, port, address))
+        family = socket.AF_INET6 if ":" in address else socket.AF_INET
+        sockaddr = (address, port, 0, 0) if family == socket.AF_INET6 else (address, port)
+        return [(family, socket.SOCK_STREAM, socket.IPPROTO_TCP, "", sockaddr)]
+
+    monkeypatch.setattr(socket, "getaddrinfo", lookup)
+    return calls
+
+
+def recording_connects(monkeypatch):
+    real_socket = socket.socket
+    connected = []
+
+    class RecordingSocket(real_socket):
+        def connect(self, address):
+            connected.append(address)
+            return super().connect(address)
+
+    monkeypatch.setattr(socket, "socket", RecordingSocket)
+    return connected
+
+
+def assert_nothing_written(client, library, before):
+    library_open = client.app.state.libraries.get(library["id"])
+    assert library_open.revision() == before
+    assert client.get(SOURCES.format(library_id=library["id"])).json()["items"] == []
+    assert git("status", "--porcelain", cwd=where(client, library)) == ""
+
+
+def test_a_host_rebinding_after_the_check_never_reaches_the_stub(files_client, recording_web, monkeypatch):
+    base, server = recording_web
+    port = urlsplit(base).port
+    serve(server.routes, "/doc.md", LEAVE.encode("utf-8"))
+    # The first answer is an approved address with nothing listening; the second is the loopback
+    # stub a second lookup would land on. Both are loopback, so nothing leaves the machine.
+    lookups = fake_dns(monkeypatch, {"rebind.example": ["::1", "127.0.0.1"]})
+    library = made(files_client)
+    before = files_client.app.state.libraries.get(library["id"]).revision()
+    url = f"http://rebind.example:{port}/doc.md"
+
+    response = import_url(files_client, library["id"], url)
+
+    answered = problem(response, 502, "source-unreachable")
+    assert url in answered["detail"]
+    assert "::1" in answered["detail"]
+    assert [address for _host, _port, address in lookups] == ["::1"]
+    assert server.hits == []
+    assert_nothing_written(files_client, library, before)
+
+
+def test_a_redirect_to_another_rebinding_host_never_reaches_the_second_hop(
+    files_client, recording_web, monkeypatch
+):
+    base, server = recording_web
+    port = urlsplit(base).port
+    serve(server.routes, "/start.md", b"", status=302, location=f"http://second.example:{port}/target.md")
+    serve(server.routes, "/target.md", LEAVE.encode("utf-8"))
+    lookups = fake_dns(monkeypatch, {"second.example": ["::1", "127.0.0.1"]})
+    library = made(files_client)
+    before = files_client.app.state.libraries.get(library["id"]).revision()
+    url = f"{base}/start.md"
+
+    response = import_url(files_client, library["id"], url)
+
+    answered = problem(response, 502, "source-unreachable")
+    assert url in answered["detail"]
+    assert "::1" in answered["detail"]
+    assert [address for _host, _port, address in lookups] == ["::1"]
+    assert server.hits == ["/start.md"]
+    assert_nothing_written(files_client, library, before)
+
+
+def test_multiple_approved_addresses_try_the_next_when_the_first_refuses(
+    files_client, recording_web, monkeypatch
+):
+    base, server = recording_web
+    port = urlsplit(base).port
+    serve(server.routes, "/multi.md", LEAVE.encode("utf-8"))
+    checked = [ipaddress.ip_address("::1"), ipaddress.ip_address("127.0.0.1")]
+    resolutions = []
+
+    def resolve(host, resolve_port):
+        resolutions.append((host, resolve_port))
+        return checked
+
+    monkeypatch.setattr(source_url, "resolved_addresses", resolve)
+    connected = recording_connects(monkeypatch)
+    library = made(files_client)
+    url = f"http://multi.example:{port}/multi.md"
+
+    response = import_url(files_client, library["id"], url)
+
+    assert response.status_code == 201, response.text
+    assert server.hits == ["/multi.md"]
+    assert resolutions == [("multi.example", port)]
+    assert [(address[0], address[1]) for address in connected] == [
+        ("::1", port),
+        ("127.0.0.1", port),
+    ]
+
+
+def test_when_no_approved_address_connects_the_import_is_refused_with_no_residue(
+    files_client, recording_web, monkeypatch
+):
+    base, server = recording_web
+    port = urlsplit(base).port
+    checked = [ipaddress.ip_address("::1"), ipaddress.ip_address("::2")]
+    monkeypatch.setattr(source_url, "resolved_addresses", lambda host, resolve_port: checked)
+    connected = recording_connects(monkeypatch)
+    library = made(files_client)
+    before = files_client.app.state.libraries.get(library["id"]).revision()
+    url = f"http://dead.example:{port}/dead.md"
+
+    response = import_url(files_client, library["id"], url)
+
+    answered = problem(response, 502, "source-unreachable")
+    assert url in answered["detail"]
+    assert "::1" in answered["detail"] and "::2" in answered["detail"]
+    assert server.hits == []
+    assert [address[0] for address in connected] == ["::1", "::2"]
+    assert_nothing_written(files_client, library, before)
+
+
+def test_an_empty_address_resolution_is_refused_before_connecting(files_client, recording_web, monkeypatch):
+    base, server = recording_web
+    port = urlsplit(base).port
+    serve(server.routes, "/empty.md", LEAVE.encode("utf-8"))
+    monkeypatch.setattr(source_url, "resolved_addresses", lambda host, resolve_port: [])
+    connected = recording_connects(monkeypatch)
+    library = made(files_client)
+    before = files_client.app.state.libraries.get(library["id"]).revision()
+    url = f"http://empty.example:{port}/empty.md"
+
+    response = import_url(files_client, library["id"], url)
+
+    answered = problem(response, 422, "invalid-input")
+    assert BLOCKED_URL in answered["detail"] and url in answered["detail"]
+    assert server.hits == []
+    assert connected == []
+    assert_nothing_written(files_client, library, before)
+
+
+def test_a_url_with_a_direct_ipv4_address_is_fetched_like_before(files_client, recording_web):
+    base, server = recording_web
+    serve(server.routes, "/ip.md", LEAVE.encode("utf-8"))
+    library = made(files_client)
+
+    response = import_url(files_client, library["id"], f"{base}/ip.md")
+
+    assert response.status_code == 201, response.text
+    assert server.hits == ["/ip.md"]
+
+
+def test_a_url_with_a_direct_ipv6_address_is_fetched_like_before(files_client, monkeypatch):
+    monkeypatch.setattr(source_url, "address_blocked", lambda address: False)
+    with _recorded_server(_IPv6RecordingServer()) as (base, server):
+        serve(server.routes, "/ip6.md", LEAVE.encode("utf-8"))
+        library = made(files_client)
+
+        response = import_url(files_client, library["id"], f"{base}/ip6.md")
+
+        assert response.status_code == 201, response.text
+        assert server.hits == ["/ip6.md"]
+
+
+def test_https_keeps_certificate_checks_and_uses_the_url_hostname_as_sni(files_client, monkeypatch, tmp_path):
+    monkeypatch.setattr(source_url, "address_blocked", lambda address: False)
+    monkeypatch.setattr(
+        source_url,
+        "resolved_addresses",
+        lambda host, port: [ipaddress.ip_address("127.0.0.1")],
+    )
+    with _tls_stub(tmp_path) as (base, server):
+        serve(server.routes, "/secure.md", LEAVE.encode("utf-8"))
+        port = urlsplit(base).port
+        library = made(files_client)
+        before = files_client.app.state.libraries.get(library["id"]).revision()
+        url = f"https://tls.example:{port}/secure.md"
+
+        response = import_url(files_client, library["id"], url)
+
+        answered = problem(response, 502, "source-unreachable")
+        assert url in answered["detail"]
+        assert "certificate" in answered["detail"].lower()
+        assert server.sni == ["tls.example"]
+        assert server.hits == []
+        assert_nothing_written(files_client, library, before)
+
+
+class _PoolWithoutBackend:
+    def __init__(self, *args, **kwargs):
+        pass
+
+    def close(self):
+        pass
+
+
+def test_a_missing_connection_backend_extension_refuses_without_contacting_the_host(
+    files_client, recording_web, monkeypatch
+):
+    base, server = recording_web
+    port = urlsplit(base).port
+    serve(server.routes, "/doc.md", LEAVE.encode("utf-8"))
+    monkeypatch.setattr(source_url.httpcore, "ConnectionPool", _PoolWithoutBackend)
+    library = made(files_client)
+    before = files_client.app.state.libraries.get(library["id"]).revision()
+    url = f"http://127.0.0.1:{port}/doc.md"
+
+    response = import_url(files_client, library["id"], url)
+
+    answered = problem(response, 502, "source-unreachable")
+    assert url in answered["detail"]
+    assert server.hits == []
+    assert_nothing_written(files_client, library, before)
