@@ -23,7 +23,7 @@ from datetime import date
 
 from lore_library import files_ask, frontmatter
 from lore_library.citations import CitationError, check_citation, parse_article, verify_article
-from lore_library.config import connect_database
+from lore_library.config import connect_database, network_max_hops
 from lore_library.files_ask import ADraft, EDraft
 from lore_library.frontmatter import FrontmatterError
 from lore_library.knowledge.llm import HttpModel, ModelError, ModelRequest
@@ -160,15 +160,24 @@ class NetworkQueryService:
     """Query a knowledge network's index, verify every material at its source and answer.
 
     ``conninfo``, ``libraries`` and ``lightrag`` are those of ``NetworkIndexService``; ``model``
-    is an optional ``Model`` (``HttpModel.from_env()`` when omitted).
+    is an optional ``Model`` (``HttpModel.from_env()`` when omitted). ``max_hops`` is the service
+    limit a request may ask for: the configured ``LORE_LIBRARY_NETWORK_MAX_HOPS`` when omitted.
+    It is a non-negative integer; the service does not impose an upper cap of its own.
     """
 
-    def __init__(self, conninfo, libraries, lightrag, model=None):
+    def __init__(self, conninfo, libraries, lightrag, model=None, max_hops=None):
         self.conninfo = conninfo
         self.libraries = libraries
         self.lightrag = lightrag
         self.model = model
+        self.max_hops = network_max_hops(max_hops)
         self.network = NetworkService(conninfo, libraries)
+
+    def validate_max_hops(self, max_hops=0):
+        """The requested query depth: 0 (the default, no hops) through this service's limit."""
+        if isinstance(max_hops, bool) or not isinstance(max_hops, int) or not 0 <= max_hops <= self.max_hops:
+            raise NetworkError("invalid-input", f"max_hops must be an integer from 0 to {self.max_hops}")
+        return max_hops
 
     # -- the trusted build of the current generation ----------------------------------------
 
@@ -483,8 +492,9 @@ class NetworkQueryService:
 
     # -- query materials --------------------------------------------------------------------
 
-    def materials(self, network_id, query, *, mode="mix", top_k=None):
+    def materials(self, network_id, query, *, mode="mix", top_k=None, max_hops=0):
         """Call LightRAG and return the verified evidence of the current build."""
+        max_hops = self.validate_max_hops(max_hops)
         network = network_uuid(network_id)
         question = _question(query)
         build = self._build(str(network))
@@ -551,6 +561,7 @@ class NetworkQueryService:
         *,
         mode="mix",
         top_k=None,
+        max_hops=0,
         model=None,
         evidence_chars=None,
         today=None,
@@ -559,7 +570,7 @@ class NetworkQueryService:
         started = time.monotonic()
         question = _question(question)
         try:
-            found = self.materials(network_id, question, mode=mode, top_k=top_k)
+            found = self.materials(network_id, question, mode=mode, top_k=top_k, max_hops=max_hops)
         except NetworkError as error:
             if error.reason != "index-paused":
                 raise
