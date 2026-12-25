@@ -15,7 +15,7 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from datetime import date
 from urllib.parse import quote
-from uuid import uuid4
+from uuid import UUID, uuid4
 
 import psycopg
 import pytest
@@ -30,7 +30,8 @@ from lore_library.config import FILES, connect_database
 from lore_library.files_relations import relations_bytes
 from lore_library.library_disk import raw_file
 from lore_library.library_git import LibraryError
-from lore_library.network.service import NetworkError, NetworkService
+from lore_library.network.service import NetworkError, NetworkService, upload_library_name
+from lore_library.problems import Problem
 from lore_library.repository import Repository
 
 COLLECTION = "/v1/libraries"
@@ -257,6 +258,30 @@ def revision_of(client, library_id):
     return response.json()["revision"]
 
 
+def libraries_by_id(client):
+    response = client.get(COLLECTION, params={"limit": 100})
+    assert response.status_code == 200, response.text
+    return {item["id"]: item for item in response.json()["items"]}
+
+
+def archive_library(client, library_id):
+    response = client.post(
+        f"{COLLECTION}/{library_id}/archive", headers={"If-Match": f'"{revision_of(client, library_id)}"'}
+    )
+    assert response.status_code == 200, response.text
+    return response.json()
+
+
+def restore_library(client, library_id):
+    archived = client.get(COLLECTION, params={"status": "archived"}).json()["items"]
+    found = next(item for item in archived if item["id"] == library_id)
+    response = client.post(
+        f"{COLLECTION}/{library_id}/restore", headers={"If-Match": f'"{found["revision"]}"'}
+    )
+    assert response.status_code == 200, response.text
+    return response.json()
+
+
 # -- acceptance: select two libraries and map existing sources once ----------------------
 
 
@@ -266,6 +291,8 @@ def test_selecting_two_libraries_maps_existing_sources_once_and_scopes_same_name
         "0002_network_index",
         "0003_network_default_upload",
         "0004_network_source_pending",
+        "0005_network_source_joined_via",
+        "0006_network_upload_generation",
     ]
     service = world.service(network_db)
     network = service.create_network("synthetic-net")
@@ -386,6 +413,8 @@ def test_mapping_survives_restart_and_new_sources_stay_pending(world, network_db
         "0002_network_index",
         "0003_network_default_upload",
         "0004_network_source_pending",
+        "0005_network_source_joined_via",
+        "0006_network_upload_generation",
     ]
     service = world.service(network_db)
     network = service.create_network("restart-net")
@@ -479,6 +508,8 @@ def test_invalid_and_archived_libraries_are_refused_and_expired_sources_are_excl
         "0002_network_index",
         "0003_network_default_upload",
         "0004_network_source_pending",
+        "0005_network_source_joined_via",
+        "0006_network_upload_generation",
     ]
     service = world.service(network_db)
     network = service.create_network("boundary-net")
@@ -552,6 +583,8 @@ def test_network_migration_is_isolated_from_phase_one_storage_and_startup(networ
         "0002_network_index",
         "0003_network_default_upload",
         "0004_network_source_pending",
+        "0005_network_source_joined_via",
+        "0006_network_upload_generation",
     ]
     assert migrate.applied(network_db.admin_dsn) == phase_versions
     assert network_migrate.apply(network_db.admin_dsn) == []
@@ -574,6 +607,8 @@ def test_network_migration_is_isolated_from_phase_one_storage_and_startup(networ
         "0002_network_index",
         "0003_network_default_upload",
         "0004_network_source_pending",
+        "0005_network_source_joined_via",
+        "0006_network_upload_generation",
     ]
     assert {
         "network",
@@ -685,6 +720,8 @@ def test_upgrade_from_existing_network_schema_keeps_data_and_has_no_default(worl
     assert network_migrate.apply(network_db.admin_dsn) == [
         "0003_network_default_upload",
         "0004_network_source_pending",
+        "0005_network_source_joined_via",
+        "0006_network_upload_generation",
     ]
     assert network_migrate.apply(network_db.admin_dsn) == []
     with network_db.admin_connect() as conn:
@@ -747,7 +784,11 @@ def test_source_pending_marker_migration_upgrades_default_upload_schema(world, n
             (network_id, library_id),
         )
 
-    assert network_migrate.apply(network_db.admin_dsn) == ["0004_network_source_pending"]
+    assert network_migrate.apply(network_db.admin_dsn) == [
+        "0004_network_source_pending",
+        "0005_network_source_joined_via",
+        "0006_network_upload_generation",
+    ]
     assert network_migrate.apply(network_db.admin_dsn) == []
     service = world.service(network_db)
     assert service.default_upload_library(network_id)["library_id"] == library_id
@@ -767,6 +808,8 @@ def test_default_upload_library_is_one_by_stable_id_across_restarts_renames_and_
         "0002_network_index",
         "0003_network_default_upload",
         "0004_network_source_pending",
+        "0005_network_source_joined_via",
+        "0006_network_upload_generation",
     ]
     service = world.service(network_db)
     first_net = service.create_network("default-net-a")
@@ -842,6 +885,8 @@ def test_concurrent_default_registration_leaves_exactly_one_library(world, netwo
         "0002_network_index",
         "0003_network_default_upload",
         "0004_network_source_pending",
+        "0005_network_source_joined_via",
+        "0006_network_upload_generation",
     ]
     service = world.service(network_db)
     network = service.create_network("race-net")
@@ -888,12 +933,353 @@ def test_concurrent_default_registration_leaves_exactly_one_library(world, netwo
     assert service.default_upload_library(same_network["id"]) == repeated[0][1]
 
 
+# -- acceptance: first valid upload creates one ordinary upload library (#457) -----------
+
+
+def test_first_upload_creates_one_ordinary_library_and_reuses_it(world, network_db):
+    assert network_db.migrate() == [
+        "0001_network",
+        "0002_network_index",
+        "0003_network_default_upload",
+        "0004_network_source_pending",
+        "0005_network_source_joined_via",
+        "0006_network_upload_generation",
+    ]
+    service = world.service(network_db)
+    network = service.create_network("upload-net")
+    same_named = created_library(world.client, "upload-net", f"{network['name']} 上传库", "同名用户库")
+    uploaded(world.client, same_named["id"], "user.md", b"# User\n\nsame-name-token.\n")
+    same_named_revision = revision_of(world.client, same_named["id"])
+    selected = world.libraries["a"]["id"]
+    service.select_library(network["id"], selected)
+    assert service.default_upload_library(network["id"]) is None
+    before = libraries_by_id(world.client)
+
+    result = service.ensure_default_upload_library(network["id"])
+    assert result["network_id"] == network["id"]
+    assert result["created"] is True and result["library_id"] not in before
+    assert result["library_id"] != same_named["id"]
+    assert service.default_upload_library(network["id"]) == {
+        key: result[key] for key in ("network_id", "library_id", "selected_at")
+    }
+    memberships = service.list_libraries(network["id"])
+    assert {row["library_id"] for row in memberships} == {selected, result["library_id"]}
+    assert [row["is_default"] for row in memberships] == [False, True]
+    assert service.list_mappings(network["id"], library_id=result["library_id"]) == []
+
+    created = world.client.get(f"{COLLECTION}/{result['library_id']}")
+    assert created.status_code == 200, created.text
+    body = created.json()
+    assert body["name"] == f"upload-{UUID(network['id']).hex}"
+    assert body["title"] == f"{network['name']} 上传库"
+    assert body["status"] == "active" and body["revision"] == 1
+    assert body["path"] == f"topics/{body['name']}"
+    assert world.client.get(f"{COLLECTION}/{result['library_id']}/sources").json()["items"] == []
+    after = libraries_by_id(world.client)
+    assert set(after) - set(before) == {result["library_id"]}
+    assert after[same_named["id"]] == before[same_named["id"]]
+    assert revision_of(world.client, same_named["id"]) == same_named_revision
+
+    renamed = world.client.patch(
+        f"{COLLECTION}/{result['library_id']}",
+        json={"title": "重命名后的上传库"},
+        headers={"If-Match": f'"{body["revision"]}"'},
+    )
+    assert renamed.status_code == 200, renamed.text
+    again = service.ensure_default_upload_library(network["id"])
+    assert again == {**result, "created": False}
+    assert world.client.get(f"{COLLECTION}/{result['library_id']}").json()["title"] == "重命名后的上传库"
+
+    world.restart()
+    restarted = world.service(network_db)
+    after_restart = restarted.ensure_default_upload_library(network["id"])
+    assert after_restart == {**result, "created": False}
+    assert restarted.default_upload_library(network["id"])["library_id"] == result["library_id"]
+    assert world.client.get(f"{COLLECTION}/{result['library_id']}").json()["title"] == "重命名后的上传库"
+    assert set(libraries_by_id(world.client)) == set(after)
+    with network_db.admin_connect() as conn:
+        rows = conn.execute(
+            "SELECT library_id, is_default FROM public.network_library "
+            "WHERE network_id = %s ORDER BY is_default, library_id",
+            (network["id"],),
+        ).fetchall()
+    assert sorted(rows) == sorted([(selected, False), (result["library_id"], True)])
+
+
+def test_browsing_selection_and_invalid_requests_do_not_create_a_library(world, network_db):
+    assert network_db.migrate() == [
+        "0001_network",
+        "0002_network_index",
+        "0003_network_default_upload",
+        "0004_network_source_pending",
+        "0005_network_source_joined_via",
+        "0006_network_upload_generation",
+    ]
+    service = world.service(network_db)
+    network = service.create_network("no-create-net")
+    other = service.create_network("other-no-create-net")
+    before = libraries_by_id(world.client)
+    selected = world.libraries["a"]["id"]
+    service.select_library(network["id"], selected)
+
+    assert service.list_networks()
+    assert service.get_network(network["id"])["name"] == "no-create-net"
+    assert [row["library_id"] for row in service.list_libraries(network["id"])] == [selected]
+    assert service.list_mappings(network["id"])
+    assert service.refresh(network["id"]) == []
+    assert service.default_upload_library(network["id"]) is None
+    assert service.default_upload_library(other["id"]) is None
+    assert set(libraries_by_id(world.client)) == set(before)
+
+    limit = world.client.app.state.settings.max_upload_bytes
+    for filename, kind, data, limit_used in (
+        ("", None, b"x", limit),
+        ("notes.txt", None, b"x", limit),
+        ("rules.md", None, b"", limit),
+        ("report.pdf", "articles", b"%PDF-1.4\n", limit),
+    ):
+        with pytest.raises(Problem):
+            files_api.check_upload(filename, kind, data, limit_used)
+    for values in (
+        ("2026-13-01", None, None, None),
+        (None, None, "superseded", None),
+        (None, None, None, "  "),
+    ):
+        with pytest.raises(Problem):
+            files_api.check_validity(*values)
+    with pytest.raises(Problem):
+        files_api.check_upload("rules.md", "papers", b"# x\n", limit)
+    assert set(libraries_by_id(world.client)) == set(before)
+    assert service.default_upload_library(network["id"]) is None
+
+    for bad in ("", 123, "bad\0id", "not-a-uuid"):
+        with pytest.raises(NetworkError) as invalid:
+            service.ensure_default_upload_library(bad)
+        assert invalid.value.reason == "invalid-input"
+    with pytest.raises(NetworkError) as missing:
+        service.ensure_default_upload_library(str(uuid4()))
+    assert missing.value.reason == "network-not-found"
+    assert set(libraries_by_id(world.client)) == set(before)
+    assert service.default_upload_library(network["id"]) is None
+    assert service.list_libraries(other["id"]) == []
+
+
+def test_concurrent_first_uploads_create_and_reuse_one_library(world, network_db):
+    assert network_db.migrate() == [
+        "0001_network",
+        "0002_network_index",
+        "0003_network_default_upload",
+        "0004_network_source_pending",
+        "0005_network_source_joined_via",
+        "0006_network_upload_generation",
+    ]
+    service = world.service(network_db)
+    network = service.create_network("concurrent-upload-net")
+    before = set(libraries_by_id(world.client))
+
+    def first_upload(network_id, barrier):
+        barrier.wait(timeout=10)
+        try:
+            return ("ok", service.ensure_default_upload_library(network_id))
+        except (NetworkError, LibraryError) as error:
+            return ("error", error.reason)
+
+    barrier = threading.Barrier(2, timeout=10)
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        futures = [pool.submit(first_upload, network["id"], barrier) for _ in range(2)]
+        results = [future.result(timeout=30) for future in futures]
+    assert [status for status, _ in results] == ["ok", "ok"]
+    values = [value for _, value in results]
+    assert values[0]["library_id"] == values[1]["library_id"]
+    assert sorted(value["created"] for value in values) == [False, True]
+    created_id = values[0]["library_id"]
+    after = set(libraries_by_id(world.client))
+    assert after - before == {created_id}
+    assert service.default_upload_library(network["id"])["library_id"] == created_id
+    with network_db.admin_connect() as conn:
+        rows = conn.execute(
+            "SELECT library_id, is_default FROM public.network_library WHERE network_id = %s",
+            (network["id"],),
+        ).fetchall()
+    assert rows == [(created_id, True)]
+    assert world.client.get(f"{COLLECTION}/{created_id}/sources").json()["items"] == []
+
+
+def test_archived_default_upload_library_is_refused_and_restored_by_same_id(world, network_db):
+    assert network_db.migrate() == [
+        "0001_network",
+        "0002_network_index",
+        "0003_network_default_upload",
+        "0004_network_source_pending",
+        "0005_network_source_joined_via",
+        "0006_network_upload_generation",
+    ]
+    service = world.service(network_db)
+    network = service.create_network("archive-upload-net")
+    result = service.ensure_default_upload_library(network["id"])
+    library_id = result["library_id"]
+    active_before = set(libraries_by_id(world.client))
+    archive_library(world.client, library_id)
+    before = set(libraries_by_id(world.client))
+    assert before == active_before - {library_id}
+    with pytest.raises(LibraryError) as refused:
+        service.ensure_default_upload_library(network["id"])
+    assert refused.value.reason == "library-archived"
+    assert service.default_upload_library(network["id"])["library_id"] == library_id
+    assert set(libraries_by_id(world.client)) == before
+    assert world.client.get(f"{COLLECTION}/{library_id}").status_code == 409
+    memberships = service.list_libraries(network["id"])
+    assert [row["library_id"] for row in memberships] == [library_id]
+    assert [row["is_default"] for row in memberships] == [True]
+
+    restore_library(world.client, library_id)
+    after = service.ensure_default_upload_library(network["id"])
+    assert after["library_id"] == library_id and after["created"] is False
+    assert world.client.get(f"{COLLECTION}/{library_id}").status_code == 200
+    assert set(libraries_by_id(world.client)) == active_before
+
+
+def test_a_stale_default_binding_is_refused_without_creating_or_redirecting(world, network_db):
+    assert network_db.migrate() == [
+        "0001_network",
+        "0002_network_index",
+        "0003_network_default_upload",
+        "0004_network_source_pending",
+        "0005_network_source_joined_via",
+        "0006_network_upload_generation",
+    ]
+    service = world.service(network_db)
+    network = service.create_network("stale-upload-net")
+    missing_id = str(uuid4())
+    with network_db.admin_connect() as conn:
+        conn.execute(
+            "INSERT INTO public.network_library (network_id, library_id, is_default) VALUES (%s, %s, true)",
+            (network["id"], missing_id),
+        )
+    before = set(libraries_by_id(world.client))
+    with pytest.raises(LibraryError) as missing:
+        service.ensure_default_upload_library(network["id"])
+    assert missing.value.reason == "library-not-found"
+    assert missing_id in str(missing.value)
+    assert service.default_upload_library(network["id"])["library_id"] == missing_id
+    assert set(libraries_by_id(world.client)) == before
+
+
+def test_failed_registration_names_the_created_library_and_records_no_default(world, network_db):
+    assert network_db.migrate() == [
+        "0001_network",
+        "0002_network_index",
+        "0003_network_default_upload",
+        "0004_network_source_pending",
+        "0005_network_source_joined_via",
+        "0006_network_upload_generation",
+    ]
+    service = world.service(network_db)
+    network = service.create_network("failed-registration-net")
+    before = set(libraries_by_id(world.client))
+    with network_db.admin_connect() as conn:
+        conn.execute(
+            "CREATE FUNCTION public.fail_upload_library() RETURNS trigger LANGUAGE plpgsql AS $$ "
+            "BEGIN RAISE EXCEPTION 'injected upload library failure'; END $$"
+        )
+        conn.execute(
+            "CREATE TRIGGER fail_upload_library BEFORE INSERT ON public.network_library "
+            "FOR EACH ROW EXECUTE FUNCTION public.fail_upload_library()"
+        )
+    try:
+        with pytest.raises(NetworkError) as failed:
+            service.ensure_default_upload_library(network["id"])
+    finally:
+        with network_db.admin_connect() as conn:
+            conn.execute("DROP TRIGGER IF EXISTS fail_upload_library ON public.network_library")
+            conn.execute("DROP FUNCTION IF EXISTS public.fail_upload_library()")
+    assert failed.value.reason == "upload-library-unregistered"
+    assert service.default_upload_library(network["id"]) is None
+    assert service.list_libraries(network["id"]) == []
+    created = set(libraries_by_id(world.client)) - before
+    assert len(created) == 1
+    created_id = next(iter(created))
+    created_library_body = world.client.get(f"{COLLECTION}/{created_id}").json()
+    assert created_library_body["status"] == "active"
+    assert created_id in failed.value.detail
+    assert created_library_body["name"] in failed.value.detail
+    assert world.client.get(f"{COLLECTION}/{created_id}/sources").json()["items"] == []
+
+    with pytest.raises(LibraryError) as exists:
+        service.ensure_default_upload_library(network["id"])
+    assert exists.value.reason == "library-exists"
+    assert set(libraries_by_id(world.client)) - before == {created_id}
+
+
+def test_removing_default_upload_library_makes_next_upload_create_new_library(world, network_db):
+    assert network_db.migrate() == [
+        "0001_network",
+        "0002_network_index",
+        "0003_network_default_upload",
+        "0004_network_source_pending",
+        "0005_network_source_joined_via",
+        "0006_network_upload_generation",
+    ]
+    service = world.service(network_db)
+    network = service.create_network("upload-remove-net")
+    first = service.ensure_default_upload_library(network["id"])
+    assert first["created"] is True
+    old_id = first["library_id"]
+    old_body = world.client.get(f"{COLLECTION}/{old_id}").json()
+    assert old_body["name"] == f"upload-{UUID(network['id']).hex}"
+    old_source = uploaded(world.client, old_id, "kept.md", b"# Kept\n\nkept-token.\n")
+    old_revision = revision_of(world.client, old_id)
+    old_sources = world.client.get(f"{COLLECTION}/{old_id}/sources").json()["items"]
+
+    removed = service.remove_library(network["id"], old_id)
+    assert removed["removed"] is True and removed["was_default"] is True
+    assert service.default_upload_library(network["id"]) is None
+    assert service.list_libraries(network["id"]) == []
+
+    second = service.ensure_default_upload_library(network["id"])
+    assert second["created"] is True and second["library_id"] != old_id
+    new_id = second["library_id"]
+    new_body = world.client.get(f"{COLLECTION}/{new_id}").json()
+    assert new_body["name"] == upload_library_name(UUID(network["id"]), 1)
+    assert new_body["name"] != old_body["name"]
+    assert new_body["status"] == "active" and new_body["revision"] == 1
+    assert service.default_upload_library(network["id"])["library_id"] == new_id
+    assert [row["library_id"] for row in service.list_libraries(network["id"])] == [new_id]
+    assert service.list_mappings(network["id"]) == []
+    assert service.ensure_default_upload_library(network["id"]) == {**second, "created": False}
+
+    # The removed personal library keeps its identity, files and revision.
+    old_after = world.client.get(f"{COLLECTION}/{old_id}").json()
+    assert old_after["status"] == "active" and old_after["name"] == old_body["name"]
+    assert revision_of(world.client, old_id) == old_revision
+    assert world.client.get(f"{COLLECTION}/{old_id}/sources").json()["items"] == old_sources
+    raw = world.client.get(f"{COLLECTION}/{old_id}/sources/{old_source['id']}/content")
+    assert raw.status_code == 200 and raw.content == b"# Kept\n\nkept-token.\n"
+
+    # A valid upload into the new default library writes the original there, not into the old one.
+    new_source = uploaded(world.client, new_id, "new.md", b"# New\n\nnew-token.\n")
+    assert revision_of(world.client, new_id) == 2
+    new_raw = world.client.get(f"{COLLECTION}/{new_id}/sources/{new_source['id']}/content")
+    assert new_raw.status_code == 200 and new_raw.content == b"# New\n\nnew-token.\n"
+    assert revision_of(world.client, old_id) == old_revision
+
+    # Removing the new default library advances the deterministic name again.
+    assert service.remove_library(network["id"], new_id)["was_default"] is True
+    third = service.ensure_default_upload_library(network["id"])
+    assert third["created"] is True and third["library_id"] not in {old_id, new_id}
+    assert world.client.get(f"{COLLECTION}/{third['library_id']}").json()["name"] == (
+        upload_library_name(UUID(network["id"]), 2)
+    )
+
+
 def test_removing_one_library_membership_clears_only_its_mapping(world, network_db):
     assert network_db.migrate() == [
         "0001_network",
         "0002_network_index",
         "0003_network_default_upload",
         "0004_network_source_pending",
+        "0005_network_source_joined_via",
+        "0006_network_upload_generation",
     ]
     service = world.service(network_db)
     network_a = service.create_network("unlink-net-a")
@@ -974,6 +1360,8 @@ def test_remove_library_clears_only_this_network_mappings_and_default(world, net
         "0002_network_index",
         "0003_network_default_upload",
         "0004_network_source_pending",
+        "0005_network_source_joined_via",
+        "0006_network_upload_generation",
     ]
     service = world.service(network_db)
     network_a = service.create_network("remove-net-a")
@@ -1134,6 +1522,8 @@ def test_removing_last_library_leaves_empty_network_and_clears_default(world, ne
         "0002_network_index",
         "0003_network_default_upload",
         "0004_network_source_pending",
+        "0005_network_source_joined_via",
+        "0006_network_upload_generation",
     ]
     service = world.service(network_db)
     network = service.create_network("last-library-net")
@@ -1186,6 +1576,8 @@ def test_removing_network_a_record_at_database_layer_clears_only_its_rows(world,
         "0002_network_index",
         "0003_network_default_upload",
         "0004_network_source_pending",
+        "0005_network_source_joined_via",
+        "0006_network_upload_generation",
     ]
     service = world.service(network_db)
     network_a = service.create_network("delete-record-net-a")

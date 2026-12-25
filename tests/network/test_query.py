@@ -620,6 +620,8 @@ def test_cross_library_same_named_sources_are_verified_and_answered_with_provena
         "0002_network_index",
         "0003_network_default_upload",
         "0004_network_source_pending",
+        "0005_network_source_joined_via",
+        "0006_network_upload_generation",
     ]
     http_model, marker = model
     with prepared_world(tmp_path, monkeypatch) as world:
@@ -711,6 +713,8 @@ def test_invalid_material_is_rejected_and_no_answer_is_fabricated(
         "0002_network_index",
         "0003_network_default_upload",
         "0004_network_source_pending",
+        "0005_network_source_joined_via",
+        "0006_network_upload_generation",
     ]
     http_model, _marker = model
     with prepared_world(tmp_path, monkeypatch) as world:
@@ -788,6 +792,8 @@ def test_one_valid_material_survives_while_an_unknown_item_is_rejected(
         "0002_network_index",
         "0003_network_default_upload",
         "0004_network_source_pending",
+        "0005_network_source_joined_via",
+        "0006_network_upload_generation",
     ]
     http_model, _marker = model
     with prepared_world(tmp_path, monkeypatch) as world:
@@ -835,6 +841,8 @@ def test_sep_joined_documents_need_every_segment_trusted_and_return_all_sources(
         "0002_network_index",
         "0003_network_default_upload",
         "0004_network_source_pending",
+        "0005_network_source_joined_via",
+        "0006_network_upload_generation",
     ]
     with prepared_world(tmp_path, monkeypatch) as world:
         setup = build_network(world, network_db, fake_lightrag)
@@ -923,6 +931,8 @@ def test_wiki_material_is_traced_to_the_verified_original_and_rejected_when_stal
         "0002_network_index",
         "0003_network_default_upload",
         "0004_network_source_pending",
+        "0005_network_source_joined_via",
+        "0006_network_upload_generation",
     ]
     http_model, _marker = model
     with prepared_world(tmp_path, monkeypatch) as world:
@@ -973,6 +983,8 @@ def test_unknown_citation_marker_is_never_shown_as_an_answer(
         "0002_network_index",
         "0003_network_default_upload",
         "0004_network_source_pending",
+        "0005_network_source_joined_via",
+        "0006_network_upload_generation",
     ]
     http_model, _marker = model
     with prepared_world(tmp_path, monkeypatch) as world:
@@ -1002,6 +1014,8 @@ def test_lightrag_outage_leaves_the_personal_library_and_its_ask_usable(
         "0002_network_index",
         "0003_network_default_upload",
         "0004_network_source_pending",
+        "0005_network_source_joined_via",
+        "0006_network_upload_generation",
     ]
     http_model, _marker = model
     qmd = FakeQmd()
