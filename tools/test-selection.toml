@@ -479,6 +479,11 @@
 
 # -- knowledge network (phase 2) ------------------------------------------------------
 
+"lore_library/network/" = [
+  "tests/network/test_membership.py",
+  "tests/network/test_lightrag_probe.py",
+]
+
 "lore_library/network.py" = [
   "tests/network/test_membership.py",
   "tests/network/test_lightrag_probe.py",
