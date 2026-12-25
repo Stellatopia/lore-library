@@ -562,6 +562,12 @@ def test_the_repository_map_covers_the_tree_and_names_existing_tests():
             assert test.split("::", 1)[0] not in REAL_MODEL_TESTS
     for rel in config["all"]["paths"]:
         assert (ROOT / rel).exists(), f"all path does not exist: {rel}"
+    for rel in config.get("callers", {}).get("narrow", []):
+        assert rel.startswith("lore_library/") and rel.endswith(".py"), rel
+        assert (ROOT / rel).is_file(), f"narrow caller path does not exist: {rel}"
+        assert rel in config["paths"] or any(
+            key.endswith("/") and rel.startswith(key) for key in config["paths"]
+        ), f"narrow caller path has no direct mapping: {rel}"
     for test in config["all"]["exclude"]:
         assert test in REAL_MODEL_TESTS
 
@@ -828,3 +834,66 @@ def test_selection_failures_are_not_turned_into_an_empty_group(split_repo, tmp_p
         assert result.returncode == 2, (name, result.stdout, result.stderr)
         assert "验收项" in result.stderr
         assert listed is None
+
+
+def test_narrowed_private_implementation_skips_ordinary_caller_expansion(repo):
+    repo, map_path = repo
+    config = load_map(map_path)
+    config["callers"] = {"narrow": ["lore_library/a.py"]}
+    commit(repo, "lore_library/a.py", "def one():\n    return 101\n")
+    selection = select_tests.select(repo, config, "HEAD~1...HEAD")
+    assert selection.selected == ["tests/test_a.py"]
+    assert selection.callers == []
+
+
+def test_narrowing_still_adds_acceptance_items_named_in_the_pr_body(repo):
+    repo, map_path = repo
+    config = load_map(map_path)
+    config["callers"] = {"narrow": ["lore_library/a.py"]}
+    commit(repo, "lore_library/a.py", "def one():\n    return 102\n")
+    body = "<!-- lorelibrary-acceptance-tests\ntests/test_b.py::test_two\n-->\n"
+    selection = select_tests.select(repo, config, "HEAD~1...HEAD", pr_body=body)
+    assert selection.selected == ["tests/test_a.py", "tests/test_b.py::test_two"]
+
+
+def test_a_narrowed_module_deleted_or_renamed_keeps_the_old_caller_expansion(repo):
+    repo, map_path = repo
+    config = load_map(map_path)
+    config["callers"] = {"narrow": ["lore_library/a.py"]}
+    git(repo, "rm", "-q", "lore_library/a.py")
+    git(repo, "commit", "-qm", "delete a")
+    deleted = select_tests.select(repo, config, "HEAD~1...HEAD")
+    assert deleted.selected == ["tests/test_a.py", "tests/test_c.py"]
+    assert "lore_library/c.py" in {caller for _, caller, _ in deleted.callers}
+
+    git(repo, "reset", "--hard", "-q", "HEAD~1")
+    git(repo, "mv", "lore_library/a.py", "lore_library/pkg/a.py")
+    git(repo, "commit", "-qm", "move a")
+    renamed = select_tests.select(repo, config, "HEAD~1...HEAD")
+    assert renamed.selected == ["tests/test_a.py", "tests/test_c.py", "tests/test_pkg.py"]
+    assert "lore_library/c.py" in {caller for _, caller, _ in renamed.callers}
+
+
+def test_the_private_implementations_are_narrowed_with_related_regressions_mapped():
+    config = load_map(MAP)
+    narrow = set(config["callers"]["narrow"])
+    assert {
+        "lore_library/files_compile.py",
+        "lore_library/files_ask.py",
+        "lore_library/files_index.py",
+        "lore_library/page/routes.py",
+    } <= narrow
+    assert "lore_library/files_api.py" not in narrow, "public interface keeps caller expansion"
+    assert "tests/files/test_citations_verify.py" in config["paths"]["lore_library/files_compile.py"]
+    assert "tests/files/test_wiki_generate.py" in config["paths"]["lore_library/files_compile.py"]
+    assert "tests/files/test_files_index.py" in config["paths"]["lore_library/files_index.py"]
+    assert "tests/files/test_pages_reads.py" in config["paths"]["lore_library/files_index.py"]
+    assert "tests/files/test_ask.py" in config["paths"]["lore_library/files_ask.py"]
+    assert "tests/files/test_pages_actions.py" in config["paths"]["lore_library/page/"]
+
+
+def test_an_invalid_callers_section_is_a_map_error(tmp_path):
+    bad = tmp_path / "bad.toml"
+    bad.write_text(TEMPLATE_MAP + '\n[callers]\nnarrow = "lore_library/a.py"\n', encoding="utf-8")
+    with pytest.raises(SelectionError):
+        load_map(bad)

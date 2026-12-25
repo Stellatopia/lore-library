@@ -12,7 +12,10 @@ The selection is the union of:
 * the tests mapped to the changed files (plus the tests of their direct callers
   within ``lore_library/``, and the test modules that import a changed test helper);
   a deleted file is matched by its old path, and the callers of a deleted module
-  are read from the old side of the range;
+  are read from the old side of the range. ``[callers].narrow`` in the map lists
+  private implementation modules whose ordinary edits do not add the tests of
+  every direct caller; their related regressions are declared in the map itself.
+  Deletion and rename keep the caller expansion from the old source graph;
 * the acceptance-item tests named in the pull request body between the markers
   ``<!-- lorelibrary-acceptance-tests`` and ``-->``, one pytest node id per line;
 * the tests named on the command line for a smoke run (``--smoke``).
@@ -116,6 +119,12 @@ def load_map(map_path: Path) -> dict:
     for section in ("paths", "all", "doc", "smoke"):
         if section not in config:
             raise SelectionError(f"对应关系文件缺少 [{section}]：{map_path}")
+    callers = config.get("callers", {})
+    if not isinstance(callers, dict):
+        raise SelectionError(f"对应关系文件的 [callers] 必须是表：{map_path}")
+    narrow = callers.get("narrow", [])
+    if not isinstance(narrow, list) or not all(isinstance(path, str) for path in narrow):
+        raise SelectionError(f"对应关系文件的 [callers].narrow 必须是路径列表：{map_path}")
     return config
 
 
@@ -458,6 +467,7 @@ def select(
 
     paths = config["paths"]
     support = config.get("support", {})
+    narrowed_callers = set(config.get("callers", {}).get("narrow", []))
     all_cfg = config["all"]
     doc_cfg = config["doc"]
     result.doc_reason = doc_cfg.get("reason", "")
@@ -484,7 +494,11 @@ def select(
             result.mapped.setdefault(path, [])
             _add_unique(result.mapped[path], tests)
             _add_unique(result.selected, tests)
-            if path.startswith("lore_library/") and path.endswith(".py"):
+            if (
+                path.startswith("lore_library/")
+                and path.endswith(".py")
+                and (path not in narrowed_callers or path in deleted)
+            ):
                 if path in deleted:
                     if old_source_callers is None:
                         old_source_callers = _source_graph(root, old_ref(root, range_spec))

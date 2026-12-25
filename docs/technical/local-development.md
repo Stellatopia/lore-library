@@ -136,7 +136,10 @@ with `tools/local_acceptance.py`; see [Local full acceptance](#local-full-accept
 `tools/test-selection.toml` maps source paths to test files, lists the paths that explicitly
 select every non-model test, declares documentation-only changes and their doc checks, holds
 the fixed smoke set for upload -> compile -> relations -> search -> ask, and binds the
-`[acceptance]` required tests for the full acceptance entry.
+`[acceptance]` required tests for the full acceptance entry. `[callers].narrow` lists private
+implementation modules whose ordinary edits keep their direct mapping and explicit related
+regressions but do not expand to the mapped tests of every direct importer; deleting or renaming
+them still expands the old importers.
 
 Select and run the tests of a commit range (the right side is `HEAD` or the given commit):
 
