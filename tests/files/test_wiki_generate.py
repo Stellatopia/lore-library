@@ -4,6 +4,7 @@ No real model is called: one object answers per ``label``, as the design asks th
 """
 
 import json
+import time
 from contextlib import contextmanager
 
 import pytest
@@ -12,7 +13,7 @@ from files_tools import service
 from llm_harness import env_for, model_for
 
 from lore_library import frontmatter
-from lore_library.knowledge.llm import ModelError, ModelResponse
+from lore_library.knowledge.llm import INPUT_LIMIT, ModelError, ModelResponse
 from lore_library.runtime_locks import LOCKS
 
 ATTENDANCE = "全职员工每个工作日工作八小时。\n\n加班每天不超过两小时。\n"
@@ -2868,3 +2869,215 @@ def test_a_plan_that_is_an_empty_object_reports_the_missing_fields_and_one_call(
     for field in ("articles", "drop", "not_covered"):
         assert field in report["failure_detail"]
     assert "两次" not in report["failure_detail"]
+
+
+# -- a call that times out, and a source that is over the limit ----------------------------------
+
+
+def stall(seconds=5):
+    """A reply that never comes: the request hangs until the model's own deadline ends it."""
+
+    def step(handler):
+        time.sleep(seconds)
+
+    return step
+
+
+@contextmanager
+def timeout_on_second_write(monkeypatch, tmp_path):
+    """A library with one published article, two new sources, and a compile whose second write
+    hangs until the 1-second deadline fails it."""
+    with http_compiled(monkeypatch, tmp_path, LORE_LIBRARY_MODEL_TIMEOUT_S="1") as (
+        client,
+        library_id,
+        server,
+        paths,
+    ):
+        server.script.extend([http_reply(plan_reply(paths)), http_reply(write_reply(paths))])
+        assert generate(client, library_id).json()["published"] is True
+        library = client.app.state.libraries.get(library_id)
+        old_path = f"wiki/references/{SLUG}.md"
+        old_text = library.read_bytes(old_path)
+        leave = upload_source(client, library_id, "leave.md", "请假要提前一天申请。\n")
+        travel = upload_source(client, library_id, "travel.md", "出差需要提前审批。\n")
+        revision = client.get(f"/v1/libraries/{library_id}").json()["revision"]
+        plan = {
+            "articles": [
+                {
+                    "slug": "leave-policy",
+                    "action": "create",
+                    "title": "请假规定",
+                    "category": "reference",
+                    "sources": [leave],
+                    "reason": "新来源",
+                },
+                {
+                    "slug": "travel-policy",
+                    "action": "create",
+                    "title": "出差规定",
+                    "category": "reference",
+                    "sources": [travel],
+                    "reason": "新来源",
+                },
+            ],
+            "drop": [],
+            "not_covered": [],
+        }
+        server.script.extend(
+            [
+                http_reply(json.dumps(plan, ensure_ascii=False)),
+                http_reply(one_article_reply(leave, "请假要提前一天申请。", title="请假规定")),
+                stall(),
+            ]
+        )
+        report = generate(client, library_id).json()
+        yield client, library_id, server, library, old_path, old_text, revision, leave, travel, plan, report
+
+
+def test_a_timeout_while_writing_the_second_article_publishes_nothing(monkeypatch, tmp_path):
+    with timeout_on_second_write(monkeypatch, tmp_path) as case:
+        client, library_id, _, library, old_path, old_text, revision, _, _, _, report = case
+
+        assert report["status"] == "failed"
+        assert report["published"] is False
+        assert report["failure_reason"] == "runtime-unavailable"
+        assert report["failure_detail"] == "timed out after 1 s"
+        assert report["model_calls"] == 3
+        assert library.read_bytes(old_path) == old_text
+        assert not (library.path / "wiki/references/leave-policy.md").exists()
+        assert not (library.path / "wiki/references/travel-policy.md").exists()
+        assert client.get(f"/v1/libraries/{library_id}").json()["revision"] == revision
+        run = client.get(f"/v1/runs/{report['run_id']}").json()
+        assert [call["label"] for call in run["calls"]] == [
+            "plan",
+            "write:leave-policy",
+            "write:travel-policy",
+        ]
+        assert run["calls"][-1]["outcome"] == "failed"
+
+
+def test_a_second_compile_after_a_timeout_publishes_the_uncovered_sources(monkeypatch, tmp_path):
+    with timeout_on_second_write(monkeypatch, tmp_path) as case:
+        client, library_id, server, library, _, _, revision, leave, travel, plan, _ = case
+        server.script.extend(
+            [
+                http_reply(json.dumps(plan, ensure_ascii=False)),
+                http_reply(one_article_reply(leave, "请假要提前一天申请。", title="请假规定")),
+                http_reply(one_article_reply(travel, "出差需要提前审批。", title="出差规定")),
+            ]
+        )
+
+        answer = generate(client, library_id)
+
+        assert answer.status_code == 200  # the model lock was released, not a 503 runtime-busy
+        report = answer.json()
+        assert report["status"] == "completed"
+        assert report["published"] is True
+        assert sorted(article["slug"] for article in report["articles"]) == [
+            "leave-policy",
+            "travel-policy",
+        ]
+        assert (library.path / "wiki/references/leave-policy.md").exists()
+        assert (library.path / "wiki/references/travel-policy.md").exists()
+        assert client.get(f"/v1/libraries/{library_id}").json()["revision"] == revision + 1
+
+
+def test_a_timeout_while_writing_says_where_it_happened_and_what_to_do(monkeypatch, tmp_path):
+    with timeout_on_second_write(monkeypatch, tmp_path) as case:
+        *_, report = case
+
+        notes = [note for note in report["notes"] if note.get("code") == "write-model-failed"]
+        assert len(notes) == 1
+        detail = notes[0]["detail"]
+        assert "第 2 篇" in detail and "共 2 篇" in detail
+        assert "travel-policy" in detail
+        assert "失败前已通过校验 1 篇" in detail
+        assert "这次编译没有发布任何文章，库里已有的文章不受影响" in detail
+        assert "稍后重新发起编译，增量编译会重新处理所有未覆盖的来源" in detail
+        assert "LORE_LIBRARY_MODEL_TIMEOUT_S" in detail
+
+
+def test_a_not_covered_source_over_the_limit_says_its_size_and_what_to_do(monkeypatch, tmp_path):
+    with http_compiled(monkeypatch, tmp_path) as (client, library_id, server, paths):
+        library = client.app.state.libraries.get(library_id)
+        paper = upload_source(
+            client,
+            library_id,
+            "paper.md",
+            "".join(f"论文第{number}段。" + "字" * 20 + "\n" for number in range(1, 10)),
+        )
+        size = shown_chars_of(library, [paper])
+        limit = shown_chars_of(library, paths)
+        assert size > limit
+        monkeypatch.setenv("LORE_LIBRARY_COMPILE_INPUT_CHARS", str(limit))
+        plan = json.loads(plan_reply(paths))
+        plan["not_covered"] = [{"path": paper, "reason": "论文不可拆分，无法与其他来源合并"}]
+        server.script.extend(
+            [
+                http_reply(json.dumps(plan, ensure_ascii=False)),
+                http_reply(write_reply(paths)),
+            ]
+        )
+
+        report = generate(client, library_id).json()
+
+        assert report["status"] == "completed"
+        assert report["published"] is True
+        notes = [note for note in report["notes"] if note.get("code") == "source-too-large"]
+        assert len(notes) == 1
+        detail = notes[0]["detail"]
+        assert paper in detail and str(size) in detail and str(limit) in detail
+        assert "拆成几份" in detail and "先不引用它" in detail
+        assert "LORE_LIBRARY_COMPILE_INPUT_CHARS" in detail
+        assert str(INPUT_LIMIT) in detail
+
+
+@pytest.mark.parametrize("over", [False, True], ids=["exactly-the-limit", "one-character-over"])
+def test_a_not_covered_source_is_said_over_the_limit_only_when_it_is(monkeypatch, tmp_path, over):
+    with http_compiled(monkeypatch, tmp_path) as (client, library_id, server, paths):
+        library = client.app.state.libraries.get(library_id)
+        paper = upload_source(
+            client,
+            library_id,
+            "paper.md",
+            "".join(f"论文第{number}段。" + "字" * 20 + "\n" for number in range(1, 10)),
+        )
+        size = shown_chars_of(library, [paper])
+        assert size > shown_chars_of(library, paths)
+        limit = size - 1 if over else size
+        monkeypatch.setenv("LORE_LIBRARY_COMPILE_INPUT_CHARS", str(limit))
+        plan = json.loads(plan_reply(paths))
+        plan["not_covered"] = [{"path": paper, "reason": "先不覆盖"}]
+        server.script.extend(
+            [
+                http_reply(json.dumps(plan, ensure_ascii=False)),
+                http_reply(write_reply(paths)),
+            ]
+        )
+
+        report = generate(client, library_id).json()
+
+        assert report["published"] is True
+        notes = [note for note in report["notes"] if note.get("code") == "source-too-large"]
+        if over:
+            assert len(notes) == 1 and paper in notes[0]["detail"]
+        else:
+            assert notes == []
+            assert report["not_covered"] == plan["not_covered"]
+
+
+def test_sources_over_the_limit_together_get_no_not_covered_note(monkeypatch, tmp_path):
+    with http_compiled(monkeypatch, tmp_path) as (client, library_id, server, paths):
+        library = client.app.state.libraries.get(library_id)
+        s1 = shown_chars_of(library, [paths[0]])
+        s2 = shown_chars_of(library, [paths[1]])
+        monkeypatch.setenv("LORE_LIBRARY_COMPILE_INPUT_CHARS", str(max(s1, s2)))
+        assert s1 <= max(s1, s2) and s2 <= max(s1, s2) and s1 + s2 > max(s1, s2)
+        server.script.append(http_reply(plan_reply(paths)))
+
+        report = generate(client, library_id).json()
+
+        assert report["status"] == "failed"
+        assert report["failure_reason"] == "compile-plan-invalid"
+        assert any(error["code"] == "input-too-large" for error in report["errors"])
+        assert not any(note.get("code") == "source-too-large" for note in report["notes"])
