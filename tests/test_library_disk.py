@@ -979,17 +979,14 @@ def kept_pdf(library):
     return path, positions
 
 
-def test_a_position_map_that_is_not_json_is_invalid_source_file(library):
+@pytest.mark.parametrize(
+    "broken",
+    [b"not json\n", b'{"body_sha256": "abc"}\n'],
+    ids=["not-json", "no-page-starts"],
+)
+def test_a_broken_position_map_is_invalid_source_file(library, broken):
     path, positions = kept_pdf(library)
-    library.apply({positions: b"not json\n"}, "ingest", "the map is broken")
-    with pytest.raises(LibraryError) as refused:
-        library.read_source(path)
-    assert refused.value.reason == "invalid-source-file" and positions in str(refused.value)
-
-
-def test_a_position_map_without_page_starts_is_invalid_source_file(library):
-    path, positions = kept_pdf(library)
-    library.apply({positions: b'{"body_sha256": "abc"}\n'}, "ingest", "the map has no page_starts")
+    library.apply({positions: broken}, "ingest", "the map is broken")
     with pytest.raises(LibraryError) as refused:
         library.read_source(path)
     assert refused.value.reason == "invalid-source-file" and positions in str(refused.value)
