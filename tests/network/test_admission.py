@@ -523,7 +523,7 @@ def test_approval_validates_inputs_and_unknown_mappings(files, network_db):
 
 
 def test_upload_registers_pending_once_for_zero_one_and_two_networks(files, network_db):
-    assert network_db.migrate() == ["0001_network", "0002_network_index"]
+    assert network_db.migrate() == ["0001_network", "0002_network_index", "0003_network_default_upload"]
     service = attach_network(files, network_db)
     network_a = service.create_network("upload-net-a")
     network_b = service.create_network("upload-net-b")
@@ -605,7 +605,7 @@ def test_upload_registers_pending_once_for_zero_one_and_two_networks(files, netw
 
 
 def test_missing_network_mapping_is_backfilled_pending_without_reopening_decisions(files, network_db):
-    assert network_db.migrate() == ["0001_network", "0002_network_index"]
+    assert network_db.migrate() == ["0001_network", "0002_network_index", "0003_network_default_upload"]
     service = attach_network(files, network_db)
     network_a = service.create_network("backfill-net-a")
     network_b = service.create_network("backfill-net-b")
@@ -654,7 +654,7 @@ def test_missing_network_mapping_is_backfilled_pending_without_reopening_decisio
 
 
 def test_failed_registration_rolls_back_and_retry_fills_all_networks(files, network_db):
-    assert network_db.migrate() == ["0001_network", "0002_network_index"]
+    assert network_db.migrate() == ["0001_network", "0002_network_index", "0003_network_default_upload"]
     service = attach_network(files, network_db)
     network_a = service.create_network("rollback-net-a")
     network_b = service.create_network("rollback-net-b")
@@ -713,7 +713,7 @@ def test_failed_registration_rolls_back_and_retry_fills_all_networks(files, netw
 
 
 def test_identical_content_in_different_libraries_is_approved_separately(files, network_db):
-    assert network_db.migrate() == ["0001_network", "0002_network_index"]
+    assert network_db.migrate() == ["0001_network", "0002_network_index", "0003_network_default_upload"]
     service = attach_network(files, network_db)
     network = service.create_network("separate-net")
     first_library = created_library(files, "first-copy", "第一库")
