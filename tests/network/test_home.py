@@ -647,7 +647,12 @@ def test_single_library_answer_links_to_the_routed_library():
 
 
 def test_home_refuses_mixed_or_multiple_network_scopes_and_offers_choices(tmp_path, monkeypatch, network_db):
-    assert network_db.migrate() == ["0001_network", "0002_network_index", "0003_network_default_upload"]
+    assert network_db.migrate() == [
+        "0001_network",
+        "0002_network_index",
+        "0003_network_default_upload",
+        "0004_network_source_pending",
+    ]
     qmd, model = ScriptedQmd(), ScriptedModel()
     with home_world(tmp_path, monkeypatch, qmd=qmd, model=model) as client:
         create_library(client, "attendance", "考勤和休假")
@@ -735,7 +740,12 @@ def test_home_refuses_mixed_or_multiple_network_scopes_and_offers_choices(tmp_pa
 
 
 def test_home_selects_one_network_asks_its_index_and_returns_to_the_source(tmp_path, monkeypatch, network_db):
-    assert network_db.migrate() == ["0001_network", "0002_network_index", "0003_network_default_upload"]
+    assert network_db.migrate() == [
+        "0001_network",
+        "0002_network_index",
+        "0003_network_default_upload",
+        "0004_network_source_pending",
+    ]
     fake = FakeLightRAG().start()
     qmd, model = ScriptedQmd(), ScriptedModel()
     try:
@@ -821,7 +831,12 @@ def test_home_selects_one_network_asks_its_index_and_returns_to_the_source(tmp_p
 
 
 def test_home_wires_the_preselected_network_and_pending_query(tmp_path, monkeypatch, network_db):
-    assert network_db.migrate() == ["0001_network", "0002_network_index", "0003_network_default_upload"]
+    assert network_db.migrate() == [
+        "0001_network",
+        "0002_network_index",
+        "0003_network_default_upload",
+        "0004_network_source_pending",
+    ]
     fake = FakeLightRAG().start()
     qmd, model = ScriptedQmd(), ScriptedModel()
     try:
