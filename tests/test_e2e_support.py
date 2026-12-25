@@ -62,6 +62,10 @@ REPORTED_DATED_ANSWER = (
     "2026-12-25：zheron252q 的库存是 37 罐 [E1]，盘点日期是 2032-04-18，"
     "库房代号是 b7 [E2]。来源状态均为现行 [E1][E2]。"
 )
+PERIOD_DATED_ANSWER = (
+    "2026-12-25。zheron252q 的库存是 37 罐 [E1]，盘点日期是 2032-04-18，"
+    "库房代号是 b7 [E2]。来源状态均为现行 [E1][E2]。"
+)
 
 
 def source_read(start_line, end_line):
@@ -239,6 +243,44 @@ def test_the_reported_answer_with_a_date_prefix_passes_and_keeps_its_fact_marker
     check_page_answer(REPORTED_DATED_ANSWER, REPORTED_DATED_ANSWER, good_references())
 
 
+@pytest.mark.parametrize(
+    "prefix",
+    [
+        pytest.param("2026-12-25。", id="period"),
+        pytest.param("  2026-12-25。", id="leading-spaces-period"),
+        pytest.param("\n2026-12-25。", id="leading-newline-period"),
+    ],
+)
+def test_a_period_terminated_answer_date_prefix_passes_with_the_body_stocktake_date(prefix):
+    answer = prefix + GOOD_ANSWER
+    check_answer_facts(answer)
+    assert supported_facts(answer) == {"stock", "date", "warehouse"}
+    assert fact_marker(answer, "stock") == "E1"
+    assert fact_marker(answer, "date") == "E2"
+    assert fact_marker(answer, "warehouse") == "E2"
+    check_page_answer(answer, answer, good_references())
+    check_page_answer(answer, GOOD_ANSWER, good_references())
+
+
+def test_the_period_prefixed_answer_passes_and_keeps_its_fact_markers():
+    check_answer_facts(PERIOD_DATED_ANSWER)
+    assert supported_facts(PERIOD_DATED_ANSWER) == {"stock", "date", "warehouse"}
+    assert fact_marker(PERIOD_DATED_ANSWER, "stock") == "E1"
+    assert fact_marker(PERIOD_DATED_ANSWER, "date") == "E2"
+    assert fact_marker(PERIOD_DATED_ANSWER, "warehouse") == "E2"
+    check_page_answer(PERIOD_DATED_ANSWER, PERIOD_DATED_ANSWER, good_references())
+
+
+def test_a_stocktake_fact_at_the_start_of_the_body_is_not_an_answer_date_prefix():
+    answer = "2032-04-18 盘点，库房代号是 b7 [E2]。zheron252q 的库存是 37 罐 [E1]。"
+    check_answer_facts(answer)
+    assert supported_facts(answer) == {"stock", "date", "warehouse"}
+    assert fact_marker(answer, "stock") == "E1"
+    assert fact_marker(answer, "date") == "E2"
+    assert fact_marker(answer, "warehouse") == "E2"
+    check_page_answer(answer, answer, good_references())
+
+
 def test_a_date_prefix_alone_does_not_count_as_the_stocktake_date():
     answer = "2026-12-25：zheron252q 的库存是 37 罐 [E1]，库房代号是 b7 [E2]。"
     assert supported_facts("2026-12-25：") == set()
@@ -276,6 +318,63 @@ def test_a_date_prefix_does_not_allow_a_wrong_stocktake_date(answer):
     with pytest.raises(AssertionError, match="盘点日期不对"):
         check_page_answer(answer, GOOD_ANSWER, good_references())
     with pytest.raises(AssertionError, match="盘点日期不对"):
+        check_page_answer(GOOD_ANSWER, answer, good_references())
+
+
+@pytest.mark.parametrize(
+    "answer",
+    [
+        pytest.param(
+            "2026-12-25。zheron252q 的库存是 37 罐 [E1]，库房代号是 b7 [E2]。",
+            id="period-prefix-only",
+        ),
+        pytest.param(
+            "2032-04-18。zheron252q 的库存是 37 罐 [E1]，库房代号是 b7 [E2]。",
+            id="period-prefix-with-expected-date-only",
+        ),
+        pytest.param(
+            "  2026-12-25。zheron252q 的库存是 37 罐 [E1]，库房代号是 b7 [E2]。",
+            id="leading-spaces-period-prefix-only",
+        ),
+    ],
+)
+def test_a_period_answer_date_prefix_alone_does_not_count_as_the_stocktake_date(answer):
+    with pytest.raises(AssertionError, match="没有写明盘点日期"):
+        check_answer_facts(answer)
+    with pytest.raises(AssertionError, match="没有写明盘点日期"):
+        check_page_answer(answer, GOOD_ANSWER, good_references())
+    with pytest.raises(AssertionError, match="没有写明盘点日期"):
+        check_page_answer(GOOD_ANSWER, answer, good_references())
+
+
+def test_a_period_date_prefix_alone_supports_no_stocktake_date_fact():
+    assert supported_facts("2026-12-25。") == set()
+    assert supported_facts("2032-04-18。") == set()
+
+
+@pytest.mark.parametrize(
+    "answer",
+    [
+        pytest.param(PERIOD_DATED_ANSWER.replace("37 罐", "137 罐"), id="137"),
+        pytest.param(PERIOD_DATED_ANSWER.replace("37 罐", "37 瓶"), id="wrong-unit"),
+        pytest.param(PERIOD_DATED_ANSWER.replace("2032-04-18", "2032-04-19"), id="wrong-date"),
+        pytest.param(PERIOD_DATED_ANSWER.replace("b7", "b8"), id="wrong-warehouse"),
+        pytest.param(PERIOD_DATED_ANSWER + "复核日期 2032-04-19。", id="extra-wrong-date"),
+        pytest.param(
+            PERIOD_DATED_ANSWER.replace("2032-04-18", "2032-04-18，复核 2032-04-19"),
+            id="right-and-wrong-date",
+        ),
+        pytest.param("盘点记录 2026-12-25：" + GOOD_ANSWER, id="colon-date-prefix-inside-body"),
+        pytest.param("盘点记录 2026-12-25。" + GOOD_ANSWER, id="period-date-prefix-inside-body"),
+        pytest.param("2026-12-25 " + GOOD_ANSWER, id="periodless-date-prefix"),
+    ],
+)
+def test_a_period_prefixed_answer_still_refuses_any_wrong_fact_or_stray_date(answer):
+    with pytest.raises(AssertionError):
+        check_answer_facts(answer)
+    with pytest.raises(AssertionError):
+        check_page_answer(answer, GOOD_ANSWER, good_references())
+    with pytest.raises(AssertionError):
         check_page_answer(GOOD_ANSWER, answer, good_references())
 
 
