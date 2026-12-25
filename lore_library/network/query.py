@@ -29,7 +29,12 @@ from lore_library.frontmatter import FrontmatterError
 from lore_library.knowledge.llm import HttpModel, ModelError, ModelRequest
 from lore_library.library_disk import LibraryError
 from lore_library.network.lightrag import LightRAGError
-from lore_library.network.rebuild import CHUNK_SEPARATOR, network_uuid, strip_index_header
+from lore_library.network.rebuild import (
+    CHUNK_SEPARATOR,
+    NetworkIndexService,
+    network_uuid,
+    strip_index_header,
+)
 from lore_library.network.service import NetworkError, NetworkService
 from lore_library.source_view import read_lines
 
@@ -358,6 +363,58 @@ class NetworkQueryService:
             article=article,
             citations=citations,
         )
+
+    # -- live verification for the graph pages (issue #533) ----------------------------------
+
+    def graph_verifier(self, network_id):
+        """Whether each build document still verifies against its personal library.
+
+        Returns ``verify(file_source) -> bool`` for ``graph.assemble_graph``: one build read and
+        one verification cache are shared by every call, so one page request re-reads each
+        document once. Raw documents re-check the record, version and digest like the query
+        layer; wiki articles re-check the article digest and citations; a relations document
+        re-checks that the relation rows the library holds now are still the indexed rows.
+        """
+        build = self._build(network_id)
+        cache = {}
+        reindex = NetworkIndexService(self.conninfo, self.libraries, None)
+
+        def verify(file_source):
+            document = build["documents"].get(file_source)
+            if document is None:
+                return False
+            if file_source not in cache:
+                try:
+                    if document["kind"] == "relations":
+                        self._verify_relations_document(document, build, reindex)
+                    else:
+                        self._verified_document(file_source, build, cache)
+                    cache[file_source] = True
+                except (_Rejection, NetworkError):
+                    cache[file_source] = False
+            return cache[file_source]
+
+        return verify
+
+    def _verify_relations_document(self, document, build, reindex):
+        """The relations document still holds exactly the rows the build indexed."""
+        if document["library_id"] not in build["selected"]:
+            raise _Rejection("library-not-selected", document["library_id"])
+        mappings = [
+            mapping
+            for (library_id, _source_id), mapping in build["mappings"].items()
+            if library_id == document["library_id"] and mapping["status"] == "approved"
+        ]
+        items = reindex.library_items(document["library_id"], mappings)
+        for item in items:
+            if item.kind == "relations" and item.path == document["path"]:
+                digest = hashlib.sha256(item.text.encode("utf-8")).hexdigest()
+                if digest == document["content_sha256"]:
+                    return
+                raise _Rejection(
+                    "content-mismatch", f"{document['path']}: relation rows differ from the indexed build"
+                )
+        raise _Rejection("removed", f"{document['path']}: no relation rows remain")
 
     # -- evidence built from verified documents ---------------------------------------------
 

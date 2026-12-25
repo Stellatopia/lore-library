@@ -1741,7 +1741,12 @@ def network_graph_data(runtime, hub, network_id):
             "labels": labels,
         }
     mappings = runtime.service.list_mappings(network_id, status="approved")
-    graph = network_graph.assemble_graph(status["documents"], mappings, payload)
+    # Every node and edge is also verified against the personal library as it is now (issue
+    # #533): a deleted or expired source stops showing even while the remote index still
+    # holds its old extraction, and the verification results are shared within this request.
+    query = NetworkQueryService(runtime.service.conninfo, runtime.service.libraries, runtime.index.lightrag)
+    verify = query.graph_verifier(network_id)
+    graph = network_graph.assemble_graph(status["documents"], mappings, payload, verify=verify)
     if not graph["nodes"]:
         return {
             "network": network,
