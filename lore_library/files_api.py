@@ -818,20 +818,40 @@ def check_upload(filename, kind, data, max_upload_bytes):
         check_text(data)
 
 
-def html_changes(filename, data, kind, taken, lore=None):
+def extract_upload(filename, data):
+    """The extracted HTML or PDF content of one upload, or None for a text upload.
+
+    A content the format refuses raises 415 ``unsupported-media-type`` with the reason in
+    ``detail``. The network direct upload calls this before making its first library, so invalid
+    content never creates one; ``html_changes`` and ``pdf_changes`` reuse the result.
+    """
+    try:
+        if suffix_of(filename) == ".pdf":
+            return extract_pdf(data)
+        if suffix_of(filename) == ".html":
+            return extract_html(data)
+    except (HtmlRejected, PdfRejected) as rejected:
+        raise Problem("unsupported-media-type", detail=str(rejected)) from None
+    return None
+
+
+def html_changes(filename, data, kind, taken, lore=None, extracted=None):
     """The three files one HTML upload adds to the library, by path: the original as it was sent,
     below ``lore/originals/``; the raw file, whose body is the text that was extracted; and the
     position map of its lines, below ``lore/sources/``.
 
     An HTML the extraction refuses raises 415, the reason of the refusal in ``detail``; nothing is
     written. ``taken`` are the names the directory below ``raw/`` holds already. ``lore`` is the
-    validity of the upload, what ``raw_file`` writes into its front matter. What comes back is
-    the path of the raw file, the three files, and how many lines the body of the raw file has.
+    validity of the upload, what ``raw_file`` writes into its front matter. ``extracted`` is an
+    already accepted ``extract_html`` result, when the caller checked the content beforehand.
+    What comes back is the path of the raw file, the three files, and how many lines the body of
+    the raw file has.
     """
-    try:
-        extracted = extract_html(data)
-    except HtmlRejected as rejected:
-        raise Problem("unsupported-media-type", detail=str(rejected)) from None
+    if extracted is None:
+        try:
+            extracted = extract_html(data)
+        except HtmlRejected as rejected:
+            raise Problem("unsupported-media-type", detail=str(rejected)) from None
     body = extracted.text.encode("utf-8")
     path, content = raw_file(
         filename,
@@ -862,20 +882,23 @@ def html_changes(filename, data, kind, taken, lore=None):
     return path, changes, count_lines(body)
 
 
-def pdf_changes(filename, data, kind, taken, lore=None):
+def pdf_changes(filename, data, kind, taken, lore=None, extracted=None):
     """The three files one PDF upload adds to the library, by path: the original as it was sent,
     below ``lore/originals/``; the raw file, whose body is the text that was extracted; and the
     position map of its pages, below ``lore/sources/``.
 
     A PDF the extraction refuses raises 415, the reason of the refusal in ``detail``; nothing is
     written. ``taken`` are the names the directory below ``raw/`` holds already. ``lore`` is the
-    validity of the upload, what ``raw_file`` writes into its front matter. What comes back is
-    the path of the raw file, the three files, and how many lines the body of the raw file has.
+    validity of the upload, what ``raw_file`` writes into its front matter. ``extracted`` is an
+    already accepted ``extract_pdf`` result, when the caller checked the content beforehand.
+    What comes back is the path of the raw file, the three files, and how many lines the body of
+    the raw file has.
     """
-    try:
-        extracted = extract_pdf(data)
-    except PdfRejected as rejected:
-        raise Problem("unsupported-media-type", detail=str(rejected)) from None
+    if extracted is None:
+        try:
+            extracted = extract_pdf(data)
+        except PdfRejected as rejected:
+            raise Problem("unsupported-media-type", detail=str(rejected)) from None
     path, content = raw_file(
         filename,
         data,
@@ -1053,25 +1076,27 @@ def create_source(
     )
 
 
-def write_upload(library, library_id, filename, kind, data, lore, network):
+def write_upload(library, library_id, filename, kind, data, lore, network, *, extracted=None, checked=None):
     """Save one prechecked upload in ``library``, or reuse the source holding the same bytes.
 
     A new upload checks its validity, is built and committed in one write; when ``network`` is
     given, the source is marked unregistered before the commit and the marker is removed by the
-    caller's registration. ``lore`` is the validity the upload was given. Returns whether this
-    call wrote the original and its source record.
+    caller's registration. ``lore`` is the validity the upload was given; ``checked`` is the
+    validity already returned by ``check_validity`` for it, and ``extracted`` the content already
+    accepted by ``extract_upload``. Returns whether this call wrote the original and its source
+    record.
     """
     digest = hashlib.sha256(data).hexdigest()
     record = held_source(library, digest)
     if record is not None:
         return False, record
-    lore = check_validity(*(lore[name] for name in VALIDITY))
+    lore = checked if checked is not None else check_validity(*(lore[name] for name in VALIDITY))
     taken = library.raw_names(kind)  # every name of the directory, readable or not
     if suffix_of(filename) == ".pdf":
-        path, changes, lines = pdf_changes(filename, data, kind, taken, lore=lore)
+        path, changes, lines = pdf_changes(filename, data, kind, taken, lore=lore, extracted=extracted)
         summary = f"{path} ({lines} lines)"  # the ingest of a PDF names its raw file and its lines
     elif suffix_of(filename) == ".html":
-        path, changes, lines = html_changes(filename, data, kind, taken, lore=lore)
+        path, changes, lines = html_changes(filename, data, kind, taken, lore=lore, extracted=extracted)
         summary = f"{path} ({lines} lines)"  # the ingest of an HTML names its raw file and its lines
     else:
         path, content = raw_file(filename, data, ingested=today(), taken=taken, kind=kind, lore=lore)
@@ -1110,12 +1135,24 @@ def direct_upload(network, network_id, filename, kind, data, lore=None, *, max_u
     known = None
     if existing is not None:
         known = held_source(network.libraries.get(existing["library_id"]), digest)
+    checked = extracted = None
     if known is None:
-        check_validity(*(values[name] for name in VALIDITY))
+        checked = check_validity(*(values[name] for name in VALIDITY))
+        extracted = extract_upload(filename, data)
     upload_library = network.ensure_default_upload_library(network_id)
     library_id = upload_library["library_id"]
     library = network.libraries.get(library_id)
-    created, record = write_upload(library, library_id, filename, kind, data, values, network)
+    created, record = write_upload(
+        library,
+        library_id,
+        filename,
+        kind,
+        data,
+        values,
+        network,
+        extracted=extracted,
+        checked=checked,
+    )
     view = said(library, library_id, record)
     try:
         added = network.register_source(library_id, record["source_id"], direct_network_id=network_id)

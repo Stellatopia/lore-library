@@ -26,6 +26,7 @@ from lore_library.config import FILES
 from lore_library.library_git import LibraryError
 from lore_library.network.page_runtime import NetworkRuntime
 from lore_library.network.service import NetworkError, NetworkService
+from lore_library.problems import Problem
 from lore_library.sources import count_lines
 
 COLLECTION = "/v1/libraries"
@@ -1142,6 +1143,56 @@ def test_direct_upload_registration_failure_reports_state_and_retry_recovers(fil
     assert service.list_mappings(network_b["id"], status="approved") == []
     with network_db.admin_connect() as conn:
         assert conn.execute("SELECT count(*) FROM public.network_source_pending").fetchone() == (0,)
+
+
+def test_direct_upload_bad_html_or_pdf_content_creates_no_library(files, network_db):
+    assert network_db.migrate() == [
+        "0001_network",
+        "0002_network_index",
+        "0003_network_default_upload",
+        "0004_network_source_pending",
+        "0005_network_source_joined_via",
+    ]
+    service = attach_network(files, network_db)
+    network = service.create_network("bad-content-direct-net")
+    before = files.get(COLLECTION).json()["items"]
+    root_before = sorted(str(path) for path in files.app.state.hub.path.iterdir())
+
+    for filename, data in (
+        ("bad.html", b"this is not HTML\n"),
+        ("bad.pdf", b"%PDF-1.4\n"),
+    ):
+        with pytest.raises(Problem) as refused:
+            direct_upload(files, service, network["id"], filename, data)
+        assert (refused.value.status, refused.value.kind) == (415, "unsupported-media-type")
+        assert files.get(COLLECTION).json()["items"] == before
+        assert service.default_upload_library(network["id"]) is None
+        assert service.list_mappings(network["id"]) == []
+        assert sorted(str(path) for path in files.app.state.hub.path.iterdir()) == root_before
+
+    with pytest.raises(Problem) as oversized:
+        files_api.direct_upload(
+            service,
+            network["id"],
+            "big.pdf",
+            None,
+            b"%PDF-1.4\n",
+            {},
+            max_upload_bytes=8,
+        )
+    assert (oversized.value.status, oversized.value.kind) == (413, "source-too-large")
+    assert files.get(COLLECTION).json()["items"] == before
+    assert service.default_upload_library(network["id"]) is None
+    assert sorted(str(path) for path in files.app.state.hub.path.iterdir()) == root_before
+
+    # The same network still creates its one ordinary library on its first valid upload.
+    valid = direct_upload(files, service, network["id"], "good.html", b"<p>good content</p>\n")
+    assert valid["created"] is True
+    assert valid["library_created"] is True
+    assert len(files.get(COLLECTION).json()["items"]) == len(before) + 1
+    assert [mapping["source_id"] for mapping in service.list_pending(network["id"])] == [
+        valid["source"]["id"]
+    ]
 
 
 def test_direct_upload_precheck_refuses_invalid_or_unknown_before_creating_library(files, network_db):

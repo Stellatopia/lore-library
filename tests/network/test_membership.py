@@ -743,6 +743,15 @@ def test_upgrade_from_existing_network_schema_keeps_data_and_has_no_default(worl
     assert set(by_id) == {notes["id"], glossary["id"]}
     assert by_id[notes["id"]]["status"] == "approved"
     assert by_id[glossary["id"]]["status"] == "pending"
+    assert by_id[notes["id"]]["joined_via"] == "library"
+    assert by_id[glossary["id"]]["joined_via"] == "library"
+    with network_db.admin_connect() as conn:
+        with pytest.raises(psycopg.errors.CheckViolation):
+            conn.execute(
+                "UPDATE public.network_source SET joined_via = 'unknown' "
+                "WHERE network_id = %s AND source_id = %s",
+                (UUID(network_id), notes["id"]),
+            )
 
     fresh = service.create_network("fresh-after-upgrade")
     assert service.default_upload_library(fresh["id"]) is None
