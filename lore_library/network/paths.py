@@ -163,10 +163,10 @@ def path_inference(path, judgements):
 
     ``path`` is one already selected ordered edge sequence, each edge shaped like a step of
     ``one_hop``. ``judgements`` holds the per-edge determinations, aligned by position with
-    ``path``. A determination is a mapping whose ``inferred_here`` (or ``inferred`` / ``paired``)
-    says that entering that edge depended on a model pairing; when true it must carry a non-empty
-    pairing basis under ``basis`` (or ``pairing_basis`` / ``pairing`` / ``evidence``). A plain
-    boolean is accepted as the inference flag and then has no basis.
+    ``path``. A determination is a mapping whose ``inferred_here`` says explicitly, as a real
+    boolean, whether entering that edge depended on a model pairing; when true it must carry the
+    pairing basis as a non-blank string under ``basis``, taken only from that field of the
+    judgement itself and never from the relation's provenance or edge fields.
 
     A direct hit is hop 0. Each edge with its own provenance advances the hop number by one; an
     entry that is not such a relation, such as a word-sense display, adds no hop and is never
@@ -219,36 +219,22 @@ def _provenance_step(entry):
 
 def _inference_judgement(judgement):
     """The inference flag and pairing basis, or ``(None, None)`` when the judgement is unreadable."""
-    if isinstance(judgement, bool):
-        return judgement, None
     if not isinstance(judgement, Mapping):
         return None, None
-    inferred = False
-    for name in ("inferred_here", "inferred", "paired"):
-        value = judgement.get(name)
-        if value is None:
-            continue
-        if not isinstance(value, bool):
-            return None, None
-        inferred = value
-        break
+    inferred = judgement.get("inferred_here")
+    if not isinstance(inferred, bool):
+        return None, None
     if not inferred:
         return False, None
-    for name in ("basis", "pairing_basis", "pairing", "evidence"):
-        value = judgement.get(name)
-        if _has_basis(value):
-            return True, value
-    return True, None
+    basis = judgement.get("basis")
+    if not _is_basis(basis):
+        return True, None
+    return True, basis
 
 
-def _has_basis(value):
-    if isinstance(value, str):
-        return bool(value)
-    if isinstance(value, Mapping):
-        return bool(value)
-    if isinstance(value, (list, tuple)):
-        return any(_has_basis(item) for item in value)
-    return value is not None and value is not False
+def _is_basis(value):
+    """Whether ``value`` is a usable pairing basis: a string with something other than blanks."""
+    return isinstance(value, str) and bool(value.strip())
 
 
 def _start_ids(start_ids):

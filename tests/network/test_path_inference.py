@@ -130,6 +130,48 @@ def test_missing_or_unreadable_judgement_does_not_return_the_step_as_explicit():
     ]
 
 
+def test_judgement_without_explicit_boolean_determination_truncates_at_that_step():
+    path = chain(A, B, C)
+
+    empty_judgement = path_inference(path, [explicit(), {}])
+    none_determination = path_inference(path, [explicit(), {"inferred_here": None}])
+    other_flag_alias = path_inference(path, [explicit(), {"inferred": True, "basis": "配对"}])
+
+    expected = [{"hop": 1, "inferred_here": False, "first_inferred_hop": None}]
+    assert empty_judgement == expected
+    assert none_determination == expected
+    assert other_flag_alias == expected
+
+
+def test_blank_or_truthy_non_string_basis_is_not_a_valid_pairing_basis():
+    path = chain(A, B, C)
+
+    whitespace = path_inference(path, [explicit(), {"inferred_here": True, "basis": "   "}, explicit()])
+    boolean = path_inference(path, [explicit(), {"inferred_here": True, "basis": True}, explicit()])
+    number = path_inference(path, [explicit(), {"inferred_here": True, "basis": 0}, explicit()])
+    mapping = path_inference(path, [explicit(), {"inferred_here": True, "basis": {"note": "x"}}, explicit()])
+
+    expected = [{"hop": 1, "inferred_here": False, "first_inferred_hop": None}]
+    assert whitespace == expected
+    assert boolean == expected
+    assert number == expected
+    assert mapping == expected
+
+
+def test_relation_provenance_is_never_used_as_the_pairing_basis():
+    path = chain(A, B, C)
+
+    edge_with_own_evidence = path_inference(path, [explicit(), {"inferred_here": True}])
+    basis_named_like_evidence_field = path_inference(
+        path,
+        [explicit(), {"inferred_here": True, "evidence": "edge evidence 不是配对依据"}],
+    )
+
+    expected = [{"hop": 1, "inferred_here": False, "first_inferred_hop": None}]
+    assert edge_with_own_evidence == expected
+    assert basis_named_like_evidence_field == expected
+
+
 def test_word_sense_display_adds_no_hop_and_is_not_an_inference_continuation():
     display = {"kind": "word-sense-display", "label": "甲（词义）"}
     path = [relation(A, B), display, relation(B, C)]
