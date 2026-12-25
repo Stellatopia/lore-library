@@ -1,0 +1,305 @@
+"""LightRAG public HTTP API client for the knowledge network index (issue #150).
+
+Only the standard library is used. The client calls the document ingestion endpoints
+(``POST /documents/text``, ``GET /documents/track_status/{track_id}``,
+``DELETE /documents/delete_document``) and ``POST /query/data`` as LightRAG v1.5.8 serves them.
+The optional API key is read from the environment or from a key command and only goes into the
+``X-API-Key`` request header; it is never logged, recorded or stored.
+
+``LightRAGClient.from_env`` reads:
+  LORE_LIBRARY_LIGHTRAG_URL             base URL, e.g. ``http://127.0.0.1:9621``
+  LORE_LIBRARY_LIGHTRAG_KEY_COMMAND     command that prints the key (preferred when set)
+  LORE_LIBRARY_LIGHTRAG_KEY             literal key
+  LORE_LIBRARY_LIGHTRAG_TIMEOUT_S       per-request timeout in seconds (default 30)
+  LORE_LIBRARY_LIGHTRAG_POLL_TIMEOUT_S  maximum wait for processing or deletion (default 300)
+"""
+
+import json
+import math
+import os
+import shlex
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+
+from lore_library.knowledge.credential import read_key
+from lore_library.knowledge.llm import ModelError
+
+DEFAULT_TIMEOUT = 30.0
+DEFAULT_POLL_TIMEOUT = 300.0
+DEFAULT_POLL_INTERVAL = 0.2
+QUERY_MODES = ("local", "global", "hybrid", "naive", "mix", "bypass")
+TERMINAL_FAILED = "failed"
+TERMINAL_PROCESSED = "processed"
+DOCUMENT_STATUSES = frozenset(
+    {
+        "pending",
+        "parsing",
+        "analyzing",
+        "processing",
+        "preprocessed",
+        "processed",
+        "failed",
+        "deleting",
+    }
+)
+
+
+class LightRAGError(Exception):
+    """A LightRAG request that was refused, failed, timed out or answered an unusable shape."""
+
+    def __init__(self, message, *, status=None):
+        self.status = status
+        super().__init__(message)
+
+
+def base_url(value):
+    """Validate and normalize the configured LightRAG base URL."""
+    if not isinstance(value, str) or not value.strip():
+        raise LightRAGError("LightRAG base URL is required")
+    text = value.strip()
+    if any(ord(character) <= 0x20 or ord(character) == 0x7F for character in text):
+        raise LightRAGError("LightRAG base URL contains whitespace or control characters")
+    parsed = urllib.parse.urlsplit(text)
+    if parsed.scheme not in ("http", "https") or not parsed.hostname:
+        raise LightRAGError("LightRAG base URL must be an http or https URL with a host")
+    if parsed.username or parsed.password or parsed.query or parsed.fragment:
+        raise LightRAGError("LightRAG base URL must not carry credentials, a query or a fragment")
+    if parsed.port is not None and not 1 <= parsed.port <= 65535:
+        raise LightRAGError("LightRAG base URL has an invalid port")
+    return text.rstrip("/")
+
+
+def _checked_key(value):
+    key = value.strip()
+    if not key:
+        return None
+    if not key.isascii() or any(not 0x21 <= ord(character) <= 0x7E for character in key):
+        raise LightRAGError("LightRAG API key must be one printable ASCII word")
+    return key
+
+
+def _seconds(raw, default, name):
+    if raw is None or raw.strip() == "":
+        return default
+    try:
+        value = float(raw)
+    except ValueError:
+        raise LightRAGError(f"{name} must be a positive number of seconds") from None
+    if not math.isfinite(value) or value <= 0:
+        raise LightRAGError(f"{name} must be a positive number of seconds")
+    return value
+
+
+def _normalized_document(document):
+    if not isinstance(document, dict):
+        raise LightRAGError("LightRAG track status holds a document that is not an object")
+    identifier = document.get("id")
+    status = document.get("status")
+    if not isinstance(identifier, str) or not identifier:
+        raise LightRAGError("LightRAG document has no id")
+    if not isinstance(status, str) or status.lower() not in DOCUMENT_STATUSES:
+        raise LightRAGError("LightRAG document has an unknown status")
+    error = document.get("error_msg")
+    return {
+        "id": identifier,
+        "status": status.lower(),
+        "error": error if isinstance(error, str) and error else None,
+        "file_path": document.get("file_path") if isinstance(document.get("file_path"), str) else None,
+    }
+
+
+class LightRAGClient:
+    """The LightRAG HTTP endpoints one knowledge network rebuild uses."""
+
+    def __init__(
+        self,
+        base_url_value,
+        *,
+        api_key=None,
+        key_command=None,
+        timeout=DEFAULT_TIMEOUT,
+        poll_timeout=DEFAULT_POLL_TIMEOUT,
+        poll_interval=DEFAULT_POLL_INTERVAL,
+    ):
+        self.base_url = base_url(base_url_value)
+        self.timeout = float(timeout)
+        self.poll_timeout = float(poll_timeout)
+        self.poll_interval = float(poll_interval)
+        if not self.timeout > 0 or not self.poll_timeout > 0 or not self.poll_interval > 0:
+            raise LightRAGError("LightRAG timeouts and the poll interval must be positive")
+        if key_command is not None:
+            try:
+                self._api_key = read_key(tuple(key_command))
+            except ModelError as error:
+                raise LightRAGError(f"LightRAG key command failed: {error.detail}") from None
+        else:
+            self._api_key = _checked_key(api_key) if api_key else None
+        # No ambient proxy: the knowledge network service talks to a loopback LightRAG.
+        self._opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+
+    @classmethod
+    def from_env(cls, env=None):
+        values = os.environ if env is None else env
+        configured = values.get("LORE_LIBRARY_LIGHTRAG_URL", "").strip()
+        if not configured:
+            raise LightRAGError("LORE_LIBRARY_LIGHTRAG_URL is not configured")
+        command_text = values.get("LORE_LIBRARY_LIGHTRAG_KEY_COMMAND", "").strip()
+        command = None
+        if command_text:
+            try:
+                command = tuple(shlex.split(command_text))
+            except ValueError:
+                raise LightRAGError("LORE_LIBRARY_LIGHTRAG_KEY_COMMAND is not a readable command") from None
+            if not command:
+                raise LightRAGError("LORE_LIBRARY_LIGHTRAG_KEY_COMMAND is not a readable command")
+        key = values.get("LORE_LIBRARY_LIGHTRAG_KEY", "").strip()
+        timeout = _seconds(
+            values.get("LORE_LIBRARY_LIGHTRAG_TIMEOUT_S"), DEFAULT_TIMEOUT, "LORE_LIBRARY_LIGHTRAG_TIMEOUT_S"
+        )
+        poll_timeout = _seconds(
+            values.get("LORE_LIBRARY_LIGHTRAG_POLL_TIMEOUT_S"),
+            DEFAULT_POLL_TIMEOUT,
+            "LORE_LIBRARY_LIGHTRAG_POLL_TIMEOUT_S",
+        )
+        return cls(
+            configured,
+            api_key=None if command else key or None,
+            key_command=command,
+            timeout=timeout,
+            poll_timeout=poll_timeout,
+        )
+
+    def _request(self, method, path, payload=None):
+        data = None
+        headers = {"Accept": "application/json"}
+        if payload is not None:
+            data = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+            headers["Content-Type"] = "application/json"
+        if self._api_key is not None:
+            headers["X-API-Key"] = self._api_key
+        request = urllib.request.Request(self.base_url + path, data=data, headers=headers, method=method)
+        try:
+            with self._opener.open(request, timeout=self.timeout) as response:
+                body = response.read()
+        except urllib.error.HTTPError as error:
+            detail = _error_detail(error)
+            raise LightRAGError(
+                f"LightRAG HTTP {error.code} on {method} {path}: {detail}", status=error.code
+            ) from None
+        except (TimeoutError, urllib.error.URLError, OSError) as error:
+            raise LightRAGError(
+                f"LightRAG request failed on {method} {path}: {type(error).__name__}"
+            ) from None
+        try:
+            return json.loads(body.decode("utf-8"))
+        except (UnicodeDecodeError, ValueError):
+            raise LightRAGError("LightRAG returned a response that is not valid JSON") from None
+
+    def insert_text(self, text, file_source):
+        """Submit one text document and return LightRAG's ``track_id``."""
+        if not isinstance(text, str) or not text.strip():
+            raise LightRAGError("LightRAG text document is empty")
+        if not isinstance(file_source, str) or not file_source:
+            raise LightRAGError("LightRAG file_source is required")
+        response = self._request("POST", "/documents/text", {"text": text, "file_source": file_source})
+        if not isinstance(response, dict):
+            raise LightRAGError("LightRAG returned an invalid insert response")
+        track_id = response.get("track_id")
+        if response.get("status") != "success" or not isinstance(track_id, str) or not track_id:
+            raise LightRAGError(f"LightRAG refused the document ({response.get('status')})")
+        return track_id
+
+    def track_status(self, track_id):
+        """The documents LightRAG associates with ``track_id``."""
+        path = "/documents/track_status/" + urllib.parse.quote(track_id, safe="")
+        response = self._request("GET", path)
+        if not isinstance(response, dict) or not isinstance(response.get("documents"), list):
+            raise LightRAGError("LightRAG returned an invalid track status response")
+        return [_normalized_document(document) for document in response["documents"]]
+
+    def wait_processed(self, track_id, *, timeout=None):
+        """Wait for the one document of ``track_id``; return its terminal outcome."""
+        deadline = time.monotonic() + (self.poll_timeout if timeout is None else timeout)
+        while True:
+            documents = self.track_status(track_id)
+            if len(documents) > 1:
+                raise LightRAGError("LightRAG track holds more than one document")
+            if documents:
+                document = documents[0]
+                if document["status"] == TERMINAL_FAILED:
+                    return {
+                        "status": TERMINAL_FAILED,
+                        "document_id": document["id"],
+                        "error": document["error"] or "processing failed",
+                    }
+                if document["status"] == TERMINAL_PROCESSED:
+                    return {"status": TERMINAL_PROCESSED, "document_id": document["id"], "error": None}
+                if document["status"] == "deleting":
+                    raise LightRAGError("LightRAG document is being deleted during processing")
+            if time.monotonic() >= deadline:
+                raise LightRAGError("LightRAG processing timed out")
+            time.sleep(self.poll_interval)
+
+    def delete_document(self, document_id, *, track_id):
+        """Delete one document and wait until LightRAG no longer lists it under its track."""
+        if not isinstance(document_id, str) or not document_id:
+            raise LightRAGError("a LightRAG document id is required for deletion")
+        if not isinstance(track_id, str) or not track_id:
+            raise LightRAGError("a LightRAG track id is required to verify deletion")
+        deadline = time.monotonic() + self.poll_timeout
+        body = {"doc_ids": [document_id], "delete_file": False, "delete_llm_cache": False}
+        while True:
+            response = self._request("DELETE", "/documents/delete_document", body)
+            if not isinstance(response, dict):
+                raise LightRAGError("LightRAG returned an invalid delete response")
+            status = response.get("status")
+            if status == "deletion_started":
+                break
+            if status == "busy" and time.monotonic() < deadline:
+                time.sleep(self.poll_interval)
+                continue
+            raise LightRAGError(f"LightRAG refused to delete the document ({status})")
+        while time.monotonic() < deadline:
+            if all(document["id"] != document_id for document in self.track_status(track_id)):
+                return
+            time.sleep(self.poll_interval)
+        raise LightRAGError("LightRAG deletion timed out")
+
+    def query_data(self, query, *, mode="mix", top_k=None):
+        """Call ``POST /query/data`` and return the validated response."""
+        if not isinstance(query, str) or not query.strip():
+            raise LightRAGError("LightRAG query is empty")
+        if mode not in QUERY_MODES:
+            raise LightRAGError(f"unknown LightRAG query mode: {mode}")
+        payload = {
+            "query": query,
+            "mode": mode,
+            "include_references": True,
+            "include_chunk_content": True,
+            "stream": False,
+        }
+        if top_k is not None:
+            if isinstance(top_k, bool) or not isinstance(top_k, int) or not 1 <= top_k <= 200:
+                raise LightRAGError("LightRAG top_k must be an integer from 1 to 200")
+            payload["top_k"] = top_k
+        response = self._request("POST", "/query/data", payload)
+        if not isinstance(response, dict):
+            raise LightRAGError("LightRAG returned an invalid query response")
+        if response.get("status") != "success":
+            raise LightRAGError(f"LightRAG query failed ({response.get('status')})")
+        if not isinstance(response.get("data"), dict):
+            raise LightRAGError("LightRAG query response has no data object")
+        return response
+
+
+def _error_detail(error):
+    try:
+        raw = error.read(600)
+    except Exception:
+        return "no response body"
+    text = raw.decode("utf-8", errors="replace").strip()
+    if not text:
+        return "no response body"
+    return " ".join(text.split())[:300]

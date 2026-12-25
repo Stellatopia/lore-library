@@ -1,0 +1,1187 @@
+"""Manual build and rebuild of the knowledge network LightRAG index (issue #150).
+
+Real isolated PostgreSQL (a temporary database and least-privilege login per test, over the test
+migration authority) and real ``files`` storage in a temporary directory, with a local HTTP
+stand-in for the LightRAG public API (``/documents/text``, ``/documents/track_status/{track_id}``,
+``/documents/delete_document`` and ``/query/data``). No real LightRAG, model, vector or Docker
+service is called; the stand-in mirrors the response shapes read from LightRAG v1.5.8.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import re
+import secrets
+import socket
+import threading
+import time
+from contextlib import contextmanager
+from datetime import date
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from urllib.parse import quote, unquote
+from uuid import uuid4
+
+import psycopg
+import pytest
+from fastapi.testclient import TestClient
+from network import sample_data
+from psycopg import sql
+from psycopg.conninfo import conninfo_to_dict, make_conninfo
+
+from lore_library import files_api, frontmatter, network_migrate
+from lore_library.app import create_app
+from lore_library.config import FILES
+from lore_library.files_relations import relations_bytes
+from lore_library.network.lightrag import LightRAGClient, LightRAGError
+from lore_library.network.rebuild import NetworkIndexService
+from lore_library.network.service import NetworkError, NetworkService
+
+COLLECTION = "/v1/libraries"
+OCTET = {"Content-Type": "application/octet-stream"}
+SAMPLE_DATE = date(2026, 12, 24)
+WIKI_PATH = "wiki/topics/shared-topic.md"
+WIKI_TITLE = "同名条目的合成汇编"
+PENDING_PATH = "wiki/topics/pending-topic.md"
+MIXED_PATH = "wiki/topics/mixed-topic.md"
+UNSELECTED_PATH = "wiki/topics/unselected-topic.md"
+PENDING_NOTES = "# 待审记录\n\nzephyr42 的合成盘点结果是 5 箱。\n"
+UNSELECTED_NOTES = "# 未选记录\n\nunselected77 的合成盘点结果是 3 箱。\n"
+TEST_KEY = "test-lightrag-key"
+FILE_SOURCE = re.compile(r"^stellatopia-item-[0-9a-f]{24}-g[0-9]+$")
+
+
+# -- temporary PostgreSQL ---------------------------------------------------------------
+
+
+class TemporaryDatabase:
+    def __init__(self, admin, admin_dsn, runtime_dsn, name, role):
+        self.admin = admin
+        self.admin_dsn = admin_dsn
+        self.runtime_dsn = runtime_dsn
+        self.name = name
+        self.role = role
+
+    def migrate(self):
+        return network_migrate.apply(self.admin_dsn)
+
+
+@pytest.fixture
+def network_db(admin, admin_url):
+    port = int(conninfo_to_dict(admin_url).get("port", 5432))
+    name = f"lore_network_{uuid4().hex}"
+    role = f"network_{uuid4().hex}"
+    password = secrets.token_urlsafe(32)
+    created_database = created_role = False
+    try:
+        admin.execute(
+            sql.SQL(
+                "CREATE ROLE {} LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION NOBYPASSRLS "
+                "CONNECTION LIMIT 5 PASSWORD {}"
+            ).format(sql.Identifier(role), sql.Literal(password))
+        )
+        created_role = True
+        admin.execute(
+            sql.SQL(
+                "CREATE DATABASE {} OWNER postgres ENCODING 'UTF8' TEMPLATE template0 "
+                "LC_COLLATE 'C.UTF-8' LC_CTYPE 'C.UTF-8'"
+            ).format(sql.Identifier(name))
+        )
+        created_database = True
+        admin_dsn = make_conninfo(admin_url, dbname=name)
+        with psycopg.connect(admin_dsn, autocommit=True) as conn:
+            conn.execute(sql.SQL("REVOKE ALL ON DATABASE {} FROM PUBLIC").format(sql.Identifier(name)))
+            conn.execute(
+                sql.SQL("GRANT CONNECT ON DATABASE {} TO {}").format(
+                    sql.Identifier(name), sql.Identifier(role)
+                )
+            )
+            conn.execute("REVOKE ALL ON SCHEMA public FROM PUBLIC")
+            conn.execute(sql.SQL("GRANT USAGE ON SCHEMA public TO {}").format(sql.Identifier(role)))
+            conn.execute(
+                sql.SQL(
+                    "ALTER DEFAULT PRIVILEGES IN SCHEMA public GRANT SELECT, INSERT, UPDATE, DELETE "
+                    "ON TABLES TO {}"
+                ).format(sql.Identifier(role))
+            )
+            conn.execute(sql.SQL("ALTER ROLE {} SET search_path = public").format(sql.Identifier(role)))
+        runtime_dsn = f"postgresql://{role}:{quote(password)}@127.0.0.1:{port}/{name}"
+        yield TemporaryDatabase(admin, admin_dsn, runtime_dsn, name, role)
+    finally:
+        if created_database:
+            admin.execute(
+                "SELECT pg_terminate_backend(pid) FROM pg_stat_activity "
+                "WHERE datname = %s AND pid <> pg_backend_pid()",
+                (name,),
+            )
+            admin.execute(sql.SQL("DROP DATABASE IF EXISTS {}").format(sql.Identifier(name)))
+        if created_role:
+            admin.execute(sql.SQL("DROP ROLE IF EXISTS {}").format(sql.Identifier(role)))
+        remaining = (
+            admin.execute("SELECT 1 FROM pg_database WHERE datname = %s", (name,)).fetchone()
+            or admin.execute("SELECT 1 FROM pg_roles WHERE rolname = %s", (role,)).fetchone()
+        )
+        assert remaining is None, "temporary database or role was not removed"
+
+
+# -- local LightRAG HTTP stand-in --------------------------------------------------------
+
+
+class FakeLightRAG:
+    """In-memory stand-in for LightRAG v1.5.8's public document and query API."""
+
+    def __init__(self, api_key=TEST_KEY):
+        self.api_key = api_key
+        self.lock = threading.RLock()
+        self.docs = {}
+        self.tracks = {}
+        self.inserted = []
+        self.deleted = []
+        self.seen_keys = set()
+        self.fail_insert = set()
+        self.fail_insert_if_text_contains = None
+        self.fail_processing_if_text_contains = None
+        self.fail_delete = False
+        self.busy_delete_responses = 0
+        self.process_after = 1
+        self.delay = 0.0
+        self.fail_next_insert = False
+        self._track_counter = 0
+        self._server = None
+        self._thread = None
+
+    @property
+    def url(self):
+        return f"http://127.0.0.1:{self._server.server_address[1]}"
+
+    def start(self):
+        fake = self
+
+        class Handler(BaseHTTPRequestHandler):
+            def log_message(self, *args):
+                return
+
+            def do_GET(self):
+                self._dispatch("GET")
+
+            def do_POST(self):
+                self._dispatch("POST")
+
+            def do_DELETE(self):
+                self._dispatch("DELETE")
+
+            def _dispatch(self, method):
+                try:
+                    fake.handle(self, method)
+                except (BrokenPipeError, ConnectionResetError):
+                    return
+
+        class Server(ThreadingHTTPServer):
+            daemon_threads = True
+            allow_reuse_address = True
+
+        self._server = Server(("127.0.0.1", 0), Handler)
+        self._thread = threading.Thread(target=self._server.serve_forever, daemon=True)
+        self._thread.start()
+        return self
+
+    def close(self):
+        if self._server is not None:
+            self._server.shutdown()
+            self._server.server_close()
+            self._server = None
+        if self._thread is not None:
+            self._thread.join(timeout=5)
+            self._thread = None
+
+    def add_rogue(self, file_source, text):
+        with self.lock:
+            doc_id = "doc-" + hashlib.md5(file_source.encode()).hexdigest()
+            self.docs[doc_id] = {
+                "id": doc_id,
+                "file_source": file_source,
+                "text": text,
+                "track_id": None,
+                "polls": 0,
+            }
+            return doc_id
+
+    def remove_doc(self, doc_id):
+        with self.lock:
+            self.docs.pop(doc_id, None)
+
+    def _send(self, request, status, payload):
+        body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+        request.send_response(status)
+        request.send_header("Content-Type", "application/json")
+        request.send_header("Content-Length", str(len(body)))
+        request.end_headers()
+        request.wfile.write(body)
+
+    def _body(self, request):
+        length = int(request.headers.get("Content-Length", "0"))
+        return json.loads(request.rfile.read(length).decode("utf-8")) if length else {}
+
+    def handle(self, request, method):
+        if self.delay:
+            time.sleep(self.delay)
+        with self.lock:
+            key = request.headers.get("X-API-Key")
+            self.seen_keys.add(key)
+            if self.api_key is not None and key != self.api_key:
+                self._send(request, 401, {"detail": "invalid API key"})
+                return
+            path = request.path.split("?", 1)[0]
+            if method == "POST" and path == "/documents/text":
+                self._insert(request)
+            elif method == "GET" and path.startswith("/documents/track_status/"):
+                self._track(request, unquote(path.rsplit("/", 1)[-1]))
+            elif method == "DELETE" and path == "/documents/delete_document":
+                self._delete(request)
+            elif method == "POST" and path == "/query/data":
+                self._query(request)
+            else:
+                self._send(request, 404, {"detail": "not found"})
+
+    def _insert(self, request):
+        payload = self._body(request)
+        text = payload.get("text")
+        raw_source = payload.get("file_source")
+        if not isinstance(text, str) or not text.strip() or not isinstance(raw_source, str) or not raw_source:
+            self._send(request, 400, {"detail": "text and file_source are required"})
+            return
+        # LightRAG v1.5.8 keeps only the bare basename of file_source.
+        file_source = raw_source.rsplit("/", 1)[-1]
+        if (
+            file_source in self.fail_insert
+            or self.fail_next_insert
+            or (self.fail_insert_if_text_contains is not None and self.fail_insert_if_text_contains in text)
+        ):
+            self.fail_next_insert = False
+            self._send(request, 500, {"detail": "synthetic insert failure"})
+            return
+        if any(doc["file_source"] == file_source for doc in self.docs.values()):
+            self._send(request, 409, {"detail": "Document storage already contains this file_source"})
+            return
+        self._track_counter += 1
+        track_id = f"insert_{self._track_counter:04d}"
+        doc_id = "doc-" + hashlib.md5(file_source.encode()).hexdigest()
+        self.docs[doc_id] = {
+            "id": doc_id,
+            "file_source": file_source,
+            "text": text,
+            "track_id": track_id,
+            "polls": 0,
+        }
+        self.tracks[track_id] = doc_id
+        self.inserted.append(
+            {"file_source": file_source, "text": text, "doc_id": doc_id, "track_id": track_id}
+        )
+        self._send(
+            request,
+            200,
+            {"status": "success", "message": "Text received", "track_id": track_id},
+        )
+
+    def _track(self, request, track_id):
+        doc_id = self.tracks.get(track_id)
+        doc = self.docs.get(doc_id) if doc_id else None
+        if doc is None:
+            self._send(
+                request, 200, {"track_id": track_id, "documents": [], "total_count": 0, "status_summary": {}}
+            )
+            return
+        doc["polls"] += 1
+        if self.fail_processing_if_text_contains and self.fail_processing_if_text_contains in doc["text"]:
+            status = "failed"
+            error = "synthetic processing failure"
+        elif doc["polls"] > self.process_after:
+            status = "processed"
+            error = None
+        else:
+            status = "processing"
+            error = None
+        document = {
+            "id": doc["id"],
+            "content_summary": doc["text"][:100],
+            "content_length": len(doc["text"]),
+            "status": status,
+            "track_id": track_id,
+            "chunks_count": 1 if status == "processed" else None,
+            "error_msg": error,
+            "file_path": doc["file_source"],
+        }
+        self._send(
+            request,
+            200,
+            {
+                "track_id": track_id,
+                "documents": [document],
+                "total_count": 1,
+                "status_summary": {status: 1},
+            },
+        )
+
+    def _delete(self, request):
+        payload = self._body(request)
+        doc_ids = payload.get("doc_ids")
+        if not isinstance(doc_ids, list) or not doc_ids:
+            self._send(request, 422, {"detail": "doc_ids is required"})
+            return
+        if self.busy_delete_responses > 0:
+            self.busy_delete_responses -= 1
+            self._send(request, 200, {"status": "busy", "message": "busy", "doc_id": doc_ids[0]})
+            return
+        if self.fail_delete:
+            self._send(request, 500, {"detail": "synthetic delete failure"})
+            return
+        for doc_id in doc_ids:
+            if self.docs.pop(doc_id, None) is not None:
+                self.deleted.append(doc_id)
+        self._send(
+            request,
+            200,
+            {"status": "deletion_started", "message": "deletion started", "doc_id": doc_ids[0]},
+        )
+
+    def _query(self, request):
+        payload = self._body(request)
+        query = payload.get("query", "")
+        tokens = re.findall(r"[A-Za-z0-9]{4,}", query)
+        matched = [doc for doc in self.docs.values() if any(token in doc["text"] for token in tokens)]
+        chunks, references, entities, relationships = [], [], [], []
+        for index, doc in enumerate(sorted(matched, key=lambda one: one["file_source"]), 1):
+            chunk_id = f"{doc['id']}-chunk-000"
+            content = doc["text"][:-1] if doc["text"].endswith("\n") else doc["text"]
+            chunks.append(
+                {
+                    "chunk_id": chunk_id,
+                    "content": content,
+                    "file_path": doc["file_source"],
+                    "reference_id": str(index),
+                }
+            )
+            references.append({"reference_id": str(index), "file_path": doc["file_source"]})
+            entities.append(
+                {
+                    "entity_name": f"entity-{index}",
+                    "entity_type": "synthetic",
+                    "description": f"entry {doc['file_source']}",
+                    "source_id": chunk_id,
+                    "file_path": doc["file_source"],
+                }
+            )
+            relationships.append(
+                {
+                    "src_id": f"entity-{index}",
+                    "tgt_id": "synthetic",
+                    "description": f"relation {doc['file_source']}",
+                    "source_id": chunk_id,
+                    "file_path": doc["file_source"],
+                }
+            )
+        self._send(
+            request,
+            200,
+            {
+                "status": "success",
+                "message": "Query processed successfully",
+                "data": {
+                    "chunks": chunks,
+                    "references": references,
+                    "entities": entities,
+                    "relationships": relationships,
+                },
+                "metadata": {"query_mode": payload.get("mode", "mix")},
+            },
+        )
+
+
+@pytest.fixture
+def fake_lightrag():
+    fake = FakeLightRAG().start()
+    try:
+        yield fake
+    finally:
+        fake.close()
+
+
+# -- synthetic files-storage world -------------------------------------------------------
+
+
+def created_library(client, name, title=None, description=None):
+    body = {"name": name}
+    if title is not None:
+        body["title"] = title
+    if description is not None:
+        body["description"] = description
+    response = client.post(COLLECTION, json=body)
+    assert response.status_code == 201, response.text
+    return response.json()
+
+
+def uploaded(client, library_id, filename, data, **parameters):
+    response = client.post(
+        f"{COLLECTION}/{library_id}/sources",
+        params={"filename": filename, **parameters},
+        content=data,
+        headers=OCTET,
+    )
+    assert response.status_code == 201, response.text
+    return response.json()
+
+
+def article_body(title, text, sources):
+    lines = [f"# {title}", "", text, "", "## Sources", ""]
+    lines.extend(f"- [记录](../../{source})" for source in sources)
+    return "\n".join(lines)
+
+
+def apply_article(library, path, title, body, sources, citations=(), relations=(), extra_relations=()):
+    fields = {
+        "title": title,
+        "category": "topic",
+        "sources": list(sources),
+        "summary": "合成样例：知识网索引重建夹具。",
+        "tags": ["synthetic-150"],
+        "updated": SAMPLE_DATE.isoformat(),
+    }
+    if relations:
+        fields["lore_relations"] = list(relations)
+    definitions = "".join(
+        f'[^{key}]: "{quote_text}" — [记录](../../{raw_path}#L3)\n' for key, quote_text, raw_path in citations
+    )
+    text = f"---\n{frontmatter.dump(fields)}\n---\n\n{body}\n{definitions}"
+    changes = {path: text.encode("utf-8")}
+    rows = relations_bytes(library, changes)
+    if rows is not None and extra_relations:
+        extra = "\n".join(json.dumps(row, ensure_ascii=False) for row in extra_relations) + "\n"
+        rows = rows + extra.encode("utf-8")
+    if rows is not None:
+        changes["lore/relations.jsonl"] = rows
+    library.apply(changes, "compile", f"fixture: {title}")
+
+
+def add_shared_topic(client, library_id, source, key):
+    library = client.app.state.libraries.get(library_id)
+    meta = sample_data.LIBRARIES[key]
+    first, second = meta["unique_words"]
+    raw_path = source["path"]
+    quote_line = sample_data.SAMPLE_FILES[key]["shared-notes.md"].splitlines()[2]
+    body = article_body(
+        WIKI_TITLE,
+        f"{first} 与 {second} 只在{meta['title']}的这份汇编里引用。[^k1]",
+        [raw_path],
+    )
+    relation = [
+        {
+            "subject": first,
+            "subject_type": "synthetic-token",
+            "verb": "appears-in",
+            "object": "shared-notes",
+            "object_type": "document",
+            "evidence": "k1",
+        }
+    ]
+    apply_article(
+        library,
+        WIKI_PATH,
+        WIKI_TITLE,
+        body,
+        [raw_path],
+        citations=[("k1", quote_line, raw_path)],
+        relations=relation,
+    )
+
+
+def add_pending_derived_content(client, library_id, shared_source, pending):
+    library = client.app.state.libraries.get(library_id)
+    shared_quote = sample_data.SAMPLE_FILES["a"]["shared-notes.md"].splitlines()[2]
+    pending_quote = PENDING_NOTES.splitlines()[2]
+    pending_body = article_body(
+        "待审专题",
+        "zephyr42 只在这篇待审汇编中引用。[^k1]",
+        [pending["path"]],
+    )
+    apply_article(
+        library,
+        PENDING_PATH,
+        "待审专题",
+        pending_body,
+        [pending["path"]],
+        citations=[("k1", pending_quote, pending["path"])],
+        relations=[
+            {
+                "subject": "zephyr42",
+                "subject_type": "synthetic-token",
+                "verb": "appears-in",
+                "object": "pending-notes",
+                "object_type": "document",
+                "evidence": "k1",
+            }
+        ],
+    )
+    mixed_body = article_body(
+        "混合专题",
+        "既引用获准记录也引用待审记录。[^k1][^k2]",
+        [shared_source["path"], pending["path"]],
+    )
+    extra = [
+        {
+            "kind": "concept-relation",
+            "article": WIKI_PATH,
+            "n": 9,
+            "subject": "velunara7",
+            "subject_type": "synthetic-token",
+            "verb": "appears-in",
+            "object": "pending-notes",
+            "object_type": "document",
+            "evidence": [
+                {
+                    "key": "k1",
+                    "path": pending["path"],
+                    "start_line": 3,
+                    "end_line": 3,
+                    "quote": pending_quote,
+                    "source_id": pending["id"],
+                    "source_status": "pending",
+                }
+            ],
+        }
+    ]
+    apply_article(
+        library,
+        MIXED_PATH,
+        "混合专题",
+        mixed_body,
+        [shared_source["path"], pending["path"]],
+        citations=[("k1", shared_quote, shared_source["path"]), ("k2", pending_quote, pending["path"])],
+        extra_relations=extra,
+    )
+
+
+def add_unselected_topic(client, library_id, source):
+    library = client.app.state.libraries.get(library_id)
+    quote_line = UNSELECTED_NOTES.splitlines()[2]
+    body = article_body(
+        "未选专题",
+        "unselected77 只在这篇未选库汇编中引用。[^k1]",
+        [source["path"]],
+    )
+    apply_article(
+        library,
+        UNSELECTED_PATH,
+        "未选专题",
+        body,
+        [source["path"]],
+        citations=[("k1", quote_line, source["path"])],
+        relations=[
+            {
+                "subject": "unselected77",
+                "subject_type": "synthetic-token",
+                "verb": "appears-in",
+                "object": "unselected-notes",
+                "object_type": "document",
+                "evidence": "k1",
+            }
+        ],
+    )
+
+
+class World:
+    def __init__(self, client, root, runtime):
+        self.client = client
+        self.root = root
+        self.runtime = runtime
+        self.libraries = {}
+        self.sources = {}
+        self.unselected = None
+
+
+@contextmanager
+def prepared_world(tmp_path, monkeypatch):
+    monkeypatch.setattr(files_api, "today", lambda: SAMPLE_DATE)
+    root = tmp_path / "libraries"
+    root.mkdir()
+    runtime = tmp_path / "runtime"
+    with TestClient(create_app(storage=FILES, library_root=root, runtime_dir=runtime)) as client:
+        world = World(client, root, runtime)
+        for key in sample_data.LIBRARY_ORDER:
+            meta = sample_data.LIBRARIES[key]
+            library = created_library(client, meta["name"], meta["title"], meta["description"])
+            world.libraries[key] = library
+            world.sources[key] = {}
+            for filename in sorted(sample_data.SAMPLE_FILES[key]):
+                data = sample_data.sample_path(key, filename).read_bytes()
+                world.sources[key][filename] = uploaded(client, library["id"], filename, data)
+        for key in sample_data.LIBRARY_ORDER:
+            add_shared_topic(client, world.libraries[key]["id"], world.sources[key]["shared-notes.md"], key)
+        other = created_library(client, "unselected", "未选库", "不进入任何知识网")
+        other_source = uploaded(client, other["id"], "shared-notes.md", UNSELECTED_NOTES.encode())
+        add_unselected_topic(client, other["id"], other_source)
+        world.unselected = {"library": other, "source": other_source}
+        yield world
+
+
+def prepare_network(world, database, fake):
+    """Select libraries a and b, then add pending content to a and refresh the mapping."""
+    service = NetworkService(database.runtime_dsn, world.client.app.state.libraries)
+    network = service.create_network("index-net")
+    for key in sample_data.LIBRARY_ORDER:
+        selected = service.select_library(network["id"], world.libraries[key]["id"])
+        assert selected["first"] is True
+    pending = uploaded(world.client, world.libraries["a"]["id"], "pending-notes.md", PENDING_NOTES.encode())
+    add_pending_derived_content(
+        world.client,
+        world.libraries["a"]["id"],
+        world.sources["a"]["shared-notes.md"],
+        pending,
+    )
+    added = service.refresh(network["id"])
+    assert [entry["source_id"] for entry in added] == [pending["id"]]
+    assert all(entry["status"] == "pending" for entry in added)
+    marker = world.root.parent / "lightrag-key-marker"
+    client = LightRAGClient(
+        fake.url,
+        key_command=("sh", "-c", f"echo {TEST_KEY}; touch {marker}"),
+        timeout=5,
+        poll_timeout=10,
+        poll_interval=0.01,
+    )
+    assert marker.exists()
+    index = NetworkIndexService(database.runtime_dsn, world.client.app.state.libraries, client)
+    return service, network, index, pending, marker
+
+
+# -- acceptance: build, rebuild, scoping and mapping back ---------------------------------
+
+
+def test_rebuild_indexes_approved_content_skips_unapproved_and_does_not_duplicate(
+    tmp_path, monkeypatch, network_db, fake_lightrag
+):
+    assert network_db.migrate() == ["0001_network", "0002_network_index"]
+    with prepared_world(tmp_path, monkeypatch) as world:
+        service, network, index, pending, _marker = prepare_network(world, network_db, fake_lightrag)
+        report = index.rebuild(network["id"])
+        assert report["status"] == "succeeded", report
+        assert report["generation"] == 1
+        assert report["documents_total"] == 8
+        assert report["documents_succeeded"] == 8
+        assert report["documents_failed"] == 0
+        assert report["error"] is None
+
+        skipped = report["skipped"]
+        skipped_wiki = {entry["path"] for entry in skipped if entry["kind"] == "wiki"}
+        assert skipped_wiki == {PENDING_PATH, MIXED_PATH}
+        assert all(entry["reason"] == "unapproved_source" for entry in skipped if entry["kind"] == "wiki")
+        relation_skips = [entry for entry in skipped if entry["kind"] == "relations"]
+        assert any(
+            entry["reason"] == "unapproved_source" and entry["dropped_rows"] == 1 for entry in relation_skips
+        )
+        assert any(entry["reason"] == "article_excluded" for entry in relation_skips)
+
+        assert len(fake_lightrag.inserted) == 8
+        assert all(FILE_SOURCE.fullmatch(entry["file_source"]) for entry in fake_lightrag.inserted)
+        assert all(entry["file_source"].endswith("-g1") for entry in fake_lightrag.inserted)
+        assert len({entry["file_source"] for entry in fake_lightrag.inserted}) == 8
+        fed = "\n".join(entry["text"] for entry in fake_lightrag.inserted)
+        assert "zephyr42" not in fed and "unselected77" not in fed
+        assert pending["path"] not in fed
+        assert "velunara7" in fed and "brimselk4" in fed
+        assert fake_lightrag.seen_keys == {TEST_KEY}
+
+        status = index.status(network["id"])
+        assert status["state"] == "ready"
+        assert status["generation"] == 1
+        assert len(status["documents"]) == 8
+        assert all(document["status"] == "processed" for document in status["documents"])
+        assert all(document["deleted_at"] is None for document in status["documents"])
+        assert TEST_KEY not in json.dumps(status)
+
+        # Query returns only this network's approved content, mapped back to its source.
+        result = index.query(network["id"], "velunara7 的合成盘点结果是什么？")
+        assert result["status"] == "mapped"
+        assert result["generation"] == 1
+        chunks = [item for item in result["items"] if item["section"] == "chunks"]
+        assert len(chunks) == 3
+        assert len({chunk["file_path"] for chunk in chunks}) == 3
+        assert all(chunk["file_path"].endswith("-g1") for chunk in chunks)
+        assert {item["document"]["kind"] for item in chunks} == {"raw", "wiki", "relations"}
+        assert all(item["document"]["library_id"] == world.libraries["a"]["id"] for item in result["items"])
+        returned = "\n".join(item["text"] for item in result["items"])
+        assert "brimselk4" not in returned and "orvath9" not in returned
+        assert "zephyr42" not in returned and "unselected77" not in returned
+
+        notes_a = world.sources["a"]["shared-notes.md"]
+        raw_chunk = next(chunk for chunk in chunks if chunk["document"]["kind"] == "raw")
+        assert raw_chunk["document"]["source_id"] == notes_a["id"]
+        assert raw_chunk["document"]["path"] == notes_a["path"]
+        original = world.client.get(
+            f"{COLLECTION}/{world.libraries['a']['id']}/sources/{notes_a['id']}/content"
+        )
+        assert original.status_code == 200
+        # LightRAG v1.5.8 drops the final newline of a chunk; the rest matches the source byte for byte.
+        assert raw_chunk["text"].rstrip("\n") == original.content.decode("utf-8").rstrip("\n")
+        wiki_chunk = next(chunk for chunk in chunks if chunk["document"]["kind"] == "wiki")
+        assert wiki_chunk["document"]["path"] == WIKI_PATH
+        article = world.client.get(f"{COLLECTION}/{world.libraries['a']['id']}/wiki/shared-topic.md").json()
+        assert wiki_chunk["text"].rstrip("\n") in article["text"].rstrip("\n")
+
+        relations_doc = next(
+            document
+            for document in status["documents"]
+            if document["kind"] == "relations" and document["library_id"] == world.libraries["a"]["id"]
+        )
+        relations_fed = next(
+            entry["text"]
+            for entry in fake_lightrag.inserted
+            if entry["file_source"] == relations_doc["file_source"]
+        )
+        approved_mapping = service.locate(network["id"], world.libraries["a"]["id"], source_id=notes_a["id"])
+        assert approved_mapping["status"] == "approved"
+        assert notes_a["path"] in relations_fed and notes_a["id"] in relations_fed
+        assert pending["path"] not in relations_fed and pending["id"] not in relations_fed
+
+        # Queries for pending or unselected words return nothing.
+        assert index.query(network["id"], "zephyr42")["status"] == "empty"
+        assert index.query(network["id"], "unselected77")["status"] == "empty"
+
+        # A second rebuild replaces the first generation: every old document is deleted and no
+        # duplicate remains in LightRAG or in query results.
+        first_docs = {entry["doc_id"] for entry in fake_lightrag.inserted}
+        first_sources = {entry["file_source"] for entry in fake_lightrag.inserted}
+        second = index.rebuild(network["id"])
+        assert second["status"] == "succeeded", second
+        assert second["generation"] == 2
+        assert second["documents_total"] == 8 and second["documents_succeeded"] == 8
+        assert len(fake_lightrag.inserted) == 16
+        new_inserted = fake_lightrag.inserted[8:]
+        assert all(entry["file_source"].endswith("-g2") for entry in new_inserted)
+        assert set(fake_lightrag.deleted) == first_docs
+        assert len(fake_lightrag.docs) == 8
+        assert set(fake_lightrag.docs) == {entry["doc_id"] for entry in new_inserted}
+        assert not (first_sources & {entry["file_source"] for entry in new_inserted})
+
+        result2 = index.query(network["id"], "velunara7 的合成盘点结果是什么？")
+        assert result2["status"] == "mapped"
+        assert result2["generation"] == 2
+        chunks2 = [item for item in result2["items"] if item["section"] == "chunks"]
+        assert len(chunks2) == 3
+        assert len({chunk["file_path"] for chunk in chunks2}) == 3
+        assert all(chunk["file_path"].endswith("-g2") for chunk in chunks2)
+        assert all(item["document"]["generation"] == 2 for item in result2["items"])
+
+        # A document outside the current build is never exposed.
+        rogue = fake_lightrag.add_rogue("rogue-document.md", "velunara7 rogue")
+        with pytest.raises(NetworkError) as untrusted:
+            index.query(network["id"], "velunara7")
+        assert untrusted.value.reason == "index-untrusted"
+        fake_lightrag.remove_doc(rogue)
+        assert index.query(network["id"], "velunara7")["status"] == "mapped"
+
+
+# -- acceptance: mid-build failure, paused queries and personal library independence -----
+
+
+def test_mid_build_failure_reports_failed_cleans_partial_and_pauses_queries(
+    tmp_path, monkeypatch, network_db, fake_lightrag
+):
+    assert network_db.migrate() == ["0001_network", "0002_network_index"]
+    with prepared_world(tmp_path, monkeypatch) as world:
+        _service, network, index, _pending, _marker = prepare_network(world, network_db, fake_lightrag)
+        first = index.rebuild(network["id"])
+        assert first["status"] == "succeeded"
+        first_docs = {entry["doc_id"] for entry in fake_lightrag.inserted}
+        assert len(first_docs) == 8
+
+        # The second document fails while processing, after the first one was indexed.
+        fake_lightrag.fail_processing_if_text_contains = "velunara7 的合成盘点结果"
+        report = index.rebuild(network["id"])
+        assert report["status"] == "failed"
+        assert report["generation"] == 2
+        assert report["documents_total"] == 8
+        assert report["documents_succeeded"] == 1
+        assert report["documents_failed"] == 7
+        assert report["error"] and "processing_failed" in report["error"]
+
+        # The partial generation is removed from LightRAG; the old complete generation remains
+        # remote but is not exposed because the index is paused.
+        assert set(fake_lightrag.docs) == first_docs
+        assert all(not doc["file_source"].endswith("-g2") for doc in fake_lightrag.docs.values())
+        status = index.status(network["id"])
+        assert status["state"] == "paused"
+        assert status["generation"] is None
+        assert status["latest_build"]["status"] == "failed"
+        assert status["latest_build"]["documents_total"] == 8
+        assert status["latest_build"]["documents_succeeded"] == 1
+        assert status["latest_build"]["documents_failed"] == 7
+        with pytest.raises(NetworkError) as paused:
+            index.query(network["id"], "velunara7")
+        assert paused.value.reason == "index-paused"
+
+        # The personal library is unaffected: reads, Wiki and uploads still work.
+        library_a = world.libraries["a"]["id"]
+        notes_a = world.sources["a"]["shared-notes.md"]
+        content = world.client.get(f"{COLLECTION}/{library_a}/sources/{notes_a['id']}/content")
+        assert content.status_code == 200
+        assert content.content == sample_data.SAMPLE_FILES["a"]["shared-notes.md"].encode()
+        assert world.client.get(f"{COLLECTION}/{library_a}/wiki/shared-topic.md").status_code == 200
+        uploaded(world.client, library_a, "after-failure.md", b"# still usable\n\nlibrary works.\n")
+
+        # A later successful rebuild clears the pause and removes the older generation.
+        fake_lightrag.fail_processing_if_text_contains = None
+        recovered = index.rebuild(network["id"])
+        assert recovered["status"] == "succeeded", recovered
+        assert recovered["generation"] == 3
+        assert len(fake_lightrag.docs) == 8
+        assert all(doc["file_source"].endswith("-g3") for doc in fake_lightrag.docs.values())
+        assert index.status(network["id"])["state"] == "ready"
+        assert index.query(network["id"], "velunara7")["status"] == "mapped"
+
+
+def test_failed_cleanup_keeps_index_paused_and_next_rebuild_removes_leftovers(
+    tmp_path, monkeypatch, network_db, fake_lightrag
+):
+    assert network_db.migrate() == ["0001_network", "0002_network_index"]
+    with prepared_world(tmp_path, monkeypatch) as world:
+        _service, network, index, _pending, _marker = prepare_network(world, network_db, fake_lightrag)
+        assert index.rebuild(network["id"])["status"] == "succeeded"
+        fake_lightrag.fail_processing_if_text_contains = "velunara7 的合成盘点结果"
+        fake_lightrag.fail_delete = True
+        report = index.rebuild(network["id"])
+        assert report["status"] == "failed"
+        assert "cleanup failed" in report["error"]
+        status = index.status(network["id"])
+        assert status["state"] == "paused"
+        assert any(doc["file_source"].endswith("-g2") for doc in fake_lightrag.docs.values())
+        with pytest.raises(NetworkError) as paused:
+            index.query(network["id"], "velunara7")
+        assert paused.value.reason == "index-paused"
+        library_a = world.libraries["a"]["id"]
+        assert world.client.get(f"{COLLECTION}/{library_a}/wiki/shared-topic.md").status_code == 200
+
+        fake_lightrag.fail_processing_if_text_contains = None
+        fake_lightrag.fail_delete = False
+        recovered = index.rebuild(network["id"])
+        assert recovered["status"] == "succeeded", recovered
+        assert recovered["generation"] == 3
+        assert len(fake_lightrag.docs) == 8
+        assert all(doc["file_source"].endswith("-g3") for doc in fake_lightrag.docs.values())
+        assert index.query(network["id"], "velunara7")["status"] == "mapped"
+
+
+def test_source_supersedes_lists_and_see_also_are_filtered(tmp_path, monkeypatch, network_db, fake_lightrag):
+    assert network_db.migrate() == ["0001_network", "0002_network_index"]
+    with prepared_world(tmp_path, monkeypatch) as world:
+        _service, network, index, pending, _marker = prepare_network(world, network_db, fake_lightrag)
+        library_a = world.client.app.state.libraries.get(world.libraries["a"]["id"])
+        shared = world.sources["a"]["shared-notes.md"]
+        glossary = world.sources["a"]["common-glossary.md"]
+        quote_line = sample_data.SAMPLE_FILES["a"]["shared-notes.md"].splitlines()[2]
+        related_path = "wiki/topics/related-topic.md"
+        apply_article(
+            library_a,
+            related_path,
+            "相关专题",
+            article_body(
+                "相关专题",
+                "velunara7 与 quenlow3 在这篇相关汇编中再次出现。[^k1]",
+                [shared["path"]],
+            ),
+            [shared["path"]],
+            citations=[("k1", quote_line, shared["path"])],
+        )
+        shared_body = article_body(
+            WIKI_TITLE,
+            "velunara7 与 quenlow3 只在合成库甲的这份汇编里引用。[^k1]\n\n"
+            "## See Also\n\n- [[related-topic]]\n- [[pending-topic]]",
+            [shared["path"]],
+        )
+        extra_rows = [
+            {
+                "kind": "source-supersedes",
+                "path": shared["path"],
+                "supersedes": [glossary["id"]],
+                "source_status": "current",
+            },
+            {
+                "kind": "source-supersedes",
+                "path": shared["path"],
+                "supersedes": glossary["id"],
+                "source_status": "current",
+            },
+            {
+                "kind": "source-supersedes",
+                "path": shared["path"],
+                "supersedes": [glossary["id"], pending["id"]],
+                "source_status": "current",
+            },
+            {
+                "kind": "source-supersedes",
+                "path": shared["path"],
+                "supersedes": [pending["id"]],
+                "source_status": "current",
+            },
+            {
+                "kind": "source-supersedes",
+                "path": shared["path"],
+                "supersedes": "not-an-approved-source",
+                "source_status": "current",
+            },
+        ]
+        relation = [
+            {
+                "subject": "velunara7",
+                "subject_type": "synthetic-token",
+                "verb": "appears-in",
+                "object": "shared-notes",
+                "object_type": "document",
+                "evidence": "k1",
+            }
+        ]
+        apply_article(
+            library_a,
+            WIKI_PATH,
+            WIKI_TITLE,
+            shared_body,
+            [shared["path"]],
+            citations=[("k1", quote_line, shared["path"])],
+            relations=relation,
+            extra_relations=extra_rows,
+        )
+
+        report = index.rebuild(network["id"])
+        assert report["status"] == "succeeded", report
+        # 4 raw, 3 wiki (both shared topics and the related article), 2 relation documents.
+        assert report["documents_total"] == 9
+        assert report["documents_succeeded"] == 9
+        assert report["documents_failed"] == 0
+        skipped_wiki = {
+            entry["path"]
+            for entry in report["skipped"]
+            if entry["kind"] == "wiki" and entry["library_id"] == world.libraries["a"]["id"]
+        }
+        assert skipped_wiki == {PENDING_PATH, MIXED_PATH}
+        dropped = [
+            entry
+            for entry in report["skipped"]
+            if entry["kind"] == "relations" and entry["library_id"] == world.libraries["a"]["id"]
+        ]
+        assert sum(entry["dropped_rows"] for entry in dropped if entry["reason"] == "unapproved_source") == 3
+        assert any(entry["reason"] == "article_excluded" for entry in dropped)
+
+        status = index.status(network["id"])
+        relations_doc = next(
+            document
+            for document in status["documents"]
+            if document["kind"] == "relations" and document["library_id"] == world.libraries["a"]["id"]
+        )
+        relations_fed = next(
+            entry["text"]
+            for entry in fake_lightrag.inserted
+            if entry["file_source"] == relations_doc["file_source"]
+        )
+        assert relations_fed.count("source-supersedes:") == 2
+        assert f"source-supersedes: {shared['path']} supersedes {glossary['id']}" in relations_fed
+        assert pending["id"] not in relations_fed and pending["path"] not in relations_fed
+        assert "not-an-approved-source" not in relations_fed
+        assert relations_fed.count("article-see-also:") == 1
+        assert f"article-see-also: article {WIKI_PATH} sees also {related_path}" in relations_fed
+        assert "pending-topic" not in relations_fed
+
+
+def test_unverified_approved_sources_are_skipped_with_derived_content(
+    tmp_path, monkeypatch, network_db, fake_lightrag
+):
+    assert network_db.migrate() == ["0001_network", "0002_network_index"]
+    with prepared_world(tmp_path, monkeypatch) as world:
+        _service, network, index, pending, _marker = prepare_network(world, network_db, fake_lightrag)
+        library_a = world.client.app.state.libraries.get(world.libraries["a"]["id"])
+        shared_a = world.sources["a"]["shared-notes.md"]
+        original = library_a.read_bytes(shared_a["path"]).decode("utf-8")
+        changed = original.replace("12 箱", "13 箱")
+        assert changed != original
+        library_a.apply({shared_a["path"]: changed.encode("utf-8")}, "ingest", "fixture: changed source body")
+
+        library_b = world.client.app.state.libraries.get(world.libraries["b"]["id"])
+        glossary_b = world.sources["b"]["common-glossary.md"]
+        head, body = frontmatter.split(library_b.read_bytes(glossary_b["path"]).decode("utf-8"))
+        fields = frontmatter.load(head)
+        fields["lore_status"] = "expired"
+        expired = f"---\n{frontmatter.dump(fields)}\n---\n\n{body}"
+        library_b.apply({glossary_b["path"]: expired.encode("utf-8")}, "ingest", "fixture: expired source")
+
+        report = index.rebuild(network["id"])
+        assert report["status"] == "succeeded", report
+        # Raw: a common-glossary and b shared-notes. Wiki: b shared-topic. Relations: b only.
+        assert report["documents_total"] == 4
+        assert report["documents_succeeded"] == 4
+        unverified = [entry for entry in report["skipped"] if entry["reason"] == "source-unverified"]
+        assert {(entry["source_id"], entry["path"]) for entry in unverified} == {
+            (shared_a["id"], shared_a["path"]),
+            (glossary_b["id"], glossary_b["path"]),
+        }
+        details = {entry["source_id"]: entry["detail"] for entry in unverified}
+        assert "digest" in details[shared_a["id"]]
+        assert "expired" in details[glossary_b["id"]]
+        skipped_wiki = {
+            (entry["library_id"], entry["path"]) for entry in report["skipped"] if entry["kind"] == "wiki"
+        }
+        assert skipped_wiki == {
+            (world.libraries["a"]["id"], WIKI_PATH),
+            (world.libraries["a"]["id"], PENDING_PATH),
+            (world.libraries["a"]["id"], MIXED_PATH),
+        }
+        dropped = [
+            entry
+            for entry in report["skipped"]
+            if entry["kind"] == "relations" and entry["library_id"] == world.libraries["a"]["id"]
+        ]
+        assert any(entry["reason"] == "article_excluded" and entry["dropped_rows"] >= 2 for entry in dropped)
+
+        status = index.status(network["id"])
+        assert status["state"] == "ready"
+        fed = "\n".join(entry["text"] for entry in fake_lightrag.inserted)
+        assert "velunara7" not in fed and "quenlow3" not in fed
+        assert "brimselk4" in fed and "orvath9" in fed
+        assert pending["id"] not in fed
+        assert index.query(network["id"], "velunara7")["status"] == "empty"
+        result = index.query(network["id"], "brimselk4")
+        assert result["status"] == "mapped"
+        assert all(item["document"]["library_id"] == world.libraries["b"]["id"] for item in result["items"])
+
+
+def test_query_without_build_and_insert_failure_are_reported_and_paused(
+    tmp_path, monkeypatch, network_db, fake_lightrag
+):
+    assert network_db.migrate() == ["0001_network", "0002_network_index"]
+    with prepared_world(tmp_path, monkeypatch) as world:
+        _service, network, index, _pending, _marker = prepare_network(world, network_db, fake_lightrag)
+        status = index.status(network["id"])
+        assert status["state"] == "paused"
+        assert status["generation"] is None
+        assert status["latest_build"] is None
+        assert status["documents"] == []
+        with pytest.raises(NetworkError) as paused:
+            index.query(network["id"], "velunara7")
+        assert paused.value.reason == "index-paused"
+
+        fake_lightrag.fail_insert_if_text_contains = "velunara7 的合成盘点结果"
+        report = index.rebuild(network["id"])
+        assert report["status"] == "failed"
+        assert "insert_failed" in report["error"]
+        assert report["generation"] == 1
+        assert report["documents_total"] == 8
+        assert report["documents_succeeded"] == 1
+        assert report["documents_failed"] == 7
+        assert fake_lightrag.docs == {}
+        assert len(fake_lightrag.deleted) == 1
+        status = index.status(network["id"])
+        assert status["state"] == "paused"
+        assert status["latest_build"]["status"] == "failed"
+        with pytest.raises(NetworkError) as paused:
+            index.query(network["id"], "velunara7")
+        assert paused.value.reason == "index-paused"
+        library_a = world.libraries["a"]["id"]
+        assert world.client.get(f"{COLLECTION}/{library_a}/wiki/shared-topic.md").status_code == 200
+
+        fake_lightrag.fail_insert_if_text_contains = None
+        recovered = index.rebuild(network["id"])
+        assert recovered["status"] == "succeeded", recovered
+        assert recovered["generation"] == 2
+        assert len(fake_lightrag.docs) == 8
+        assert index.query(network["id"], "velunara7")["status"] == "mapped"
+
+
+def test_archived_selected_library_refuses_rebuild(tmp_path, monkeypatch, network_db, fake_lightrag):
+    assert network_db.migrate() == ["0001_network", "0002_network_index"]
+    with prepared_world(tmp_path, monkeypatch) as world:
+        _service, network, index, _pending, _marker = prepare_network(world, network_db, fake_lightrag)
+        library_b = world.libraries["b"]["id"]
+        revision = world.client.get(f"{COLLECTION}/{library_b}").json()["revision"]
+        response = world.client.post(
+            f"{COLLECTION}/{library_b}/archive", headers={"If-Match": f'"{revision}"'}
+        )
+        assert response.status_code == 200, response.text
+        with pytest.raises(NetworkError) as refused:
+            index.rebuild(network["id"])
+        assert refused.value.reason == "library-unavailable"
+        assert "library-archived" in refused.value.detail
+        status = index.status(network["id"])
+        assert status["state"] == "paused" and status["latest_build"] is None
+        with pytest.raises(NetworkError) as paused:
+            index.query(network["id"], "velunara7")
+        assert paused.value.reason == "index-paused"
+        library_a = world.libraries["a"]["id"]
+        assert world.client.get(f"{COLLECTION}/{library_a}/wiki/shared-topic.md").status_code == 200
+
+
+# -- LightRAG client error, timeout and configuration handling ---------------------------
+
+
+def test_lightrag_client_errors_timeout_and_configuration(fake_lightrag, tmp_path):
+    marker = tmp_path / "key-command-ran"
+    client = LightRAGClient(
+        fake_lightrag.url,
+        key_command=("sh", "-c", f"echo {TEST_KEY}; touch {marker}"),
+        timeout=2,
+        poll_timeout=5,
+        poll_interval=0.01,
+    )
+    assert marker.exists()
+    track_id = client.insert_text("first text\n", "flat-name-one")
+    assert track_id == "insert_0001"
+    assert client.wait_processed(track_id)["status"] == "processed"
+    assert fake_lightrag.seen_keys == {TEST_KEY}
+
+    with pytest.raises(LightRAGError) as conflict:
+        client.insert_text("duplicate", "flat-name-one")
+    assert conflict.value.status == 409
+
+    fake_lightrag.fail_insert.add("flat-name-two")
+    with pytest.raises(LightRAGError) as failed:
+        client.insert_text("second text", "flat-name-two")
+    assert failed.value.status == 500
+
+    fake_lightrag.busy_delete_responses = 1
+    doc_id = fake_lightrag.inserted[0]["doc_id"]
+    client.delete_document(doc_id, track_id=track_id)
+    assert doc_id not in fake_lightrag.docs
+
+    with socket.socket() as probe:
+        probe.bind(("127.0.0.1", 0))
+        unused_port = probe.getsockname()[1]
+    with pytest.raises(LightRAGError):
+        LightRAGClient(f"http://127.0.0.1:{unused_port}", timeout=0.5).query_data("hello")
+
+    fake_lightrag.delay = 0.4
+    with pytest.raises(LightRAGError) as timed_out:
+        LightRAGClient(fake_lightrag.url, timeout=0.05).query_data("hello")
+    assert "failed" in str(timed_out.value).lower()
+    fake_lightrag.delay = 0.0
+
+    for bad in (
+        "",
+        "ftp://127.0.0.1:1",
+        "http://user:secret@127.0.0.1:1",
+        "http://127.0.0.1:1/?x=1",
+    ):
+        with pytest.raises(LightRAGError):
+            LightRAGClient(bad)
+    with pytest.raises(LightRAGError):
+        LightRAGClient(fake_lightrag.url, api_key="bad key")
+    with pytest.raises(LightRAGError):
+        LightRAGClient.from_env({})
+    with pytest.raises(LightRAGError):
+        LightRAGClient(fake_lightrag.url, key_command=("sh", "-c", "exit 3"))
+
+    from_env = LightRAGClient.from_env(
+        {
+            "LORE_LIBRARY_LIGHTRAG_URL": fake_lightrag.url,
+            "LORE_LIBRARY_LIGHTRAG_KEY_COMMAND": f"sh -c 'echo {TEST_KEY}'",
+            "LORE_LIBRARY_LIGHTRAG_TIMEOUT_S": "2",
+            "LORE_LIBRARY_LIGHTRAG_POLL_TIMEOUT_S": "5",
+        }
+    )
+    from_env.insert_text("environment key", "flat-name-env")
+    assert fake_lightrag.seen_keys == {TEST_KEY}
