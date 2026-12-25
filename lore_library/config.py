@@ -26,6 +26,8 @@ LEAST_UPLOAD_BYTES = 1_048_576  # the limit of a text upload, which no setting m
 PAGE_CONTEXT_VARIABLE = "LORE_LIBRARY_PAGE_CONTEXT_PAGES"  # the pages of context one read brings
 DEFAULT_PAGE_CONTEXT_PAGES = 1
 MOST_PAGE_CONTEXT_PAGES = 5
+NETWORK_MAX_HOPS_VARIABLE = "LORE_LIBRARY_NETWORK_MAX_HOPS"  # the most hops one query may ask for
+DEFAULT_NETWORK_MAX_HOPS = 3
 
 
 def configured_storage(given=None):
@@ -77,6 +79,18 @@ def page_context_limit(given=None):
     return int(text)
 
 
+def network_max_hops(given=None):
+    """The most hops one knowledge-network query may ask for: what
+    ``LORE_LIBRARY_NETWORK_MAX_HOPS`` says, else ``DEFAULT_NETWORK_MAX_HOPS``. ``given`` is what a
+    test passes instead. Anything but a non-negative whole number: the service does not start."""
+    raw = os.environ.get(NETWORK_MAX_HOPS_VARIABLE) if given is None else str(given)
+    if raw is None:
+        return DEFAULT_NETWORK_MAX_HOPS
+    if not re.fullmatch(r"[0-9]+", raw):
+        raise ValueError(f"{NETWORK_MAX_HOPS_VARIABLE} must be a non-negative integer")
+    return int(raw)
+
+
 @dataclass(frozen=True)
 class Settings:
     storage: str
@@ -88,6 +102,7 @@ class Settings:
     runtime_dir: Path | None  # under ``files``: the lock of the library root is kept below it
     max_upload_bytes: int = DEFAULT_UPLOAD_BYTES  # under ``files``: the limit of one PDF upload
     page_context_pages: int = DEFAULT_PAGE_CONTEXT_PAGES  # under ``files``: pages around, by default
+    network_max_hops: int = DEFAULT_NETWORK_MAX_HOPS  # under ``files``: the most query hops allowed
 
     @classmethod
     def from_env(cls, **given):
@@ -119,6 +134,7 @@ class Settings:
                 runtime_dir.resolve(),
                 configured_upload_bytes(given.get("max_upload_bytes")),
                 page_context_limit(given.get("page_context_pages")),
+                network_max_hops(given.get("network_max_hops")),
             )
         return cls(
             storage,
