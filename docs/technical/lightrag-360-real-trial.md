@@ -2,15 +2,17 @@
 
 日期：2026-12-25。执行：macOS 本地独立执行会话（真机，不是替身）。只用本次全新合成的业务与资料
 （合成「澄川站」天文观测与园艺温室），未用任职经历、真实个人资料、生产库、生产数据或密钥值。
-分支 `kn/360-real-trial`，基线 `origin/feature/knowledge-network`
-`43bc2d43cee8298d322dd95381d779977514069a`。本文为新增文档，未改动产品代码、测试或契约。
+分支 `kn/360-real-trial`，首次试跑基线 `origin/feature/knowledge-network`
+`43bc2d43cee8298d322dd95381d779977514069a`。最终整合版本在基线之上合入了 PR #409（`d1e2ade`，
+图谱标签/`<SEP>` 展示修复）与 PR #411（`a4b0648`，修复提交 `fb9cf57e`，e2e 未知网络断言与重建按钮
+等待修复）。本文为新增文档，未改动产品代码、测试或契约。
 
 ## 1. 环境与实际版本
 
 | 项 | 实际值 |
 |---|---|
-| 工作树 | `/Users/kover/WorkSpace/Stellatopia/.worktrees/lore-kn-360-real` |
-| 被测产品代码提交 | `43bc2d43cee8298d322dd95381d779977514069a`（`origin/feature/knowledge-network`，与 `kn/360-real-trial` 基线一致，`git merge` 无更新） |
+| 工作树 | `<worktree>`（`Stellatopia/.worktrees/lore-kn-360-real`） |
+| 被测产品代码提交 | 首次试跑基线 `43bc2d43cee8298d322dd95381d779977514069a`（`origin/feature/knowledge-network`，`git merge` 无更新）；最终整合为合入 #409 `d1e2ade` 与 #411 `a4b0648`（`fb9cf57e`）后的 `feature/knowledge-network`；#360 首页产品代码本身未变，e2e 修复后复跑通过 |
 | 文档提交 | 本文件所在分支 `kn/360-real-trial` 的提交（只新增本文档，产品代码仍为上述基线） |
 | LoreLibrary 服务 | 真实 HTTP 进程，`.venv/bin/python tools/start_local.py`，`files` 存储，`127.0.0.1:8765`（服务进程 PID 47789，日志 `/private/tmp/lore-kn-360-real/server.log`） |
 | 库根 / 运行目录 | `/private/tmp/lore-kn-360-real/libraries`、`/private/tmp/lore-kn-360-real/runtime`（真实路径，不用 `/tmp` 符号链接） |
@@ -20,8 +22,8 @@
 | e2e 用 LightRAG 容器 | 已清空的 `lightrag-kn-query`（`http://127.0.0.1:9624`），仅用于 `e2e/test_network.py`；用前 `/health` 正常，用后删除本次文档并核对 `status_counts.all == 0` |
 | 隔离 PostgreSQL | 容器 `lore-kn-pg16`（`postgres:16`），`127.0.0.1:5434`；主试跑独立库 `lore_kn_360_real`，e2e 独立库 `lore_kn_360_e2e`（均自建，未触碰 `lore_knowledge_net` 或其他会话库） |
 | 网络 schema 迁移 | `LORE_LIBRARY_NETWORK_MIGRATION_URL=postgresql://postgres@127.0.0.1:5434/lore_kn_360_real`，`python -m lore_library.network_migrate` 应用 `0001_network`、`0002_network_index` |
-| 生成模型（服务侧） | `LORE_LIBRARY_MODEL=zhipuai-coding-plan/glm-5.4`，`LORE_LIBRARY_LLM_BASE_URL=https://open.bigmodel.cn/api/coding/paas/v4`，`LORE_LIBRARY_TOKEN_COMMAND='cat /Users/kover/.config/stellatopia/secrets/glm.key'`，`LORE_LIBRARY_MODEL_VARIANT=low`，`LORE_LIBRARY_MODEL_TIMEOUT_S=240` |
-| LightRAG 鉴权（服务侧） | `LORE_LIBRARY_LIGHTRAG_KEY_COMMAND='cat /Users/kover/.config/stellatopia/secrets/lightrag.key'`，`LORE_LIBRARY_LIGHTRAG_TIMEOUT_S=120`，`LORE_LIBRARY_LIGHTRAG_POLL_TIMEOUT_S=2400`；密钥未打印、未写入本文或证据文件 |
+| 生成模型（服务侧） | `LORE_LIBRARY_MODEL=zhipuai-coding-plan/glm-5.4`，`LORE_LIBRARY_LLM_BASE_URL=https://open.bigmodel.cn/api/coding/paas/v4`，`LORE_LIBRARY_TOKEN_COMMAND='cat ~/.config/stellatopia/secrets/glm.key'`，`LORE_LIBRARY_MODEL_VARIANT=low`，`LORE_LIBRARY_MODEL_TIMEOUT_S=240` |
+| LightRAG 鉴权（服务侧） | `LORE_LIBRARY_LIGHTRAG_KEY_COMMAND='cat ~/.config/stellatopia/secrets/lightrag.key'`，`LORE_LIBRARY_LIGHTRAG_TIMEOUT_S=120`，`LORE_LIBRARY_LIGHTRAG_POLL_TIMEOUT_S=2400`；密钥未打印、未写入本文或证据文件 |
 | QMD | `LORE_LIBRARY_QMD_BIN=/opt/homebrew/bin/qmd` |
 | 浏览器 | Playwright Chromium（`chromium-1260`，headless，1280×900，`zh-CN`），真实点击与导航 |
 | 运行时版本 | macOS 27.3，Python 3.15.3（`.venv`），uv 0.14.0，Playwright 1.66.1 |
@@ -37,12 +39,12 @@ LORE_LIBRARY_RUNTIME_DIR=/private/tmp/lore-kn-360-real/runtime
 LORE_LIBRARY_QMD_BIN=/opt/homebrew/bin/qmd
 LORE_LIBRARY_NETWORK_DATABASE_URL=postgresql://postgres@127.0.0.1:5434/lore_kn_360_real
 LORE_LIBRARY_LIGHTRAG_URL=http://127.0.0.1:9626
-LORE_LIBRARY_LIGHTRAG_KEY_COMMAND='cat /Users/kover/.config/stellatopia/secrets/lightrag.key'
+LORE_LIBRARY_LIGHTRAG_KEY_COMMAND='cat ~/.config/stellatopia/secrets/lightrag.key'
 LORE_LIBRARY_LIGHTRAG_TIMEOUT_S=120
 LORE_LIBRARY_LIGHTRAG_POLL_TIMEOUT_S=2400
 LORE_LIBRARY_MODEL=zhipuai-coding-plan/glm-5.4
 LORE_LIBRARY_LLM_BASE_URL=https://open.bigmodel.cn/api/coding/paas/v4
-LORE_LIBRARY_TOKEN_COMMAND='cat /Users/kover/.config/stellatopia/secrets/glm.key'
+LORE_LIBRARY_TOKEN_COMMAND='cat ~/.config/stellatopia/secrets/glm.key'
 LORE_LIBRARY_MODEL_VARIANT=low
 LORE_LIBRARY_MODEL_TIMEOUT_S=240
 LORE_LIBRARY_API_URL=http://127.0.0.1:8765
@@ -161,8 +163,8 @@ Playwright Chromium 打开 `http://127.0.0.1:8765/`（307 → `/page/libraries`�
 说明：本次主试跑的两个个人库只上传、未执行 Wiki 编译，个人库提问按设计走 QMD 索引的 raw 回退
 （`run.evidence_layer = "raw"`、`run.fallback = true`；首次提问同时触发按需建索引，`index_missing`
 首次为 true、之后为 false）；引用的原文行号仍是 raw 文件正文行号并真实高亮。Wiki 证据层路径在
-`e2e/test_network.py` 第一个场景步骤 1–5 已用真实编译与真实服务通过（见 5.2）。网络提问无 run
-记录的补充数据见 4.3。
+`e2e/test_network.py` 第一个场景（真实编译两库与 `@` 单库/双库、自然语言、意图不清候选）在修复后的
+最终复跑中已用真实编译与真实服务通过（见 5.2）。网络提问无 run 记录的补充数据见 4.3。
 
 ### 4.2 布局、出处与原始行核对
 
@@ -170,9 +172,10 @@ Playwright Chromium 打开 `http://127.0.0.1:8765/`（307 → `/page/libraries`�
   回答框左边界均为 19.19 px，问题始终在答右、回答在左（`layout.question_right_of_answer == true`）。
 - 12 个答案类用例中 11 个点击了首条出处链接（`cross_library_word_in_b` 无引用可点）：
   - 跳转 URL 均为 `/page/libraries/{所选库 id}/view?path=...&start=...&end=...#L{文件行}`；
-  - `div.source-line.highlight` 的高亮行号等于 `#L{file_line_start}`，高亮行文本拼接与页面 `pre.reference-text`
-    逐字一致（11/11 `highlight_matches_ref == true`）；有效期用例高亮 18–22 行、其余首条出处高亮 16–20 行，
-    与 `GET /v1/libraries/{id}/sources/{source_id}/content` 读回的行一致。
+  - `div.source-line.highlight` 的高亮行号等于 `#L{file_line_start}`；高亮行文本与引用原文逐行一致
+    （11/11），行文本拼接与页面 `pre.reference-text` 逐字相同；有效期用例高亮 18–22 行，其余首条出处
+    通常高亮 16–20 行（`natural_network` 为 16–19 行），与 `GET /v1/libraries/{id}/sources/{source_id}/content`
+    读回的行一致。
 - 未出现 500/错误页；点击出处后页面无 `section.error`。
 
 ### 4.3 网络查询补充数据（直连产品服务类，非页面）
@@ -265,6 +268,20 @@ LORE_E2E_LIVE=1 LORE_E2E_BASE_URL=http://127.0.0.1:8765 \
    本次已停止 e2e 服务，并用真实 LightRAG `DELETE /documents/delete_document` 清理 9624 上本次产生的
    文档，核对 `status_counts.all == 0`（`evidence/e2e-9624-*.json`）。
 
+**修复后最终复跑（PR #411 合入后）**：上述两处 e2e 测试问题已由 PR #411（修复提交 `fb9cf57e`，合入
+提交 `a4b0648`）修复：未知网络名断言改为 200 候选页「没有找到知识网」；第二场景真实创建第二个网络后
+断言两个真实网络 422 `scope-too-many-networks`；未知名字候选页无答案；`rebuild.click(no_wait_after=True)`。
+在独立隔离服务（端口 8792、独立库 `lore_kn_e2e_fix`、真实 LightRAG 9624、GLM `glm-5.4`）上按同一串行
+命令复跑：
+
+```sh
+LORE_E2E_LIVE=1 LORE_E2E_BASE_URL=http://127.0.0.1:8792 \
+  uv run pytest -q -n 0 e2e/test_network.py
+```
+
+结果：**2 passed in 338.93s（0:05:38）**。复跑结束后独立服务已停止，9624 文档已删至
+`status_counts.all == 0`；日志 `/private/tmp/lore-kn-e2e-fix/pytest-live.log`。
+
 ## 6. 外部调用方与外部接入观察
 
 - 本次上传与读回：独立 Python `urllib` 进程（无浏览器 cookie/session），调用服务公开 HTTP 接口
@@ -288,26 +305,27 @@ LORE_E2E_LIVE=1 LORE_E2E_BASE_URL=http://127.0.0.1:8765 \
   （1058.29 s）；图谱与 21 个首页浏览器用例全部到达预期状态，无 500、无异常页。
 - `tests/network/test_home.py`：12 passed，0 failed，0 skipped。
 - `e2e/test_network.py`：首次原命令因 xdist 并发被门禁拒绝（0.93 s，未执行写操作）；加 `-n 0`
-  后 **0 passed, 2 failed, 0 skipped**（127.52 s）。两个失败均为 e2e 测试自身的前置/等待问题
-  （见 5.2、8.1、8.2），非产品主路径失败。第一个场景步骤 1–5 真实通过（真实编译两库、`@` 单库与
-  两库、自然语言、点击出处高亮、意图不清候选选择）；第二个场景在点击真实重建时超时，重建被中断后
-  服务停止，其临时库 `lore_kn_360_e2e` 与 9624 文档已清理/保留供复核。
+  后在原基线 `43bc2d4` 上 **0 passed, 2 failed, 0 skipped**（127.52 s），两个失败均为 e2e 测试自身的
+  前置条件/等待问题（已由 PR #411 修复并合入 `a4b0648`）。在修复后的最终整合版本上，用独立隔离服务
+  （8792、独立库 `lore_kn_e2e_fix`）复跑 **2 passed in 338.93s（0:05:38）**，无失败、无跳过；详见 5.2。
 - 已补验：网络查询的 `model_calls`、材料数、拒绝数、耗时用直接真实调用 `NetworkQueryService.ask`
   记录（4.3）；图谱节点包含跨库共同实体与两库唯一词（`evidence/graph-nodes.json`）。
 - 未验或未覆盖：
-  - 主试跑的个人库未编译 Wiki，个人库提问走 raw 回退；Wiki 证据层在 e2e 第一个场景步骤 1–5 已真实
-    编译并通过，但未在主试跑 18 份资料上重复验证 Wiki 层回答。
+  - 主试跑的个人库未编译 Wiki，个人库提问走 raw 回退；Wiki 证据层在 `e2e/test_network.py` 修复后的
+    最终复跑中已真实编译并通过，但未在主试跑 18 份资料上重复验证 Wiki 层回答。
   - 有效期只验证了当前在窗口内（2026-12-25 在 2026-12-01～2026-12-31 内）；过期/被取代/已移除
     来源在首页对话中的表现未单独构造（#151 记录已覆盖网络侧）。
   - 图谱页超过 200 节点/200 相邻节点的上限提示未触发（本次真实图谱 90 节点/242 条关系；数据规模所致）。
   - 未构造归档个人库来验证首页候选排除；未在移动端窄屏验证布局（仅 1280×900）。
-  - e2e 第二场景中真实知识网的端到端“页面点击→重建→图谱→提问”链路因测试点击等待问题未在该场景走完；
-    同等链路已在主试跑用真实页面、真实 LightRAG 与真实模型完成。
+  - 网络问答页面不写 run 记录、不展示 `model_calls` 与材料数（低优先级可追溯性观察，与 8.3 一致）；
+    相关数字通过直接调用 `NetworkQueryService.ask` 补充记录。
   - 未改动 `lore_library/` 产品代码或测试；发现的问题只记录，不自行修复。
+- 资源收尾：9624 文档已全部删除并核对 `status_counts.all == 0`；e2e 临时库 `lore_kn_360_e2e` 保留供
+  复核；修复后复跑的独立库 `lore_kn_e2e_fix` 同样保留，独立服务 8792 已停止。
 
 ## 8. 发现的问题
 
-1. **e2e 测试缺少“两个已有知识网”的前置条件，却断言 `scope-too-many-networks`。**
+1. **（已修复：PR #411，`fb9cf57e`，合入 `a4b0648`）e2e 测试缺少“两个已有知识网”的前置条件，却断言 `scope-too-many-networks`。**
    位置：`e2e/test_network.py` 第一个场景步骤 6（第 276–278 行）。测试在未创建 `net-one`、`net-two`
    两个网络的隔离库上发送 `#net-one #net-two <问题>`；产品按设计对未找到的名字返回候选选择页
    （HTTP 200：「没有找到知识网：#net-one、#net-two；请选择要查的范围。」），不返回 422
@@ -315,16 +333,18 @@ LORE_E2E_LIVE=1 LORE_E2E_BASE_URL=http://127.0.0.1:8765 \
    `POST /page/ask` 表单 `message=#net-one #net-two 银环望远镜的主镜口径是多少？` → 200 且含
    `scope-chooser`、无 `error`（`evidence/e2e-issue-unknown-networks-chooser.json`）。对照单测
    `tests/network/test_home.py::test_home_refuses_mixed_or_multiple_network_scopes_and_offers_choices`
-   先创建了这两个网络再断言 422。影响：该 e2e 场景在空库服务上必然失败；建议在场景中先创建两个网络
-   （或把“未知名字返回候选”拆成单独断言）。非产品缺陷。
-2. **e2e 点击同步重建按钮未禁用等待导航，30 s 默认超时短于真实重建耗时。**
+   先创建了这两个网络再断言 422。影响：该 e2e 场景在空库服务上必然失败；PR #411 已把未知网络名断言改
+   为 200 候选页「没有找到知识网」，并在场景中真实创建两个网络后断言 422 `scope-too-many-networks`，
+   修复后实跑通过。非产品缺陷。
+2. **（已修复：PR #411，`fb9cf57e`，合入 `a4b0648`）e2e 点击同步重建按钮未禁用等待导航，30 s 默认超时短于真实重建耗时。**
    位置：`e2e/test_network.py` 第 340–341 行 `with page.expect_navigation(timeout=...): rebuild.click()`。
    Playwright `click` 默认 30 s 总超时，真实重建 3 份文档超过 30 s 时点击在“等待已调度的导航完成”处
    超时；同文件 `_upload_and_compile` 对编译按钮使用 `click(no_wait_after=True)` 并单独等待 URL，这里遗漏。
    证据：失败时数据库 `network_index_build` 已开始（`08:34:11.804800Z`，`status=running`，3 份文档），
    失败后服务线程继续处理，9624 出现 2 份 processed 文档（`evidence/e2e-db-evidence.json`、
    `evidence/e2e-9624-before-cleanup.json`）。影响：真实重建耗时超过 30 s 时该 e2e 场景必然失败；
-   建议改为 `click(no_wait_after=True)` 后等待「索引已就绪」或显式设置 click 超时。非产品缺陷。
+   PR #411 已改为 `rebuild.click(no_wait_after=True)` 后等待「索引已就绪」，修复后真实重建实跑通过。
+   非产品缺陷。
 3. **（低优先级可追溯性观察）页面上网络提问不写处理记录，也不展示 `model_calls`/材料数。**
    `/page/ask` 走 `NetworkQueryService.ask` 后只渲染回答、出处、索引版本；`/v1/runs/{run_id}` 只对
    个人库提问存在。验收/审计网络问答需要直接调用服务类或另加日志。功能不受影响，非 #360 阻塞项。
@@ -333,7 +353,8 @@ LORE_E2E_LIVE=1 LORE_E2E_BASE_URL=http://127.0.0.1:8765 \
    属 #359 既有设计，不影响 #360；如需要一致体验可后续补充行范围。
 5. **（命令说明）`e2e/test_network.py` 需串行执行。**
    工单给出的命令未带 `-n 0`，而 `pyproject.toml` 默认启用 xdist，e2e 门禁会直接拒绝并提示
-   「真实页面测试只允许串行执行，请传 -n 0」。这是有意的保护，不是产品缺陷；本文按提示加 `-n 0` 实跑。
+   「真实页面测试只允许串行执行，请传 -n 0」。这是有意的保护，不是产品缺陷；本文按提示加 `-n 0` 实跑，
+   PR #411 修复后在独立隔离服务复跑 2 passed。
 
 ## 9. 对 #360 验收的结论
 
@@ -348,20 +369,24 @@ LORE_E2E_LIVE=1 LORE_E2E_BASE_URL=http://127.0.0.1:8765 \
     分别引用两库正确原文；知识网单库唯一词问题引用只落在对应库；
   - 模糊/重名/未知/混搜/多网络/多库全部按设计返回候选或 422，不默认搜全部、不发起检索/模型调用、
     不泄露资料内容；点击出处跳转原库并高亮正确原文行段（11/11 逐行一致）。
-- **两条命令实跑**：`tests/network/test_home.py` 12 passed；`e2e/test_network.py` 按原命令被门禁拒绝，
-  按 README 加 `-n 0` 后 0 passed / 2 failed，两项失败均为 e2e 测试自身的前置条件/点击等待问题
-  （8.1、8.2），不是产品行为回归。若发布门禁要求该 e2e 为绿，需要另行修复这两处测试（本次任务不改
-  产品代码/测试）。
-- 结论：#360 的产品功能与真实运行验收点满足要求；发现的问题 1、2 是测试缺陷、3、4 为低优先级观察，
-  均不阻断 #360 产品验收。本结论只覆盖 #360 首页统一入口与小规模真机试跑，不合并、不关闭 Issue。
+- **两条命令实跑**：`tests/network/test_home.py` 12 passed；`e2e/test_network.py` 原样命令因 xdist
+  门禁被拒，按 `e2e/README.md` 加 `-n 0` 后在原基线 `43bc2d4` 上 0 passed / 2 failed（均为 e2e 测试自身
+  的前置条件/点击等待问题），PR #411（`fb9cf57e`，合入 `a4b0648`）修复后在独立隔离服务 8792 复跑
+  **2 passed in 338.93s（0:05:38）**，无失败、无跳过。
+- 结论：基于最终整合版本（产品代码 `43bc2d4` + 合入 #409 `d1e2ade`、#411 `a4b0648` 后测试复跑），
+  #360 的产品功能与真实运行验收点满足要求；首次记录的问题 1、2 已由 PR #411 修复并在真实隔离服务
+  复跑通过，剩余 3、4 为低优先级观察，均不阻断 #360 产品验收。本结论只覆盖 #360 首页统一入口与
+  小规模真机试跑，不合并、不关闭 Issue。
 
 ## 10. 清理与复现
 
 - 结束时已停止本次启动的 8765 LoreLibrary 服务（PID 47789，TERM 后端口不再响应）；保留隔离
   PostgreSQL 库 `lore_kn_360_real`（18 条批准映射、1 次成功构建、18 份索引文档）与 LightRAG 9626 上
   的 18 份合成文档供复核（`status_counts.all == 18`、`processed == 18`）；未重启/删除 9621–9626 容器。
-- e2e 使用的 9624 文档已全部删除并核对 `status_counts.all == 0`、`processed == 0`；e2e 临时库
-  `lore_kn_360_e2e` 与临时目录 `/private/tmp/lore-kn-360-real/e2e/` 保留供复核失败现场（未用于主试跑）。
+- e2e 使用的 9624 文档已全部删除并核对 `status_counts.all == 0`、`processed == 0`；本次 e2e 临时库
+  `lore_kn_360_e2e` 与临时目录 `/private/tmp/lore-kn-360-real/e2e/` 保留供复核（未用于主试跑）；修复后
+  复跑使用的独立库 `lore_kn_e2e_fix` 保留，独立服务 8792 已停止，9624 文档同样已删至
+  `status_counts.all == 0`。
 - 临时脚本、状态与脱敏证据在 `/private/tmp/lore-kn-360-real/`：`scripts/`（`make_data.py`、
   `upload.py`、`network_setup.py`、`home_walkthrough.py`、`network_direct.py`、`collect_evidence.py`、
   `lightrag_tools.py`）、`samples/`、`evidence/`、`state.json`、`server.log`、`server-e2e.log`；
