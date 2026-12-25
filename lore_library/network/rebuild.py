@@ -3,8 +3,10 @@
 A rebuild reads only the selected libraries and the ``approved`` source mappings of one network
 from the phase-2 schema and the ``files`` storage. An approved raw source is fed from its parsed
 body, a Wiki article only when every cited source is approved and verifies against the library,
-and relations only when their article and every evidence source are approved and current. Derived
-content that mixes a non-approved source is skipped and named in the build report.
+and relations only when their article and every evidence source are approved and current. An
+approved source that is no longer current, changed or unreadable is skipped with its derived
+content. Derived content that mixes a non-approved source is skipped; every skip is named with its
+reason in the build report.
 
 Each rebuild uses a new generation and flat, network-unique ``file_source`` names
 (``stellatopia-item-<hash>-g<generation>``): LightRAG v1.5.8 keeps only the basename, so a flat
@@ -400,23 +402,44 @@ class NetworkIndexService:
             )
         records_by_path = {record["path"]: record for record in records}
         approved_by_path, approved_by_source = {}, {}
+
+        def skip_unverified(mapping, detail):
+            skipped.append(
+                {
+                    "library_id": library_id,
+                    "kind": "raw",
+                    "source_id": mapping["source_id"],
+                    "path": mapping["path"],
+                    "reason": "source-unverified",
+                    "detail": detail,
+                }
+            )
+
         for mapping in mappings:
             record = records_by_path.get(mapping["path"])
-            if record is None or record["source_id"] != mapping["source_id"] or record["status"] != "current":
-                raise NetworkError("source-unverified", f"{library_id}: {mapping['path']}")
+            if record is None or record["source_id"] != mapping["source_id"]:
+                skip_unverified(mapping, "source identity does not match the approved mapping")
+                continue
+            if record["status"] != "current":
+                skip_unverified(mapping, f"source status is {record['status']}")
+                continue
             try:
                 body = library.source(mapping["source_id"])
             except LibraryError:
-                raise NetworkError("source-unverified", f"{library_id}: {mapping['path']}") from None
+                skip_unverified(mapping, "source body cannot be read")
+                continue
             digest = hashlib.sha256(body).hexdigest()
             if digest != mapping["content_sha256"] or digest != record["content_sha256"]:
-                raise NetworkError("source-unverified", f"{library_id}: {mapping['path']}")
+                skip_unverified(mapping, "source content digest differs from the approved mapping")
+                continue
             try:
                 text = body.decode("utf-8")
             except UnicodeDecodeError:
-                raise NetworkError("source-unverified", f"{library_id}: {mapping['path']}") from None
+                skip_unverified(mapping, "source body is not UTF-8")
+                continue
             if not text.strip():
-                raise NetworkError("source-unverified", f"{library_id}: {mapping['path']} is empty")
+                skip_unverified(mapping, "source body is empty")
+                continue
             approved_by_path[mapping["path"]] = mapping
             approved_by_source[mapping["source_id"]] = mapping
             items.append(
@@ -722,11 +745,24 @@ def _relation_verdict(row, included_articles, approved_by_path, approved_by_sour
     if kind == "source-supersedes":
         if row.get("path") not in approved_by_path or row.get("source_status") not in (None, "current"):
             return "unapproved_source"
-        supersedes = row.get("supersedes")
-        if supersedes not in approved_by_path and supersedes not in approved_by_source:
+        targets = _supersedes_targets(row.get("supersedes"))
+        if not targets:
+            return "unverifiable_relation"
+        if any(target not in approved_by_path and target not in approved_by_source for target in targets):
             return "unapproved_source"
         return None
     return "unknown_relation_kind"
+
+
+def _supersedes_targets(value):
+    """``lore_supersedes`` as a list of names: a string or a list of strings, as files storage writes."""
+    if isinstance(value, str):
+        return [value] if value else []
+    if isinstance(value, list):
+        if all(isinstance(item, str) and item for item in value):
+            return list(value)
+        return []
+    return []
 
 
 def _relations_text(library_id, rows):
@@ -751,7 +787,10 @@ def _relations_text(library_id, rows):
                 f"(article {row.get('article')}) evidence: {evidence}"
             )
         elif kind == "source-supersedes":
-            lines.append(f"source-supersedes: {row.get('path')} supersedes {row.get('supersedes')}")
+            supersedes = row.get("supersedes")
+            if isinstance(supersedes, list):
+                supersedes = ", ".join(str(item) for item in supersedes)
+            lines.append(f"source-supersedes: {row.get('path')} supersedes {supersedes}")
     return "\n".join(lines) + "\n"
 
 
