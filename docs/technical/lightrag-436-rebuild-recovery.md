@@ -3,7 +3,8 @@
 日期：2026-12-25。执行：macOS 本地独立实测会话（隔离环境，非离线替身）。只使用全新合成资料，
 未使用任职经历材料、未触碰现有实例、生产数据库或凭据内容。分支 `kn/436-rebuild-recovery`，
 基线 `origin/feature/knowledge-network` `ee08008e86506845d82c0fe849bad1fbb3e3cc0f`。本文为新增文档，
-未改动产品代码、测试或默认策略。
+未改动产品代码、测试或默认策略。实测后目标分支已前进到 `9985ba28fd222490c7decd0900b5659366558695`
+（#434 / PR #450 合入），本 PR 仅新增本文档，与目标分支无冲突（mergeable）。
 
 ## 1. 环境与实际版本
 
@@ -93,10 +94,13 @@ nohup env \
 
 - 构建记录：`generation=1, status=succeeded, documents_total=2, documents_succeeded=2, documents_failed=0, error=null, skipped=[]`；
   `NetworkIndexService.status` 视角 `state=ready, generation=1`。
-- 真实端点文档：LightRAG `/documents/paginated` 恰有 2 份 `processed`：
+- 真实端点文档（以 `observe_gen1.json` 为准）：LightRAG `/documents/paginated` 恰有 2 份 `processed`：
   - `doc-84fdda154ac2b0f99a7a42ec4b4c94a6`，`file_path=stellatopia-item-88c3b25be1cb8bbb6839667c-g1`（库甲）
   - `doc-1ceb1f0c4f39cdf9022bb782cbd688a4`，`file_path=stellatopia-item-50b9745ab1f938baf7112b19-g1`（库乙）
-  - `status_counts.all=2`。
+  - `status_counts.all=2`
+  - 说明：`rebuild_gen1.json` 的 `lightrag_docs={"total":0,"documents":[]}` 来自当时尚未修正的旧版
+    观测辅助函数（`observe.py` 当时按 `items`/`total` 解析，后改为按 `documents` 解析）；gen1 真实端点
+    文档以上述 `observe_gen1.json` 为准。
 - 查询 `auraberry 的合成库存编号是多少？`：`/query/data`（`mode=mix`）各节 2 chunks / 2 references /
   14 entities / 14 relationships；所有 `file_source` 均为 `-g1`，映射校验 `mapped`，无未信任项。
 - 页面问答：3.26 s 返回，页面标注“知识网索引：第 1 版”，回答分别引用 `[E1]` AB-77（库甲）与
@@ -121,7 +125,8 @@ nohup env \
    （`deleted_at=13:02:48.993306+00`）；第 1 份已处理文档的
    `DELETE /documents/delete_document` 被代理一次性返回 HTTP 500
    `{"detail": "injected cleanup failure (issue 436 test proxy)"}`，未删除，成为真实残留。
-   注入随即消耗完毕；13:02:5x 调用 `{"disarm": true}`，`armed=false, disarm=true`（之后不再注入）。
+   注入随即消耗完毕；13:03:22Z 调用 `{"disarm": true}`（`proxy_events.jsonl` 控制事件与
+   `proxy_state.json` 修改时间一致），`armed=false, disarm=true`（之后不再注入）。
 
 gen2 实测结果：
 
@@ -140,8 +145,9 @@ gen2 实测结果：
 - 网络状态：`NetworkIndexService.status` 为 `state=paused, generation=None`；最新构建为 gen2 失败。
   页面显示“上次重建失败 / 第 2 版 / 文档：成功 1/2，失败 1”并列出上述失败原因。
 - 半成品不暴露：`POST /page/ask`（作用域 `#kn-436-network`）0.09 s 返回
-  “知识网查询暂时不可用，没有生成回答。”，未调用模型；`NetworkIndexService.query` /
-  `NetworkQueryService.materials` 返回 `index-paused`（0.09 s 无模型调用）。
+  “知识网查询暂时不可用，没有生成回答。”，未调用模型；同一时刻的观测记录（`observe_gen2.json`）
+  中 `raw_query` 为 `index-paused`（最新构建失败，查询被拒绝），`status_view` 为
+  `state=paused, generation=None`。
 - 个人库仍可用：暂停期间 `GET /v1/libraries/{id}/sources/{sid}/content` 两库均 200 且与上传字节一致
   （sha256 `fdacd325…ae28`、`22f3e792…c52f`）；`GET /v1/libraries/{id}/sources` 200；暂停期间
   `POST /v1/libraries/5f31…/sources?filename=post-failure-smoke.md` 返回 201
@@ -149,7 +155,7 @@ gen2 实测结果：
 
 ## 5. 恢复过程与 gen3 核对
 
-1. 13:02:5x 关闭注入（`disarm`）；停止 8793 服务（pid 65605，约 2 s 释放端口）与 9630 代理
+1. 13:03:22Z 关闭注入（`disarm`）；停止 8793 服务（pid 65605，约 2 s 释放端口）与 9630 代理
    （pid 65497，约 1 s 释放端口），确认两端口无监听。
 2. 以同一组环境变量重启 8793 服务，把 `LORE_LIBRARY_LIGHTRAG_URL` 改回真实端点
    `http://127.0.0.1:9627`（不再经过代理）；2 秒内就绪。
@@ -183,6 +189,9 @@ gen3 实测结果：
 
 - 未出现功能性失败；注入安全完成，未修改/重启/清空 9627 容器，未触碰其他端口或数据库。
 - 测试驱动小问题（非产品缺陷，已如实记录）：
+  - `rebuild_gen1.json` 的 `lightrag_docs` 为旧观测辅助函数的解析结果（`{"total":0,"documents":[]}`）：
+    `observe.py` 当时按 `items`/`total` 读取，后改为按 `documents` 解析；修正后 `observe_gen1.json`
+    记录 gen1 真实端点 2 份 `processed` 且均为 `-g1`，gen1 真实端点以 `observe_gen1.json` 为准；
   - 初次 `POST /page/networks` 返回 403，因页面表单只接受同源请求（需 `Origin`/`Sec-Fetch-Site`），
     补齐请求头后正常；
   - 测试代理日志把注入 DELETE 的 `doc_ids` 解析成 `null`（代理只在 POST 时解析请求体），残留文档
