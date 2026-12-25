@@ -1,6 +1,6 @@
 # #437 用真实编译 Wiki 验证待审原文不会经派生内容入网
 
-日期：2026-12-25。执行：macOS 本机独立实测会话（只用全新合成资料，未用真实个人资料、生产库或密钥值，
+日期：2026-12-25。执行：macOS 本机独立实测会话（只用全新合成资料，未用真实个人资料、生产库，密钥值未在文档或证据中记录/暴露、仅通过命令读取，
 未改产品代码、编译策略或概念 ID）。范围只覆盖 #437 的隔离实测、脱敏样例与记录；不合并、不关闭 Issue。
 
 ## 1. 环境与实际版本
@@ -72,7 +72,7 @@ LORE_LIBRARY_MODEL_VARIANT=low LORE_LIBRARY_MODEL_TIMEOUT_S=240 \
 
 ## 3. 真实编译器生成 Wiki 与关系产物
 
-审批前、待审来源在库中已存在时，对供暖库调用真实编译：
+审批前、待审来源在库中已存在时（合并目标分支前的 `ee08008` 上），对供暖库调用真实编译：
 
 ```sh
 POST /v1/libraries/65a4c8c7-2e48-4c69-8492-b5d185c3c873/wiki/generate
@@ -106,7 +106,9 @@ Content-Type: application/json
 ## 4. 审批前后两次手动重建（真实 LightRAG 9628）
 
 两次均通过真实页面表单 `POST /page/networks/{id}/rebuild`（同源 `Origin`，同步等待完成，HTTP 303）。
-构建清单来自数据库 `network_index_build` / `network_index_document`：
+构建清单来自数据库 `network_index_build` / `network_index_document`。审批前第 1 版与审批后第 2 版重建都在合并
+`9985ba2` 之前的 `ee08008` 上执行；合并后只在 `9985ba2` 上重启服务复跑页面、图谱、查询与单测，未重跑重建
+（见第 6、8 节）：
 
 | 项 | 审批前（第 1 版） | 审批后（第 2 版） |
 |---|---|---|
@@ -117,7 +119,7 @@ Content-Type: application/json
 | 入索引文档 | 两库各 1 份已批准原始原文（`heating-notes.md`、`garden-notes.md`） | 已批准原始原文 3 份 + Wiki 1 份 + `lore/relations.jsonl` 1 份 |
 | `skipped` | ① `wiki wiki/concepts/chengchuan-night-heating-maintenance.md`，`reason = unapproved_source`；② `relations lore/relations.jsonl`，`reason = article_excluded`，`dropped_rows = 5`（文章引用了未批准来源，整份关系行均未入索引） | `[]` |
 | `source-unverified` | 0 条（本次未改已批准来源） | 0 条 |
-| LightRAG 文档状态 | 重建后确认 `status_counts.all = 2`、`processed = 2` | `status_counts.all = 5`、`processed = 5`、`failed = 0`；第 1 版 2 份已按设计 `deleted_at` 清理 |
+| LightRAG 文档状态 | 当时手工查询 LightRAG `/documents/status_counts` 返回 HTTP 200，但该响应未保存；审批前只入索引两份已批准原文，以第 1 版构建清单（2/2 成功）、`skipped` 与查询材料为证（`evidence/pre-rebuild.json` 的 `lightrag` 字段为脚本未带 `X-API-Key` 的 403，仅代表脚本请求失败，不代表 LightRAG 状态） | `status_counts.all = 5`、`processed = 5`、`failed = 0`（见 `evidence/lightrag-documents-post.json`）；第 1 版 2 份已按设计 `deleted_at` 清理 |
 | 证据 | `evidence/pre-rebuild.json`、`evidence/pre-network-page.html` | `evidence/post-rebuild.json`、`evidence/post-network-page.html`、`evidence/db-final.json`、`evidence/lightrag-documents-post.json` |
 
 审批前页面同时显示「索引已就绪」「第 1 版」「文档：成功 2/2，失败 0」以及「跳过的内容：wiki …（unapproved_source）、
@@ -138,7 +140,8 @@ relations lore/relations.jsonl（article_excluded）」。审批后页面显示�
 - 页面文本中出现：`arrayappr437a` 1 次、`gardenappr437c` 3 次；**专属待审标记 `mainpending437b` 0 次、
   「90 天」0 次**；待审来源的新增节点/关系（如备用蓄热水箱、检修规定、90 天周期）均未出现。
 - LightRAG 内部实体名与描述由模型用英文抽取，故中文实体字面如「聚热阵列」在图中为 0 次，标记以设备编号
-  与英文描述核对；审批前 LightRAG 只有 2 份已批准原文文档（`all = 2`、`processed = 2`），
+  与英文描述核对；审批前第 1 版构建清单只有 2 份已批准原文文档（`documents_total = 2`、`documents_succeeded = 2`），
+  查询材料也只含这两篇原始文档（见 5.2；当时手工查询 `/documents/status_counts` 返回 HTTP 200，但响应未保存），
   待审原文、Wiki 与关系文档从未进入 LightRAG，也就不可能出现在图谱。
 
 ### 5.2 网络查询
@@ -162,8 +165,9 @@ GLM `glm-5.4`、`low`）对审批前第 1 版做 4 个问题；每个问题先�
 
 ## 6. 审批后：图谱、查询与回源
 
-审批后为重跑目标分支更新（`9985ba2`），停止旧服务、合并后在同一库根/同一 PG/同一 LightRAG 上重启服务，
-重新抓页面与图谱并重跑同一组 4 个真实问题。
+审批后第 2 版重建（472.21 s）与首次审批后页面/图谱抓取在合并目标分支前的 `ee08008`（服务 PID 64060）上完成；
+合并到 `9985ba2` 后停止旧服务、在同一库根/同一 PG/同一 LightRAG 上重启服务（PID 73811），未重跑审批后重建，
+只重新抓页面与图谱并重跑同一组 4 个真实问题。
 
 ### 6.1 图谱（合并后代码）
 
@@ -177,8 +181,8 @@ GLM `glm-5.4`、`low`）对审批前第 1 版做 4 个问题；每个问题先�
 - 出处链接分类：Wiki 出处 75 个、原始原文 `heating-notes` 42 个、`heating-maintenance` 31 个、
   `garden-notes` 25 个；另有指向 `/page/libraries/{id}/relations`（标题「澄川站夜间供暖库 · 关系」）的
   关系摘要出处，链接不带原始行号——见第 9 节观察。
-- 证据：`evidence/post-network-graph.html`（合并后在 `9985ba2` 抓取；合并前同页 `ee08008` 抓取结果同为
-  43 节点 / 136 边 / 同一批标记计数，存 `evidence/post-network-graph-ee08008.html`）。
+- 证据：`evidence/post-network-graph.html`（合并后在 `9985ba2` 抓取）；合并前 `ee08008` 抓取结果同为
+  43 节点 / 136 边 / 同一批标记计数（存 `evidence/post-network-graph-ee08008.html`，由 `post-rebuild.json` 记录）。
 
 ### 6.2 网络查询与原文行回源（合并后代码）
 
@@ -279,9 +283,12 @@ GLM `glm-5.4`、`low`）对审批前第 1 版做 4 个问题；每个问题先�
 - 未验或限制：
   - 目标分支在实测中途从 `ee08008` 前进到 `9985ba2`（`4c01212` 只改图谱关系中「无自身出处边」的过滤）。
     审批前的真实图谱页在 `ee08008` 抓取；未在 `9985ba2` 上重新从零造一份审批前构建（需再编译+重建）。
-    判断依据：审批前 LightRAG 实测只有 2 份已批准原文（`status_counts.all = 2`），待审原文/Wiki/关系文档
-    从未写入 LightRAG；`4c01212` 只减少「无自身出处的边」，不会让不存在的待审派生内容出现。
-    审批后的页面、图谱、查询与两条单测均在合并后的 `9985ba2` 上重新执行。
+    判断依据：审批前第 1 版构建清单只有 2 份已批准原文（`documents_total = 2`、`documents_succeeded = 2`），
+    查询材料也只含这两篇原始文档（见 5.2；当时手工查询 `/documents/status_counts` 返回 200 但响应未保存），
+    待审原文/Wiki/关系文档从未写入 LightRAG；`4c01212` 只减少「无自身出处的边」，不会让不存在的待审派生内容出现。
+  - 审批后第 2 版重建（472.21 s）及首次审批后页面/图谱抓取在合并前 `ee08008` 上完成；合并到 `9985ba2` 后
+    只重启服务复跑页面、图谱、查询与单测，未在 `9985ba2` 重跑审批后重建（`4c01212` 只改图谱过滤）。
+    审批后的页面、图谱、查询与单测均在 `9985ba2` 上重新执行。
   - 未验证：已批准来源之后被过期/取代/改动时的 `source-unverified` 跳过；多知识网并发重建；
     超过 200 节点/邻接节点的图谱分页上限；移动端窄屏；真实用户资料（不在本单范围）。
   - 个人库提问只在审批前对无关已批准库验证一次；未在审批后重复个人库提问（个人库读取与 API 不依赖知识网）。
@@ -304,7 +311,7 @@ GLM `glm-5.4`、`low`）对审批前第 1 版做 4 个问题；每个问题先�
    其中 1 条 `concept-relation`（n=2）自身证据只引用已批准来源，但因所属文章引用了待审来源而整篇不入选，
    关系行随之全部跳过；报告未逐行列出被跳过关系。符合「文章与全部证据来源均需准入」的既有规则，记录供核对；
    如需精确定位未入索引的关系行，可从 `network_index_build.skipped` 的汇总与文章原因推断。
-4. **（流程观察）开工时目标分支已比任务给基线前进 2 个提交（`4c01212`/`9985ba2`）。** 已在合并后复跑必跑单测、
+4. **（流程观察）实测中途目标分支已比任务给基线前进 2 个提交（`4c01212`/`9985ba2`；时间线：setup 20:53，4c01212 20:55、9985ba2 20:59）。** 已在合并后复跑必跑单测、
    `test_pages.py` 与审批后真机观察；未修改任何产品代码、测试或编译策略。
 5. 未发现产品缺陷：待审原文及其 Wiki/关系均未在审批前进入索引、图谱或查询；批准并重建后全部可用且回源正确。
 
@@ -321,7 +328,7 @@ Wiki 文章及 3 条有依据 `concept-relation`（未手写、未走 raw 回退
   并回源到原始原文行，回答引用带 `cited_by` 与真实行号；关系摘要不能被当作原文证据（`unverifiable-document` 拒绝）；
   图谱展示待审获批后的新增内容及两类出处。
 - 必跑单测在 `ee08008` 与合并后的 `9985ba2` 均 1 passed、exit 0；`tests/network/test_pages.py` 7 passed。
-- 未验项见第 8 节（主要为 `source-unverified` 场景、审批前图谱未在 `9985ba2` 重造构建）。
+- 未验项见第 8 节（主要为 `source-unverified` 场景、审批前图谱未在 `9985ba2` 重造构建、审批后重建未在 `9985ba2` 重跑）。
 
 本文只新增文档，未改产品代码、编译策略或概念 ID；不合并 PR、不关闭 Issue。
 
@@ -348,10 +355,36 @@ LORE_LIBRARY_LLM_BASE_URL=https://open.bigmodel.cn/api/coding/paas/v4 \
 LORE_LIBRARY_TOKEN_COMMAND='cat /Users/kover/.config/stellatopia/secrets/glm.key' \
 LORE_LIBRARY_MODEL_VARIANT=low LORE_LIBRARY_MODEL_TIMEOUT_S=240 \
 .venv/bin/python /private/tmp/lore-kn-437/scripts/observe.py pre
-# 7. 页面批准待审来源（POST /page/networks/{id}/approve，form: library_id/source_id/version）
-# 8. 审批后重建（约 472 s）与查询（合并目标分支后重启服务再复跑 observe.py post）
+# 7. 页面批准待审来源（POST /page/networks/{id}/approve，form: library_id/source_id/version，303）
+# 8. 审批后重建（约 472 s）与首次页面/图谱抓取（本次在合并前 ee08008 上执行）
 uv run python /private/tmp/lore-kn-437/scripts/rebuild.py post
-# 9. 单测
+# 9. 目标分支更新后合并、停止旧 8794 服务并重启（本次快进到 9985ba2；旧 PID 64060 停止，新 PID 73811）
+git fetch origin && git merge origin/feature/knowledge-network
+kill $(cat /private/tmp/lore-kn-437/server.pid)   # 等待 8794 端口不再响应
+env LORE_LIBRARY_STORAGE=files LORE_LIBRARY_HOST=127.0.0.1 LORE_LIBRARY_PORT=8794 \
+LORE_LIBRARY_ROOT=/private/tmp/lore-kn-437/libraries \
+LORE_LIBRARY_RUNTIME_DIR=/private/tmp/lore-kn-437/runtime \
+LORE_LIBRARY_QMD_BIN=/opt/homebrew/bin/qmd \
+LORE_LIBRARY_NETWORK_DATABASE_URL=postgresql://postgres@127.0.0.1:5434/lore_kn_437 \
+LORE_LIBRARY_LIGHTRAG_URL=http://127.0.0.1:9628 \
+LORE_LIBRARY_LIGHTRAG_KEY_COMMAND='cat /Users/kover/.config/stellatopia/secrets/lightrag.key' \
+LORE_LIBRARY_LIGHTRAG_TIMEOUT_S=120 LORE_LIBRARY_LIGHTRAG_POLL_TIMEOUT_S=2400 \
+LORE_LIBRARY_MODEL=zhipuai-coding-plan/glm-5.4 \
+LORE_LIBRARY_LLM_BASE_URL=https://open.bigmodel.cn/api/coding/paas/v4 \
+LORE_LIBRARY_TOKEN_COMMAND='cat /Users/kover/.config/stellatopia/secrets/glm.key' \
+LORE_LIBRARY_MODEL_VARIANT=low LORE_LIBRARY_MODEL_TIMEOUT_S=240 \
+  .venv/bin/python -m lore_library >> /private/tmp/lore-kn-437/server.log 2>&1 &
+echo $! > /private/tmp/lore-kn-437/server.pid
+# 10. 合并后重新抓审批后页面/图谱（GET /page/networks/{id} 与 /page/networks/{id}/graph?nodes=200&neighbors=200，
+#     本次存为 evidence/post-network-page.html、evidence/post-network-graph.html），并复跑审批后查询（约 20 s）
+PYTHONPATH="$PWD" LORE_LIBRARY_LIGHTRAG_URL=http://127.0.0.1:9628 \
+LORE_LIBRARY_LIGHTRAG_KEY_COMMAND='cat /Users/kover/.config/stellatopia/secrets/lightrag.key' \
+LORE_LIBRARY_MODEL=zhipuai-coding-plan/glm-5.4 \
+LORE_LIBRARY_LLM_BASE_URL=https://open.bigmodel.cn/api/coding/paas/v4 \
+LORE_LIBRARY_TOKEN_COMMAND='cat /Users/kover/.config/stellatopia/secrets/glm.key' \
+LORE_LIBRARY_MODEL_VARIANT=low LORE_LIBRARY_MODEL_TIMEOUT_S=240 \
+.venv/bin/python /private/tmp/lore-kn-437/scripts/observe.py post
+# 11. 单测
 LORELIBRARY_TEST_ADMIN_URL='postgresql://postgres@127.0.0.1:5434/postgres' \
   uv run pytest -q -n 0 tests/network/test_query.py -k wiki
 LORELIBRARY_TEST_ADMIN_URL='postgresql://postgres@127.0.0.1:5434/postgres' \
