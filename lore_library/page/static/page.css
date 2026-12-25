@@ -481,3 +481,74 @@ body {
   border: 1px solid var(--line);
   padding: 0.3rem 0.6rem;
 }
+
+.home-ask {
+  max-width: 54rem;
+  margin: 1rem 0 1.5rem;
+}
+
+.home-form label {
+  display: block;
+  margin-bottom: 0.3rem;
+}
+
+.home-form textarea {
+  display: block;
+  width: 100%;
+  font: inherit;
+  margin-bottom: 0.4rem;
+}
+
+.chat {
+  display: flex;
+  flex-direction: column;
+  gap: 0.75rem;
+  margin: 0.75rem 0 1rem;
+}
+
+.chat-question {
+  align-self: flex-end;
+  margin-left: auto;
+  max-width: 80%;
+  padding: 0.5rem 0.75rem;
+  border: 1px solid var(--line);
+  border-radius: 0.6rem;
+  background: var(--highlight);
+}
+
+.chat-question .question {
+  margin: 0;
+}
+
+.chat-answer {
+  align-self: flex-start;
+  margin-right: auto;
+  max-width: 90%;
+  width: 100%;
+}
+
+.selected-scope {
+  border: 1px solid var(--line);
+  padding: 0.3rem 0.6rem;
+}
+
+.scope-chooser {
+  margin: 0.75rem 0;
+}
+
+.scope-choices ul {
+  list-style: none;
+  padding-left: 0;
+}
+
+.scope-choices li {
+  margin: 0.3rem 0;
+}
+
+.scope-kind {
+  color: var(--muted);
+}
+
+.network-build {
+  color: var(--muted);
+}

@@ -86,12 +86,99 @@ def unsupported_page(path):
     return document(path, unsupported_body(path))
 
 
+def _home_mention(marker, name):
+    if any(character.isspace() or character in '@#"\\' for character in name):
+        escaped = name.replace("\\", "\\\\").replace('"', '\\"')
+        return f'{marker}"{escaped}"'
+    return f"{marker}{name}"
+
+
+def _home_form(message):
+    return (
+        '<form method="post" action="/page/ask" class="form home-form" data-waiting="#home-ask-waiting">\n'
+        '<label for="home-message">问题</label>\n'
+        f'<textarea id="home-message" name="message" rows="3" required>{escape(message)}</textarea>\n'
+        '<button type="submit">提问</button>\n'
+        '<span id="home-ask-waiting" class="waiting"></span>\n'
+        '<p class="form-note">用 @库名 指定一个或两个个人库，用 #知识网名 指定一个知识网；'
+        "也可以直接写出名字。</p>\n"
+        "</form>"
+    )
+
+
+def _home_chooser(chooser):
+    """The candidates of an unclear or duplicated scope; each button runs that one scope."""
+    choices = []
+    for item in chooser["candidates"]:
+        kind = "个人库" if item.kind == "library" else "知识网"
+        detail = f"（{item.name}）" if item.name and item.name != item.label else ""
+        choices.append(
+            '<li><button type="submit" name="scope" value="'
+            f'{escape(item.value)}">{escape(item.label)} '
+            f'<span class="scope-kind">{kind}{escape(detail)}</span></button></li>'
+        )
+    listing = (
+        '<p class="empty">没有可选的个人库或知识网。</p>'
+        if not choices
+        else (
+            '<form method="post" action="/page/ask" class="scope-choices">\n'
+            f'<input type="hidden" name="question" value="{escape(chooser["question"])}">\n'
+            "<ul>\n" + "\n".join(choices) + "\n</ul>\n"
+            "</form>"
+        )
+    )
+    return (
+        '<section class="scope-chooser">\n'
+        f'<p class="scope-message">{escape(chooser["message"])}</p>\n'
+        f"{listing}\n"
+        "</section>"
+    )
+
+
+def _home_exchange(exchange):
+    """One exchange of the home dialog: the question on the right, the answer on the left."""
+    body = exchange["body"]
+    status = body.get("grounding_status") or ""
+    label = ANSWER_STATUS.get(status, status)
+    parts = [
+        '<section class="home-answer">',
+        f'<p class="selected-scope">已选范围：{escape(exchange["scope_label"])}</p>',
+        '<div class="chat">',
+        '<div class="chat-question">',
+        f'<p class="question">问题：{escape(exchange["question"])}</p>',
+        "</div>",
+        '<div class="chat-answer">',
+        f'<p class="answer-status {escape(status)}">{escape(label)}</p>',
+        f'<div class="answer markdown">{render.markdown_html(body.get("answer") or "")}</div>',
+        "<h2>出处</h2>",
+        _references_html(body.get("references") or [], exchange["titles"]),
+    ]
+    articles = _articles_html(body.get("articles") or [], exchange["titles"], show_library=True)
+    if articles:
+        parts.append(articles)
+    if body.get("run_id"):
+        parts.append(f'<p class="run-id">处理记录：{escape(body["run_id"])}</p>')
+    if body.get("build_id"):
+        parts.append(f'<p class="network-build">知识网索引：第 {escape(body.get("generation"))} 版</p>')
+    parts.extend(["</div>", "</div>", "</section>"])
+    return "\n".join(parts)
+
+
 def libraries_page(
-    items, warnings=(), archived=(), archived_warnings=(), preselected_network=None, pending_query=""
+    items,
+    warnings=(),
+    archived=(),
+    archived_warnings=(),
+    preselected_network=None,
+    pending_query="",
+    message=None,
+    exchange=None,
+    chooser=None,
 ):
     """The list of libraries: name, description, source count and article count; the libraries
     archived, each with its restore form; the form of a new library and the link to the page that
-    adopts a directory of llm-wiki (LL-204)."""
+    adopts a directory of llm-wiki (LL-204). The home dialog (issue #360) is the one search
+    entry: it asks one or two personal libraries or one knowledge network."""
     rows = []
     for item in items:
         href = f"/page/libraries/{item['id']}"
@@ -134,10 +221,24 @@ def libraries_page(
         )
     if pending_query:
         selected += f'<p class="pending-query">待检索词：{escape(pending_query)}</p>\n'
+    if message is None:
+        if preselected_network is not None:
+            message = _home_mention("#", preselected_network["name"])
+            if pending_query:
+                message += f" {pending_query}"
+        else:
+            message = pending_query
+    dialog = ['<section class="home-ask">', "<h2>提问</h2>"]
+    if exchange is not None:
+        dialog.append(_home_exchange(exchange))
+    if chooser is not None:
+        dialog.append(_home_chooser(chooser))
+    dialog.append(_home_form(message))
+    dialog.append("</section>")
     return document(
         "知识库",
         f"<h1>知识库</h1>\n{selected}{listing}\n{warning_html}\n"
-        f"{archived_section(archived, archived_warnings)}\n{create_form}",
+        f"{archived_section(archived, archived_warnings)}\n" + "\n".join(dialog) + "\n" + create_form,
     )
 
 
@@ -1176,10 +1277,67 @@ def compile_result_page(library_id, report):
     return document("编译结果", "\n".join(parts))
 
 
+def _references_html(references, library_titles, default_library_id=None):
+    """The references of an answer, each linked back to the lines of the original source."""
+    if not references:
+        return '<p class="empty">没有出处。</p>'
+    parts = ['<ul class="references">']
+    for reference in references:
+        library_id = default_library_id or reference.get("library_id") or ""
+        library_title = library_titles.get(library_id, "")
+        path = reference.get("path") or ""
+        start = reference.get("start_line")
+        end = reference.get("end_line")
+        href = view_url(library_id, path, start=start, end=end) if library_id else ""
+        if href and reference.get("file_line_start") is not None:
+            href += f"#L{reference['file_line_start']}"
+        lines = f"第 {start} 行" if start == end else f"第 {start}–{end} 行"
+        page = reference.get("page")
+        page_text = f"，第 {page} 页" if page is not None else ""
+        badge = ""
+        if reference.get("status") in ("superseded", "expired"):
+            css = escape(reference["status"])
+            text = "被取代" if reference["status"] == "superseded" else "过期"
+            badge = f' <span class="badge {css}">{text}</span>'
+        title = reference.get("title") or path.rsplit("/", 1)[-1]
+        title_html = _link(title, href) if href else escape(title)
+        where = f"{escape(library_title)} · " if library_title else ""
+        parts.append(
+            '<li class="reference">'
+            f'<p class="reference-where">{where}{title_html}{badge} · {escape(lines + page_text)}</p>'
+            f'<pre class="reference-text">{escape(reference.get("text") or "")}</pre>'
+            "</li>"
+        )
+    parts.append("</ul>")
+    return "\n".join(parts)
+
+
+def _articles_html(articles, library_titles, default_library_id=None, *, show_library=False):
+    """The Wiki articles an answer used, linked to their library pages."""
+    if not articles:
+        return ""
+    parts = ["<h2>用到的文章</h2>", '<ul class="used-articles">']
+    for article in articles:
+        library_id = default_library_id or article.get("library_id") or ""
+        path = article.get("path") or ""
+        title = article.get("title") or path
+        href = view_url(library_id, path) if library_id else ""
+        title_html = _link(title, href) if href else escape(title)
+        prefix = ""
+        if show_library:
+            library_title = library_titles.get(library_id, "")
+            if library_title:
+                prefix = f"{escape(library_title)} · "
+        parts.append(f"<li>{prefix}{title_html}</li>")
+    parts.append("</ul>")
+    return "\n".join(parts)
+
+
 def ask_result_page(library_id, library_title, body):
     """The result of an ask: question, answer, references and the articles used."""
     status = body.get("grounding_status") or ""
     label = ANSWER_STATUS.get(status, status)
+    titles = {library_id: library_title}
     parts = [
         '<section class="ask-result">',
         "<h1>提问结果</h1>",
@@ -1187,44 +1345,9 @@ def ask_result_page(library_id, library_title, body):
         f'<p class="answer-status {escape(status)}">{escape(label)}</p>',
         f'<div class="answer markdown">{render.markdown_html(body.get("answer") or "")}</div>',
         "<h2>出处</h2>",
+        _references_html(body.get("references") or [], titles, library_id),
+        _articles_html(body.get("articles") or [], titles, library_id),
     ]
-    references = body.get("references") or []
-    if not references:
-        parts.append('<p class="empty">没有出处。</p>')
-    else:
-        parts.append('<ul class="references">')
-        for reference in references:
-            path = reference.get("path") or ""
-            start = reference.get("start_line")
-            end = reference.get("end_line")
-            href = view_url(library_id, path, start=start, end=end)
-            if reference.get("file_line_start") is not None:
-                href += f"#L{reference['file_line_start']}"
-            lines = f"第 {start} 行" if start == end else f"第 {start}–{end} 行"
-            page = reference.get("page")
-            page_text = f"，第 {page} 页" if page is not None else ""
-            badge = ""
-            if reference.get("status") in ("superseded", "expired"):
-                css = escape(reference["status"])
-                text = "被取代" if reference["status"] == "superseded" else "过期"
-                badge = f' <span class="badge {css}">{text}</span>'
-            title = reference.get("title") or path.rsplit("/", 1)[-1]
-            parts.append(
-                '<li class="reference">'
-                f'<p class="reference-where">{escape(library_title)} · '
-                f"{_link(title, href)}{badge} · {escape(lines + page_text)}</p>"
-                f'<pre class="reference-text">{escape(reference.get("text") or "")}</pre>'
-                "</li>"
-            )
-        parts.append("</ul>")
-    articles = body.get("articles") or []
-    if articles:
-        parts.append("<h2>用到的文章</h2>")
-        parts.append('<ul class="used-articles">')
-        for article in articles:
-            href = view_url(library_id, article.get("path") or "")
-            parts.append(f"<li>{_link(article.get('title') or article.get('path'), href)}</li>")
-        parts.append("</ul>")
     if body.get("run_id"):
         parts.append(f'<p class="run-id">处理记录：{escape(body["run_id"])}</p>')
     parts.append(f'<p><a class="back" href="/page/libraries/{escape(library_id)}">回到库</a></p>')
