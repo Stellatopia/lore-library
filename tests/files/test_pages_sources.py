@@ -198,6 +198,16 @@ def test_an_empty_library_says_so(env):
     assert f'href="/page/libraries/{library_id}"' in body
 
 
+def test_an_empty_upload_submission_is_refused_without_writing(env):
+    client, library_id, library = env
+    before = library.revision()
+    response = post(client, f"/page/libraries/{library_id}/sources", files={"type": (None, "notes")})
+    assert response.status_code == 422, response.text
+    assert "invalid-input" in response.text
+    assert library.revision() == before
+    assert client.get(f"/v1/libraries/{library_id}/sources").json()["items"] == []
+
+
 # ---- the upload limit on both entries ---------------------------------------------------------
 
 
