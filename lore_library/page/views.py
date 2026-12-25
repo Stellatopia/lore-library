@@ -1635,6 +1635,45 @@ def _network_index_summary(status, index_error=None):
     return "\n".join(lines)
 
 
+def _network_upload_feedback(feedback):
+    if not feedback:
+        return ""
+    link = _link(f"打开个人库：{feedback['label']}", f"/page/libraries/{feedback['library_id']}")
+    if feedback["status"] == "approved":
+        text = f"文件已在库中（未重复写入），且本知识网已批准；本次没有新建待审项。{link}"
+    elif feedback["saved"]:
+        text = (
+            "上传成功：文件已保存到上传库并登记为待审，当前尚不可检索；批准后才会计入索引，"
+            f"所有关联知识网批准后自动增量更新。{link}"
+        )
+    else:
+        text = f"文件已在库中（未重复写入），待审项已存在，当前尚不可检索。{link}"
+    return f'<p class="notice network-upload-feedback">{text}</p>'
+
+
+def _network_upload_section(base, feedback):
+    options = "".join(f'<option value="{escape(kind)}">{escape(kind)}</option>' for kind in RAW_TYPES)
+    return (
+        '<section class="network-upload" id="network-upload">\n<h2>上传来源</h2>\n'
+        f"{_network_upload_feedback(feedback)}\n"
+        f'<form method="post" action="{base}/upload" enctype="multipart/form-data" '
+        'data-waiting="#network-upload-waiting">\n'
+        '<input type="file" name="file" required>\n'
+        '<label>目录 <select name="type">\n'
+        '<option value="">按扩展名自动</option>\n'
+        f"{options}\n</select></label>\n"
+        '<label>有效期从 <input type="date" name="valid_from"></label>\n'
+        '<label>有效期到（含当天） <input type="date" name="valid_until"></label>\n'
+        '<label>原因 <input type="text" name="reason" maxlength="500"></label>\n'
+        '<button type="submit">上传</button>\n'
+        '<span id="network-upload-waiting" class="waiting"></span>\n'
+        '<p class="form-note">文件保存到本知识网的上传库（首次有效上传时创建并绑定，不由客户端'
+        "指定库）；上传成功后只登记待审，当前尚不可检索，所有关联知识网批准后才会自动更新索引。"
+        "</p>\n"
+        "</form>\n</section>"
+    )
+
+
 def network_page(
     network,
     labels,
@@ -1644,6 +1683,7 @@ def network_page(
     status,
     *,
     index_error=None,
+    upload_feedback=None,
 ):
     """The management page of one knowledge network: its libraries, pending sources, the index
     state and the form that goes to the home page to search this network."""
@@ -1741,6 +1781,7 @@ def network_page(
         f"{search}\n"
         '<section class="network-libraries-section">\n<h2>关联库</h2>\n'
         f"{libraries_listing}\n{add_library}\n{refresh}\n</section>\n"
+        f"{_network_upload_section(base, upload_feedback)}\n"
         f"{pending_section}\n"
         '<section class="network-index">\n<h2>索引更新</h2>\n'
         f"{_network_index_summary(status, index_error)}\n{rebuild}\n</section>"
