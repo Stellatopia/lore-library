@@ -10,7 +10,8 @@
 | 项 | 实际值 |
 |---|---|
 | 工作树 | `/Users/kover/WorkSpace/Stellatopia/.worktrees/lore-kn-359-real` |
-| 提交 SHA | `334d2d8b670f10e830def32ae4f20379a6a36495`（`kn/359-real-pages`） |
+| 被测产品代码提交 | `334d2d8b670f10e830def32ae4f20379a6a36495`（`origin/feature/knowledge-network`，`kn/359-real-pages` 的基线） |
+| 文档提交 | 本文件所在分支 `kn/359-real-pages` 的提交（首版 `9c1219448376ba41492f89a1033858d3b1cfcd52`，本次审阅修订后为分支最新提交）；只改文档，产品代码仍为上述基线 |
 | LoreLibrary 服务 | 真实 HTTP 进程，`python tools/start_local.py`，`files` 存储，`127.0.0.1:8791`（PID 记录在 `/private/tmp/lore-kn-359-real/server.pid`） |
 | 库根 / 运行目录 | `/private/tmp/lore-kn-359-real/libraries`、`/private/tmp/lore-kn-359-real/runtime`（真实路径，不用 `/tmp` 符号链接） |
 | LightRAG 容器 | `lightrag-kn-pages`（主控预先启动，全程未重启/删除），`127.0.0.1:9625`，镜像 `ghcr.io/hkuds/lightrag:v1.5.8` |
@@ -94,9 +95,10 @@ LORE_LIBRARY_LIGHTRAG_POLL_TIMEOUT_S=1500
 8. 重建结束返回管理页：显示「索引已就绪」「第 1 版」「文档：成功 6/6，失败 0」
    「上次完成：2026-12-25T07:43:48.687077Z」（截图 `08-network-after-rebuild.png`）。
    数据库 `network_index_build` 记录：`started_at 07:37:18.163481+00`、
-   `finished_at 07:43:48.687077+00`，实际耗时 **390.52 s**（6 分 30.5 秒），6 份文档全部 `processed`。
+   `finished_at 07:43:48.687077+00`，以 DB 起止时间计实际耗时 **390.52 s**（6 分 30.5 秒）；
+   浏览器观测区间为步骤时间戳 15:37:20→15:43:48（388 s），以 DB 390.52 s 为准。6 份文档全部 `processed`。
    （临时脚本记录的 `elapsed_s=2.14` 是脚本等待时机问题：`wait_for_load_state` 在旧文档上提前
-   返回；实际耗时以数据库起止时间与步骤时间戳 15:37:20→15:43:48 为准，不是产品缺陷。）
+   返回；不是产品缺陷。）
 9. 点「查看图谱」进入 `/page/networks/{id}/graph`（截图 `09-graph-initial.png`）：
    - 显示「图谱已就绪」；初始 `article.graph-node` 数量为 **10**，可见关系 `li.graph-edge` 15 条；
    - 点「显示更多节点」3 次（每次 +10 节点，链接为 `?nodes=20/30/35` 形态），最终显示全部
@@ -122,8 +124,8 @@ LORE_LIBRARY_LIGHTRAG_POLL_TIMEOUT_S=1500
 `synthetic-kn-359-cap`（编号 `d964dead-aee7-410b-8041-652c351a2c43`），选择个人库甲（首次选库
 自动纳入全部 4 篇），点「重建 / 更新索引」。脚本 `cap_walkthrough.py`，截图 `17`–`20`。
 
-- 真实重建耗时 **922.91 s**（15 分 22.9 秒；`network_index_build`: `started_at
-  07:46:30.372+00`、`finished_at 08:01:52.830+00`），文档成功 4/4、失败 0，无错误
+- 真实重建耗时：脚本墙钟 **922.91 s**；DB 起止 `07:46:30.372+00`→`08:01:52.830+00` 为
+  **922.46 s**（两者差 0.45 s 为页面导航与脚本计时边界）。文档成功 4/4、失败 0，无错误
   （截图 `17-cap-network-after-rebuild.png`）。
 - 重建后 LightRAG 共享工作区 `GET /graphs` 返回 607 节点 / 854 边（`is_truncated: false`）；
   按该网络当前构建 4 份文档过滤后，图谱页实际有 **583 节点 / 814 条唯一边**
@@ -135,12 +137,18 @@ LORE_LIBRARY_LIGHTRAG_POLL_TIMEOUT_S=1500
   （输入校验，不是页面链接会生成的请求）。
 - 相邻节点上限：实测最大邻接节点数为 78（中心实体卡片显示 10 条关系与展开链接，展开后 38 条，
   未超过 200），因此「最多显示前 200 个相邻节点」在真实数据下没有触发；这是数据规模所致的
-  未观测项，不是失败。
+  未观测项，不是失败。说明：`20-cap-hub-card.png` 与 `19-cap-graph-200-nodes.png` 是同一页面
+  （`?nodes=200`），hub 展开后的 38 条只在 `cap_walkthrough.json` 的 `hub_final` 记录中，没有另存截图。
 - 共享工作区观察：LightRAG 的 `/graphs` 是整体工作区数据，页面按当前构建文档和已批准映射过滤。
   加入目录文档并重建上限网络后，主网络仍为 35 个节点，但边数从 58 变为 60：其中 2 条边
   （`海鸥码头 -> 蓝鲸计划`、`赤陶实验室 -> 青禾物流`）的原始 `file_path` 指向上限网络新代的
-  文档 `stellatopia-item-fd0e5...-g1`，因当前构建无出处而走了 `graph.py` 的端点出处回退，仍以
-  主网络节点出处显示。内容与主网络来源文本一致，但出处不是该边原始归属，属于轻微来源归属偏差。
+  文档 `stellatopia-item-fd0e59c2ed9bee83908e3045-g1`，因当前构建无出处而走了 `graph.py` 的端点
+  出处回退，仍以主网络节点出处显示。证据：
+  `/private/tmp/lore-kn-359-real/evidence/shared_workspace_edges.json`（复现命令：
+  `.venv/bin/python /private/tmp/lore-kn-359-real/scripts/shared_workspace_edges.py`），
+  其中 `synthetic-kn-359` 为 35 节点 / 60 条唯一边 / 2 条端点回退边，`synthetic-kn-359-cap` 为
+  583 节点 / 814 条唯一边 / 4 条端点回退边。内容与主网络来源文本一致，但出处不是该边原始归属，
+  属于轻微来源归属偏差。
 
 ### 3.3 失败状态（真实不可达 LightRAG）
 
@@ -161,6 +169,32 @@ LORE_LIBRARY_LIGHTRAG_POLL_TIMEOUT_S=1500
 
 至此真实观察到四种页面状态：无数据（未重建）、运行中（重建中轮询）、读取图谱失败、重建失败；
 此外主流程为成功就绪。之后已停止该离线服务。
+
+### 3.4 审阅补充实测：待审来源不进真实图谱、新客户端读回一致、路由测试
+
+为补齐 #359「新客户端读回一致，待审内容不在图中」的验收点，重新启动在线服务（9625）后执行：
+
+1. **已归档/已有图谱后新增待审来源**（脚本 `review_supplement.py`）：在主网络 `synthetic-kn-359`
+   已「索引已就绪」后，向个人库乙上传新合成来源 `pending-check.md`（唯一标记 `pendingonly-359x`，
+   实体「待审专用码头」），在管理页点「刷新待审来源」：出现「待审来源（2）」——个人库甲
+   `beichen-catalog.md`（此前只在上限网络批准，主网络仍是待审）与个人库乙 `pending-check.md`；
+   两库徽章均为「已批准 3 篇 待审 1 篇」（截图 `21-network-pending-after-ready.png`）。
+2. **待审内容不在真实图谱**：刷新后打开主网络图谱页，仍显示「图谱已就绪」，默认首屏 10 个节点；
+   页面 HTML 与文本都不含 `pendingonly-359x`、`待审专用码头`，也不含主网络中待审的目录内容
+   `北辰总站`/`Beichen`/`站点-001`（截图 `22-graph-after-pending.png`）。直接调用真实 LightRAG
+   `/graphs` 得到 607 节点 / 854 边：`pendingonly-359x` 与「待审专用码头」完全不存在（未送进
+   LightRAG）；`北辰总站` 存在，但因为只在其他网络批准，主网络页面把它过滤掉了。
+3. **全新 HTTP 客户端读回一致**（脚本 `new_client_readback.py`，独立 Python 进程 + `urllib`，
+   无浏览器 cookie/session）：`GET /page/networks` 找到同名网络后，`GET /page/networks/{id}`
+   返回 200，含网络名 `synthetic-kn-359`、个人库甲/乙、2 个「已批准 3 篇」、2 个「待审 1 篇」、
+   「待审来源（2）」、`pending-check.md`、`beichen-catalog.md`、「索引已就绪」、「文档：成功 6/6，
+   失败 0」；`GET /page/networks/{id}/graph?nodes=35` 返回 200，含「图谱已就绪」、35 个
+   `graph-node`、115 行 `graph-edge`，且不含待审内容。结果存
+   `evidence/new_client_readback.json`，与浏览器页面/数据库一致。
+4. **路由测试**：在隔离 PG（5434，测试自建临时库与最小权限角色，未触碰 `lore_kn_359_real`）运行
+   `LORELIBRARY_TEST_ADMIN_URL='postgresql://postgres@127.0.0.1:5434/postgres' uv run pytest -q tests/network/test_pages.py`：
+   **4 passed in 14.47s**（该测试用本地 Fake LightRAG 替身覆盖路由、上限、状态与输入拒绝，
+   与本次真机走查互补；产品代码未改）。
 
 ## 4. 真实 `GET /graphs` 响应字段对照
 
@@ -196,24 +230,32 @@ LightRAG 工作区写入文档，`GET /graphs` 整体变为 607 节点 / 854 边
    `labels` 是 `[实体名]`，`properties.entity_type` 是类型（如 `event`、`organization`）。
    `graph.py` 优先取 `labels`，页面标签徽章与标题同名（如徽章「蓝鲸计划」、标题「蓝鲸计划」），
    类型信息未展示。最小复现：对当前图谱 `GET /graphs` 查看任一节点 `labels` 与
-   `properties.entity_type`。影响：展示冗余，非功能阻塞。
+   `properties.entity_type`。影响：展示冗余，非功能阻塞（低优先级展示问题）。
 2. **多文档合并的 `description`/`keywords` 中的字面 `<SEP>` 直接显示在页面上。** 同一实体或关系
    来自多份文档时，LightRAG 用 `<SEP>` 连接多段描述；图谱页 `graph-description` 与
-   `edge-relation` 原样显示 `&lt;SEP&gt;`（`?nodes=35` 页面出现 20 处）。最小复现：
+   `edge-relation` 原样显示 `&lt;SEP&gt;`：`evidence/graph-page-all.html` 中 **8 个节点描述
+   （共 26 处）与 12 条关系（共 15 处）合计 20 个元素、41 处字面 `<SEP>`**。最小复现：
    打开 `/page/networks/dfb778e3-424b-4a5c-86e9-0861afd55e2b/graph?nodes=35` 搜索 `<SEP>`。
-   影响：文案可读性，非功能阻塞。
+   证据文件来源命令：`curl -sS 'http://127.0.0.1:8791/page/networks/dfb778e3-424b-4a5c-86e9-0861afd55e2b/graph' -o /private/tmp/lore-kn-359-real/evidence/graph-page.html`
+   与 `curl -sS '.../graph?nodes=35' -o /private/tmp/lore-kn-359-real/evidence/graph-page-all.html`。
+   影响：文案可读性，非功能阻塞（内容已 HTML 转义，无 XSS）。
 3. **临时走查脚本的耗时记录（非产品问题）。** 主走查脚本的 `elapsed_s=2.14` 是 `wait_for_load_state`
    在旧文档提前返回导致；实际重建耗时以数据库起止时间 390.52 s 为准。
-4. **共享 LightRAG 工作区下边的跨网络出处回退。** 见 3.2：上限网络重建后，主网络图谱多出 2 条
-   `file_path` 只属于上限网络新代文档的边，因当前构建无出处而回退显示为主网络节点出处。
-   最小复现：同一 LightRAG 工作区让两个网络选同一库并分别重建，再查看主网络图谱；内容一致，
-   仅出处归属有偏差，非功能阻塞，但需注意 LightRAG 多网络共享图存储带来的跨网络影响。
+4. **共享 LightRAG 工作区下边的跨网络出处回退。** 见 3.2 与
+   `evidence/shared_workspace_edges.json`：上限网络重建后，主网络图谱多出 2 条 `file_path` 只属于
+   上限网络新代文档的边，因当前构建无出处而回退显示为主网络节点出处（上限网络本身也有 4 条端点
+   回退边）。最小复现：`shared_workspace_edges.py`（同一 LightRAG 工作区让两个网络选同一库并分别
+   重建，再按各网络当前构建过滤 `/graphs`）。内容一致，仅出处归属有偏差；属共享 LightRAG 工作区
+   部署边界（中优先级后续跟踪），非功能阻塞，不阻断 #359。
 
 ## 6. 失败、跳过与未验项
 
-- 失败：无产品主路径失败。主网络重建 6/6 成功（390.52 s），上限网络重建 4/4 成功（922.91 s）。
-  失败状态是故意把 LightRAG 地址指向未监听端口后由真实页面观察到的（读取图谱失败、重建失败各 1 次）。
+- 失败：无产品主路径失败。主网络重建 6/6 成功（DB 390.52 s），上限网络重建 4/4 成功（墙钟
+  922.91 s / DB 922.46 s）。失败状态是故意把 LightRAG 地址指向未监听端口后由真实页面观察到的
+  （读取图谱失败、重建失败各 1 次）。
 - 跳过：无浏览器步骤跳过。
+- 已补验（见 3.4）：已有图谱后新增待审来源经刷新不出现在真实图谱中；全新 HTTP 客户端读回
+  网络、映射与构建状态一致；`uv run pytest -q tests/network/test_pages.py` 4 passed in 14.47s。
 - 未验：
   - 未主动制造真实 LightRAG 处理中断（LLM 报错/超时）导致的 `processing_failed`；本次只验证了
     `insert_failed`（连接失败）和读取图谱失败两类失败状态。
@@ -230,17 +272,19 @@ LightRAG 工作区写入文档，`GET /graphs` 整体变为 607 节点 / 854 边
 - **#359 知识网管理页与图谱视图真机项：通过。** 用真实浏览器、真实 LoreLibrary HTTP 服务、真实
   隔离 PostgreSQL、真实 LightRAG v1.5.8（GLM 抽取）实际完成：建网、选两库、刷新发现待审并逐条
   审批、重建（6/6 成功，390.52 s）、图谱初始 10 节点与展开到 35、583 节点场景下展开到 200 并显示
-  上限提示且不产生 422、关系/节点出处链接打开原文、首页预选知识网并带待检索词、以及无数据/运行中/
-  读取图谱失败/重建失败四种状态的真实区分。真实 `/graphs` 的节点/边结构、`<SEP>` 多来源、
-  `is_truncated` 与 `graph.py` 解析一致。
-- 发现的问题都属展示层或轻微归属偏差（标签显示实体名而非类型、描述中字面 `<SEP>`、共享工作区
-  边的出处回退），不影响 #359 功能验收；建议后续单独处理。
+  上限提示且不产生 422、关系/节点出处链接打开原文、首页预选知识网并带待检索词、无数据/运行中/
+  读取图谱失败/重建失败四种状态的真实区分、已就绪后新增待审来源不进真实图谱、全新 HTTP 客户端
+  读回一致，且 `tests/network/test_pages.py` 4 项路由测试通过。真实 `/graphs` 的节点/边结构、
+  `<SEP>` 多来源、`is_truncated` 与 `graph.py` 解析一致。
+- 发现的问题 1、2 为低优先级展示问题（有 HTML 转义无 XSS，功能不受影响），问题 4 为共享 LightRAG
+  工作区部署边界（中优先级后续跟踪）；均不阻断 #359，建议后续单独处理。
 - 本结论仅覆盖 #359 页面与图谱真机项，不代表 #150 重建/查询在全部场景可用，也不合并、不关闭 Issue。
 
 ## 8. 清理与复现
 
-- 结束后已停止本次启动的 LoreLibrary 服务（端口 8791）；保留隔离 PostgreSQL 库
-  `lore_kn_359_real`（含主网络、上限网络与失败网络记录）和临时目录
+- 结束后已停止本次启动的 LoreLibrary 服务（端口 8791，含审阅补充实测后重启的一次）；保留隔离
+  PostgreSQL 库 `lore_kn_359_real`（含主网络、上限网络与失败网络记录；主网络留有待审的
+  `beichen-catalog.md` 与 `pending-check.md` 供复核“待审不进图谱”）和临时目录
   `/private/tmp/lore-kn-359-real/`（脚本、脱敏证据、截图）供复核；未重启/删除 LightRAG 容器
   `lightrag-kn-pages`，未触碰 9621–9624 容器、`lore_knowledge_net` 库或生产数据。
 - LightRAG 容器内保留了本次合成文档（`document_id` 可在 `network_index_document` 查询）；
