@@ -21,8 +21,12 @@ generation is never visible. A failed cleanup is recorded and retried by the nex
 personal library storage and API are never read, written or paused by this module.
 
 LightRAG returns ``<SEP>``-joined ``file_path`` values for entities and relationships found in
-several documents; ``query`` resolves each one to the current build's documents and refuses the
-whole response when any named document is not in the current trusted generation.
+several documents; ``query`` resolves each one against the current trusted generation. An item
+that names a document of a library removed after the build (issue #463) is rejected and named
+while the other items survive, and a mixed item naming removed and kept documents together is
+rejected whole instead of being shown with its kept sources only. A source the build never
+recorded is still refused as untrusted, so the whole response is refused only for material the
+build does not know at all.
 
 The service is on-demand only: no watcher, timer, incremental sync, entity conflict resolution or
 second graph is maintained.
@@ -696,17 +700,22 @@ class NetworkIndexService:
                     "generation": build[1],
                     "items": [],
                     "documents": [],
+                    "rejected": [],
                 }
             documents = [
                 _document(row)
                 for row in conn.execute(
                     f"SELECT {DOCUMENT_COLUMNS} FROM public.network_index_document "
                     "WHERE build_id = %s AND status = 'processed' AND deleted_at IS NULL "
-                    "AND library_id = ANY(%s) ORDER BY item_key",
-                    (build[0], selected),
+                    "ORDER BY item_key",
+                    (build[0],),
                 ).fetchall()
             ]
+        selected = set(selected)
         by_source = {document["file_source"]: document for document in documents}
+        removed = {
+            document["file_source"] for document in documents if document["library_id"] not in selected
+        }
         response = self.lightrag.query_data(query, mode=mode, top_k=top_k)
         data = response["data"]
         chunks = data.get("chunks")
@@ -722,6 +731,7 @@ class NetworkIndexService:
             if isinstance(chunk_id, str) and isinstance(file_path, str) and file_path:
                 chunk_sources[chunk_id] = file_path
         items = []
+        rejected = []
         for section in ("chunks", "references", "entities", "relationships"):
             entries = data.get(section)
             entries = [] if entries is None else entries
@@ -736,6 +746,16 @@ class NetworkIndexService:
                     raise NetworkError(
                         "index-untrusted", "LightRAG returned a document outside the current build"
                     )
+                if any(source in removed for source in sources):
+                    rejected.append(
+                        {
+                            "section": section,
+                            "index": index,
+                            "reason": "library-not-selected",
+                            "file_paths": sources,
+                        }
+                    )
+                    continue
                 text = entry.get("content")
                 if not isinstance(text, str):
                     text = entry.get("description") if isinstance(entry.get("description"), str) else ""
@@ -761,6 +781,7 @@ class NetworkIndexService:
             "generation": build[1],
             "items": items,
             "documents": unique,
+            "rejected": rejected,
         }
 
 

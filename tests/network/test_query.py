@@ -830,6 +830,67 @@ def test_one_valid_material_survives_while_an_unknown_item_is_rejected(
 # -- acceptance: <SEP>-joined cross-document entities and relationships ----------------
 
 
+def test_ask_during_cleanup_answers_from_kept_library_only(
+    tmp_path, monkeypatch, network_db, fake_lightrag, model_server, model
+):
+    """While the removed library waits for remote cleanup, the answer and its references come
+    from the kept library alone; removed chunks and mixed items are rejected and none of the
+    removed text reaches the model (issue #463)."""
+    assert network_db.migrate() == [
+        "0001_network",
+        "0002_network_index",
+        "0003_network_default_upload",
+        "0004_network_source_pending",
+        "0005_network_source_joined_via",
+    ]
+    http_model, _marker = model
+    with prepared_world(tmp_path, monkeypatch) as world:
+        setup = build_network(world, network_db, fake_lightrag)
+        notes_a = document_of(world, setup, "a", "shared-notes.md")
+        notes_b = document_of(world, setup, "b", "shared-notes.md")
+        assert (
+            setup["service"].remove_library(setup["network"]["id"], world.libraries["b"]["id"])["removed"]
+            is True
+        )
+        chunk_a = chunk_entry(inserted(fake_lightrag, notes_a["file_source"]), reference_id="1")
+        chunk_b = chunk_entry(inserted(fake_lightrag, notes_b["file_source"]), reference_id="2")
+        both = f"{notes_a['file_source']}<SEP>{notes_b['file_source']}"
+        fake_lightrag.script(
+            {
+                "chunks": [chunk_a, chunk_b],
+                "references": [
+                    {"reference_id": "1", "file_path": notes_a["file_source"]},
+                    {"reference_id": "2", "file_path": notes_b["file_source"]},
+                ],
+                "entities": [
+                    {
+                        "entity_name": "mixed-entity",
+                        "description": "mixed across removal",
+                        "source_id": f"{chunk_a['chunk_id']}<SEP>{chunk_b['chunk_id']}",
+                        "file_path": both,
+                    }
+                ],
+                "relationships": [],
+            }
+        )
+        model_server.say_answer("answered", "velunara7 的合成盘点结果是 12 箱。[E1]")
+        query = NetworkQueryService(
+            network_db.runtime_dsn, world.client.app.state.libraries, setup["lightrag"], model=http_model
+        )
+        result = query.ask(setup["network"]["id"], "velunara7 的合成盘点结果是什么？", today=TODAY)
+        assert result["grounding_status"] == "grounded", result
+        assert {entry["library_id"] for entry in result["references"]} == {world.libraries["a"]["id"]}
+        check_reference(world, result["references"][0])
+        reasons = {(item["section"], item["reason"]) for item in result["rejected"]}
+        assert (
+            "chunks",
+            "library-not-selected",
+        ) in reasons and ("entities", "library-not-selected") in reasons
+        prompt = model_prompt(model_server)
+        assert "12 箱" in prompt
+        assert "brimselk4" not in prompt and "19 桶" not in prompt and "mixed across removal" not in prompt
+
+
 def test_sep_joined_documents_need_every_segment_trusted_and_return_all_sources(
     tmp_path, monkeypatch, network_db, fake_lightrag
 ):

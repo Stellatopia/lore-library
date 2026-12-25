@@ -158,6 +158,7 @@ class FakeLightRAG:
         self.graph_truncated = False
         self.fail_graph = False
         self.graph_requests = []
+        self.scripted_queries = []
         self._track_counter = 0
         self._server = None
         self._thread = None
@@ -393,7 +394,22 @@ class FakeLightRAG:
             {"status": "deletion_started", "message": "deletion started", "doc_id": doc_ids[0]},
         )
 
+    def script_query(self, data):
+        """Answer the next ``POST /query/data`` with ``data`` as the response ``data`` object."""
+        self.scripted_queries.append(
+            {
+                "status": "success",
+                "message": "Query processed successfully",
+                "data": data,
+                "metadata": {"query_mode": "mix"},
+            }
+        )
+
     def _query(self, request):
+        with self.lock:
+            if self.scripted_queries:
+                self._send(request, 200, self.scripted_queries.pop(0))
+                return
         payload = self._body(request)
         query = payload.get("query", "")
         tokens = re.findall(r"[A-Za-z0-9]{4,}", query)
@@ -1437,6 +1453,7 @@ def test_removing_library_excludes_its_documents_and_keeps_cleanup_identity(
             "generation": 1,
             "items": [],
             "documents": [],
+            "rejected": [],
         }
         assert len(fake_lightrag.inserted) == 8 and fake_lightrag.deleted == []
         with network_db.admin_connect() as conn:
@@ -1445,6 +1462,105 @@ def test_removing_library_excludes_its_documents_and_keeps_cleanup_identity(
                 (network["id"],),
             ).fetchone()
         assert remaining == (8, 0)
+
+
+def test_query_during_cleanup_keeps_kept_items_and_rejects_removed_and_mixed_ones(
+    tmp_path, monkeypatch, network_db, fake_lightrag
+):
+    """While the removed library's documents wait for remote cleanup, the index query still
+    answers from the kept library and rejects removed and mixed items instead of refusing
+    everything (issue #463); a source the build never recorded is still untrusted."""
+    assert network_db.migrate() == [
+        "0001_network",
+        "0002_network_index",
+        "0003_network_default_upload",
+        "0004_network_source_pending",
+        "0005_network_source_joined_via",
+    ]
+    with prepared_world(tmp_path, monkeypatch) as world:
+        service, network, index, _pending, _marker = prepare_network(world, network_db, fake_lightrag)
+        library_a = world.libraries["a"]["id"]
+        library_b = world.libraries["b"]["id"]
+        report = index.rebuild(network["id"])
+        assert report["status"] == "succeeded", report
+        raw = {
+            document["library_id"]: document["file_source"]
+            for document in index.status(network["id"])["documents"]
+            if document["kind"] == "raw"
+        }
+        kept_source, removed_source = raw[library_a], raw[library_b]
+        kept_doc = next(doc for doc in fake_lightrag.docs.values() if doc["file_source"] == kept_source)
+        removed_doc = next(doc for doc in fake_lightrag.docs.values() if doc["file_source"] == removed_source)
+        assert service.remove_library(network["id"], library_b)["removed"] is True
+
+        def chunk(doc, reference_id):
+            content = doc["text"][:-1] if doc["text"].endswith("\n") else doc["text"]
+            return {
+                "chunk_id": f"{doc['id']}-chunk-000",
+                "content": content,
+                "file_path": doc["file_source"],
+                "reference_id": reference_id,
+            }
+
+        kept_chunk = chunk(kept_doc, "1")
+        removed_chunk = chunk(removed_doc, "2")
+        both = f"{kept_source}<SEP>{removed_source}"
+        both_chunks = f"{kept_chunk['chunk_id']}<SEP>{removed_chunk['chunk_id']}"
+        fake_lightrag.script_query(
+            {
+                "chunks": [kept_chunk, removed_chunk],
+                "references": [
+                    {"reference_id": "1", "file_path": kept_source},
+                    {"reference_id": "2", "file_path": removed_source},
+                ],
+                "entities": [
+                    {
+                        "entity_name": "mixed-entity",
+                        "description": "mixed across removal",
+                        "source_id": both_chunks,
+                        "file_path": both,
+                    },
+                    {
+                        "entity_name": "kept-entity",
+                        "description": "kept only",
+                        "source_id": kept_chunk["chunk_id"],
+                        "file_path": kept_source,
+                    },
+                ],
+                "relationships": [
+                    {
+                        "src_id": "mixed-entity",
+                        "tgt_id": "synthetic",
+                        "description": "mixed relationship",
+                        "source_id": both_chunks,
+                        "file_path": both,
+                    }
+                ],
+            }
+        )
+        result = index.query(network["id"], "velunara7 的合成盘点结果是什么？")
+        assert result["status"] == "mapped"
+        assert [item["file_paths"] for item in result["items"]] == [[kept_source] for _ in result["items"]]
+        assert all(
+            document["library_id"] == library_a for item in result["items"] for document in item["documents"]
+        )
+        assert all(entry["reason"] == "library-not-selected" for entry in result["rejected"])
+        assert {tuple(entry["file_paths"]) for entry in result["rejected"]} == {
+            (removed_source,),
+            (kept_source, removed_source),
+        }
+        rogue = "stellatopia-item-333333333333333333333333-g1"
+        fake_lightrag.script_query(
+            {
+                "chunks": [kept_chunk],
+                "references": [{"reference_id": "1", "file_path": rogue}],
+                "entities": [],
+                "relationships": [],
+            }
+        )
+        with pytest.raises(NetworkError) as refused:
+            index.query(network["id"], "velunara7")
+        assert refused.value.reason == "index-untrusted"
 
 
 def test_removing_own_default_upload_library_is_refused_with_index_unchanged(
