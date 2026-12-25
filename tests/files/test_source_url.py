@@ -492,6 +492,61 @@ def test_a_name_resolving_to_a_blocked_address_is_refused(files_client, monkeypa
     assert files_client.get(SOURCES.format(library_id=library["id"])).json()["items"] == []
 
 
+@pytest.mark.parametrize(
+    "address",
+    [
+        "240.0.0.1",
+        "255.255.255.255",
+        "64:ff9b::7f00:1",
+        "64:ff9b::808:808",
+        "64:ff9b:1::1",
+        "::127.0.0.1",
+        "::7f00:1",
+        "::ffff:0:127.0.0.1",
+        "::ffff:0:8.8.8.8",
+        "::ffff:10.0.0.5",
+        "::ffff:127.0.0.1",
+        "2002:7f00:1::1",
+        "2002:808:808::1",
+        "2001:0:4136:e378:8000:63bf:3fff:fdd2",
+    ],
+    ids=[
+        "reserved-v4",
+        "broadcast-v4",
+        "nat64-private",
+        "nat64-public",
+        "nat64-local-use",
+        "ipv4-compatible-loopback",
+        "ipv4-compatible-short-loopback",
+        "ipv4-translated-private",
+        "ipv4-translated-public",
+        "ipv4-translated-rfc1918",
+        "ipv4-mapped-loopback",
+        "six-to-four-private",
+        "six-to-four-public",
+        "teredo",
+    ],
+)
+def test_special_or_embedded_addresses_are_blocked(address):
+    assert source_url.address_blocked(ipaddress.ip_address(address))
+
+
+@pytest.mark.parametrize(
+    "address",
+    [
+        "8.8.8.8",
+        "1.1.1.1",
+        "93.184.216.34",
+        "2606:4700:4860::8888",
+        "2620:fe::fe",
+        "2001:4860:4860::8888",
+        "2a00:1450:4001:81b::200e",
+    ],
+)
+def test_public_addresses_are_not_blocked(address):
+    assert not source_url.address_blocked(ipaddress.ip_address(address))
+
+
 def test_a_name_that_does_not_resolve_is_unreachable(files_client, monkeypatch):
     def fail(host, port):
         raise socket.gaierror("nodename nor servname provided, or not known")
@@ -943,7 +998,7 @@ def test_when_no_approved_address_connects_the_import_is_refused_with_no_residue
 ):
     base, server = recording_web
     port = urlsplit(base).port
-    checked = [ipaddress.ip_address("::1"), ipaddress.ip_address("::2")]
+    checked = [ipaddress.ip_address("::1"), ipaddress.ip_address("127.0.0.2")]
     monkeypatch.setattr(source_url, "resolved_addresses", lambda host, resolve_port: checked)
     connected = recording_connects(monkeypatch)
     library = made(files_client)
@@ -954,9 +1009,9 @@ def test_when_no_approved_address_connects_the_import_is_refused_with_no_residue
 
     answered = problem(response, 502, "source-unreachable")
     assert url in answered["detail"]
-    assert "::1" in answered["detail"] and "::2" in answered["detail"]
+    assert "::1" in answered["detail"] and "127.0.0.2" in answered["detail"]
     assert server.hits == []
-    assert [address[0] for address in connected] == ["::1", "::2"]
+    assert [address[0] for address in connected] == ["::1", "127.0.0.2"]
     assert_nothing_written(files_client, library, before)
 
 
@@ -1097,4 +1152,151 @@ def test_a_connection_pool_subclass_is_refused_without_contacting_the_host(
     assert [pool.handled for pool in pools] == [0]
     assert server.hits == []
     assert connected == []
+    assert_nothing_written(files_client, library, before)
+
+
+# ---- all approved addresses share the remaining connect deadline -------------------------------
+
+
+def test_pinned_backend_passes_only_the_remaining_deadline_to_each_connect(monkeypatch):
+    calls = []
+
+    def timeout_connect(self, host, port, timeout=None, local_address=None, socket_options=None):
+        calls.append((host, timeout, time.monotonic()))
+        raise source_url.httpcore.ConnectTimeout("模拟超时")
+
+    monkeypatch.setattr(source_url.httpcore.SyncBackend, "connect_tcp", timeout_connect)
+
+    deadline = time.monotonic() + 0.25
+    backend = source_url._PinnedBackend("slow.example", 80, [ipaddress.ip_address("127.0.0.1")], deadline)
+    with pytest.raises(source_url.httpcore.ConnectTimeout):
+        backend.connect_tcp("slow.example", 80, timeout=5.0)
+    assert len(calls) == 1
+    _host, passed, at = calls[0]
+    assert 0 < passed < 5.0
+    assert passed <= deadline - at + 0.01
+
+    calls.clear()
+    deadline = time.monotonic() + 0.25
+    backend = source_url._PinnedBackend("slow.example", 80, [ipaddress.ip_address("127.0.0.1")], deadline)
+    with pytest.raises(source_url.httpcore.ConnectTimeout):
+        backend.connect_tcp("slow.example", 80, timeout=None)
+    assert len(calls) == 1
+    _host, passed, at = calls[0]
+    assert 0.1 < passed <= deadline - at + 0.01
+
+    calls.clear()
+    expired = source_url._PinnedBackend(
+        "slow.example",
+        80,
+        [ipaddress.ip_address("127.0.0.1"), ipaddress.ip_address("127.0.0.2")],
+        time.monotonic() - 1,
+    )
+    with pytest.raises(source_url.httpcore.ConnectTimeout):
+        expired.connect_tcp("slow.example", 80, timeout=5.0)
+    assert calls == []
+
+
+def test_all_address_timeouts_share_the_remaining_fetch_deadline(files_client, recording_web, monkeypatch):
+    base, server = recording_web
+    port = urlsplit(base).port
+    monkeypatch.setattr(source_url, "FETCH_DEADLINE", 0.4)
+    checked = [
+        ipaddress.ip_address(address) for address in ("127.0.0.1", "127.0.0.2", "127.0.0.3", "127.0.0.4")
+    ]
+    monkeypatch.setattr(source_url, "resolved_addresses", lambda host, resolve_port: checked)
+    calls = []
+
+    def timeout_connect(self, host, port, timeout=None, local_address=None, socket_options=None):
+        calls.append((host, time.monotonic(), timeout))
+        time.sleep(timeout or 0)
+        raise source_url.httpcore.ConnectTimeout("模拟超时")
+
+    monkeypatch.setattr(source_url.httpcore.SyncBackend, "connect_tcp", timeout_connect)
+    library = made(files_client)
+    before = files_client.app.state.libraries.get(library["id"]).revision()
+    url = f"http://slow.example:{port}/slow.md"
+
+    started = time.monotonic()
+    response = import_url(files_client, library["id"], url)
+    elapsed = time.monotonic() - started
+
+    body = problem(response, 504, "source-fetch-timeout")
+    assert url in body["detail"] and "超时" in body["detail"]
+    assert elapsed < 0.4 + 0.3
+    assert 1 <= len(calls) <= len(checked)
+    for _host, at, timeout in calls:
+        assert timeout is not None and 0 < timeout <= 0.4 + 0.01
+        assert at - started + timeout <= 0.4 + 0.3
+    assert server.hits == []
+    assert_nothing_written(files_client, library, before)
+
+
+def test_mixed_timeout_and_refusal_is_still_unreachable(files_client, recording_web, monkeypatch):
+    base, server = recording_web
+    port = urlsplit(base).port
+    checked = [ipaddress.ip_address("127.0.0.1"), ipaddress.ip_address("127.0.0.2")]
+    monkeypatch.setattr(source_url, "resolved_addresses", lambda host, resolve_port: checked)
+    calls = []
+
+    def mixed_connect(self, host, port, timeout=None, local_address=None, socket_options=None):
+        calls.append(host)
+        if host == "127.0.0.1":
+            raise source_url.httpcore.ConnectTimeout("模拟超时")
+        raise source_url.httpcore.ConnectError("连接被拒绝")
+
+    monkeypatch.setattr(source_url.httpcore.SyncBackend, "connect_tcp", mixed_connect)
+    library = made(files_client)
+    before = files_client.app.state.libraries.get(library["id"]).revision()
+    url = f"http://mixed.example:{port}/mixed.md"
+
+    response = import_url(files_client, library["id"], url)
+
+    body = problem(response, 502, "source-unreachable")
+    assert url in body["detail"]
+    assert "127.0.0.1" in body["detail"] and "127.0.0.2" in body["detail"]
+    assert calls == ["127.0.0.1", "127.0.0.2"]
+    assert server.hits == []
+    assert_nothing_written(files_client, library, before)
+
+
+def test_redirect_hops_share_the_remaining_fetch_deadline(files_client, recording_web, monkeypatch):
+    base, server = recording_web
+    port = urlsplit(base).port
+    serve(server.routes, "/go", b"", status=302, location=f"http://second.example:{port}/target.md")
+    serve(server.routes, "/target.md", LEAVE.encode("utf-8"))
+    monkeypatch.setattr(source_url, "FETCH_DEADLINE", 0.4)
+    real_resolve = source_url.resolved_addresses
+
+    def resolve(host, resolve_port):
+        if host == "second.example":
+            return [ipaddress.ip_address("127.0.0.2"), ipaddress.ip_address("127.0.0.3")]
+        return real_resolve(host, resolve_port)
+
+    monkeypatch.setattr(source_url, "resolved_addresses", resolve)
+    real_connect = source_url.httpcore.SyncBackend.connect_tcp
+    calls = []
+
+    def timeout_connect(self, host, port, timeout=None, local_address=None, socket_options=None):
+        if host == "127.0.0.1":
+            return real_connect(self, host, port, timeout=timeout, local_address=local_address)
+        calls.append((host, timeout))
+        time.sleep(timeout or 0)
+        raise source_url.httpcore.ConnectTimeout("模拟超时")
+
+    monkeypatch.setattr(source_url.httpcore.SyncBackend, "connect_tcp", timeout_connect)
+    library = made(files_client)
+    before = files_client.app.state.libraries.get(library["id"]).revision()
+    url = f"{base}/go"
+
+    started = time.monotonic()
+    response = import_url(files_client, library["id"], url)
+    elapsed = time.monotonic() - started
+
+    body = problem(response, 504, "source-fetch-timeout")
+    assert url in body["detail"] and "超时" in body["detail"]
+    assert elapsed < 0.4 + 0.3
+    assert server.hits == ["/go"]
+    assert calls and all(host in ("127.0.0.2", "127.0.0.3") for host, _timeout in calls)
+    assert all(timeout is not None and 0 < timeout <= 0.4 + 0.01 for _host, timeout in calls)
     assert_nothing_written(files_client, library, before)

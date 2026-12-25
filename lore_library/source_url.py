@@ -95,14 +95,29 @@ def validate_url(value):
     return url
 
 
+# IPv6 forms that carry an IPv4 address or a transition prefix. They are refused as a whole
+# rather than inspected, so an internal IPv4 wrapped inside one can never be treated as public.
+EMBEDDED_IPV4_NETWORKS = (
+    ipaddress.ip_network("::/96"),  # IPv4-compatible
+    ipaddress.ip_network("64:ff9b::/96"),  # NAT64
+    ipaddress.ip_network("64:ff9b:1::/48"),  # local-use NAT64
+    ipaddress.ip_network("::ffff:0:0:0/96"),  # IPv4-translated
+)
+
+
 def address_blocked(address):
-    """Whether ``address`` is not a public, globally routable one: loopback (127.0.0.0/8, ::1),
-    private (RFC1918, ULA fc00::/7), link-local (169.254.0.0/16 incl. the cloud metadata address
-    169.254.169.254, fe80::/10), unspecified, multicast, reserved, or a transition address that
-    wraps another one (6to4, Teredo)."""
-    if not address.is_global or address.is_multicast:
+    """Whether ``address`` is not certainly a public, globally routable one: loopback (127.0.0.0/8,
+    ::1), private (RFC1918, ULA fc00::/7), link-local (169.254.0.0/16 incl. the cloud metadata
+    address 169.254.169.254, fe80::/10), unspecified, multicast, reserved, or any IPv4-carrying
+    transition form (IPv4-mapped, IPv4-compatible, NAT64, IPv4-translated, 6to4, Teredo). Anything
+    not certain to be public is refused."""
+    if not address.is_global or address.is_multicast or address.is_reserved:
         return True
-    return getattr(address, "sixtofour", None) is not None or getattr(address, "teredo", None) is not None
+    if getattr(address, "ipv4_mapped", None) is not None:
+        return True
+    if getattr(address, "sixtofour", None) is not None or getattr(address, "teredo", None) is not None:
+        return True
+    return address.version == 6 and any(address in network for network in EMBEDDED_IPV4_NETWORKS)
 
 
 def resolved_addresses(host, port):
@@ -150,10 +165,11 @@ class _PinnedBackend(httpcore.NetworkBackend):
     name up again. The handshake name remains the URL host: httpcore passes ``host`` here only to
     name the target and separately passes the origin host to ``start_tls``."""
 
-    def __init__(self, host, port, addresses):
+    def __init__(self, host, port, addresses, deadline):
         self._host = _host_key(host)
         self._port = port
         self._addresses = tuple(addresses)
+        self._deadline = deadline
 
     def connect_tcp(self, host, port, timeout=None, local_address=None, socket_options=None):
         if _host_key(host) != self._host or port != self._port or local_address is not None:
@@ -168,11 +184,16 @@ class _PinnedBackend(httpcore.NetworkBackend):
                 failures.append(f"{address!r}: 不是 IP 地址")
                 all_timeouts = False
                 continue
+            remaining = self._deadline - time.monotonic()
+            if remaining <= 0:
+                failures.append(f"{address}: timed out")
+                continue
+            slot = remaining if timeout is None else min(timeout, remaining)
             try:
                 return backend.connect_tcp(
                     str(address),
                     port,
-                    timeout=timeout,
+                    timeout=slot,
                     local_address=None,
                     socket_options=socket_options,
                 )
@@ -202,8 +223,9 @@ def _host_key(host):
         return name
 
 
-def _pinned_transport(host, port, addresses, url):
-    """An httpx transport whose pool uses ``_PinnedBackend`` for exactly this hop.
+def _pinned_transport(host, port, addresses, url, deadline):
+    """An httpx transport whose pool uses ``_PinnedBackend`` for exactly this hop, sharing the
+    fetch's absolute ``deadline`` (``time.monotonic()``) across every address it tries.
 
     httpx 0.29.0 does not pass a network backend through ``HTTPTransport``, so this replaces the
     private ``_pool._network_backend`` of a fresh transport after checking its shape: ``_pool``
@@ -222,7 +244,7 @@ def _pinned_transport(host, port, addresses, url):
             or not isinstance(getattr(pool, "_network_backend", None), httpcore.SyncBackend)
         ):
             raise RuntimeError("当前 httpx/httpcore 没有可替换的连接后端")
-        backend = _PinnedBackend(host, port, addresses)
+        backend = _PinnedBackend(host, port, addresses, deadline)
         pool._network_backend = backend
         if getattr(pool, "_network_backend", None) is not backend:
             raise RuntimeError("连接后端设置后未生效")
@@ -297,7 +319,7 @@ def fetch(url, *, max_bytes, timeout=None):
             parts = urlsplit(current)
             host = parts.hostname or ""
             port = parts.port or (443 if parts.scheme.lower() == "https" else 80)
-            transport = _pinned_transport(host, port, addresses, url)
+            transport = _pinned_transport(host, port, addresses, url, deadline)
             with httpx.Client(
                 transport=transport,
                 follow_redirects=False,
