@@ -17,7 +17,9 @@ byte-identical files of two libraries are located independently by network and l
 always join the selected libraries, so an unselected library is not visible in a network.
 
 A selected library may also be marked as the network's single default upload library by the
-system upload flow; a network without one reads ``None``.
+system upload flow; a network without one reads ``None``. The first valid upload of a network
+creates one ordinary personal library through the library root and records it as the empty
+default library; later uploads reuse it by its stable id.
 """
 
 from datetime import UTC
@@ -142,12 +144,14 @@ class NetworkService:
     bounded connection, so a new service object after a restart reads the same persisted mapping.
     ``libraries`` is the open-library accessor of the service (as ``files_api.OpenLibraries``):
     ``libraries.get(library_id)`` returns the open ``DiskLibrary`` of a registered active library
-    and raises ``LibraryError`` for an unknown or archived one.
+    and raises ``LibraryError`` for an unknown or archived one. Its ``hub`` makes an ordinary
+    personal library for the first upload of a network.
     """
 
     def __init__(self, conninfo, libraries):
         self.conninfo = conninfo
         self.libraries = libraries
+        self.hub = getattr(libraries, "hub", None)
 
     # -- reads of the library -------------------------------------------------------------
 
@@ -487,6 +491,73 @@ class NetworkService:
         if row is None:
             return None
         return {"network_id": row[0], "library_id": row[1], "selected_at": _instant(row[2])}
+
+    def ensure_default_upload_library(self, network_id):
+        """Resolve the network's default upload library for an already prechecked upload.
+
+        The network row is locked for the transaction, so concurrent first uploads create one
+        ordinary personal library and every caller gets that same stable id. Without a default,
+        the library is made through the library root with the generated name ``upload-<network
+        uuid>`` and title from the network name, then recorded as the selected default in one
+        transaction; a user library of a similar name is never taken over. A failure to record
+        it raises ``upload-library-unregistered`` naming the created library, records no default
+        and deletes nothing. The library already bound is checked through the open-library
+        accessor, so an archived or missing one is refused rather than replaced.
+        """
+        network = _network_uuid(network_id)
+        created = None
+        with connect_database(self.conninfo) as conn:
+            try:
+                with conn.transaction():
+                    row = conn.execute(
+                        "SELECT name FROM public.network WHERE id = %s FOR UPDATE", (network,)
+                    ).fetchone()
+                    if row is None:
+                        raise NetworkError("network-not-found", str(network))
+                    found = conn.execute(
+                        "SELECT network_id::text, library_id, selected_at FROM public.network_library "
+                        "WHERE network_id = %s AND is_default",
+                        (network,),
+                    ).fetchone()
+                    if found is not None:
+                        result = {
+                            "network_id": found[0],
+                            "library_id": found[1],
+                            "selected_at": _instant(found[2]),
+                            "created": False,
+                        }
+                    else:
+                        if self.hub is None:
+                            raise NetworkError("upload-unavailable", "the service holds no library root")
+                        name = f"upload-{network.hex}"
+                        library = self.hub.create(name=name, title=f"{row[0]} 上传库")
+                        try:
+                            library_id = library.config()["wiki_id"]
+                        finally:
+                            library.close()
+                        created = (library_id, name)
+                        inserted = conn.execute(
+                            "INSERT INTO public.network_library "
+                            "(network_id, library_id, is_default) VALUES (%s, %s, true) "
+                            "RETURNING network_id::text, library_id, selected_at",
+                            (network, library_id),
+                        ).fetchone()
+                        result = {
+                            "network_id": inserted[0],
+                            "library_id": inserted[1],
+                            "selected_at": _instant(inserted[2]),
+                            "created": True,
+                        }
+            except psycopg.Error as error:
+                if created is None:
+                    raise
+                raise NetworkError(
+                    "upload-library-unregistered",
+                    f"library {created[0]} ({created[1]}) was created but not registered "
+                    f"for network {network}: {type(error).__name__}",
+                ) from error
+        self.libraries.get(result["library_id"])
+        return result
 
     def list_libraries(self, network_id):
         """The libraries selected in the network, ordered by selection time and then library."""
