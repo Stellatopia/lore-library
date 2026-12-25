@@ -238,7 +238,7 @@ STOCK_CLAIM = re.compile(
     r"(?<![\d.])(\d+(?:\.\d+)?)\s*(罐|瓶|箱|斤|件|袋|盒|桶|吨|克|千克|公斤|升|个)(?![\dA-Za-z])"
 )
 DATE_CLAIM = re.compile(r"(?<![\d-])(\d{4}-\d{2}-\d{2})(?![\d-])")
-DATE_PREFIX = re.compile(r"\A\s*(\d{4}-\d{2}-\d{2})[:：]")
+DATE_PREFIX = re.compile(r"\A\s*(\d{4}-\d{2}-\d{2})[:：。]")
 WAREHOUSE_CLAIM = re.compile(r"(?<![A-Za-z0-9])b(\d+)(?![A-Za-z0-9])", re.IGNORECASE)
 MARKER = re.compile(r"\[E([0-9]{1,3})\]")
 SENTENCE_BREAK = re.compile(r"[。！？!?；;\n]")
@@ -249,7 +249,7 @@ def _stock_claims(text):
 
 
 def _date_matches(text):
-    """DATE_CLAIM matches outside an answer-date prefix ``YYYY-MM-DD:`` at the start."""
+    """DATE_CLAIM matches outside an answer-date prefix ``YYYY-MM-DD:``/``YYYY-MM-DD。`` at the start."""
     prefix = DATE_PREFIX.match(text)
     prefix_span = prefix.span(1) if prefix else None
     for match in DATE_CLAIM.finditer(text):
@@ -268,8 +268,8 @@ def _warehouse_claims(text):
 def check_answer_facts(answer, *, label="答案"):
     """The answer states exactly the stock, the date and the warehouse of the synthetic source.
 
-    An answer-date prefix ``YYYY-MM-DD:`` (or ``YYYY-MM-DD：``) at the start is an answer
-    timestamp, not the stocktake date; the body must still state the stocktake date.
+    An answer-date prefix ``YYYY-MM-DD:``/``YYYY-MM-DD：``/``YYYY-MM-DD。`` at the start is an
+    answer timestamp, not the stocktake date; the body must still state the stocktake date.
     """
     if not isinstance(answer, str) or not answer.strip():
         raise AssertionError(f"{label}为空")
