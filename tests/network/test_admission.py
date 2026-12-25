@@ -9,6 +9,9 @@ from __future__ import annotations
 
 import hashlib
 import secrets
+import shutil
+import threading
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from datetime import date
 from urllib.parse import quote
@@ -205,6 +208,7 @@ def test_later_upload_stays_pending_until_consented_and_is_approved_once(files, 
         "0003_network_default_upload",
         "0004_network_source_pending",
         "0005_network_source_joined_via",
+        "0006_network_source_approval",
     ]
     service = service_for(files, network_db)
     network = service.create_network("admission-net")
@@ -309,6 +313,7 @@ def test_approval_refuses_stale_version_and_admits_only_confirmed_version(files,
         "0003_network_default_upload",
         "0004_network_source_pending",
         "0005_network_source_joined_via",
+        "0006_network_source_approval",
     ]
     service = service_for(files, network_db)
     network = service.create_network("stale-net")
@@ -383,6 +388,7 @@ def test_approval_refuses_content_changed_under_the_same_version(files, network_
         "0003_network_default_upload",
         "0004_network_source_pending",
         "0005_network_source_joined_via",
+        "0006_network_source_approval",
     ]
     service = service_for(files, network_db)
     network = service.create_network("content-net")
@@ -417,6 +423,7 @@ def test_removed_and_expired_sources_are_refused(files, network_db):
         "0003_network_default_upload",
         "0004_network_source_pending",
         "0005_network_source_joined_via",
+        "0006_network_source_approval",
     ]
     service = service_for(files, network_db)
     network = service.create_network("gone-net")
@@ -455,6 +462,7 @@ def test_moved_and_unreachable_sources_are_refused(files, network_db):
         "0003_network_default_upload",
         "0004_network_source_pending",
         "0005_network_source_joined_via",
+        "0006_network_source_approval",
     ]
     service = service_for(files, network_db)
     network = service.create_network("moved-net")
@@ -514,6 +522,7 @@ def test_approval_validates_inputs_and_unknown_mappings(files, network_db):
         "0003_network_default_upload",
         "0004_network_source_pending",
         "0005_network_source_joined_via",
+        "0006_network_source_approval",
     ]
     service = service_for(files, network_db)
     network = service.create_network("input-net")
@@ -566,6 +575,7 @@ def test_upload_registers_pending_once_for_zero_one_and_two_networks(files, netw
         "0003_network_default_upload",
         "0004_network_source_pending",
         "0005_network_source_joined_via",
+        "0006_network_source_approval",
     ]
     service = attach_network(files, network_db)
     network_a = service.create_network("upload-net-a")
@@ -654,6 +664,7 @@ def test_missing_network_mapping_is_backfilled_pending_without_reopening_decisio
         "0003_network_default_upload",
         "0004_network_source_pending",
         "0005_network_source_joined_via",
+        "0006_network_source_approval",
     ]
     service = attach_network(files, network_db)
     network_a = service.create_network("backfill-net-a")
@@ -709,6 +720,7 @@ def test_failed_registration_rolls_back_and_retry_fills_all_networks(files, netw
         "0003_network_default_upload",
         "0004_network_source_pending",
         "0005_network_source_joined_via",
+        "0006_network_source_approval",
     ]
     service = attach_network(files, network_db)
     network_a = service.create_network("rollback-net-a")
@@ -782,6 +794,7 @@ def test_identical_content_in_different_libraries_is_approved_separately(files, 
         "0003_network_default_upload",
         "0004_network_source_pending",
         "0005_network_source_joined_via",
+        "0006_network_source_approval",
     ]
     service = attach_network(files, network_db)
     network = service.create_network("separate-net")
@@ -831,6 +844,7 @@ def test_first_selection_still_approves_existing_sources_after_successful_upload
         "0003_network_default_upload",
         "0004_network_source_pending",
         "0005_network_source_joined_via",
+        "0006_network_source_approval",
     ]
     service = attach_network(files, network_db)
     network_a = service.create_network("normal-net-a")
@@ -872,6 +886,7 @@ def test_direct_upload_writes_default_library_and_keeps_first_and_later_pending(
         "0003_network_default_upload",
         "0004_network_source_pending",
         "0005_network_source_joined_via",
+        "0006_network_source_approval",
     ]
     service = attach_network(files, network_db)
     network = service.create_network("direct-net")
@@ -919,6 +934,7 @@ def test_direct_upload_same_name_in_existing_library_is_distinct_by_library_and_
         "0003_network_default_upload",
         "0004_network_source_pending",
         "0005_network_source_joined_via",
+        "0006_network_source_approval",
     ]
     service = attach_network(files, network_db)
     network = service.create_network("same-name-net")
@@ -957,6 +973,7 @@ def test_direct_upload_duplicate_keeps_pending_and_approved_versions(files, netw
         "0003_network_default_upload",
         "0004_network_source_pending",
         "0005_network_source_joined_via",
+        "0006_network_source_approval",
     ]
     service = attach_network(files, network_db)
     network = service.create_network("duplicate-direct-net")
@@ -994,6 +1011,7 @@ def test_direct_upload_two_networks_stay_pending_and_approval_is_per_network(fil
         "0003_network_default_upload",
         "0004_network_source_pending",
         "0005_network_source_joined_via",
+        "0006_network_source_approval",
     ]
     service = attach_network(files, network_db)
     network_a = service.create_network("shared-direct-a")
@@ -1038,6 +1056,7 @@ def test_personal_page_upload_in_shared_library_does_not_claim_direct_upload(fil
         "0003_network_default_upload",
         "0004_network_source_pending",
         "0005_network_source_joined_via",
+        "0006_network_source_approval",
     ]
     service = attach_network(files, network_db)
     network_a = service.create_network("personal-page-a")
@@ -1069,6 +1088,7 @@ def test_direct_upload_registration_failure_reports_state_and_retry_recovers(fil
         "0003_network_default_upload",
         "0004_network_source_pending",
         "0005_network_source_joined_via",
+        "0006_network_source_approval",
     ]
     service = attach_network(files, network_db)
     network_a = service.create_network("fail-direct-a")
@@ -1152,6 +1172,7 @@ def test_direct_upload_bad_html_or_pdf_content_creates_no_library(files, network
         "0003_network_default_upload",
         "0004_network_source_pending",
         "0005_network_source_joined_via",
+        "0006_network_source_approval",
     ]
     service = attach_network(files, network_db)
     network = service.create_network("bad-content-direct-net")
@@ -1202,6 +1223,7 @@ def test_direct_upload_precheck_refuses_invalid_or_unknown_before_creating_libra
         "0003_network_default_upload",
         "0004_network_source_pending",
         "0005_network_source_joined_via",
+        "0006_network_source_approval",
     ]
     service = attach_network(files, network_db)
     network = service.create_network("precheck-direct-net")
@@ -1225,3 +1247,297 @@ def test_direct_upload_precheck_refuses_invalid_or_unknown_before_creating_libra
     assert files.get(COLLECTION).json()["items"] == before
     assert service.default_upload_library(network["id"]) is None
     assert service.list_mappings(network["id"]) == []
+
+
+def shared_submission(files, network_db, count=2):
+    network_db.migrate()
+    service = attach_network(files, network_db)
+    library = created_library(files, "approval-lab")["id"]
+    networks = [service.create_network(f"approval-{n}")["id"] for n in range(count)]
+    for network in networks:
+        service.select_library(network, library)
+    original = uploaded(files, library, "sample.md", b"# Sample\n\nA synthetic observation.\n")
+    return service, networks, (library, original["id"], original["version"])
+
+
+@pytest.mark.parametrize("first", [0, 1])
+def test_only_last_explicit_vote_activates_the_same_snapshot(files, network_db, first):
+    service, networks, source = shared_submission(files, network_db)
+    a, b = networks[first], networks[1 - first]
+    waiting = {"effective": False, "network_ids": []}
+    assert service.source_approval(*source) == waiting
+    vote = service.approve_with_result(a, *source)
+    assert vote["mapping"]["status"] == "approved"
+    assert vote["effective"] is False
+    assert vote["activated_network_ids"] == []
+    assert service.source_approval(*source) == waiting
+    assert service.list_pending(b)[0]["source_id"] == source[1]
+    assert service.approve_with_result(a, *source) == vote
+    final = service.approve_with_result(b, *source)
+    assert final["effective"] is True
+    assert final["activated_network_ids"] == sorted(networks)
+    restarted = service_for(files, network_db)
+    assert restarted.source_approval(*source) == {"effective": True, "network_ids": sorted(networks)}
+    assert restarted.approve_with_result(b, *source)["activated_network_ids"] == []
+
+
+@pytest.mark.parametrize("same_last", [False, True])
+def test_competing_transactions_report_exactly_one_activation(files, network_db, same_last):
+    service, (a, b), source = shared_submission(files, network_db)
+    if same_last:
+        assert service.approve_with_result(a, *source)["effective"] is False
+    barrier = threading.Barrier(2, timeout=10)
+
+    def vote(network):
+        # Independent open-library objects and PG connections; the process-local lock
+        # of a single DiskLibrary must not be what serializes the two transactions.
+        libraries = files_api.OpenLibraries(service.hub)
+        try:
+            worker = NetworkService(network_db.runtime_dsn, libraries)
+            libraries.get(source[0])
+            barrier.wait()
+            return worker.approve_with_result(network, *source)
+        finally:
+            libraries.close()
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        futures = [pool.submit(vote, network) for network in ((b, b) if same_last else (a, b))]
+        results = [future.result(timeout=15) for future in futures]
+    assert sorted(result["activated_network_ids"] for result in results) == [[], sorted([a, b])]
+    assert service.source_approval(*source) == {"effective": True, "network_ids": sorted([a, b])}
+    with network_db.admin_connect() as conn:
+        assert conn.execute(
+            "SELECT count(*) FROM public.network_source_activation WHERE snapshot IS NOT NULL"
+        ).fetchone() == (1,)
+
+
+def test_vote_uses_current_members_even_when_a_mapping_is_absent(files, network_db):
+    service, (a, b), source = shared_submission(files, network_db)
+    assert not service.approve_with_result(a, *source)["effective"]
+    c = service.create_network("later-member")["id"]
+    service.select_library(c, source[0])
+    with network_db.admin_connect() as conn:
+        conn.execute(
+            "DELETE FROM public.network_source WHERE network_id = %s AND library_id = %s AND source_id = %s",
+            (c, *source[:2]),
+        )
+    assert service.remove_library(b, source[0])["removed"]
+    assert service.locate(c, source[0], source_id=source[1]) is None
+    assert service.source_approval(*source) == {"effective": False, "network_ids": []}
+    assert service.approve_with_result(a, *source)["activated_network_ids"] == []
+    with pytest.raises(NetworkError, match="library-not-selected"):
+        service.approve_with_result(b, *source)
+    service.register_source(*source[:2])
+    assert service.approve_with_result(c, *source)["activated_network_ids"] == sorted([a, c])
+
+
+def test_first_selection_grant_is_not_a_vote_on_a_pending_shared_source(files, network_db):
+    service, (a, b), source = shared_submission(files, network_db)
+    c = service.create_network("additional-member")["id"]
+    service.select_library(c, source[0])
+    assert not service.approve_with_result(a, *source)["effective"]
+    assert not service.approve_with_result(b, *source)["effective"]
+    assert service.source_approval(*source)["network_ids"] == []
+    assert service.approve_with_result(c, *source)["activated_network_ids"] == sorted([a, b, c])
+
+
+def test_activation_and_final_vote_roll_back_on_commit_failure(files, network_db):
+    service, (a, b), source = shared_submission(files, network_db)
+    assert not service.approve_with_result(a, *source)["effective"]
+    with network_db.admin_connect() as conn:
+        conn.execute("""CREATE FUNCTION refuse_release() RETURNS trigger LANGUAGE plpgsql AS $$
+            BEGIN RAISE EXCEPTION 'rollback fixture'; END $$""")
+        conn.execute("""CREATE CONSTRAINT TRIGGER refuse_release AFTER UPDATE
+            ON public.network_source_activation
+            DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION refuse_release()""")
+    with pytest.raises(psycopg.errors.RaiseException, match="rollback fixture"):
+        service.approve_with_result(b, *source)
+    assert service.source_approval(*source)["effective"] is False
+    assert service.list_pending(b)[0]["source_id"] == source[1]
+    with network_db.admin_connect() as conn:
+        assert conn.execute(
+            "SELECT count(*) FROM public.network_source_activation WHERE snapshot IS NOT NULL"
+        ).fetchone() == (0,)
+        conn.execute("DROP TRIGGER refuse_release ON public.network_source_activation")
+    assert service.approve_with_result(b, *source)["activated_network_ids"] == sorted([a, b])
+
+
+def test_ordinary_source_and_historical_first_selection_do_not_announce_activation(files, network_db):
+    service, networks, source = shared_submission(files, network_db, count=0)
+    assert networks == []
+    assert service.source_approval(*source) == {"effective": True, "network_ids": []}
+    a = service.create_network("first")["id"]
+    service.select_library(a, source[0])
+    assert service.source_approval(*source) == {"effective": True, "network_ids": [a]}
+    result = service.approve_with_result(a, *source)
+    assert result["effective"] is True and result["activated_network_ids"] == []
+
+
+def test_same_version_changed_body_cannot_reuse_activation_receipt(files, network_db):
+    service, (a,), source = shared_submission(files, network_db, count=1)
+    assert service.approve_with_result(a, *source)["activated_network_ids"] == [a]
+    library = files.app.state.libraries.get(source[0])
+    path = service.locate(a, source[0], source_id=source[1])["path"]
+    edited = rewritten_source(library, path, "# Sample\n\nDifferent synthetic body.\n")
+    library.apply({path: edited}, "ingest", "fixture: changed content")
+    assert service.source_approval(*source) == {"effective": False, "network_ids": []}
+    with pytest.raises(NetworkError, match="source-changed"):
+        service.approve_with_result(a, *source)
+    assert service.source_approval(source[0], source[1], source[2] + 1)["effective"] is False
+
+
+def test_expiry_after_the_first_vote_refuses_the_last_vote(files, network_db):
+    service, (a, b), source = shared_submission(files, network_db)
+    assert not service.approve_with_result(a, *source)["effective"]
+    response = files.post(SOURCE_EXPIRE.format(library_id=source[0], source_id=source[1]), json={})
+    assert response.status_code == 200
+    assert service.source_approval(*source)["effective"] is False
+    with pytest.raises(NetworkError, match="source-not-current"):
+        service.approve_with_result(b, *source)
+    assert service.list_pending(b)[0]["source_id"] == source[1]
+
+
+def test_old_vote_does_not_count_toward_a_different_live_version(files, network_db):
+    service, (a, b), source = shared_submission(files, network_db)
+    assert not service.approve_with_result(a, *source)["effective"]
+    # The files backend versions a source by its original adding commit. As in
+    # the single-network stale-version regression, seed a stored earlier vote
+    # while keeping the exact same bytes, path and source identity.
+    stale_version = source[2] - 1
+    assert stale_version >= 1
+    with network_db.admin_connect() as conn:
+        conn.execute(
+            "UPDATE public.network_source SET version = %s WHERE library_id = %s AND source_id = %s",
+            (stale_version, *source[:2]),
+        )
+    assert not service.source_approval(*source[:2], stale_version)["effective"]
+    assert not service.approve_with_result(b, *source)["effective"]
+    assert not service.source_approval(*source)["effective"]
+    with pytest.raises(NetworkError, match="version-changed"):
+        service.approve_with_result(a, *source[:2], stale_version)
+    assert service.approve_with_result(a, *source)["activated_network_ids"] == sorted([a, b])
+
+
+@pytest.mark.parametrize("approve_before_join", [False, True], ids=["join-then-vote", "vote-then-join"])
+def test_migration_preserves_historical_sources_and_a_prior_manual_vote(
+    files, network_db, tmp_path, monkeypatch, approve_before_join
+):
+    legacy = tmp_path / "through-0005"
+    legacy.mkdir()
+    for sql_file in network_migrate.MIGRATIONS.glob("000[1-5]_*.sql"):
+        shutil.copyfile(sql_file, legacy / sql_file.name)
+    assert len(network_migrate.apply(network_db.admin_dsn, migrations_dir=legacy)) == 5
+    service = attach_network(files, network_db)
+    library = created_library(files, "legacy-shared")["id"]
+    historical = uploaded(files, library, "old.md", b"ordinary historical text")
+    a, b = [service.create_network(name)["id"] for name in ("old-a", "old-b")]
+    service.select_library(a, library)
+    service.register_default_upload_library(a, library)
+    # The pre-0006 registrar wrote per-network snapshots, without an approval-round table.
+    with monkeypatch.context() as legacy_registration:
+        legacy_registration.setattr(NetworkService, "_track_approval", staticmethod(lambda *args: None))
+        mixed = direct_upload(files, service, a, "mixed.md", b"one manual and one initial grant")["source"]
+        if not approve_before_join:
+            service.select_library(b, library)
+        # A 0005 confirmation of the same snapshot changed only its status, not recorded_at.
+        with network_db.admin_connect() as conn:
+            conn.execute(
+                "UPDATE public.network_source SET status = 'approved' "
+                "WHERE network_id = %s AND source_id = %s",
+                (a, mixed["id"]),
+            )
+        if approve_before_join:
+            service.select_library(b, library)
+        later = uploaded(files, library, "later.md", b"pending at upgrade")
+        complete = direct_upload(files, service, a, "shared.md", b"approved before upgrade")["source"]
+    with network_db.admin_connect() as conn:
+        conn.execute(
+            "UPDATE public.network_source SET status = 'approved' "
+            "WHERE network_id = %s AND library_id = %s AND source_id = %s",
+            (a, library, later["id"]),
+        )
+        conn.execute(
+            "UPDATE public.network_source SET status = 'approved' WHERE source_id = %s", (complete["id"],)
+        )
+        assert dict(
+            conn.execute(
+                "SELECT network_id::text, joined_via FROM public.network_source WHERE source_id = %s",
+                (complete["id"],),
+            ).fetchall()
+        ) == {
+            a: "direct-upload",
+            b: "library",
+        }
+    initial_a = service.locate(a, library, source_id=mixed["id"])
+    initial_b = service.locate(b, library, source_id=mixed["id"])
+    assert (initial_a["status"], initial_a["joined_via"]) == ("approved", "direct-upload")
+    assert (initial_b["status"], initial_b["joined_via"]) == ("approved", "library")
+    assert network_db.migrate() == ["0006_network_source_approval"]
+    ambiguous = (library, mixed["id"], mixed["version"])
+    assert service.source_approval(*ambiguous) == {"effective": False, "network_ids": []}
+    assert service.locate(a, library, source_id=mixed["id"]) == initial_a
+    assert service.list_pending(a) == []
+    assert {row["source_id"] for row in service.list_pending(b)} == {mixed["id"], later["id"]}
+    assert service.locate(b, library, source_id=mixed["id"]) == dict(initial_b, status="pending")
+    assert service.approve_with_result(a, *ambiguous)["activated_network_ids"] == []
+    assert service.approve_with_result(b, *ambiguous)["activated_network_ids"] == sorted([a, b])
+    assert service.source_approval(*ambiguous) == {"effective": True, "network_ids": sorted([a, b])}
+    assert service.approve_with_result(b, *ambiguous)["activated_network_ids"] == []
+    old = (library, historical["id"], historical["version"])
+    pending = (library, later["id"], later["version"])
+    assert service.source_approval(*old) == {"effective": True, "network_ids": sorted([a, b])}
+    assert service.approve_with_result(a, *old)["activated_network_ids"] == []
+    assert not service.source_approval(*pending)["effective"]
+    assert service.approve_with_result(b, *pending)["activated_network_ids"] == sorted([a, b])
+    previous = (library, complete["id"], complete["version"])
+    assert service.source_approval(*previous) == {"effective": True, "network_ids": sorted([a, b])}
+    assert service.approve_with_result(b, *previous)["activated_network_ids"] == []
+    with network_db.admin_connect() as conn:
+        assert conn.execute(
+            "SELECT snapshot ? 'joined_via' FROM public.network_source_activation "
+            "WHERE library_id = %s AND source_id = %s",
+            previous[:2],
+        ).fetchone() == (False,)
+
+
+def test_pending_round_survives_replacement_of_its_electorate(files, network_db):
+    service, (a,), source = shared_submission(files, network_db, count=1)
+    c = service.create_network("replacement")["id"]
+    service.select_library(c, source[0])
+    with network_db.admin_connect() as conn:
+        conn.execute("DELETE FROM public.network_library WHERE network_id = %s", (a,))
+    assert service.source_approval(*source) == {"effective": False, "network_ids": []}
+    assert service.approve_with_result(c, *source)["activated_network_ids"] == [c]
+    assert service.approve_with_result(c, *source)["activated_network_ids"] == []
+
+
+def test_unfinished_registration_cannot_consume_the_final_vote(files, network_db):
+    service, (a,), source = shared_submission(files, network_db, count=1)
+    service.mark_pending_source(*source[:2])
+    with pytest.raises(NetworkError, match="source-registration-pending"):
+        service.approve_with_result(a, *source)
+    assert service.source_approval(*source) == {"effective": False, "network_ids": []}
+    assert service.list_pending(a)[0]["source_id"] == source[1]
+    service.register_source(*source[:2])
+    assert service.approve_with_result(a, *source)["activated_network_ids"] == [a]
+
+
+def test_direct_upload_activates_both_origins_only_on_final_vote(files, network_db):
+    network_db.migrate()
+    service = attach_network(files, network_db)
+    a, b = [service.create_network(name)["id"] for name in ("direct-origin", "associated-origin")]
+    library = service.ensure_default_upload_library(a)["library_id"]
+    service.select_library(b, library)
+    result = direct_upload(files, service, a, "rain.md", b"# Rain\n\nSynthetic rainfall observation.\n")
+    source = (library, result["source"]["id"], result["source"]["version"])
+    assert result["library_id"] == library
+    first = service.approve_with_result(a, *source)
+    assert first["mapping"]["joined_via"] == "direct-upload"
+    assert first["activated_network_ids"] == []
+    assert service.source_approval(*source) == {"effective": False, "network_ids": []}
+    last = service.approve_with_result(b, *source)
+    assert last["mapping"]["joined_via"] == "library"
+    assert last["activated_network_ids"] == sorted([a, b])
+    assert service.source_approval(*source) == {"effective": True, "network_ids": sorted([a, b])}
+    assert service.approve_with_result(b, *source)["activated_network_ids"] == []
+    assert service.approve_with_result(a, *source)["activated_network_ids"] == []

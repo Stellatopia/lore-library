@@ -241,6 +241,7 @@ def test_network_page_builds_selects_approves_rebuilds_and_a_new_client_reads_th
         "0003_network_default_upload",
         "0004_network_source_pending",
         "0005_network_source_joined_via",
+        "0006_network_source_approval",
     ]
     fake = FakeLightRAG().start()
     root, runtime = tmp_path / "libraries", tmp_path / "runtime"
@@ -413,6 +414,7 @@ def test_graph_page_limits_expands_links_back_and_distinguishes_the_states(tmp_p
         "0003_network_default_upload",
         "0004_network_source_pending",
         "0005_network_source_joined_via",
+        "0006_network_source_approval",
     ]
     fake = FakeLightRAG().start()
     root, runtime = tmp_path / "libraries", tmp_path / "runtime"
@@ -686,6 +688,7 @@ def test_network_pages_refuse_bad_input_and_cross_origin_requests(tmp_path, netw
         "0003_network_default_upload",
         "0004_network_source_pending",
         "0005_network_source_joined_via",
+        "0006_network_source_approval",
     ]
     fake = FakeLightRAG().start()
     root, runtime = tmp_path / "libraries", tmp_path / "runtime"
@@ -762,6 +765,7 @@ def test_graph_page_shows_entity_type_instead_of_a_repeated_node_name_label(tmp_
         "0003_network_default_upload",
         "0004_network_source_pending",
         "0005_network_source_joined_via",
+        "0006_network_source_approval",
     ]
     fake = FakeLightRAG().start()
     root, runtime = tmp_path / "libraries", tmp_path / "runtime"
@@ -822,6 +826,7 @@ def test_graph_page_joins_sep_text_and_keeps_sep_source_paths(tmp_path, network_
         "0003_network_default_upload",
         "0004_network_source_pending",
         "0005_network_source_joined_via",
+        "0006_network_source_approval",
     ]
     fake = FakeLightRAG().start()
     root, runtime = tmp_path / "libraries", tmp_path / "runtime"
@@ -1380,6 +1385,7 @@ def test_graph_page_real_response_hides_mixed_untrusted_segments_and_keeps_valid
         "0003_network_default_upload",
         "0004_network_source_pending",
         "0005_network_source_joined_via",
+        "0006_network_source_approval",
     ]
     fake = FakeLightRAG().start()
     root, runtime = tmp_path / "libraries", tmp_path / "runtime"
