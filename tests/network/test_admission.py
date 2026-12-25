@@ -24,6 +24,7 @@ from lore_library import files_api, frontmatter, network_migrate
 from lore_library.app import create_app
 from lore_library.config import FILES
 from lore_library.library_git import LibraryError
+from lore_library.network.page_runtime import NetworkRuntime
 from lore_library.network.service import NetworkError, NetworkService
 from lore_library.sources import count_lines
 
@@ -126,13 +127,17 @@ def created_library(client, name, title=None):
     return response.json()
 
 
-def uploaded(client, library_id, filename, data):
-    response = client.post(
+def upload_attempt(client, library_id, filename, data):
+    return client.post(
         SOURCES.format(library_id=library_id),
         params={"filename": filename},
         content=data,
         headers=OCTET,
     )
+
+
+def uploaded(client, library_id, filename, data):
+    response = upload_attempt(client, library_id, filename, data)
     assert response.status_code == 201, response.text
     return response.json()
 
@@ -176,6 +181,17 @@ def files(tmp_path, monkeypatch):
 
 def service_for(client, database):
     return NetworkService(database.runtime_dsn, client.app.state.libraries)
+
+
+def attach_network(client, database):
+    service = service_for(client, database)
+    client.app.state.network = NetworkRuntime(service, None)
+    return service
+
+
+def original_files(client, library):
+    raw = client.app.state.hub.path / library["path"] / "raw"
+    return [path for path in raw.rglob("*") if path.is_file() and path.name != "_index.md"]
 
 
 # -- acceptance: upload after selection stays out until consented ------------------------
@@ -501,3 +517,239 @@ def test_approval_validates_inputs_and_unknown_mappings(files, network_db):
     assert approved["status"] == "approved"
     assert service.list_pending(network["id"]) == []
     assert len(service.list_mappings(network["id"])) == 1
+
+
+# -- acceptance: uploads register pending in every associated network -------------------
+
+
+def test_upload_registers_pending_once_for_zero_one_and_two_networks(files, network_db):
+    assert network_db.migrate() == ["0001_network", "0002_network_index"]
+    service = attach_network(files, network_db)
+    network_a = service.create_network("upload-net-a")
+    network_b = service.create_network("upload-net-b")
+
+    # With no associated network a personal-library upload keeps its ordinary behaviour.
+    plain = created_library(files, "plain", "未关联库")
+    plain_source = uploaded(files, plain["id"], "plain.md", b"# Plain\n\nplain-token zero.\n")
+    assert service.list_mappings(network_a["id"]) == []
+    assert service.list_mappings(network_b["id"]) == []
+    assert [item["id"] for item in files.get(SOURCES.format(library_id=plain["id"])).json()["items"]] == [
+        plain_source["id"]
+    ]
+
+    # One associated network: the existing source follows first-selection approval, a later
+    # upload becomes pending at once and still needs that network's approval.
+    single = created_library(files, "single", "单网库")
+    first = uploaded(files, single["id"], "first.md", b"# First\n\nfirst-token alpha.\n")
+    service.select_library(network_a["id"], single["id"])
+    later = uploaded(files, single["id"], "later.md", b"# Later\n\nlater-token beta.\n")
+    pending_a = service.list_pending(network_a["id"], library_id=single["id"])
+    assert [mapping["source_id"] for mapping in pending_a] == [later["id"]]
+    assert pending_a[0]["status"] == "pending"
+    assert service.locate(network_a["id"], single["id"], source_id=later["id"]) == pending_a[0]
+    assert {m["source_id"] for m in service.list_mappings(network_a["id"], status="approved")} == {
+        first["id"]
+    }
+
+    # Two associated networks: one upload creates one pending row per network and one original.
+    shared = created_library(files, "shared", "双网库")
+    service.select_library(network_a["id"], shared["id"])
+    service.select_library(network_b["id"], shared["id"])
+    source = uploaded(files, shared["id"], "shared.md", b"# Shared\n\nshared-token gamma.\n")
+    assert len(original_files(files, shared)) == 1
+    assert len(files.app.state.libraries.get(shared["id"]).sources()) == 1
+    pending_a = service.list_pending(network_a["id"], library_id=shared["id"])
+    pending_b = service.list_pending(network_b["id"], library_id=shared["id"])
+    assert [mapping["source_id"] for mapping in pending_a] == [source["id"]]
+    assert [mapping["source_id"] for mapping in pending_b] == [source["id"]]
+    assert pending_a[0]["library_id"] == pending_b[0]["library_id"] == shared["id"]
+    assert pending_a[0]["status"] == pending_b[0]["status"] == "pending"
+    assert pending_a[0]["content_sha256"] == pending_b[0]["content_sha256"] == source["sha256"]
+
+    revision = revision_of(files, shared["id"])
+    repeated = upload_attempt(files, shared["id"], "shared.md", b"# Shared\n\nshared-token gamma.\n")
+    assert repeated.status_code == 200, repeated.text
+    assert revision_of(files, shared["id"]) == revision
+    assert len(original_files(files, shared)) == 1
+    assert service.list_pending(network_a["id"], library_id=shared["id"]) == pending_a
+    assert service.list_pending(network_b["id"], library_id=shared["id"]) == pending_b
+    assert service.refresh(network_a["id"]) == []
+    assert service.refresh(network_b["id"]) == []
+    assert service.list_pending(network_a["id"], library_id=shared["id"]) == pending_a
+    assert service.list_pending(network_b["id"], library_id=shared["id"]) == pending_b
+
+    # Approving one network is preserved by later duplicate uploads and refreshes.
+    approved_a = service.approve(
+        network_a["id"], shared["id"], pending_a[0]["source_id"], pending_a[0]["version"]
+    )
+    assert approved_a["status"] == "approved"
+    assert (
+        upload_attempt(files, shared["id"], "shared.md", b"# Shared\n\nshared-token gamma.\n").status_code
+        == 200
+    )
+    assert service.refresh(network_a["id"]) == []
+    assert (
+        service.approve(network_a["id"], shared["id"], pending_a[0]["source_id"], pending_a[0]["version"])
+        == approved_a
+    )
+    assert service.locate(network_a["id"], shared["id"], source_id=source["id"]) == approved_a
+    assert service.list_pending(network_b["id"], library_id=shared["id"]) == pending_b
+
+    approved_b = service.approve(
+        network_b["id"], shared["id"], pending_b[0]["source_id"], pending_b[0]["version"]
+    )
+    assert approved_b["status"] == "approved"
+    assert service.list_pending(network_a["id"], library_id=shared["id"]) == []
+    assert service.list_pending(network_b["id"]) == []
+    assert len(original_files(files, shared)) == 1
+
+
+def test_missing_network_mapping_is_backfilled_pending_without_reopening_decisions(files, network_db):
+    assert network_db.migrate() == ["0001_network", "0002_network_index"]
+    service = attach_network(files, network_db)
+    network_a = service.create_network("backfill-net-a")
+    network_b = service.create_network("backfill-net-b")
+    library = created_library(files, "backfill", "补齐库")
+    service.select_library(network_a["id"], library["id"])
+    service.select_library(network_b["id"], library["id"])
+    source = uploaded(files, library["id"], "note.md", b"# Note\n\nbackfill-token delta.\n")
+    pending_a = service.list_pending(network_a["id"])[0]
+    pending_b = service.list_pending(network_b["id"])[0]
+    approved_a = service.approve(network_a["id"], library["id"], pending_a["source_id"], pending_a["version"])
+
+    # Simulate a lost second mapping: it is absent, not inferred approved from the other row.
+    with psycopg.connect(network_db.runtime_dsn, autocommit=True) as conn:
+        conn.execute(
+            "DELETE FROM public.network_source WHERE network_id = %s AND library_id = %s AND source_id = %s",
+            (UUID(network_b["id"]), library["id"], source["id"]),
+        )
+    assert service.locate(network_b["id"], library["id"], source_id=source["id"]) is None
+    assert service.list_mappings(network_b["id"]) == []
+    assert service.list_mappings(network_b["id"], status="approved") == []
+    assert service.locate(network_a["id"], library["id"], source_id=source["id"]) == approved_a
+
+    # Backfilling the missing mapping records it as pending and keeps the other decision.
+    repeated = upload_attempt(files, library["id"], "note.md", b"# Note\n\nbackfill-token delta.\n")
+    assert repeated.status_code == 200, repeated.text
+    assert service.locate(network_a["id"], library["id"], source_id=source["id"]) == approved_a
+    restored_b = service.list_pending(network_b["id"])
+    assert len(restored_b) == 1
+    assert restored_b[0]["source_id"] == source["id"]
+    assert restored_b[0]["status"] == "pending"
+    assert restored_b[0]["content_sha256"] == pending_b["content_sha256"]
+
+    # The reusable entry is idempotent and backfills direct callers the same way.
+    with psycopg.connect(network_db.runtime_dsn, autocommit=True) as conn:
+        conn.execute(
+            "DELETE FROM public.network_source WHERE network_id = %s AND library_id = %s AND source_id = %s",
+            (UUID(network_b["id"]), library["id"], source["id"]),
+        )
+    added = service.register_source(library["id"], source["id"])
+    assert [(mapping["network_id"], mapping["source_id"], mapping["status"]) for mapping in added] == [
+        (network_b["id"], source["id"], "pending")
+    ]
+    assert service.register_source(library["id"], source["id"]) == []
+    assert service.locate(network_a["id"], library["id"], source_id=source["id"]) == approved_a
+    assert service.list_pending(network_b["id"]) == added
+
+
+def test_failed_registration_rolls_back_and_retry_fills_all_networks(files, network_db):
+    assert network_db.migrate() == ["0001_network", "0002_network_index"]
+    service = attach_network(files, network_db)
+    network_a = service.create_network("rollback-net-a")
+    network_b = service.create_network("rollback-net-b")
+    library = created_library(files, "rollback", "回滚库")
+    service.select_library(network_a["id"], library["id"])
+    service.select_library(network_b["id"], library["id"])
+
+    with network_db.admin_connect() as conn:
+        conn.execute(
+            """
+            CREATE FUNCTION public.fail_network_source() RETURNS trigger
+            LANGUAGE plpgsql AS $$
+            BEGIN
+                IF NEW.network_id = TG_ARGV[0]::uuid THEN
+                    RAISE EXCEPTION 'injected registration failure';
+                END IF;
+                RETURN NEW;
+            END
+            $$
+            """
+        )
+        conn.execute(
+            sql.SQL(
+                "CREATE TRIGGER fail_network_source BEFORE INSERT ON public.network_source "
+                "FOR EACH ROW EXECUTE FUNCTION public.fail_network_source({})"
+            ).format(sql.Literal(network_b["id"]))
+        )
+    data = b"# Rollback\n\nrollback-token epsilon.\n"
+    try:
+        failed = upload_attempt(files, library["id"], "rollback.md", data)
+        assert failed.status_code == 500, failed.text
+        assert failed.json()["type"] == "urn:lorelibrary:problem:internal-error"
+        # The one transaction rolled back every network: nothing is exposed as approved.
+        assert service.list_mappings(network_a["id"]) == []
+        assert service.list_mappings(network_b["id"]) == []
+        assert len(original_files(files, library)) == 1
+        after_failure = revision_of(files, library["id"])
+    finally:
+        with network_db.admin_connect() as conn:
+            conn.execute(
+                "DROP TRIGGER IF EXISTS fail_network_source ON public.network_source; "
+                "DROP FUNCTION IF EXISTS public.fail_network_source()"
+            )
+
+    retried = upload_attempt(files, library["id"], "rollback.md", data)
+    assert retried.status_code == 200, retried.text
+    assert revision_of(files, library["id"]) == after_failure
+    assert len(original_files(files, library)) == 1
+    for network in (network_a, network_b):
+        pending = service.list_pending(network["id"])
+        assert len(pending) == 1
+        assert pending[0]["source_id"] == retried.json()["id"]
+        assert pending[0]["status"] == "pending"
+    assert service.list_mappings(network_a["id"], status="approved") == []
+    assert service.list_mappings(network_b["id"], status="approved") == []
+
+
+def test_identical_content_in_different_libraries_is_approved_separately(files, network_db):
+    assert network_db.migrate() == ["0001_network", "0002_network_index"]
+    service = attach_network(files, network_db)
+    network = service.create_network("separate-net")
+    first_library = created_library(files, "first-copy", "第一库")
+    second_library = created_library(files, "second-copy", "第二库")
+    service.select_library(network["id"], first_library["id"])
+    service.select_library(network["id"], second_library["id"])
+    data = b"# Same\n\nsame-token zeta.\n"
+    first = uploaded(files, first_library["id"], "same.md", data)
+    second = uploaded(files, second_library["id"], "same.md", data)
+    assert first["id"] == second["id"]
+    assert len(original_files(files, first_library)) == 1
+    assert len(original_files(files, second_library)) == 1
+    pending = service.list_pending(network["id"])
+    assert len(pending) == 2
+    assert {mapping["library_id"] for mapping in pending} == {
+        first_library["id"],
+        second_library["id"],
+    }
+
+    first_pending = next(m for m in pending if m["library_id"] == first_library["id"])
+    second_pending = next(m for m in pending if m["library_id"] == second_library["id"])
+    approved = service.approve(
+        network["id"],
+        first_library["id"],
+        first_pending["source_id"],
+        first_pending["version"],
+    )
+    assert approved["status"] == "approved"
+    assert service.locate(network["id"], first_library["id"], source_id=first["id"]) == approved
+    assert service.locate(network["id"], second_library["id"], source_id=second["id"]) == second_pending
+    assert service.list_pending(network["id"]) == [second_pending]
+    second_approved = service.approve(
+        network["id"],
+        second_library["id"],
+        second_pending["source_id"],
+        second_pending["version"],
+    )
+    assert second_approved["status"] == "approved"
+    assert service.list_pending(network["id"]) == []
