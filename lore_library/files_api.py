@@ -1004,6 +1004,25 @@ def said(library, library_id, record):
 sources = APIRouter()
 
 
+def register_network_pending(request, library_id, source_id):
+    """Record a committed source as pending in the knowledge networks selecting its library.
+
+    Without a configured network runtime the library keeps the plain personal-library behaviour.
+    A registration failure is not swallowed: the upload answers as failed and repeating the same
+    content retries the idempotent registration without writing the source again.
+    """
+    runtime = getattr(request.app.state, "network", None)
+    service = runtime.service if runtime is not None else None
+    if service is None:
+        conninfo = os.environ.get("LORE_LIBRARY_NETWORK_DATABASE_URL", "").strip()
+        if not conninfo:
+            return []
+        from lore_library.network.service import NetworkService
+
+        service = NetworkService(conninfo, request.app.state.libraries)
+    return service.register_source(library_id, source_id)
+
+
 @sources.post(SOURCE_COLLECTION, status_code=201, operation_id="createSource")
 def create_source(
     request: Request,
@@ -1045,6 +1064,7 @@ def create_source(
         created, location = True, {"Location": f"{SOURCE_COLLECTION.format(library_id=library_id)}/{digest}"}
     else:
         created, location = False, {}
+    register_network_pending(request, library_id, record["source_id"])
     return JSONResponse(
         said(library, library_id, record), status_code=201 if created else 200, headers=location
     )

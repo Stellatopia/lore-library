@@ -289,7 +289,9 @@ def test_network_page_builds_selects_approves_rebuilds_and_a_new_client_reads_th
 
             # A later source in a selected library stays pending until approved in the page.
             second_a = upload(client, library_a["id"], "gamma.md", "# Gamma\n\ngamma-token-two is here.\n")
-            assert service.locate(network_id, library_a["id"], source_id=second_a["id"]) is None
+            assert service.locate(network_id, library_a["id"], source_id=second_a["id"])["status"] == (
+                "pending"
+            )
             action, _form = form_of(page.text, f"/page/networks/{network_id}/refresh")
             refreshed = post(client, action, follow_redirects=False)
             assert refreshed.status_code == 303, refreshed.text

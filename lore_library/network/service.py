@@ -271,6 +271,37 @@ class NetworkService:
 
     # -- admission of later sources -------------------------------------------------------
 
+    def register_source(self, library_id, source_id):
+        """Record the current source ``source_id`` of ``library_id`` as ``pending`` in every
+        network selecting the library.
+
+        Uploads call this after committing a new source and again for the same bytes, so a failed
+        registration can be completed by repeating the upload or calling this method directly.
+        A source that is not current records nothing. Existing mappings, approved or pending, are
+        left untouched: the call never changes a decision and never duplicates a row.
+        """
+        library_id = _library_id(library_id)
+        source_id = _source_id(source_id)
+        library = self.libraries.get(library_id)
+        with library.locked():
+            record = library.record(source_id)
+            if record["status"] != "current":
+                return []
+            source = _mapped_source(
+                record,
+                library.source_versions().get(record["path"], library.revision()),
+            )
+        added = []
+        with connect_database(self.conninfo) as conn, conn.transaction():
+            networks = conn.execute(
+                "SELECT network_id FROM public.network_library "
+                "WHERE library_id = %s ORDER BY network_id FOR SHARE",
+                (library_id,),
+            ).fetchall()
+            for (network_id,) in networks:
+                added.extend(self._record_sources(conn, network_id, library_id, [source], "pending"))
+        return added
+
     def list_pending(self, network_id, *, library_id=None):
         """The mappings of selected libraries that wait for the user's consent."""
         return self.list_mappings(network_id, library_id=library_id, status="pending")
