@@ -3,13 +3,15 @@ name: CI
 # Trigger rules for tests:
 # - pull_request and a push to main run only the tests selected for the change
 #   (tools/select_tests.py). Only a pull request in this repository from
-#   feature/library-on-disk into main is the designated release candidate and
-#   runs the full non-model suite; every other pull request (including fork PRs)
-#   still runs only the selected tests.
+#   feature/library-on-disk (phase one) or feature/knowledge-network (phase two)
+#   into main is a designated release candidate and runs the full non-model
+#   suite; every other pull request (including fork PRs) still runs only the
+#   selected tests.
 # - workflow_dispatch is the manual entry for the full non-model suite. It must
 #   name the candidate PR and the fixed source/target SHAs; the job checks out
-#   refs/pull/<PR>/merge and verifies it against this repository's
-#   feature/library-on-disk and main branches before and after the suite.
+#   refs/pull/<PR>/merge and verifies it against this repository's allowed source
+#   branch (feature/library-on-disk or feature/knowledge-network) and main
+#   branch before and after the suite.
 on:
   pull_request:
   push:
@@ -17,11 +19,11 @@ on:
   workflow_dispatch:
     inputs:
       pr_number:
-        description: "指定候选 PR 的编号（本仓 feature/library-on-disk -> main）"
+        description: "指定候选 PR 的编号（本仓 feature/library-on-disk 或 feature/knowledge-network -> main）"
         required: true
         type: string
       source_sha:
-        description: "指定候选源分支 feature/library-on-disk 的完整 SHA"
+        description: "指定候选源分支（feature/library-on-disk 或 feature/knowledge-network）的完整 SHA"
         required: true
         type: string
       target_sha:
@@ -67,7 +69,8 @@ jobs:
         if: >-
           github.event_name == 'workflow_dispatch' ||
           (github.event_name == 'pull_request' && github.base_ref == 'main' &&
-          github.head_ref == 'feature/library-on-disk' &&
+          (github.head_ref == 'feature/library-on-disk' ||
+          github.head_ref == 'feature/knowledge-network') &&
           github.event.pull_request.head.repo.full_name == github.repository &&
           github.event.pull_request.base.repo.full_name == github.repository)
         env:
@@ -87,7 +90,8 @@ jobs:
         if: >-
           github.event_name != 'workflow_dispatch' &&
           !(github.event_name == 'pull_request' && github.base_ref == 'main' &&
-          github.head_ref == 'feature/library-on-disk' &&
+          (github.head_ref == 'feature/library-on-disk' ||
+          github.head_ref == 'feature/knowledge-network') &&
           github.event.pull_request.head.repo.full_name == github.repository &&
           github.event.pull_request.base.repo.full_name == github.repository)
         env:
@@ -118,7 +122,8 @@ jobs:
           steps.verify_candidate.outcome == 'success' ||
           (github.event_name != 'workflow_dispatch' &&
           !(github.event_name == 'pull_request' && github.base_ref == 'main' &&
-          github.head_ref == 'feature/library-on-disk' &&
+          (github.head_ref == 'feature/library-on-disk' ||
+          github.head_ref == 'feature/knowledge-network') &&
           github.event.pull_request.head.repo.full_name == github.repository &&
           github.event.pull_request.base.repo.full_name == github.repository) &&
           steps.select_tests.outputs.has_tests == 'true')
@@ -172,7 +177,8 @@ jobs:
           steps.verify_candidate.outcome == 'success' ||
           (github.event_name != 'workflow_dispatch' &&
           !(github.event_name == 'pull_request' && github.base_ref == 'main' &&
-          github.head_ref == 'feature/library-on-disk' &&
+          (github.head_ref == 'feature/library-on-disk' ||
+          github.head_ref == 'feature/knowledge-network') &&
           github.event.pull_request.head.repo.full_name == github.repository &&
           github.event.pull_request.base.repo.full_name == github.repository) &&
           steps.select_tests.outputs.has_tests == 'true')
@@ -183,7 +189,8 @@ jobs:
         if: >-
           github.event_name != 'workflow_dispatch' &&
           !(github.event_name == 'pull_request' && github.base_ref == 'main' &&
-          github.head_ref == 'feature/library-on-disk' &&
+          (github.head_ref == 'feature/library-on-disk' ||
+          github.head_ref == 'feature/knowledge-network') &&
           github.event.pull_request.head.repo.full_name == github.repository &&
           github.event.pull_request.base.repo.full_name == github.repository)
         env:
@@ -204,12 +211,13 @@ jobs:
           exec su --preserve-environment postgres -c "$PWD/.venv/bin/python -m pytest -q \
             -p no:cacheprovider --rootdir='$PWD' -c '$PWD/pyproject.toml' \
             -m 'not llm and not llm_basic and not llm_integration' \$(tr '\n' ' ' < /tmp/selected-tests.txt)"
-      - name: Test the full suite (designated feature/library-on-disk -> main candidate or verified manual dispatch)
+      - name: Test the full suite (designated feature/library-on-disk or feature/knowledge-network -> main candidate or verified manual dispatch)
         if: >-
           steps.verify_candidate.outcome == 'success' &&
           (github.event_name == 'workflow_dispatch' ||
           (github.event_name == 'pull_request' && github.base_ref == 'main' &&
-          github.head_ref == 'feature/library-on-disk' &&
+          (github.head_ref == 'feature/library-on-disk' ||
+          github.head_ref == 'feature/knowledge-network') &&
           github.event.pull_request.head.repo.full_name == github.repository &&
           github.event.pull_request.base.repo.full_name == github.repository))
         env:
@@ -230,7 +238,8 @@ jobs:
           steps.verify_candidate.outcome == 'success' &&
           (github.event_name == 'workflow_dispatch' ||
           (github.event_name == 'pull_request' && github.base_ref == 'main' &&
-          github.head_ref == 'feature/library-on-disk' &&
+          (github.head_ref == 'feature/library-on-disk' ||
+          github.head_ref == 'feature/knowledge-network') &&
           github.event.pull_request.head.repo.full_name == github.repository &&
           github.event.pull_request.base.repo.full_name == github.repository))
         env:
@@ -271,7 +280,8 @@ jobs:
         if: >-
           github.event_name == 'workflow_dispatch' ||
           (github.event_name == 'pull_request' && github.base_ref == 'main' &&
-          github.head_ref == 'feature/library-on-disk' &&
+          (github.head_ref == 'feature/library-on-disk' ||
+          github.head_ref == 'feature/knowledge-network') &&
           github.event.pull_request.head.repo.full_name == github.repository &&
           github.event.pull_request.base.repo.full_name == github.repository)
         env:
@@ -291,7 +301,8 @@ jobs:
         if: >-
           github.event_name != 'workflow_dispatch' &&
           !(github.event_name == 'pull_request' && github.base_ref == 'main' &&
-          github.head_ref == 'feature/library-on-disk' &&
+          (github.head_ref == 'feature/library-on-disk' ||
+          github.head_ref == 'feature/knowledge-network') &&
           github.event.pull_request.head.repo.full_name == github.repository &&
           github.event.pull_request.base.repo.full_name == github.repository)
         env:
@@ -321,7 +332,8 @@ jobs:
         if: >-
           github.event_name != 'workflow_dispatch' &&
           !(github.event_name == 'pull_request' && github.base_ref == 'main' &&
-          github.head_ref == 'feature/library-on-disk' &&
+          (github.head_ref == 'feature/library-on-disk' ||
+          github.head_ref == 'feature/knowledge-network') &&
           github.event.pull_request.head.repo.full_name == github.repository &&
           github.event.pull_request.base.repo.full_name == github.repository)
         run: |
@@ -332,12 +344,13 @@ jobs:
           exec uv run python -m pytest -q -p no:cacheprovider --rootdir "$PWD" -c "$PWD/pyproject.toml" \
             -m 'not llm and not llm_basic and not llm_integration' \
             $(tr '\n' ' ' < /tmp/selected-files.txt)
-      - name: Test the full files storage (designated feature/library-on-disk -> main candidate or verified manual dispatch)
+      - name: Test the full files storage (designated feature/library-on-disk or feature/knowledge-network -> main candidate or verified manual dispatch)
         if: >-
           steps.verify_candidate.outcome == 'success' &&
           (github.event_name == 'workflow_dispatch' ||
           (github.event_name == 'pull_request' && github.base_ref == 'main' &&
-          github.head_ref == 'feature/library-on-disk' &&
+          (github.head_ref == 'feature/library-on-disk' ||
+          github.head_ref == 'feature/knowledge-network') &&
           github.event.pull_request.head.repo.full_name == github.repository &&
           github.event.pull_request.base.repo.full_name == github.repository))
         run: uv run pytest -q tests/files
@@ -346,7 +359,8 @@ jobs:
           steps.verify_candidate.outcome == 'success' &&
           (github.event_name == 'workflow_dispatch' ||
           (github.event_name == 'pull_request' && github.base_ref == 'main' &&
-          github.head_ref == 'feature/library-on-disk' &&
+          (github.head_ref == 'feature/library-on-disk' ||
+          github.head_ref == 'feature/knowledge-network') &&
           github.event.pull_request.head.repo.full_name == github.repository &&
           github.event.pull_request.base.repo.full_name == github.repository))
         env:

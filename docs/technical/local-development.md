@@ -124,13 +124,15 @@ workers. `tests/conftest.py` assigns the groups. Pass `-n0` to run serially.
 
 ## Selecting tests for a change
 
-The full non-model suite is for the final acceptance of `feature/library-on-disk` merging into
+The full non-model suite is for the final acceptance of the release source branch
+`feature/library-on-disk` (phase one) or `feature/knowledge-network` (phase two) merging into
 `main`, and it is bound to the designated candidate. CI runs it for a pull request in this
-repository from `feature/library-on-disk` into `main` (same repository, not a fork) and through
-the manual `workflow_dispatch` entry. The manual entry requires the candidate PR number and the
-fixed source/target SHAs, checks out `refs/pull/<PR>/merge`, and verifies the candidate before
-and after the suite. Pull requests to other branches, fork pull requests and main pushes run
-only the tests selected for the change. A person can also run the full non-model suite locally
+repository from `feature/library-on-disk` or `feature/knowledge-network` into `main` (same
+repository, not a fork) and through the manual `workflow_dispatch` entry. The manual entry
+requires the candidate PR number and the fixed source/target SHAs, checks out
+`refs/pull/<PR>/merge`, and verifies the candidate before and after the suite. Pull requests
+to other branches, fork pull requests and main pushes run only the tests selected for the
+change. A person can also run the full non-model suite locally
 with `tools/local_acceptance.py`; see [Local full acceptance](#local-full-acceptance).
 
 `tools/test-selection.toml` maps source paths to test files, lists the paths that explicitly
@@ -181,13 +183,14 @@ one per line for CI.
 ## Local full acceptance
 
 Run the full non-model suite locally from a detached, clean merge worktree of the designated
-candidate: a PR in this repository from `feature/library-on-disk` into `main`, merged as
-`git merge --no-ff` at the fixed source and target SHAs. Pass the PR number and those SHAs
-through the environment; the script accepts no command-line arguments:
+candidate: a PR in this repository from `feature/library-on-disk` or `feature/knowledge-network`
+into `main`, merged as `git merge --no-ff` at the fixed source and target SHAs. Pass the PR
+number and those SHAs through the environment; the script accepts no command-line arguments:
 
 ```sh
-git fetch --no-tags origin feature/library-on-disk main
-SOURCE_SHA=$(git rev-parse origin/feature/library-on-disk)
+SOURCE_BRANCH=feature/library-on-disk  # or feature/knowledge-network
+git fetch --no-tags origin "$SOURCE_BRANCH" main
+SOURCE_SHA=$(git rev-parse "origin/$SOURCE_BRANCH")
 TARGET_SHA=$(git rev-parse origin/main)
 git worktree add --detach /tmp/lore-acceptance-<编号> "$TARGET_SHA"
 cd /tmp/lore-acceptance-<编号>
@@ -200,8 +203,8 @@ python3 tools/local_acceptance.py
 
 The local entry reads the pull request through an authenticated `gh` (`gh api`); the PR must be
 readable from this repository. Before running any command the script verifies that the PR is
-open and is in this repository, that its source/target branches are `feature/library-on-disk`
-and `main`, that `origin` has
+open and is in this repository, that its source branch is `feature/library-on-disk` or
+`feature/knowledge-network` and its target branch is `main`, that `origin` has
 that PR head at the fixed source SHA and those branch tips at the fixed source/target SHAs,
 that HEAD is a two-parent merge commit with parents target then source, that HEAD's tree equals
 the actual `git merge-tree` of source into target, and that the worktree is clean. Missing or

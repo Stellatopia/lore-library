@@ -105,7 +105,9 @@ if "pytest" in args:
                 check=True,
             )
         elif action in ("move-main", "move-feature"):
-            branch = "main" if action == "move-main" else "feature/library-on-disk"
+            branch = "main" if action == "move-main" else os.environ.get(
+                "FAKE_UV_SOURCE_BRANCH", "feature/library-on-disk"
+            )
             subprocess.run(
                 [
                     "git",
@@ -330,19 +332,18 @@ def test_a_dirty_worktree_in_the_summary_can_never_be_complete(capsys):
     assert "退出码: 1" in output
 
 
-def valid_pr_payload(source, target):
+def valid_pr_payload(source, target, source_branch="feature/library-on-disk"):
     return {
         "number": PR_NUMBER,
         "state": "open",
         "merged": False,
-        "head": {"ref": "feature/library-on-disk", "sha": source, "repo": {"full_name": REPOSITORY}},
+        "head": {"ref": source_branch, "sha": source, "repo": {"full_name": REPOSITORY}},
         "base": {"ref": "main", "sha": target, "repo": {"full_name": REPOSITORY}},
         "html_url": f"https://github.com/{REPOSITORY}/pull/{PR_NUMBER}",
     }
 
 
-@pytest.fixture
-def local_repo(tmp_path):
+def build_local_repo(tmp_path, source_branch):
     origin = tmp_path / "origin.git"
     subprocess.run([*GIT, "init", "--bare", "-q", str(origin)], check=True, capture_output=True, text=True)
     seed = tmp_path / "seed"
@@ -352,7 +353,7 @@ def local_repo(tmp_path):
     git(seed, "add", ".")
     git(seed, "commit", "-qm", "baseline")
     target = git(seed, "rev-parse", "HEAD").stdout.strip()
-    git(seed, "checkout", "-qb", "feature/library-on-disk")
+    git(seed, "checkout", "-qb", source_branch)
     (seed / "tools").mkdir()
     for name in ("__init__.py", "local_acceptance.py", "acceptance_candidate.py"):
         shutil.copy2(ROOT / "tools" / name, seed / "tools" / name)
@@ -369,7 +370,7 @@ def local_repo(tmp_path):
     git(seed, "commit", "-qm", "candidate tools and feature")
     source = git(seed, "rev-parse", "HEAD").stdout.strip()
     git(seed, "push", "-q", str(origin), "main")
-    git(seed, "push", "-q", str(origin), "feature/library-on-disk")
+    git(seed, "push", "-q", str(origin), source_branch)
     git(seed, "push", "-q", str(origin), f"{source}:refs/pull/{PR_NUMBER}/head")
 
     repo = tmp_path / "repo"
@@ -382,7 +383,7 @@ def local_repo(tmp_path):
         git(repo, "config", key, value)
     git(repo, "remote", "set-url", "origin", GITHUB_URL)
     git(repo, "config", f"url.{origin}.insteadOf", GITHUB_URL)
-    git(repo, "fetch", "-q", "origin", "refs/heads/feature/library-on-disk:refs/remotes/origin/feature-tip")
+    git(repo, "fetch", "-q", "origin", f"refs/heads/{source_branch}:refs/remotes/origin/{source_branch}")
     git(repo, "checkout", "-q", "--detach", target)
     git(repo, "merge", "-q", "--no-ff", "--no-edit", source)
     head = git(repo, "rev-parse", "HEAD").stdout.strip()
@@ -397,6 +398,7 @@ def local_repo(tmp_path):
         tmp=tmp_path,
         repo=repo,
         origin=origin,
+        source_branch=source_branch,
         head=head,
         source=source,
         target=target,
@@ -404,9 +406,19 @@ def local_repo(tmp_path):
         log=tmp_path / "uv-calls.jsonl",
         gh_log=tmp_path / "gh-calls.jsonl",
         gh_counter=tmp_path / "gh-counter.txt",
-        pr_json=valid_pr_payload(source, target),
-        pr_json_2=valid_pr_payload(source, target),
+        pr_json=valid_pr_payload(source, target, source_branch),
+        pr_json_2=valid_pr_payload(source, target, source_branch),
     )
+
+
+@pytest.fixture
+def local_repo(tmp_path):
+    return build_local_repo(tmp_path, "feature/library-on-disk")
+
+
+@pytest.fixture
+def local_repo_phase2(tmp_path):
+    return build_local_repo(tmp_path, "feature/knowledge-network")
 
 
 def run_script(setup, env_extra=None):
@@ -536,6 +548,18 @@ def test_with_a_test_database_it_runs_migration_and_the_full_database_suite(loca
     assert files_tests["args"][-1].startswith("--junitxml=")
 
 
+def test_the_phase_two_candidate_runs_to_complete_success(local_repo_phase2):
+    result = run_script(local_repo_phase2, {**VALID_TEST_ENV})
+
+    assert result.returncode == EXIT_COMPLETE
+    assert f"候选绑定: PR #{PR_NUMBER}" in result.stdout
+    assert f"源 feature/knowledge-network {local_repo_phase2.source}" in result.stdout
+    assert f"目标 main {local_repo_phase2.target}" in result.stdout
+    assert f"合并提交 {local_repo_phase2.head}" in result.stdout
+    assert "feature/library-on-disk" not in result.stdout
+    assert "退出码: 0（全部通过）" in result.stdout
+
+
 def test_a_failed_check_returns_failure_even_when_the_database_suite_did_not_run(local_repo):
     result = run_script(local_repo, {"FAKE_UV_FAIL": "run ruff check ."})
 
@@ -594,6 +618,14 @@ def test_a_missing_candidate_binding_is_refused(local_repo, missing):
             id="wrong-source-ref",
         ),
         pytest.param(
+            lambda p, setup: p["head"].update({"ref": "feature/not-a-release-candidate"}),
+            id="unauthorized-source-branch",
+        ),
+        pytest.param(
+            lambda p, setup: p["head"].update({"ref": "feature/knowledge-network"}),
+            id="phase-two-branch-on-phase-one-candidate",
+        ),
+        pytest.param(
             lambda p, setup: p["base"].update({"ref": "feature/library-on-disk"}),
             id="wrong-target-ref",
         ),
@@ -639,6 +671,24 @@ def test_a_wrong_source_or_target_branch_tip_is_refused(local_repo, branch):
     assert result.returncode == EXIT_ERROR
     assert "错误" in result.stderr
     assert calls_of(local_repo) == []
+
+
+def test_a_wrong_phase_two_source_branch_tip_is_refused(local_repo_phase2):
+    git(
+        local_repo_phase2.origin,
+        "update-ref",
+        "refs/heads/feature/knowledge-network",
+        local_repo_phase2.target,
+    )
+
+    result = run_script(local_repo_phase2)
+
+    assert result.returncode == EXIT_ERROR
+    assert (
+        "错误：refs/heads/feature/knowledge-network 应为 "
+        f"{local_repo_phase2.source}，实际为 {local_repo_phase2.target}"
+    ) in result.stderr
+    assert calls_of(local_repo_phase2) == []
 
 
 @pytest.mark.parametrize(
