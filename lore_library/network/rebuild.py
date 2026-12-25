@@ -10,12 +10,19 @@ reason in the build report.
 
 Each rebuild uses a new generation and flat, network-unique ``file_source`` names
 (``stellatopia-item-<hash>-g<generation>``): LightRAG v1.5.8 keeps only the basename, so a flat
-unique name is the identity it returns. The earlier generation's documents are deleted from
-LightRAG only after every new document was processed. Any failure leaves the build ``failed``,
-removes the documents this build inserted, and pauses network queries: ``query`` refuses until a
-rebuild succeeds, so a half-built generation is never visible. A failed cleanup is recorded and
-retried by the next rebuild. The personal library storage and API are never read, written or
-paused by this module.
+unique name is the identity it returns. LightRAG also rejects text whose bytes it already holds
+under another filename, so every fed document starts with one synthetic header line carrying its
+``file_source`` (``[lorelibrary-index] <file_source>``); identical source content then differs
+across libraries and generations. ``strip_index_header`` removes that line for readback
+comparison. The earlier generation's documents are deleted from LightRAG only after every new
+document was processed. Any failure leaves the build ``failed``, removes the documents this build
+inserted, and pauses network queries: ``query`` refuses until a rebuild succeeds, so a half-built
+generation is never visible. A failed cleanup is recorded and retried by the next rebuild. The
+personal library storage and API are never read, written or paused by this module.
+
+LightRAG returns ``<SEP>``-joined ``file_path`` values for entities and relationships found in
+several documents; ``query`` resolves each one to the current build's documents and refuses the
+whole response when any named document is not in the current trusted generation.
 
 The service is on-demand only: no watcher, timer, incremental sync, entity conflict resolution or
 second graph is maintained.
@@ -39,6 +46,7 @@ from lore_library.network.service import NetworkError, NetworkService
 RELATIONS_FILE = "lore/relations.jsonl"
 CHUNK_SEPARATOR = "<SEP>"
 ITEM_PREFIX = "stellatopia-item-"
+INDEX_HEADER_PREFIX = "[lorelibrary-index] "
 BUILD_COLUMNS = (
     "id::text, network_id::text, generation, status, documents_total, documents_succeeded, "
     "documents_failed, skipped, error, started_at, finished_at"
@@ -73,6 +81,22 @@ def file_source(network, item_key, generation):
     """The flat, network-unique LightRAG ``file_source`` of one item in one generation."""
     digest = hashlib.sha256(f"{network}:{item_key}".encode()).hexdigest()[:24]
     return f"{ITEM_PREFIX}{digest}-g{generation}"
+
+
+def index_header(file_source_name):
+    """The synthetic first line that keeps identical content unique across libraries and generations."""
+    return f"{INDEX_HEADER_PREFIX}{file_source_name}\n"
+
+
+def indexed_text(text, file_source_name):
+    """The text actually sent to LightRAG: the synthetic header line followed by the document."""
+    return index_header(file_source_name) + text
+
+
+def strip_index_header(text, file_source_name):
+    """``text`` without the synthetic header of ``file_source_name``, for readback comparison."""
+    header = index_header(file_source_name)
+    return text[len(header) :] if isinstance(text, str) and text.startswith(header) else text
 
 
 def _instant(value):
@@ -240,7 +264,9 @@ class NetworkIndexService:
         for entry in entries:
             item = entry["item"]
             try:
-                track_id = self.lightrag.insert_text(item.text, entry["file_source"])
+                track_id = self.lightrag.insert_text(
+                    indexed_text(item.text, entry["file_source"]), entry["file_source"]
+                )
             except LightRAGError as error:
                 failure = ("insert_failed", str(error))
                 self._mark_document(build_id, item.item_key, status="failed", error=str(error))
@@ -664,9 +690,9 @@ class NetworkIndexService:
             for index, entry in enumerate(entries):
                 if not isinstance(entry, dict):
                     raise NetworkError("index-untrusted", f"LightRAG returned a malformed {section} item")
-                source = _entry_file_source(entry, chunk_sources)
-                document = by_source.get(source) if source is not None else None
-                if document is None:
+                sources = _entry_file_sources(entry, chunk_sources)
+                documents = [by_source.get(source) for source in sources]
+                if not documents or any(document is None for document in documents):
                     raise NetworkError(
                         "index-untrusted", "LightRAG returned a document outside the current build"
                     )
@@ -677,17 +703,18 @@ class NetworkIndexService:
                     {
                         "section": section,
                         "index": index,
-                        "file_path": source,
+                        "file_paths": [document["file_source"] for document in documents],
                         "text": text,
-                        "document": _public_document(document),
+                        "documents": [_public_document(document) for document in documents],
                     }
                 )
         unique = []
         seen = set()
         for item in items:
-            if item["file_path"] not in seen:
-                seen.add(item["file_path"])
-                unique.append(item["document"])
+            for document in item["documents"]:
+                if document["file_source"] not in seen:
+                    seen.add(document["file_source"])
+                    unique.append(document)
         return {
             "status": "mapped" if items else "empty",
             "build_id": build[0],
@@ -794,28 +821,46 @@ def _relations_text(library_id, rows):
     return "\n".join(lines) + "\n"
 
 
-def _entry_file_source(entry, chunk_sources):
-    direct = entry.get("file_path")
-    if isinstance(direct, str) and direct.strip():
-        return direct
-    if isinstance(direct, list):
-        unique = sorted({part for part in direct if isinstance(part, str) and part.strip()})
-        if len(unique) == 1:
-            return unique[0]
-        return None
+def _split_file_sources(value):
+    if isinstance(value, str):
+        return [part.strip() for part in value.split(CHUNK_SEPARATOR) if part.strip()]
+    if isinstance(value, list):
+        parts = []
+        for item in value:
+            if isinstance(item, str):
+                parts.extend(piece.strip() for piece in item.split(CHUNK_SEPARATOR) if piece.strip())
+        return parts
+    return []
+
+
+def _unique(values):
+    result = []
+    seen = set()
+    for value in values:
+        if value not in seen:
+            seen.add(value)
+            result.append(value)
+    return result
+
+
+def _entry_file_sources(entry, chunk_sources):
+    """Every ``file_source`` an entry names; ``<SEP>``-joined strings and lists are split."""
+    direct = _split_file_sources(entry.get("file_path"))
+    if direct:
+        return _unique(direct)
     raw_ids = entry.get("source_id")
     identifiers = []
     if isinstance(raw_ids, str):
-        identifiers = [part for part in raw_ids.split(CHUNK_SEPARATOR) if part]
+        identifiers = [part.strip() for part in raw_ids.split(CHUNK_SEPARATOR) if part.strip()]
     elif isinstance(raw_ids, list):
         for part in raw_ids:
             if isinstance(part, str):
-                identifiers.extend(piece for piece in part.split(CHUNK_SEPARATOR) if piece)
+                identifiers.extend(piece.strip() for piece in part.split(CHUNK_SEPARATOR) if piece.strip())
     if not identifiers:
-        return None
-    paths = set()
+        return []
+    paths = []
     for identifier in identifiers:
         if identifier not in chunk_sources:
-            return None
-        paths.add(chunk_sources[identifier])
-    return paths.pop() if len(paths) == 1 else None
+            return []
+        paths.extend(_split_file_sources(chunk_sources[identifier]))
+    return _unique(paths)
