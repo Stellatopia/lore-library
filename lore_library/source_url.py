@@ -217,7 +217,7 @@ def _pinned_transport(host, port, addresses, url):
         pool = getattr(transport, "_pool", None)
         parameters = inspect.signature(httpcore.ConnectionPool).parameters
         if (
-            not isinstance(pool, httpcore.ConnectionPool)
+            type(pool) is not httpcore.ConnectionPool
             or "network_backend" not in parameters
             or not isinstance(getattr(pool, "_network_backend", None), httpcore.SyncBackend)
         ):

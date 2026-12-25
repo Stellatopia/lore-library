@@ -1051,3 +1051,50 @@ def test_a_missing_connection_backend_extension_refuses_without_contacting_the_h
     assert url in answered["detail"]
     assert server.hits == []
     assert_nothing_written(files_client, library, before)
+
+
+class _PoolWithOwnBackend(source_url.httpcore.ConnectionPool):
+    """A pool subclass that accepts ``_network_backend`` but keeps its own for connections."""
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self._own_backend = source_url.httpcore.SyncBackend()
+        self.handled = 0
+
+    def handle_request(self, request):
+        self.handled += 1
+        raise RuntimeError("ignores _network_backend")
+
+
+def test_a_connection_pool_subclass_is_refused_without_contacting_the_host(
+    files_client, recording_web, monkeypatch
+):
+    base, server = recording_web
+    port = urlsplit(base).port
+    serve(server.routes, "/doc.md", LEAVE.encode("utf-8"))
+    make_transport = source_url.httpx.HTTPTransport
+    pools = []
+
+    def transport_with_subclass_pool(*args, **kwargs):
+        transport = make_transport(*args, **kwargs)
+        old = transport._pool
+        transport._pool = _PoolWithOwnBackend()
+        pools.append(transport._pool)
+        old.close()
+        return transport
+
+    monkeypatch.setattr(source_url.httpx, "HTTPTransport", transport_with_subclass_pool)
+    connected = recording_connects(monkeypatch)
+    library = made(files_client)
+    before = files_client.app.state.libraries.get(library["id"]).revision()
+    url = f"http://127.0.0.1:{port}/doc.md"
+
+    response = import_url(files_client, library["id"], url)
+
+    answered = problem(response, 502, "source-unreachable")
+    assert url in answered["detail"]
+    assert "无法固定已检查的连接地址" in answered["detail"]
+    assert [pool.handled for pool in pools] == [0]
+    assert server.hits == []
+    assert connected == []
+    assert_nothing_written(files_client, library, before)
