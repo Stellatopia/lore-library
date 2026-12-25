@@ -752,6 +752,7 @@ def test_rebuild_indexes_approved_content_skips_unapproved_and_does_not_duplicat
         "0002_network_index",
         "0003_network_default_upload",
         "0004_network_source_pending",
+        "0005_network_source_approval",
     ]
     with prepared_world(tmp_path, monkeypatch) as world:
         service, network, index, pending, _marker = prepare_network(world, network_db, fake_lightrag)
@@ -950,6 +951,7 @@ def test_identical_content_across_libraries_and_generations_is_marked_unique(
         "0002_network_index",
         "0003_network_default_upload",
         "0004_network_source_pending",
+        "0005_network_source_approval",
     ]
     with prepared_world(tmp_path, monkeypatch) as world:
         _service, network, index, _pending, _marker = prepare_network(world, network_db, fake_lightrag)
@@ -1006,6 +1008,7 @@ def test_mid_build_failure_reports_failed_cleans_partial_and_pauses_queries(
         "0002_network_index",
         "0003_network_default_upload",
         "0004_network_source_pending",
+        "0005_network_source_approval",
     ]
     with prepared_world(tmp_path, monkeypatch) as world:
         _service, network, index, _pending, _marker = prepare_network(world, network_db, fake_lightrag)
@@ -1067,6 +1070,7 @@ def test_failed_cleanup_keeps_index_paused_and_next_rebuild_removes_leftovers(
         "0002_network_index",
         "0003_network_default_upload",
         "0004_network_source_pending",
+        "0005_network_source_approval",
     ]
     with prepared_world(tmp_path, monkeypatch) as world:
         _service, network, index, _pending, _marker = prepare_network(world, network_db, fake_lightrag)
@@ -1101,6 +1105,7 @@ def test_source_supersedes_lists_and_see_also_are_filtered(tmp_path, monkeypatch
         "0002_network_index",
         "0003_network_default_upload",
         "0004_network_source_pending",
+        "0005_network_source_approval",
     ]
     with prepared_world(tmp_path, monkeypatch) as world:
         _service, network, index, pending, _marker = prepare_network(world, network_db, fake_lightrag)
@@ -1228,6 +1233,7 @@ def test_unverified_approved_sources_are_skipped_with_derived_content(
         "0002_network_index",
         "0003_network_default_upload",
         "0004_network_source_pending",
+        "0005_network_source_approval",
     ]
     with prepared_world(tmp_path, monkeypatch) as world:
         _service, network, index, pending, _marker = prepare_network(world, network_db, fake_lightrag)
@@ -1298,6 +1304,7 @@ def test_query_without_build_and_insert_failure_are_reported_and_paused(
         "0002_network_index",
         "0003_network_default_upload",
         "0004_network_source_pending",
+        "0005_network_source_approval",
     ]
     with prepared_world(tmp_path, monkeypatch) as world:
         _service, network, index, _pending, _marker = prepare_network(world, network_db, fake_lightrag)
@@ -1343,6 +1350,7 @@ def test_archived_selected_library_refuses_rebuild(tmp_path, monkeypatch, networ
         "0002_network_index",
         "0003_network_default_upload",
         "0004_network_source_pending",
+        "0005_network_source_approval",
     ]
     with prepared_world(tmp_path, monkeypatch) as world:
         _service, network, index, _pending, _marker = prepare_network(world, network_db, fake_lightrag)

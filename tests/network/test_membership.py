@@ -291,6 +291,7 @@ def test_selecting_two_libraries_maps_existing_sources_once_and_scopes_same_name
         "0002_network_index",
         "0003_network_default_upload",
         "0004_network_source_pending",
+        "0005_network_source_approval",
     ]
     service = world.service(network_db)
     network = service.create_network("synthetic-net")
@@ -411,6 +412,7 @@ def test_mapping_survives_restart_and_new_sources_stay_pending(world, network_db
         "0002_network_index",
         "0003_network_default_upload",
         "0004_network_source_pending",
+        "0005_network_source_approval",
     ]
     service = world.service(network_db)
     network = service.create_network("restart-net")
@@ -504,6 +506,7 @@ def test_invalid_and_archived_libraries_are_refused_and_expired_sources_are_excl
         "0002_network_index",
         "0003_network_default_upload",
         "0004_network_source_pending",
+        "0005_network_source_approval",
     ]
     service = world.service(network_db)
     network = service.create_network("boundary-net")
@@ -577,6 +580,7 @@ def test_network_migration_is_isolated_from_phase_one_storage_and_startup(networ
         "0002_network_index",
         "0003_network_default_upload",
         "0004_network_source_pending",
+        "0005_network_source_approval",
     ]
     assert migrate.applied(network_db.admin_dsn) == phase_versions
     assert network_migrate.apply(network_db.admin_dsn) == []
@@ -599,6 +603,7 @@ def test_network_migration_is_isolated_from_phase_one_storage_and_startup(networ
         "0002_network_index",
         "0003_network_default_upload",
         "0004_network_source_pending",
+        "0005_network_source_approval",
     ]
     assert {
         "network",
@@ -710,6 +715,7 @@ def test_upgrade_from_existing_network_schema_keeps_data_and_has_no_default(worl
     assert network_migrate.apply(network_db.admin_dsn) == [
         "0003_network_default_upload",
         "0004_network_source_pending",
+        "0005_network_source_approval",
     ]
     assert network_migrate.apply(network_db.admin_dsn) == []
     with network_db.admin_connect() as conn:
@@ -772,7 +778,10 @@ def test_source_pending_marker_migration_upgrades_default_upload_schema(world, n
             (network_id, library_id),
         )
 
-    assert network_migrate.apply(network_db.admin_dsn) == ["0004_network_source_pending"]
+    assert network_migrate.apply(network_db.admin_dsn) == [
+        "0004_network_source_pending",
+        "0005_network_source_approval",
+    ]
     assert network_migrate.apply(network_db.admin_dsn) == []
     service = world.service(network_db)
     assert service.default_upload_library(network_id)["library_id"] == library_id
@@ -792,6 +801,7 @@ def test_default_upload_library_is_one_by_stable_id_across_restarts_renames_and_
         "0002_network_index",
         "0003_network_default_upload",
         "0004_network_source_pending",
+        "0005_network_source_approval",
     ]
     service = world.service(network_db)
     first_net = service.create_network("default-net-a")
@@ -867,6 +877,7 @@ def test_concurrent_default_registration_leaves_exactly_one_library(world, netwo
         "0002_network_index",
         "0003_network_default_upload",
         "0004_network_source_pending",
+        "0005_network_source_approval",
     ]
     service = world.service(network_db)
     network = service.create_network("race-net")
@@ -922,6 +933,7 @@ def test_first_upload_creates_one_ordinary_library_and_reuses_it(world, network_
         "0002_network_index",
         "0003_network_default_upload",
         "0004_network_source_pending",
+        "0005_network_source_approval",
     ]
     service = world.service(network_db)
     network = service.create_network("upload-net")
@@ -990,6 +1002,7 @@ def test_browsing_selection_and_invalid_requests_do_not_create_a_library(world, 
         "0002_network_index",
         "0003_network_default_upload",
         "0004_network_source_pending",
+        "0005_network_source_approval",
     ]
     service = world.service(network_db)
     network = service.create_network("no-create-net")
@@ -1046,6 +1059,7 @@ def test_concurrent_first_uploads_create_and_reuse_one_library(world, network_db
         "0002_network_index",
         "0003_network_default_upload",
         "0004_network_source_pending",
+        "0005_network_source_approval",
     ]
     service = world.service(network_db)
     network = service.create_network("concurrent-upload-net")
@@ -1085,6 +1099,7 @@ def test_archived_default_upload_library_is_refused_and_restored_by_same_id(worl
         "0002_network_index",
         "0003_network_default_upload",
         "0004_network_source_pending",
+        "0005_network_source_approval",
     ]
     service = world.service(network_db)
     network = service.create_network("archive-upload-net")
@@ -1117,6 +1132,7 @@ def test_a_stale_default_binding_is_refused_without_creating_or_redirecting(worl
         "0002_network_index",
         "0003_network_default_upload",
         "0004_network_source_pending",
+        "0005_network_source_approval",
     ]
     service = world.service(network_db)
     network = service.create_network("stale-upload-net")
@@ -1141,6 +1157,7 @@ def test_failed_registration_names_the_created_library_and_records_no_default(wo
         "0002_network_index",
         "0003_network_default_upload",
         "0004_network_source_pending",
+        "0005_network_source_approval",
     ]
     service = world.service(network_db)
     network = service.create_network("failed-registration-net")
@@ -1185,6 +1202,7 @@ def test_removing_one_library_membership_clears_only_its_mapping(world, network_
         "0002_network_index",
         "0003_network_default_upload",
         "0004_network_source_pending",
+        "0005_network_source_approval",
     ]
     service = world.service(network_db)
     network_a = service.create_network("unlink-net-a")
@@ -1266,6 +1284,7 @@ def test_removing_network_a_record_at_database_layer_clears_only_its_rows(world,
         "0002_network_index",
         "0003_network_default_upload",
         "0004_network_source_pending",
+        "0005_network_source_approval",
     ]
     service = world.service(network_db)
     network_a = service.create_network("delete-record-net-a")
