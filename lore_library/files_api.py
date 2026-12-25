@@ -818,20 +818,40 @@ def check_upload(filename, kind, data, max_upload_bytes):
         check_text(data)
 
 
-def html_changes(filename, data, kind, taken, lore=None):
+def extract_upload(filename, data):
+    """The extracted HTML or PDF content of one upload, or None for a text upload.
+
+    A content the format refuses raises 415 ``unsupported-media-type`` with the reason in
+    ``detail``. The network direct upload calls this before making its first library, so invalid
+    content never creates one; ``html_changes`` and ``pdf_changes`` reuse the result.
+    """
+    try:
+        if suffix_of(filename) == ".pdf":
+            return extract_pdf(data)
+        if suffix_of(filename) == ".html":
+            return extract_html(data)
+    except (HtmlRejected, PdfRejected) as rejected:
+        raise Problem("unsupported-media-type", detail=str(rejected)) from None
+    return None
+
+
+def html_changes(filename, data, kind, taken, lore=None, extracted=None):
     """The three files one HTML upload adds to the library, by path: the original as it was sent,
     below ``lore/originals/``; the raw file, whose body is the text that was extracted; and the
     position map of its lines, below ``lore/sources/``.
 
     An HTML the extraction refuses raises 415, the reason of the refusal in ``detail``; nothing is
     written. ``taken`` are the names the directory below ``raw/`` holds already. ``lore`` is the
-    validity of the upload, what ``raw_file`` writes into its front matter. What comes back is
-    the path of the raw file, the three files, and how many lines the body of the raw file has.
+    validity of the upload, what ``raw_file`` writes into its front matter. ``extracted`` is an
+    already accepted ``extract_html`` result, when the caller checked the content beforehand.
+    What comes back is the path of the raw file, the three files, and how many lines the body of
+    the raw file has.
     """
-    try:
-        extracted = extract_html(data)
-    except HtmlRejected as rejected:
-        raise Problem("unsupported-media-type", detail=str(rejected)) from None
+    if extracted is None:
+        try:
+            extracted = extract_html(data)
+        except HtmlRejected as rejected:
+            raise Problem("unsupported-media-type", detail=str(rejected)) from None
     body = extracted.text.encode("utf-8")
     path, content = raw_file(
         filename,
@@ -862,20 +882,23 @@ def html_changes(filename, data, kind, taken, lore=None):
     return path, changes, count_lines(body)
 
 
-def pdf_changes(filename, data, kind, taken, lore=None):
+def pdf_changes(filename, data, kind, taken, lore=None, extracted=None):
     """The three files one PDF upload adds to the library, by path: the original as it was sent,
     below ``lore/originals/``; the raw file, whose body is the text that was extracted; and the
     position map of its pages, below ``lore/sources/``.
 
     A PDF the extraction refuses raises 415, the reason of the refusal in ``detail``; nothing is
     written. ``taken`` are the names the directory below ``raw/`` holds already. ``lore`` is the
-    validity of the upload, what ``raw_file`` writes into its front matter. What comes back is
-    the path of the raw file, the three files, and how many lines the body of the raw file has.
+    validity of the upload, what ``raw_file`` writes into its front matter. ``extracted`` is an
+    already accepted ``extract_pdf`` result, when the caller checked the content beforehand.
+    What comes back is the path of the raw file, the three files, and how many lines the body of
+    the raw file has.
     """
-    try:
-        extracted = extract_pdf(data)
-    except PdfRejected as rejected:
-        raise Problem("unsupported-media-type", detail=str(rejected)) from None
+    if extracted is None:
+        try:
+            extracted = extract_pdf(data)
+        except PdfRejected as rejected:
+            raise Problem("unsupported-media-type", detail=str(rejected)) from None
     path, content = raw_file(
         filename,
         data,
@@ -1044,31 +1067,110 @@ def create_source(
     check_upload(filename, kind, data, request.app.state.settings.max_upload_bytes)
     digest = hashlib.sha256(data).hexdigest()
     network = network_service(request)
-    if (record := held_source(library, digest)) is None:
-        lore = check_validity(*(upload[3][name] for name in VALIDITY))
-        taken = library.raw_names(kind)  # every name of the directory, readable or not
-        if suffix_of(filename) == ".pdf":
-            path, changes, lines = pdf_changes(filename, data, kind, taken, lore=lore)
-            summary = f"{path} ({lines} lines)"  # the ingest of a PDF names its raw file and its lines
-        elif suffix_of(filename) == ".html":
-            path, changes, lines = html_changes(filename, data, kind, taken, lore=lore)
-            summary = f"{path} ({lines} lines)"  # the ingest of an HTML names its raw file and its lines
-        else:
-            path, content = raw_file(filename, data, ingested=today(), taken=taken, kind=kind, lore=lore)
-            changes, summary = {path: content}, filename
-        library.sync()
-        if network is not None:
-            network.mark_pending_source(library_id, digest)
-        library.apply(changes, "ingest", summary)
-        record = held_source(library, digest)  # the commit carries the files: they are there now
-        created, location = True, {"Location": f"{SOURCE_COLLECTION.format(library_id=library_id)}/{digest}"}
-    else:
-        created, location = False, {}
+    created, record = write_upload(library, library_id, filename, kind, data, lore, network)
     if network is not None:
         network.register_source(library_id, record["source_id"])
+    location = {"Location": f"{SOURCE_COLLECTION.format(library_id=library_id)}/{digest}"} if created else {}
     return JSONResponse(
         said(library, library_id, record), status_code=201 if created else 200, headers=location
     )
+
+
+def write_upload(library, library_id, filename, kind, data, lore, network, *, extracted=None, checked=None):
+    """Save one prechecked upload in ``library``, or reuse the source holding the same bytes.
+
+    A new upload checks its validity, is built and committed in one write; when ``network`` is
+    given, the source is marked unregistered before the commit and the marker is removed by the
+    caller's registration. ``lore`` is the validity the upload was given; ``checked`` is the
+    validity already returned by ``check_validity`` for it, and ``extracted`` the content already
+    accepted by ``extract_upload``. Returns whether this call wrote the original and its source
+    record.
+    """
+    digest = hashlib.sha256(data).hexdigest()
+    record = held_source(library, digest)
+    if record is not None:
+        return False, record
+    lore = checked if checked is not None else check_validity(*(lore[name] for name in VALIDITY))
+    taken = library.raw_names(kind)  # every name of the directory, readable or not
+    if suffix_of(filename) == ".pdf":
+        path, changes, lines = pdf_changes(filename, data, kind, taken, lore=lore, extracted=extracted)
+        summary = f"{path} ({lines} lines)"  # the ingest of a PDF names its raw file and its lines
+    elif suffix_of(filename) == ".html":
+        path, changes, lines = html_changes(filename, data, kind, taken, lore=lore, extracted=extracted)
+        summary = f"{path} ({lines} lines)"  # the ingest of an HTML names its raw file and its lines
+    else:
+        path, content = raw_file(filename, data, ingested=today(), taken=taken, kind=kind, lore=lore)
+        changes, summary = {path: content}, filename
+    library.sync()
+    if network is not None:
+        network.mark_pending_source(library_id, digest)
+    library.apply(changes, "ingest", summary)
+    record = held_source(library, digest)  # the commit carries the files: they are there now
+    return True, record
+
+
+def direct_upload(network, network_id, filename, kind, data, lore=None, *, max_upload_bytes):
+    """Upload one file directly to a knowledge network (issue #458).
+
+    The upload is checked with the same precheck as a personal-library upload before any library
+    is touched. The network's default upload library is resolved through the library root when
+    this is its first valid upload; later uploads reuse the same stable library id. The original
+    is saved once through the personal-library write and reuse of identical bytes. Every
+    network associated with the library receives a pending mapping; the mapping of ``network_id``
+    records a direct upload of this network (``joined_via`` ``direct-upload``), while the other
+    networks record that the source came from the library (``library``). A duplicate submission
+    writes nothing, keeps every existing approval or pending row and never approves a pending
+    source. A failure to record the pending mappings after the original was written raises
+    ``source-registration-failed`` naming the saved library, source and version; repeating the
+    upload completes the registration without saving another original.
+    """
+    import psycopg  # noqa: PLC0415 - only the registration failure needs driver errors
+
+    from lore_library.network.service import NetworkError  # noqa: PLC0415 - avoids a cycle
+
+    check_upload(filename, kind, data, max_upload_bytes)
+    values = {name: (lore or {}).get(name) for name in VALIDITY}
+    digest = hashlib.sha256(data).hexdigest()
+    existing = network.default_upload_library(network_id)
+    known = None
+    if existing is not None:
+        known = held_source(network.libraries.get(existing["library_id"]), digest)
+    checked = extracted = None
+    if known is None:
+        checked = check_validity(*(values[name] for name in VALIDITY))
+        extracted = extract_upload(filename, data)
+    upload_library = network.ensure_default_upload_library(network_id)
+    library_id = upload_library["library_id"]
+    library = network.libraries.get(library_id)
+    created, record = write_upload(
+        library,
+        library_id,
+        filename,
+        kind,
+        data,
+        values,
+        network,
+        extracted=extracted,
+        checked=checked,
+    )
+    view = said(library, library_id, record)
+    try:
+        added = network.register_source(library_id, record["source_id"], direct_network_id=network_id)
+    except (psycopg.Error, LibraryError, NetworkError) as error:
+        raise NetworkError(
+            "source-registration-failed",
+            f"原件已保存到库 {library_id}（来源 {record['source_id']}，路径 {record['path']}，"
+            f"版本 {view['version']}），但本次待审登记未完成；重新提交同一文件可补齐登记，"
+            "不会重复保存原件。",
+        ) from error
+    return {
+        "created": created,
+        "library_id": library_id,
+        "library_created": upload_library["created"],
+        "source": view,
+        "mapping": network.locate(network_id, library_id, source_id=record["source_id"]),
+        "added": added,
+    }
 
 
 def mistyped_sentence(record):
