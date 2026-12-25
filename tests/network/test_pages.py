@@ -1651,6 +1651,7 @@ def test_network_page_uploads_directly_shows_pending_and_approves(tmp_path, netw
         "0003_network_default_upload",
         "0004_network_source_pending",
         "0005_network_source_joined_via",
+        "0006_network_source_approval",
     ]
     fake = FakeLightRAG().start()
     root, runtime = tmp_path / "libraries", tmp_path / "runtime"
@@ -1742,6 +1743,7 @@ def test_network_upload_refuses_bad_input_cancel_unknown_network_and_cross_origi
         "0003_network_default_upload",
         "0004_network_source_pending",
         "0005_network_source_joined_via",
+        "0006_network_source_approval",
     ]
     fake = FakeLightRAG().start()
     root, runtime = tmp_path / "libraries", tmp_path / "runtime"
@@ -1794,6 +1796,7 @@ def test_network_upload_refuses_unavailable_bound_library_without_creating_anoth
         "0003_network_default_upload",
         "0004_network_source_pending",
         "0005_network_source_joined_via",
+        "0006_network_source_approval",
     ]
     fake = FakeLightRAG().start()
     root, runtime = tmp_path / "libraries", tmp_path / "runtime"
