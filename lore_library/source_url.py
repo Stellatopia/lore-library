@@ -104,20 +104,33 @@ EMBEDDED_IPV4_NETWORKS = (
     ipaddress.ip_network("::ffff:0:0:0/96"),  # IPv4-translated
 )
 
+# Special-purpose blocks that are not globally reachable yet are still reported as global by
+# the standard library. Refused regardless of the address family.
+NON_PUBLIC_NETWORKS = (
+    ipaddress.ip_network("2001:20::/28"),  # ORCHIDv2
+    ipaddress.ip_network("2001:30::/28"),  # DRI
+    ipaddress.ip_network("192.88.99.0/24"),  # deprecated 6to4 relay anycast
+)
+
 
 def address_blocked(address):
     """Whether ``address`` is not certainly a public, globally routable one: loopback (127.0.0.0/8,
     ::1), private (RFC1918, ULA fc00::/7), link-local (169.254.0.0/16 incl. the cloud metadata
-    address 169.254.169.254, fe80::/10), unspecified, multicast, reserved, or any IPv4-carrying
-    transition form (IPv4-mapped, IPv4-compatible, NAT64, IPv4-translated, 6to4, Teredo). Anything
-    not certain to be public is refused."""
+    address 169.254.169.254, fe80::/10), site-local (fec0::/10), unspecified, multicast, reserved,
+    ORCHIDv2, DRI, the deprecated 6to4 relay anycast block, or any IPv4-carrying transition form
+    (IPv4-mapped, IPv4-compatible, NAT64, IPv4-translated, 6to4, Teredo). Anything not certain to
+    be public is refused."""
     if not address.is_global or address.is_multicast or address.is_reserved:
         return True
     if getattr(address, "ipv4_mapped", None) is not None:
         return True
     if getattr(address, "sixtofour", None) is not None or getattr(address, "teredo", None) is not None:
         return True
-    return address.version == 6 and any(address in network for network in EMBEDDED_IPV4_NETWORKS)
+    if getattr(address, "is_site_local", False):
+        return True
+    if address.version == 6 and any(address in network for network in EMBEDDED_IPV4_NETWORKS):
+        return True
+    return any(address.version == network.version and address in network for network in NON_PUBLIC_NETWORKS)
 
 
 def resolved_addresses(host, port):
