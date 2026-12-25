@@ -2152,8 +2152,13 @@ def test_network_upload_refuses_unavailable_bound_library_without_creating_anoth
             service.select_library(network["id"], library["id"])
             service.register_default_upload_library(network["id"], library["id"])
             etag = client.get(f"{COLLECTION}/{library['id']}").headers["ETag"]
-            archived = client.post(f"{COLLECTION}/{library['id']}/archive", headers={"If-Match": etag})
-            assert archived.status_code == 200, archived.text
+            # The archive entrance refuses the default upload library of a living network (#541);
+            # this test keeps checking the upload side of an already archived bound library, so
+            # the archive is made through the library root, as older data could hold it.
+            refused_archive = client.post(f"{COLLECTION}/{library['id']}/archive", headers={"If-Match": etag})
+            assert refused_archive.status_code == 409, refused_archive.text
+            assert "default-upload-library" in refused_archive.text
+            client.app.state.hub.archive(library["id"], expected_revision=int(etag.strip('"')))
 
             refused = upload_through_page(
                 client, network["id"], "archived.md", b"# Archived\n\narchived-token lost.\n"
