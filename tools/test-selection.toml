@@ -5,13 +5,24 @@
 # the test files that cover the changed path (or fixtures of the tests).
 #
 # The selector also adds the tests mapped to direct importers of a changed
-# `lore_library/` module, and follows imports between test modules. Real-model
-# tests (`tests/test_llm_pipeline.py`, `tests/files/test_llm_live.py`) are never
-# listed here and never selected.
+# `lore_library/` module, and follows imports between test modules. Modules in
+# `[callers].narrow` skip that importer expansion for ordinary edits: they are
+# private implementations whose related regressions are listed explicitly below.
+# Deleting or renaming them still expands their old importers. Real-model tests
+# (`tests/test_llm_pipeline.py`, `tests/files/test_llm_live.py`) are never listed
+# here and never selected.
 
 [paths]
 
 # -- HTTP layer, service assembly and library persistence (PostgreSQL) -------------
+
+"scripts/e2e-smoke.sh" = [
+  "tests/test_e2e_scripts.py",
+]
+
+"scripts/e2e/" = [
+  "tests/test_e2e_scripts.py",
+]
 
 "lore_library/app.py" = [
   "tests/test_f18_sources.py",
@@ -288,36 +299,57 @@
 
 "lore_library/files_ask.py" = [
   "tests/files/test_ask.py",
+  "tests/files/test_contract.py",
   "tests/files/test_cross_library.py",
   "tests/files/test_pages_actions.py",
   "tests/files/test_pages_search.py",
-  "tests/files/test_versions_remove.py",
+  "tests/files/test_startup.py",
+  "tests/files/test_versions_remove.py"
 ]
 
 "lore_library/files_compile.py" = [
+  "tests/files/test_ask.py",
+  "tests/files/test_citations_verify.py",
+  "tests/files/test_contract.py",
+  "tests/files/test_cross_library.py",
+  "tests/files/test_pages.py",
   "tests/files/test_pages_actions.py",
+  "tests/files/test_pages_history.py",
+  "tests/files/test_pages_libraries.py",
   "tests/files/test_pages_reads.py",
   "tests/files/test_pages_search.py",
+  "tests/files/test_pages_sources.py",
   "tests/files/test_pages_versions.py",
   "tests/files/test_relations.py",
+  "tests/files/test_startup.py",
   "tests/files/test_versions.py",
   "tests/files/test_versions_remove.py",
   "tests/files/test_wiki_generate.py",
-  "tests/files/test_wiki_reads.py",
+  "tests/files/test_wiki_reads.py"
 ]
 
 "lore_library/files_index.py" = [
+  "tests/files/test_ask.py",
+  "tests/files/test_contract.py",
+  "tests/files/test_cross_library.py",
   "tests/files/test_files_index.py",
   "tests/files/test_files_index_qmd.py",
   "tests/files/test_files_search.py",
   "tests/files/test_files_search_multi.py",
   "tests/files/test_files_search_multi_qmd.py",
   "tests/files/test_files_search_qmd.py",
+  "tests/files/test_pages.py",
   "tests/files/test_pages_actions.py",
+  "tests/files/test_pages_history.py",
+  "tests/files/test_pages_libraries.py",
   "tests/files/test_pages_reads.py",
+  "tests/files/test_pages_search.py",
+  "tests/files/test_pages_sources.py",
+  "tests/files/test_pages_versions.py",
+  "tests/files/test_startup.py",
   "tests/files/test_versions.py",
   "tests/files/test_versions_remove.py",
-  "tests/files/test_wiki_generate.py",
+  "tests/files/test_wiki_generate.py"
 ]
 
 "lore_library/files_relations.py" = [
@@ -364,6 +396,7 @@
   "tests/files/test_pages_sources.py",
   "tests/files/test_pages_versions.py",
   "tests/files/test_source_url.py",
+  "tests/files/test_startup.py",
 ]
 
 # -- browser scenario -------------------------------------------------------------
@@ -509,6 +542,11 @@
   "tests/test_local_acceptance.py",
 ]
 
+"tools/acceptance_candidate.py" = [
+  "tests/test_local_acceptance.py",
+  "tests/test_ci_workflow.py",
+]
+
 "tools/freeze_snapshot.py" = [
   "tests/test_freeze_snapshot.py",
 ]
@@ -527,6 +565,21 @@
 
 "tools/backup_library.py" = [
   "tests/test_local_scripts.py",
+]
+
+# -- caller expansion narrowed for private implementation modules ----------------
+# These modules keep their direct mapping and explicit related regressions, but an
+# ordinary edit no longer adds the mapped tests of every direct importer. Public
+# interfaces (files_api.py), persistence, migrations and shared helpers keep the
+# default expansion; deletion and rename still expand from the old source graph.
+
+[callers]
+
+narrow = [
+  "lore_library/files_compile.py",
+  "lore_library/files_ask.py",
+  "lore_library/files_index.py",
+  "lore_library/page/routes.py",
 ]
 
 # -- files that affect the whole non-model suite ----------------------------------
@@ -612,4 +665,26 @@ tests = [
   "tests/files/test_files_search.py::test_a_wiki_hit_follows_its_citations_to_the_lines_of_the_original",
   # ask
   "tests/files/test_ask.py::test_the_main_path_answers_grounded_with_checked_references",
+]
+
+# -- required tests in the final acceptance entry --------------------------------
+# `tools/local_acceptance.py` (and the workflow's full entry) must collect and pass
+# these tests in a full run. A missing, skipped or failed required test is not a
+# pass, even when pytest exits 0. The files list includes the main-path smoke set;
+# the database list proves the isolated PostgreSQL migration and regressions ran.
+
+[acceptance]
+
+files = [
+  "tests/files/test_sources.py::test_the_shortest_way_from_making_a_library_to_reading_a_source",
+  "tests/files/test_wiki_generate.py::test_the_main_path_compiles_two_sources_into_one_article",
+  "tests/files/test_relations.py::test_a_relation_reaches_the_header_and_the_jsonl",
+  "tests/files/test_files_search.py::test_a_wiki_hit_follows_its_citations_to_the_lines_of_the_original",
+  "tests/files/test_ask.py::test_the_main_path_answers_grounded_with_checked_references",
+]
+
+database = [
+  "tests/test_t01_create.py::test_duplicate_names_distinct_stable_ids",
+  "tests/test_t08_failures.py::test_statement_failure_before_commit_is_not_success",
+  "tests/test_t09_migration.py::test_fresh_migration_repeat_and_runtime_authority",
 ]

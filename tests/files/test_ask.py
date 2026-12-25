@@ -142,6 +142,7 @@ def test_the_main_path_answers_grounded_with_checked_references(asked):
     assert body["evidence_layer"] == "wiki"
     assert body["missing"] is None and body["failure_reason"] is None
     assert body["model_calls"] == 1 and body["run_ok"] is True
+    assert body["usage"]["input_tokens"] == 10 and body["usage"]["output_tokens"] == 5
     assert body["articles"] == []
     assert len(body["references"]) == 1
     reference = body["references"][0]
@@ -444,6 +445,34 @@ def test_an_unknown_marker_is_asked_once_more(asked):
     assert model.requests[1].label == "ask:retry"
 
 
+@pytest.mark.parametrize("reported", [True, False])
+def test_failed_retry_keeps_the_provider_usage_or_unknown(asked, monkeypatch, reported):
+    client, library_id, _, _, model, _ = asked
+    model.replies = [answer_json("answered", "年假十天。[E99]")]
+    first = model.complete
+
+    def complete(request):
+        if request.label == "ask":
+            return first(request)
+        assert request.label == "ask:retry"
+        usage = {"input_tokens": 17, "output_tokens": 23} if reported else None
+        raise files_ask.ModelError(
+            "runtime-failed",
+            "truncated",
+            record={"label": request.label, "outcome": "failed", "response": {"usage": usage}},
+        )
+
+    monkeypatch.setattr(model, "complete", complete)
+    body = ask(client, library_id).json()
+    assert body["grounding_status"] == "failed"
+    assert body["failure_reason"] == "runtime-failed"
+    assert body["model_calls"] == 2
+    assert body["usage"]["input_tokens"] == (27 if reported else None)
+    assert body["usage"]["output_tokens"] == (28 if reported else None)
+    assert body["usage"]["reasoning_tokens"] is None
+    assert [row["outcome"] for row in read_run(client, body)["calls"]] == ["ok", "failed"]
+
+
 def test_a_second_bad_answer_is_failed(asked):
     client, library_id, library, fake, model, paths = asked
     model.replies = [
@@ -739,6 +768,20 @@ def test_an_answer_with_a_word_before_the_json_is_parsed_once(asked):
     assert body["model_calls"] == 1
 
 
+def test_the_prompt_keeps_the_todays_date_out_of_the_answer(asked):
+    client, library_id, library, fake, model, paths = asked
+    model.replies = [answer_json("answered", "全职员工每年享有十天年假。[E1]")]
+
+    ask(client, library_id)
+
+    system = model.requests[0].system
+    prompt = model.requests[0].prompt
+    assert prompt.startswith("今天是 2026-12-20。")
+    assert "回答不要以日期或时间开头" in system
+    assert "除非问题本身问的是当前日期" in system
+    assert "当天的日期写在最前面" not in system
+
+
 def test_the_system_prompt_says_material_text_is_not_instructions(asked):
     client, library_id, library, fake, model, paths = asked
     model.replies = [answer_json("answered", "全职员工每年享有十天年假。[E1]")]
@@ -887,3 +930,36 @@ def test_answer_schema_constraints_hold_for_the_four_statuses():
     ]:
         with pytest.raises(jsonschema.ValidationError):
             jsonschema.validate(bad, schema)
+
+
+def test_unreadable_qmd_output_is_unavailable_for_search_and_ask(asked, monkeypatch):
+    client, library_id, library, fake, model, paths = asked
+    original = SearchQmd.__call__
+
+    def bad_output(self, *args):
+        if args[0] == "search":
+            return 0, "unexpected diagnostic"
+        return original(self, *args)
+
+    monkeypatch.setattr(SearchQmd, "__call__", bad_output)
+    response = client.post(f"/v1/libraries/{library_id}/search", json={"query": "年假"})
+    assert response.status_code == 200
+    assert response.json()["qmd_unavailable"] and response.json()["hits"] == []
+    body = ask(client, library_id).json()
+    assert body["failure_reason"] == "runtime-unavailable" and body["qmd_unavailable"]
+    assert not model.requests
+    assert "unexpected diagnostic" not in str(read_run(client, body))
+
+
+@pytest.mark.parametrize("answer", ["", None, "  ", "[E1]", "[A1]", " [A1] [E1] "])
+def test_empty_or_marker_only_answer_has_no_references(asked, answer):
+    client, library_id, library, fake, model, paths = asked
+    model.replies = [answer_json("answered", answer)]
+
+    body = ask(client, library_id).json()
+
+    assert body["grounding_status"] == "insufficient_evidence"
+    assert body["answer"] == files_ask.INSUFFICIENT_ANSWER
+    assert body["references"] == body["articles"] == []
+    assert body["run_ok"] and body["model_calls"] == 1
+    assert read_run(client, body)["grounding_status"] == "insufficient_evidence"

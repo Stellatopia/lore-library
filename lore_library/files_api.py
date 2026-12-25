@@ -335,7 +335,10 @@ def revision_seen(request: Request) -> int:
     quoted = QUOTED.fullmatch(given[0]) if len(given) == 1 else None
     if quoted is None:
         raise invalid()
-    return int(quoted[1])
+    try:
+        return int(quoted[1])
+    except ValueError:
+        raise invalid() from None  # more digits than Python converts: not a number it reads
 
 
 def listing(request: Request):
@@ -349,9 +352,15 @@ def listing(request: Request):
 
 def integer(request, name, default, least, most):
     raw = request.query_params.get(name, str(default))
-    if not re.fullmatch(r"[0-9]+", raw) or not least <= int(raw) <= most:
+    if not re.fullmatch(r"[0-9]+", raw):
         raise invalid()
-    return int(raw)
+    try:
+        value = int(raw)
+    except ValueError:
+        raise invalid() from None  # more digits than Python converts: not a number it reads
+    if not least <= value <= most:
+        raise invalid()
+    return value
 
 
 # -- the libraries: what a response says ------------------------------------------------------
@@ -984,7 +993,9 @@ def source_body(library_id, record, versions, revision):
         superseded_by=fields.get("lore_superseded_by") or None,
     )
     if said["format"] == "pdf" and "page_count" in record["frontmatter"]:
-        said["page_count"] = int(record["frontmatter"]["page_count"])  # a PDF says the pages it has
+        count = _page_number(record["frontmatter"]["page_count"])
+        if count is not None and count >= 1:
+            said["page_count"] = count  # a PDF says the pages it has
         said["textless_pages"] = textless_pages_of(record["frontmatter"])  # the pages without text
     return said
 

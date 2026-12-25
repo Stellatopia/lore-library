@@ -28,6 +28,7 @@ FIELDS = {"id", "name", "title", "description", "status", "revision", "path", "c
 ROOT_FILES = {"_index.md", "log.md", "topics", "wikis.json"}
 TITLE = "考勤和休假制度"
 HOURS = "全职员工的工作时间、请假和加班规定。"
+TOO_MANY_DIGITS = "9" * 5000  # beyond Python's 4300-digit limit for int(string)
 
 
 def item(library):
@@ -442,6 +443,20 @@ def test_an_if_match_that_is_not_one_strong_etag_is_invalid_input(files_client, 
     assert read(files_client, body) == body
 
 
+def test_an_if_match_of_too_many_digits_is_invalid_input_and_writes_nothing(files_client):
+    """#344: an If-Match beyond what Python parses as an int is 422, never 500."""
+    body = made(files_client, title=TITLE)
+    response = files_client.patch(
+        item(body), json={"title": "New"}, headers={"If-Match": f'"{TOO_MANY_DIGITS}"'}
+    )
+    problem(response, 422, "invalid-input")
+    assert read(files_client, body) == body
+    assert commits(files_client, body) == ["init: attendance"]
+    assert git("status", "--porcelain", cwd=where(files_client, body)) == ""
+    # a normal revision still succeeds after the refused one
+    assert changed(files_client, body, 1, {"title": "New"}).status_code == 200
+
+
 @pytest.mark.parametrize("values", [{"name": "renamed"}, {}, {"title": None}, {"title": "x" * 201}], ids=repr)
 def test_a_change_that_names_the_library_gives_nothing_or_is_too_long_is_invalid_input(files_client, values):
     body = made(files_client, title=TITLE)
@@ -526,6 +541,22 @@ def test_the_description_of_the_entry_follows_a_new_title_only_where_the_title_s
 )
 def test_a_listing_that_asks_what_the_root_does_not_list_is_invalid_input(files_client, parameters):
     problem(files_client.get(COLLECTION, params=parameters), 422, "invalid-input")
+
+
+@pytest.mark.parametrize("parameter", ["limit", "offset"])
+def test_a_listing_parameter_of_too_many_digits_is_invalid_input_and_writes_nothing(files_client, parameter):
+    """#344: a decimal string beyond what Python parses as an int is 422, never 500."""
+    body = made(files_client, title=TITLE)
+    response = files_client.get(COLLECTION, params={parameter: TOO_MANY_DIGITS})
+    problem(response, 422, "invalid-input")
+    assert read(files_client, body) == body
+    page = listed(files_client)
+    assert set(page) == {"items", "next_offset"}
+    assert page == {"items": [body], "next_offset": None}
+    assert commits(files_client, body) == ["init: attendance"]
+    assert git("status", "--porcelain", cwd=where(files_client, body)) == ""
+    assert listed(files_client, **{parameter: "1" if parameter == "limit" else "0"}) == page
+    assert listed(files_client, limit=100, offset=2147483647) == {"items": [], "next_offset": None}
 
 
 def test_a_listing_is_a_page_as_under_postgres(files_client):
@@ -747,6 +778,27 @@ def test_archiving_or_restoring_is_refused_without_one_well_formed_revision(file
         response, 428 if given is None else 422, "missing-precondition" if given is None else "invalid-input"
     )
     assert (entry(files_client, body), commits(files_client, body)) == before  # nothing was written
+
+
+@pytest.mark.parametrize("step", ["archive", "restore"])
+def test_archiving_or_restoring_with_an_if_match_of_too_many_digits_is_invalid_and_writes_nothing(
+    files_client, step
+):
+    """#344: an If-Match beyond what Python parses as an int is 422, never 500, and nothing moves."""
+    body = made(files_client, title=TITLE)
+    if step == "restore":
+        body = moved(files_client, body, 1, "archive").json()
+    before = entry(files_client, body), commits(files_client, body), listed(files_client, status="all")
+    response = files_client.post(f"{item(body)}/{step}", headers={"If-Match": f'"{TOO_MANY_DIGITS}"'})
+    problem(response, 422, "invalid-input")
+    assert (
+        entry(files_client, body),
+        commits(files_client, body),
+        listed(files_client, status="all"),
+    ) == before
+    assert where(files_client, body).is_dir()
+    # a normal revision still succeeds after the refused one
+    assert moved(files_client, body, body["revision"], step).status_code == 200
 
 
 # -- adopting a library of llm-wiki (LL-L2e) -----------------------------------------------

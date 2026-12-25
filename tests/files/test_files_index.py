@@ -7,12 +7,15 @@ their result is written into the pull request.
 """
 
 import json
+import os
 
 import jsonschema
 import pytest
+from test_pages_actions import make_client
 
 from files.files_tools import service
 from lore_library.files_index import fingerprint, read_state
+from lore_library.problems import Problem
 
 INDEX = "/v1/libraries/{library_id}/index"
 FIELDS = {
@@ -249,7 +252,8 @@ def test_an_update_that_fails_is_503_and_leaves_nothing_recorded(indexed):
     answer = client.post(INDEX.format(library_id=library_id))
     assert answer.status_code == 503, answer.text
     assert answer.json()["type"].endswith("runtime-unavailable")
-    assert "the update failed" in answer.json()["detail"]
+    assert "qmd update failed" in answer.json()["detail"]
+    assert "the update failed" not in answer.text
     assert read_state(client.app.state.qmd_home) == {}
     fake.fail_update = False
     assert refreshed(client, library_id)["current"] is True
@@ -297,7 +301,7 @@ def test_the_four_numbers_of_a_layer(tmp_path):
     assert committed["count"] == 1
 
 
-def test_the_hook_updates_a_registered_collection_and_leaves_an_unregistered_one(tmp_path, monkeypatch):
+def test_the_hook_registers_both_collections_and_records_their_marks(tmp_path, monkeypatch):
     from lore_library.files_index import collection_names
 
     fake = FakeQmd()
@@ -305,16 +309,75 @@ def test_the_hook_updates_a_registered_collection_and_leaves_an_unregistered_one
         library_id = client.post("/v1/libraries", json={"name": "attendance"}).json()["id"]
         library = client.app.state.libraries.get(library_id)
         hooks = client.app.state.hooks
-        assert hooks.refresh_search_index(library) == "not-run"
-        assert fake.only("update") == []  # never registered: the first search does it
-        assert read_state(client.app.state.qmd_home) == {}
-        (name, _) = collection_names(library.config().get("wiki_id"))
-        fake.registered[name] = str(library.path / "wiki")
+        wiki_name, raw_name = collection_names(library.config().get("wiki_id"))
+        assert said(client, library_id)["current"] is False  # nothing registered yet
+        assert fake.only("update") == []
         hooks.relations_bytes(library, {})  # the wrapped hook answers this one, and does not fail
         assert hooks.refresh_search_index(library) == "updated"
         assert len(fake.only("update")) == 1
+        assert fake.registered == {
+            wiki_name: str((library.path / "wiki").resolve()),
+            raw_name: str((library.path / "raw").resolve()),
+        }
         recorded = read_state(client.app.state.qmd_home)
-        assert recorded[name]["count"] == 5
+        assert set(recorded) == {wiki_name, raw_name}
+        assert recorded[wiki_name]["count"] == 5
+        assert recorded[raw_name]["count"] == 6  # the index of raw/ and one per type
+        for name, layer in ((wiki_name, "wiki"), (raw_name, "raw")):
+            assert recorded[name]["path"] == str((library.path / layer).resolve())
+            assert set(recorded[name]) == {"path", "tree", "count", "max_mtime", "dirty", "updated_at"}
+        body = said(client, library_id)
+        assert body["current"] is True
+        assert body["built"] is True
+        assert body["health"] == "available"
+        assert body["last_updated_at"]
+
+
+def test_the_hook_judges_a_library_without_raw_on_the_wiki_alone(indexed):
+    client, library_id, fake = indexed
+    library = client.app.state.libraries.get(library_id)
+    hooks = client.app.state.hooks
+    for path in sorted((library.path / "raw").rglob("*"), reverse=True):
+        path.rmdir() if path.is_dir() else path.unlink()
+    (library.path / "raw").rmdir()
+    assert hooks.refresh_search_index(library) == "updated"
+    assert len(fake.only("update")) == 1
+    wiki_name = said(client, library_id)["collections"]["wiki"]
+    assert set(fake.registered) == {wiki_name}
+    assert set(read_state(client.app.state.qmd_home)) == {wiki_name}
+    body = said(client, library_id)
+    assert body["collections"]["raw"] is None
+    assert body["raw_files"] is None
+    assert body["current"] is True
+
+
+def test_the_hook_does_not_claim_an_index_when_qmd_is_not_available(indexed):
+    client, library_id, fake = indexed
+    library = client.app.state.libraries.get(library_id)
+    fake.available = False
+    with pytest.raises(Problem) as failed:
+        client.app.state.hooks.refresh_search_index(library)
+    assert failed.value.kind == "runtime-unavailable"
+    assert fake.only("update") == []
+    assert read_state(client.app.state.qmd_home) == {}
+    assert said(client, library_id)["current"] is False
+
+
+def test_a_failed_hook_update_leaves_no_marks_that_could_look_current(indexed):
+    client, library_id, fake = indexed
+    library = client.app.state.libraries.get(library_id)
+    hooks = client.app.state.hooks
+    assert hooks.refresh_search_index(library) == "updated"
+    assert read_state(client.app.state.qmd_home)
+    fake.fail_update = True
+    with pytest.raises(Problem) as failed:
+        hooks.refresh_search_index(library)
+    assert failed.value.kind == "runtime-unavailable"
+    assert read_state(client.app.state.qmd_home) == {}
+    assert said(client, library_id)["current"] is False
+    fake.fail_update = False
+    assert hooks.refresh_search_index(library) == "updated"
+    assert said(client, library_id)["current"] is True
 
 
 # -- the library moved (LL-188-4) -----------------------------------------------------------------
@@ -346,12 +409,202 @@ def test_the_hook_re_registers_a_collection_whose_path_moved(tmp_path, monkeypat
         library_id = client.post("/v1/libraries", json={"name": "attendance"}).json()["id"]
         library = client.app.state.libraries.get(library_id)
         hooks = client.app.state.hooks
-        (name, _) = collection_names(library.config().get("wiki_id"))
-        fake.registered[name] = "/somewhere/the/library/was/wiki"
+        (wiki_name, raw_name) = collection_names(library.config().get("wiki_id"))
+        fake.registered[wiki_name] = "/somewhere/the/library/was/wiki"
+        fake.registered[raw_name] = "/somewhere/the/library/was/raw"
 
-        hooks.refresh_search_index(library)
+        assert hooks.refresh_search_index(library) == "updated"
 
-        assert fake.registered[name] == str((library.path / "wiki").resolve())
+        assert fake.registered[wiki_name] == str((library.path / "wiki").resolve())
+        assert fake.registered[raw_name] == str((library.path / "raw").resolve())
         assert len(fake.only("update")) == 1
         recorded = read_state(client.app.state.qmd_home)
-        assert recorded[name]["path"] == str((library.path / "wiki").resolve())
+        assert recorded[wiki_name]["path"] == str((library.path / "wiki").resolve())
+        assert recorded[raw_name]["path"] == str((library.path / "raw").resolve())
+        assert said(client, library_id)["current"] is True
+
+
+# -- a damaged or stale record never claims to be current (#250) -------------------------------
+
+
+def a_library(client, name="attendance"):
+    response = client.post("/v1/libraries", json={"name": name})
+    assert response.status_code == 201, response.text
+    return response.json()["id"]
+
+
+def test_a_truncated_state_file_still_lets_pages_and_other_libraries_answer(tmp_path, monkeypatch):
+    fake = FakeQmd()
+    with make_client(tmp_path, monkeypatch, qmd=fake) as client:
+        one, two = a_library(client, "attendance"), a_library(client, "overtime")
+        assert refreshed(client, one)["current"] is True
+        assert refreshed(client, two)["current"] is True
+        home = client.app.state.qmd_home
+        state = (home / "state.json").read_bytes()
+        (home / "state.json").write_bytes(state[: len(state) // 2])
+
+        for library_id in (one, two):
+            body = said(client, library_id)
+            assert body["current"] is False
+            assert body["built"] is False
+            assert body["last_updated_at"] is None
+            assert body["health"] == "missing"
+            page = client.get(f"/page/libraries/{library_id}")
+            assert page.status_code == 200, page.text
+            assert "索引：缺失" in page.text and "索引是最新的" not in page.text
+        listed = client.get("/page/libraries")
+        assert listed.status_code == 200, listed.text
+
+        assert refreshed(client, one)["current"] is True
+        assert said(client, two)["current"] is False  # the other library's record was lost
+        assert refreshed(client, two)["current"] is True
+        assert said(client, two)["current"] is True
+
+
+def test_a_library_with_no_markdown_files_is_not_claimed_current(tmp_path, monkeypatch):
+    fake = FakeQmd()
+    with make_client(tmp_path, monkeypatch, qmd=fake) as client:
+        library_id = a_library(client)
+        library = client.app.state.libraries.get(library_id)
+        for path in (library.path / "wiki").rglob("*.md"):
+            path.unlink()
+        body = refreshed(client, library_id)
+        assert body["current"] is False
+        assert body["built"] is False
+        assert read_state(client.app.state.qmd_home).get(body["collections"]["wiki"]) is None
+
+
+def test_an_unregistered_collection_is_not_current_until_rebuilt(indexed):
+    client, library_id, fake = indexed
+    body = refreshed(client, library_id)
+    assert body["current"] is True
+    fake.registered.pop(body["collections"]["wiki"])
+    assert said(client, library_id)["current"] is False
+    rebuilt = refreshed(client, library_id)
+    assert rebuilt["current"] is True
+    assert rebuilt["collections"]["wiki"] in fake.registered
+
+
+def test_a_collection_registered_at_another_path_is_not_current(indexed):
+    client, library_id, fake = indexed
+    body = refreshed(client, library_id)
+    fake.registered[body["collections"]["wiki"]] = "/somewhere/else/wiki"
+    assert said(client, library_id)["current"] is False
+    fixed = refreshed(client, library_id)
+    assert fixed["current"] is True
+    library = client.app.state.libraries.get(library_id)
+    assert fake.registered[body["collections"]["wiki"]] == str((library.path / "wiki").resolve())
+
+
+def test_a_recorded_path_that_differs_from_the_library_is_not_current(indexed):
+    client, library_id, fake = indexed
+    body = refreshed(client, library_id)
+    home = client.app.state.qmd_home
+    state = read_state(home)
+    state[body["collections"]["wiki"]]["path"] = "/somewhere/the/library/used/to/be/wiki"
+    (home / "state.json").write_text(json.dumps(state), encoding="utf-8")
+    assert said(client, library_id)["current"] is False
+    rebuilt = refreshed(client, library_id)
+    assert rebuilt["current"] is True
+    library = client.app.state.libraries.get(library_id)
+    recorded = read_state(home)[body["collections"]["wiki"]]
+    assert recorded["path"] == str((library.path / "wiki").resolve())
+
+
+class ChangingQmd(FakeQmd):
+    """QMD that changes the library while updating, once."""
+
+    def __init__(self):
+        super().__init__()
+        self.on_update = None
+
+    def __call__(self, *args):
+        answer = super().__call__(*args)
+        if args[0] == "update" and self.on_update is not None:
+            change, self.on_update = self.on_update, None
+            change()
+        return answer
+
+
+def test_content_that_changes_during_the_update_is_not_recorded(tmp_path, monkeypatch):
+    fake = ChangingQmd()
+    with make_client(tmp_path, monkeypatch, qmd=fake) as client:
+        library_id = a_library(client)
+        library = client.app.state.libraries.get(library_id)
+
+        def add_an_article():
+            article = library.path / "wiki" / "references" / "changed-during-update.md"
+            article.parent.mkdir(parents=True, exist_ok=True)
+            article.write_text("# 更新期间新增\n", encoding="utf-8")
+
+        fake.on_update = add_an_article
+        body = refreshed(client, library_id)
+        assert body["current"] is False
+        assert body["built"] is False
+        home = client.app.state.qmd_home
+        assert read_state(home).get(body["collections"]["wiki"]) is None
+        rebuilt = refreshed(client, library_id)
+        assert rebuilt["current"] is True
+        assert rebuilt["built"] is True
+        assert read_state(home)[body["collections"]["wiki"]]["count"] == 6
+
+
+def test_a_same_length_dirty_file_is_not_claimed_current(tmp_path, monkeypatch):
+    fake = FakeQmd()
+    with make_client(tmp_path, monkeypatch, qmd=fake) as client:
+        library_id = a_library(client)
+        library = client.app.state.libraries.get(library_id)
+        note = library.path / "wiki" / "references" / "draft.md"
+        note.parent.mkdir(parents=True, exist_ok=True)
+        note.write_text("# 草稿一\n\n第一版。\n", encoding="utf-8")
+        assert refreshed(client, library_id)["current"] is True
+        before = note.stat()
+        note.write_text("# 草稿二\n\n第二版。\n", encoding="utf-8")
+        os.utime(note, ns=(before.st_atime_ns, before.st_mtime_ns))
+        assert len(note.read_text(encoding="utf-8")) == len(
+            "# 草稿一\n\n第一版。\n"
+        )  # same length, same recorded mtime, still dirty
+        assert said(client, library_id)["current"] is False
+        rebuilt = refreshed(client, library_id)
+        assert rebuilt["current"] is True
+
+
+def test_fingerprint_retries_when_head_moves_during_the_scan(tmp_path):
+    from lore_library.library_git import LibraryGit
+
+    repo = tmp_path / "one"
+    repo.mkdir()
+    git = LibraryGit(repo)
+    git.init()
+    wiki = repo / "wiki"
+    wiki.mkdir()
+    (wiki / "one.md").write_text("# 一\n", encoding="utf-8")
+    git.commit_all("one", None)
+    raced = {"done": False}
+
+    class Racing:
+        directory = git.directory
+
+        def command(self, arguments, check=True, **kwargs):
+            result = git.command(arguments, check=check, **kwargs)
+            if not raced["done"] and list(arguments)[:1] == ["rev-parse"]:
+                raced["done"] = True
+                (wiki / "two.md").write_text("# 二\n", encoding="utf-8")
+                git.commit_all("two", None)
+            return result
+
+    marks = fingerprint(Racing(), "wiki")
+    assert marks["tree"] == git.run("rev-parse", "HEAD:wiki").strip()
+    assert marks["count"] == 2 and marks["dirty"] is False
+
+
+def test_bad_qmd_process_output_is_unavailable(tmp_path, monkeypatch):
+    binary = tmp_path / "invalid-output"
+    binary.write_text("#!/bin/sh\nprintf '\\377'\n")
+    binary.chmod(0o700)
+    monkeypatch.setenv("LORE_LIBRARY_QMD_BIN", str(binary))
+    with service(monkeypatch, tmp_path) as client:
+        place = INDEX.format(library_id=a_library(client))
+        status = client.get(place)
+        assert status.status_code == 200 and status.json()["health"] == "unavailable"
+        assert client.post(place).status_code == 503

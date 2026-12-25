@@ -109,6 +109,45 @@ def test_a_range_over_more_than_50_lines_is_too_large(files_client):
     assert answer["ok"] is True
 
 
+def test_pdf_line_break_hyphens_and_page_markers_are_checked_verbatim(files_client):
+    library = made(files_client)
+    source = upload(
+        files_client,
+        library["id"],
+        "paper.md",
+        "## Page 1\nPDF 断行保留 perfor-\nmance 这个词。\n## Page 2\n第二页的规定。\n".encode(),
+    )
+    dropped = verify(files_client, library, source["path"], 2, 3, quote="PDF 断行保留 performance 这个词。")
+    assert dropped["ok"] is False and dropped["code"] == "quote_not_found"
+    kept = verify(files_client, library, source["path"], 2, 3, quote="PDF 断行保留 perfor-\nmance 这个词。")
+    assert kept["ok"] is True
+    skipped = verify(
+        files_client,
+        library,
+        source["path"],
+        2,
+        5,
+        quote="PDF 断行保留 perfor-mance 这个词。第二页的规定。",
+    )
+    assert skipped["ok"] is False and skipped["code"] == "quote_not_found"
+    with_marker = verify(
+        files_client,
+        library,
+        source["path"],
+        2,
+        5,
+        quote="PDF 断行保留 perfor-mance 这个词。## Page 2 第二页的规定。",
+    )
+    assert with_marker["ok"] is True
+
+
+def test_a_quote_outside_the_cited_lines_is_not_found(files_client):
+    library = made(files_client)
+    source = upload(files_client, library["id"], "rules.md", "第一条规定。\n第二条规定。\n".encode())
+    answer = verify(files_client, library, source["path"], 1, 1, quote="第二条规定。")
+    assert answer["ok"] is False and answer["code"] == "quote_not_found"
+
+
 def test_a_body_changed_by_hand_is_not_the_body_that_was_stored(files_client):
     library = made(files_client)
     source = upload(files_client, library["id"], "rules.md", BODY.encode("utf-8"))

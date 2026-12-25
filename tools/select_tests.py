@@ -4,17 +4,25 @@ The rules are in ``tools/test-selection.toml``: source path -> test files, the s
 smoke set, and the paths that select the whole non-model suite explicitly.
 
     python3 tools/select_tests.py origin/feature/library-on-disk...HEAD \
-        [--pr-body-file FILE | --pr-body-env VAR] [--run] [--list-file FILE]
+        [--pr-body-file FILE | --pr-body-env VAR] [--run] [--list-file FILE] \
+        [--only-under PREFIX | --exclude-under PREFIX]
 
 The selection is the union of:
 
 * the tests mapped to the changed files (plus the tests of their direct callers
   within ``lore_library/``, and the test modules that import a changed test helper);
   a deleted file is matched by its old path, and the callers of a deleted module
-  are read from the old side of the range;
+  are read from the old side of the range. ``[callers].narrow`` in the map lists
+  private implementation modules whose ordinary edits do not add the tests of
+  every direct caller; their related regressions are declared in the map itself.
+  Deletion and rename keep the caller expansion from the old source graph;
 * the acceptance-item tests named in the pull request body between the markers
   ``<!-- lorelibrary-acceptance-tests`` and ``-->``, one pytest node id per line;
 * the tests named on the command line for a smoke run (``--smoke``).
+
+``--only-under PREFIX`` and ``--exclude-under PREFIX`` partition the same selection
+into two disjoint groups (for CI: ``tests/files`` and the remaining tests); an empty
+group is reported as not run (exit code 0, never a fake test pass).
 
 Documentation or comment-only changes select no tests: the doc checks of the map
 are reported with the reason. Real-model tests are never selected.
@@ -111,6 +119,12 @@ def load_map(map_path: Path) -> dict:
     for section in ("paths", "all", "doc", "smoke"):
         if section not in config:
             raise SelectionError(f"对应关系文件缺少 [{section}]：{map_path}")
+    callers = config.get("callers", {})
+    if not isinstance(callers, dict):
+        raise SelectionError(f"对应关系文件的 [callers] 必须是表：{map_path}")
+    narrow = callers.get("narrow", [])
+    if not isinstance(narrow, list) or not all(isinstance(path, str) for path in narrow):
+        raise SelectionError(f"对应关系文件的 [callers].narrow 必须是路径列表：{map_path}")
     return config
 
 
@@ -409,6 +423,22 @@ def _add_unique(target: list[str], items) -> None:
             target.append(item)
 
 
+def _check_acceptance_path(root: Path, item: str) -> None:
+    path = Path(item.split("::", 1)[0])
+    if not path.is_relative_to("tests") or ".." in path.parts:
+        raise SelectionError(f"验收项须使用 tests/ 下不含 .. 的相对路径：{item}")
+    try:
+        target = (root / path).resolve(strict=True)
+    except FileNotFoundError as error:
+        raise SelectionError(f"PR 正文点名的验收项用例不存在：{item}") from error
+    except (OSError, RuntimeError) as error:
+        raise SelectionError(f"无法解析 tests/ 下的验收项路径：{item}") from error
+    if not target.is_relative_to(root / "tests"):
+        raise SelectionError(f"验收项路径解析后超出本仓 tests/ 目录：{item}")
+    if not target.is_file():
+        raise SelectionError(f"PR 正文点名的验收项用例不存在：{item}")
+
+
 def select(
     root: Path,
     config: dict,
@@ -437,6 +467,7 @@ def select(
 
     paths = config["paths"]
     support = config.get("support", {})
+    narrowed_callers = set(config.get("callers", {}).get("narrow", []))
     all_cfg = config["all"]
     doc_cfg = config["doc"]
     result.doc_reason = doc_cfg.get("reason", "")
@@ -463,7 +494,11 @@ def select(
             result.mapped.setdefault(path, [])
             _add_unique(result.mapped[path], tests)
             _add_unique(result.selected, tests)
-            if path.startswith("lore_library/") and path.endswith(".py"):
+            if (
+                path.startswith("lore_library/")
+                and path.endswith(".py")
+                and (path not in narrowed_callers or path in deleted)
+            ):
                 if path in deleted:
                     if old_source_callers is None:
                         old_source_callers = _source_graph(root, old_ref(root, range_spec))
@@ -504,9 +539,7 @@ def select(
             if not ACCEPTANCE_ITEM_RE.fullmatch(item):
                 result.skipped_acceptance.append(item)
                 continue
-            test_path = item.split("::", 1)[0]
-            if not (root / test_path).is_file():
-                raise SelectionError(f"PR 正文点名的验收项用例不存在：{item}")
+            _check_acceptance_path(root, item)
             result.acceptance.append(item)
         _add_unique(result.selected, result.acceptance)
 
@@ -621,9 +654,14 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--smoke", action="store_true", help="只选冒烟集")
     parser.add_argument("--run", action="store_true", help="直接执行选中的用例或文档检查")
     parser.add_argument("--list-file", help="把选中的测试逐行写到这个文件")
-    parser.add_argument(
+    filters = parser.add_mutually_exclusive_group()
+    filters.add_argument(
         "--only-under",
-        help="只保留这个路径下的选中用例（例：tests/files）；被过滤为空时跳过且退出 0",
+        help="只保留这个路径下的选中用例（例：tests/files）；被过滤为空时报告未执行且退出 0",
+    )
+    filters.add_argument(
+        "--exclude-under",
+        help="只保留不在这个路径下的选中用例（例：tests/files）；被过滤为空时报告未执行且退出 0",
     )
     return parser
 
@@ -663,6 +701,8 @@ def main(argv: list[str] | None = None) -> int:
     selected = list(selection.selected)
     if args.only_under:
         selected = [item for item in selected if _under_prefix(item, args.only_under)]
+    elif args.exclude_under:
+        selected = [item for item in selected if not _under_prefix(item, args.exclude_under)]
     if args.list_file:
         _write_list(Path(args.list_file), selected)
 
@@ -671,11 +711,12 @@ def main(argv: list[str] | None = None) -> int:
         print("有改动文件未匹配到用例（退出码 3，不会当作通过）")
         return EXIT_UNMATCHED
 
-    if args.only_under and not selected:
+    if (args.only_under or args.exclude_under) and not selected:
+        scope = f"落在 {args.only_under} 下" if args.only_under else f"落在 {args.exclude_under} 之外"
         if selection.smoke or selection.code_changed:
-            print(f"没有落在 {args.only_under} 下的选中用例，跳过（不算运行了测试）")
+            print(f"没有{scope}的选中用例，未执行（不算运行了测试）")
             return EXIT_OK
-        print("只有文档改动；文档检查由不按范围过滤的那次运行负责，这里跳过")
+        print("只有文档改动；文档检查由静态检查负责，这里未执行测试（不算运行了测试）")
         return EXIT_OK
 
     _print_report(selection, selected)

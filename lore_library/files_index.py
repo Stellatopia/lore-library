@@ -9,6 +9,7 @@ of them moved, the next ``ensure_current()`` updates first. The routes of ``/ind
 alone.
 """
 
+import hashlib
 import json
 import os
 import re
@@ -66,8 +67,10 @@ def qmd(home, *args):
             )
         except subprocess.TimeoutExpired:
             raise Problem("runtime-unavailable", detail=f"qmd {args[0]} ran past {TIMEOUT} seconds") from None
-        except OSError as error:
-            raise Problem("runtime-unavailable", detail=f"qmd did not start: {error}") from None
+        except UnicodeDecodeError:
+            raise Problem("runtime-unavailable", detail="qmd returned invalid text") from None
+        except OSError:
+            raise Problem("runtime-unavailable", detail="qmd did not start") from None
     return process.returncode, process.stdout
 
 
@@ -75,7 +78,7 @@ def ran(call, *args):
     """One QMD process that has to succeed: its output, or 503 ``runtime-unavailable``."""
     code, out = call(*args)
     if code != 0:
-        raise Problem("runtime-unavailable", detail=f"qmd {args[0]} failed: {out.strip()[-400:]}")
+        raise Problem("runtime-unavailable", detail=f"qmd {args[0]} failed (exit {code})")
     return out
 
 
@@ -94,23 +97,70 @@ def qmd_reachable(call) -> bool:
 # -- the four numbers of one layer -------------------------------------------------------------
 
 
+def _tree_of(git, directory):
+    found = git.command(["rev-parse", f"HEAD:{directory}"], check=False)
+    return found.stdout.decode().strip() if found.returncode == 0 else None
+
+
+def _scanned(git, directory):
+    """The four numbers and, when the work tree is dirty, a digest of the counted files: one
+    view of the directory whose HEAD tree did not move while it was read. Retried a few times;
+    an unstable scan records a tree that can never match a later one."""
+    root = Path(git.directory) / directory
+    for _ in range(3):
+        tree = _tree_of(git, directory)
+        paths = []
+        if root.is_dir():
+            for path in root.rglob("*.md"):
+                if any(part.startswith(".") for part in path.relative_to(root).parts[:-1]):
+                    continue
+                paths.append(path)
+        paths.sort(key=lambda path: path.relative_to(root).as_posix())
+        count, newest = len(paths), 0
+        digest = hashlib.sha256()
+        readable = True
+        for path in paths:
+            try:
+                stat = path.stat()
+                data = path.read_bytes()
+            except OSError:  # a file vanished while being read: scan again
+                readable = False
+                break
+            newest = max(newest, int(stat.st_mtime))
+            relative = path.relative_to(root).as_posix().encode("utf-8")
+            digest.update(relative + b"\0" + len(data).to_bytes(8, "big") + data)
+        if not readable:
+            continue
+        status = git.command(["--no-optional-locks", "status", "--porcelain", "--", directory], check=False)
+        if _tree_of(git, directory) != tree:
+            continue
+        dirty = bool(status.stdout.strip())
+        marks = {"tree": tree, "count": count, "max_mtime": newest, "dirty": dirty}
+        return marks, digest.hexdigest() if dirty and count else None
+    return {
+        "tree": f"unstable-{time.time_ns()}",
+        "count": -1,
+        "max_mtime": 0,
+        "dirty": True,
+    }, None
+
+
 def fingerprint(git, directory):
     """The four numbers of ``directory`` below the library: the tree it holds committed, how many
     ``.md`` files the work tree holds there (no directory that begins with a dot counts), the newest
     modification time of those in whole seconds, and whether the work tree holds uncommitted
     changes there."""
-    found = git.command(["rev-parse", f"HEAD:{directory}"], check=False)
-    tree = found.stdout.decode().strip() if found.returncode == 0 else None
-    root = Path(git.directory) / directory
-    count, newest = 0, 0
-    if root.is_dir():
-        for path in root.rglob("*.md"):
-            if any(part.startswith(".") for part in path.relative_to(root).parts[:-1]):
-                continue
-            count += 1
-            newest = max(newest, int(path.stat().st_mtime))
-    status = git.command(["--no-optional-locks", "status", "--porcelain", "--", directory], check=False)
-    return {"tree": tree, "count": count, "max_mtime": newest, "dirty": bool(status.stdout.strip())}
+    return _scanned(git, directory)[0]
+
+
+def marks_of(git, directory):
+    """The numbers recorded for a build: ``fingerprint`` plus, while the work tree is dirty, a
+    digest of the counted files so that a dirty file changed without changing its length or
+    modification time is still a different state."""
+    marks, digest = _scanned(git, directory)
+    if digest is not None:
+        marks = {**marks, "dirty_digest": digest}
+    return marks
 
 
 def state_path(home):
@@ -118,11 +168,16 @@ def state_path(home):
 
 
 def read_state(home):
-    """What was recorded, one collection by name; none when nothing was."""
+    """What was recorded, one collection by name; none when nothing was, when the file is
+    truncated or unreadable, or when what it holds is not one mapping by name."""
     path = state_path(home)
-    if not path.is_file():
+    try:
+        if not path.is_file():
+            return {}
+        state = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError, ValueError):
         return {}
-    return json.loads(path.read_text(encoding="utf-8"))
+    return state if isinstance(state, dict) else {}
 
 
 def timestamp():
@@ -158,11 +213,16 @@ def drop_marks(home, name):
 
 
 def marks_recorded(marks, entry, directory=None):
-    """Whether the four numbers now are those recorded after the last build or update. With a
-    ``directory``, the recorded path must be the one the library is at now: a library that moved is
-    stale even when its four numbers did not change (LL-188-4)."""
+    """Whether the numbers now are those recorded after the last build or update, of a layer
+    that holds at least one file. With a ``directory``, the recorded path must be the one the
+    library is at now: a library that moved is stale even when its numbers did not change
+    (LL-188-4). A dirty work tree also has to have the same digest of its files."""
     keys = ("tree", "count", "max_mtime", "dirty")
-    if entry is None or not all(marks[key] == entry.get(key) for key in keys):
+    if not isinstance(entry, dict) or marks.get("count", 0) <= 0:
+        return False
+    if not all(marks[key] == entry.get(key) for key in keys):
+        return False
+    if marks.get("dirty_digest") != entry.get("dirty_digest"):
         return False
     if directory is not None and entry.get("path") != str(Path(directory).resolve()):
         return False
@@ -182,11 +242,13 @@ MARKS = ("tree", "count", "max_mtime", "dirty")
 
 def built_of(home, library) -> bool:
     """Whether the index of this library was built: the wiki collection has recorded marks for
-    the directory the library is at now. Stale marks still count as built; a missing record or an
-    old path does not."""
+    the directory the library is at now. Stale marks still count as built; a missing record, an
+    empty layer or an old path does not."""
     wiki_name, _raw_name = collection_names(library.config().get("wiki_id"))
     entry = read_state(home).get(wiki_name)
     if not isinstance(entry, dict) or not all(key in entry for key in MARKS):
+        return False
+    if entry.get("count", 0) <= 0:
         return False
     return entry.get("path") == str(Path(library.path / "wiki").resolve())
 
@@ -212,7 +274,9 @@ def registered_path(call, name):
     if code != 0:
         return None
     found = PATH_LINE.search(out)
-    return found.group(1).strip() if found else None
+    if not found:
+        raise Problem("runtime-unavailable", detail="invalid qmd collection output")
+    return found.group(1).strip()
 
 
 def ensure_collection(call, name, directory):
@@ -232,20 +296,26 @@ def ensure_collection(call, name, directory):
 
 
 def ensure_current(call, home, library, layer):
-    """The collection of one layer of the library, current: registered, updated when the four
-    numbers say it is stale, and the fresh numbers recorded. False when the layer is not there; the
-    caller treats it as a layer without hits."""
+    """The collection of one layer of the library, current: registered, updated when the numbers
+    say it is stale, and the fresh numbers recorded. False when the layer is not there or when
+    what it holds cannot be proven to be what the update indexed: an empty layer, a registered
+    path that is not the directory, or content that changed while the update ran leave it stale.
+    The caller treats it as a layer without hits."""
     wiki_name, raw_name = collection_names(library.config().get("wiki_id"))
     name = wiki_name if layer == "wiki" else raw_name
     directory = library.path / layer
     if not ensure_collection(call, name, directory):
         return False
-    marks = fingerprint(library.git, layer)
-    if marks_recorded(marks, read_state(home).get(name), directory):
+    before = marks_of(library.git, layer)
+    if marks_recorded(before, read_state(home).get(name), directory):
         return True
     drop_marks(home, name)
     ran(call, "update")  # QMD updates every collection it knows; the paths above were made right first
-    record_marks(home, name, directory, fingerprint(library.git, layer))
+    after = marks_of(library.git, layer)
+    registered = registered_path(call, name)
+    if before != after or after.get("count", 0) <= 0 or registered != str(Path(directory).resolve()):
+        return False
+    record_marks(home, name, directory, after)
     return True
 
 
@@ -267,14 +337,15 @@ def status_of(call, home, library, update):
         raw_now = ensure_current(call, home, library, "raw") if raw_directory.is_dir() else True
     elif available:
         try:
-            wiki_now = (
-                marks_recorded(fingerprint(library.git, "wiki"), read_state(home).get(wiki_name))
-                if registered_path(call, wiki_name) is not None
-                else False
+            wiki_directory = library.path / "wiki"
+            wiki_now = registered_path(call, wiki_name) == str(wiki_directory.resolve()) and marks_recorded(
+                marks_of(library.git, "wiki"), read_state(home).get(wiki_name), wiki_directory
             )
             raw_now = True
-            if raw_directory.is_dir() and registered_path(call, raw_name) is not None:
-                raw_now = marks_recorded(fingerprint(library.git, "raw"), read_state(home).get(raw_name))
+            if raw_directory.is_dir():
+                raw_now = registered_path(call, raw_name) == str(raw_directory.resolve()) and marks_recorded(
+                    marks_of(library.git, "raw"), read_state(home).get(raw_name), raw_directory
+                )
         except Problem as error:
             if error.kind != "runtime-unavailable":
                 raise
@@ -312,22 +383,50 @@ class RefreshHooks:
         return self.wrapped.relations_bytes(library, changes, **keywords)
 
     def refresh_search_index(self, library):
-        """One update after the release, for the ``wiki`` collection alone: nothing is done for a
-        collection that was never registered — the first search registers and builds it. A
-        collection registered under a path the library is no longer at is removed and added again
+        """One update after the release, for every layer of the library that is there: each
+        collection is registered at the path the library is at now, the update runs once, and the
+        fresh marks of every layer are recorded. A collection that was never registered is added
+        here; one registered under a path the library is no longer at is removed and added again
         first, so the update does not run against the old path (LL-188-4).
 
-        Answers ``"updated"`` when the update ran and its marks were recorded, or ``"not-run"``
-        when there is no registered collection to update. A QMD that does not answer raises 503
-        ``runtime-unavailable`` rather than looking like an unregistered collection."""
-        name, _ = collection_names(library.config().get("wiki_id"))
+        Answers ``"updated"`` when the update ran and every present layer's marks were recorded,
+        or ``"not-run"`` when no layer is there to update. A QMD that does not answer, or a layer
+        that changes while the update runs, raises 503 ``runtime-unavailable`` and leaves nothing
+        recorded."""
         if not qmd_reachable(self.call):
             raise Problem("runtime-unavailable", detail="qmd is not available")
-        if registered_path(self.call, name) is None:
+        wiki_name, raw_name = collection_names(library.config().get("wiki_id"))
+        candidates = [("wiki", wiki_name, library.path / "wiki")]
+        raw_directory = library.path / "raw"
+        if raw_directory.is_dir():
+            candidates.append(("raw", raw_name, raw_directory))
+        layers = []
+        for layer, name, directory in candidates:
+            if ensure_collection(self.call, name, directory):
+                layers.append((layer, name, directory))
+        if not layers:
             return "not-run"
-        ensure_collection(self.call, name, library.path / "wiki")
-        ran(self.call, "update")
-        record_marks(self.home, name, library.path / "wiki", fingerprint(library.git, "wiki"))
+        before = {name: marks_of(library.git, layer) for layer, name, _directory in layers}
+        for _layer, name, _directory in layers:
+            drop_marks(self.home, name)
+        ran(self.call, "update")  # QMD updates every collection it knows; the paths were made right first
+        after = {}
+        for layer, name, directory in layers:
+            marks = marks_of(library.git, layer)
+            registered = registered_path(self.call, name)
+            if (
+                before[name] != marks
+                or marks.get("count", 0) <= 0
+                or registered != str(Path(directory).resolve())
+            ):
+                for _layer, other, _directory in layers:
+                    drop_marks(self.home, other)
+                raise Problem(
+                    "runtime-unavailable", detail=f"the {layer} changed while the index was updated"
+                )
+            after[name] = marks
+        for _layer, name, directory in layers:
+            record_marks(self.home, name, directory, after[name])
         return "updated"
 
 

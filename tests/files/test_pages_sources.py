@@ -5,10 +5,13 @@ No database, no model and no browser: the PDF is generated as ``tests/test_pdf_e
 generates one, hand-written raw files are committed with ``sync``.
 """
 
+import asyncio
 import hashlib
 import re
+import tempfile
 
 import pytest
+from library_tools import git
 from starlette.datastructures import UploadFile
 from test_pages import hrefs, query_of, raw_file, write
 from test_pages_actions import LEAVE, make_client, post
@@ -313,3 +316,117 @@ def test_a_source_meta_without_a_status_is_not_shown_as_current():
     meta = views.source_meta({}, None)
     assert "现行" not in meta
     assert "没填" in meta
+
+
+# ---- chunked uploads without a declared length stop at the limit ----------------------------
+
+
+async def asgi_post(app, path, query, headers, pieces, pulled):
+    """POST to the ASGI app, pulling the body one piece at a time only when the app asks for it:
+    no length is declared, and what the app never reads never counts as pulled."""
+    raw_headers = [(b"host", b"127.0.0.1")] + [
+        (name.lower().encode(), value.encode()) for name, value in headers.items()
+    ]
+    scope = {
+        "type": "http",
+        "asgi": {"version": "3.0"},
+        "http_version": "1.1",
+        "method": "POST",
+        "scheme": "http",
+        "path": path,
+        "raw_path": path.encode(),
+        "root_path": "",
+        "query_string": query.encode(),
+        "headers": raw_headers,
+        "client": ("127.0.0.1", 50000),
+        "server": ("127.0.0.1", 80),
+        "state": {},
+    }
+    pieces = iter(pieces)
+    status = {"code": None}
+    body = []
+
+    async def receive():
+        try:
+            piece = next(pieces)
+        except StopIteration:
+            return {"type": "http.request", "body": b"", "more_body": False}
+        pulled["bytes"] += len(piece)
+        return {"type": "http.request", "body": piece, "more_body": True}
+
+    async def send(message):
+        if message["type"] == "http.response.start":
+            status["code"] = message["status"]
+        elif message["type"] == "http.response.body":
+            body.append(message.get("body", b""))
+
+    await app(scope, receive, send)
+    return status["code"], b"".join(body)
+
+
+@pytest.mark.parametrize("entry", ["interface", "page"])
+def test_a_chunked_upload_without_a_length_stops_at_the_limit_and_cleans_staging(
+    tmp_path, monkeypatch, entry
+):
+    limit = LEAST_UPLOAD_BYTES
+    chunk_size = 64 * 1024
+    data = pdf_of_size(limit + 4 * 1024 * 1024)
+    pulled = {"bytes": 0}
+    staged = {"bytes": 0}
+    temp_root = tmp_path / "spool"
+    temp_root.mkdir()
+    monkeypatch.setattr(tempfile, "tempdir", str(temp_root))
+    original_write = tempfile.SpooledTemporaryFile.write
+
+    def recording_write(self, chunk):
+        staged["bytes"] += len(chunk)
+        return original_write(self, chunk)
+
+    monkeypatch.setattr(tempfile.SpooledTemporaryFile, "write", recording_write)
+    boundary = "----lore250boundary"
+    prefix = (
+        f"--{boundary}\r\n"
+        'Content-Disposition: form-data; name="file"; filename="large.pdf"\r\n'
+        "Content-Type: application/pdf\r\n\r\n"
+    ).encode()
+    suffix = f"\r\n--{boundary}--\r\n".encode()
+    file_chunks = [data[offset : offset + chunk_size] for offset in range(0, len(data), chunk_size)]
+    with make_client(tmp_path, monkeypatch, max_upload_bytes=limit) as client:
+        library_id = client.post("/v1/libraries", json={"name": "handbook"}).json()["id"]
+        library = client.app.state.libraries.get(library_id)
+        before = library.revision()
+        if entry == "interface":
+            status, answer = asyncio.run(
+                asgi_post(
+                    client.app,
+                    f"/v1/libraries/{library_id}/sources",
+                    "filename=large.pdf",
+                    {"content-type": "application/octet-stream"},
+                    file_chunks,
+                    pulled,
+                )
+            )
+        else:
+            status, answer = asyncio.run(
+                asgi_post(
+                    client.app,
+                    f"/page/libraries/{library_id}/sources",
+                    "",
+                    {
+                        "content-type": f"multipart/form-data; boundary={boundary}",
+                        "sec-fetch-site": "same-origin",
+                    },
+                    [prefix, *file_chunks, suffix],
+                    pulled,
+                )
+            )
+        assert status == 413, answer
+        assert b"source-too-large" in answer
+        assert staged["bytes"] <= limit + 1  # no full file was staged first
+        assert pulled["bytes"] <= limit + 2 * chunk_size + 4096  # the rest was never pulled
+        assert library.revision() == before
+        assert source_items(client, library_id) == []
+        assert git("status", "--porcelain", cwd=library.path) == ""
+        assert not (library.path / "lore" / "originals").exists()
+        assert not (library.path / "lore" / "sources").exists()
+        assert list(temp_root.iterdir()) == []  # staging was cleaned up

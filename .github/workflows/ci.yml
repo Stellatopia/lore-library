@@ -2,15 +2,34 @@ name: CI
 
 # Trigger rules for tests:
 # - pull_request and a push to main run only the tests selected for the change
-#   (tools/select_tests.py). A pull request whose base branch is main runs the
-#   full non-model suite instead, for accepting feature/library-on-disk into main.
-# - workflow_dispatch is the manual entry for the full non-model suite, for the
-#   final acceptance of feature/library-on-disk merging into main.
+#   (tools/select_tests.py). Only a pull request in this repository from
+#   feature/library-on-disk (phase one) or feature/knowledge-network (phase two)
+#   into main is a designated release candidate and runs the full non-model
+#   suite; every other pull request (including fork PRs) still runs only the
+#   selected tests.
+# - workflow_dispatch is the manual entry for the full non-model suite. It must
+#   name the candidate PR and the fixed source/target SHAs; the job checks out
+#   refs/pull/<PR>/merge and verifies it against this repository's allowed source
+#   branch (feature/library-on-disk or feature/knowledge-network) and main
+#   branch before and after the suite.
 on:
   pull_request:
   push:
     branches: [main]
-  workflow_dispatch:  # 手动入口：feature/library-on-disk 合进 main 的最终验收（全量，不调真实模型），由人触发
+  workflow_dispatch:
+    inputs:
+      pr_number:
+        description: "指定候选 PR 的编号（本仓 feature/library-on-disk 或 feature/knowledge-network -> main）"
+        required: true
+        type: string
+      source_sha:
+        description: "指定候选源分支（feature/library-on-disk 或 feature/knowledge-network）的完整 SHA"
+        required: true
+        type: string
+      target_sha:
+        description: "指定候选目标分支 main 的完整 SHA"
+        required: true
+        type: string
 
 permissions:
   contents: read
@@ -29,7 +48,85 @@ jobs:
     steps:
       - name: Install tooling
         run: apt-get update && apt-get install -y --no-install-recommends ca-certificates curl git
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          fetch-depth: 0
+      - name: Check out the specified candidate merge
+        if: github.event_name == 'workflow_dispatch'
+        env:
+          CANDIDATE_PR: ${{ inputs.pr_number }}
+        run: |
+          case "$CANDIDATE_PR" in ''|*[!0-9]*) echo 'Invalid candidate PR number' >&2; exit 1;; esac
+          git -c safe.directory="$PWD" fetch --no-tags origin "refs/pull/$CANDIDATE_PR/merge"
+          git -c safe.directory="$PWD" checkout --detach FETCH_HEAD
+      - uses: astral-sh/setup-uv@d4b2f3b6ecc6e67c4457f6d3e41ec42d3d0fcb86 # v5
+        with:
+          python-version: "3.12"
+      - name: Sync locked dependencies
+        run: uv sync --frozen
+      - name: Verify acceptance candidate
+        id: verify_candidate
+        if: >-
+          github.event_name == 'workflow_dispatch' ||
+          (github.event_name == 'pull_request' && github.base_ref == 'main' &&
+          (github.head_ref == 'feature/library-on-disk' ||
+          github.head_ref == 'feature/knowledge-network') &&
+          github.event.pull_request.head.repo.full_name == github.repository &&
+          github.event.pull_request.base.repo.full_name == github.repository)
+        env:
+          GITHUB_EVENT_NAME: ${{ github.event_name }}
+          GITHUB_REPOSITORY: ${{ github.repository }}
+          CANDIDATE_PR: ${{ github.event.pull_request.number || inputs.pr_number }}
+          CANDIDATE_SOURCE_SHA: ${{ github.event.pull_request.head.sha || inputs.source_sha }}
+          CANDIDATE_TARGET_SHA: ${{ github.event.pull_request.base.sha || inputs.target_sha }}
+          CANDIDATE_HEAD_REF: ${{ github.event.pull_request.head.ref }}
+          CANDIDATE_BASE_REF: ${{ github.event.pull_request.base.ref }}
+          CANDIDATE_HEAD_REPO: ${{ github.event.pull_request.head.repo.full_name }}
+          CANDIDATE_BASE_REPO: ${{ github.event.pull_request.base.repo.full_name }}
+          CANDIDATE_STATE: ${{ github.event.pull_request.state }}
+        run: uv run python tools/acceptance_candidate.py verify-ci
+      - name: Select tests for this change
+        id: select_tests
+        if: >-
+          github.event_name != 'workflow_dispatch' &&
+          !(github.event_name == 'pull_request' && github.base_ref == 'main' &&
+          (github.head_ref == 'feature/library-on-disk' ||
+          github.head_ref == 'feature/knowledge-network') &&
+          github.event.pull_request.head.repo.full_name == github.repository &&
+          github.event.pull_request.base.repo.full_name == github.repository)
+        env:
+          PR_BODY: ${{ github.event.pull_request.body }}
+          BASE_REF: ${{ github.base_ref }}
+          BEFORE_SHA: ${{ github.event.before }}
+          AFTER_SHA: ${{ github.event.after }}
+        run: |
+          if [ "$GITHUB_EVENT_NAME" = "pull_request" ]; then
+            git -c safe.directory="$PWD" fetch --no-tags origin "$BASE_REF"
+            set -- "origin/$BASE_REF...HEAD" --pr-body-env PR_BODY
+          elif [ "$BEFORE_SHA" = "0000000000000000000000000000000000000000" ]; then
+            set -- "HEAD~1...HEAD"
+          else
+            set -- "$BEFORE_SHA...$AFTER_SHA"
+          fi
+          # Both jobs use the same selection; this job runs everything outside tests/files.
+          uv run python tools/select_tests.py "$@" --exclude-under tests/files --list-file /tmp/selected-tests.txt
+          if [ -s /tmp/selected-tests.txt ]; then
+            echo "has_tests=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "has_tests=false" >> "$GITHUB_OUTPUT"
+            echo "verify 分组未执行：没有落在 tests/files 之外的选中用例（不算通过）。"
+            echo "verify 分组未执行：没有落在 tests/files 之外的选中用例（不算通过）。" >> "${GITHUB_STEP_SUMMARY:-/dev/null}"
+          fi
       - name: Start PostgreSQL
+        if: >-
+          steps.verify_candidate.outcome == 'success' ||
+          (github.event_name != 'workflow_dispatch' &&
+          !(github.event_name == 'pull_request' && github.base_ref == 'main' &&
+          (github.head_ref == 'feature/library-on-disk' ||
+          github.head_ref == 'feature/knowledge-network') &&
+          github.event.pull_request.head.repo.full_name == github.repository &&
+          github.event.pull_request.base.repo.full_name == github.repository) &&
+          steps.select_tests.outputs.has_tests == 'true')
         run: |
           su postgres -c "/usr/local/bin/docker-entrypoint.sh postgres" > /tmp/postgres.log 2>&1 &
           # The entrypoint's temporary init server listens only on the Unix socket, so a
@@ -71,47 +168,37 @@ jobs:
             ON TABLES TO lore_library_test;
           ALTER ROLE lore_library_test SET search_path = public;
           SQL
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
-        with:
-          fetch-depth: 0
-      - uses: astral-sh/setup-uv@d4b2f3b6ecc6e67c4457f6d3e41ec42d3d0fcb86 # v5
-        with:
-          python-version: "3.12"
-      - name: Sync locked dependencies
-        run: uv sync --frozen
-      - name: Select tests for this change
-        if: github.event_name != 'workflow_dispatch' && !(github.event_name == 'pull_request' && github.base_ref == 'main')
-        env:
-          PR_BODY: ${{ github.event.pull_request.body }}
-          BASE_REF: ${{ github.base_ref }}
-          BEFORE_SHA: ${{ github.event.before }}
-          AFTER_SHA: ${{ github.event.after }}
-        run: |
-          if [ "$GITHUB_EVENT_NAME" = "pull_request" ]; then
-            git -c safe.directory="$PWD" fetch --no-tags origin "$BASE_REF"
-            set -- "origin/$BASE_REF...HEAD" --pr-body-env PR_BODY
-          elif [ "$BEFORE_SHA" = "0000000000000000000000000000000000000000" ]; then
-            set -- "HEAD~1...HEAD"
-          else
-            set -- "$BEFORE_SHA...$AFTER_SHA"
-          fi
-          uv run python tools/select_tests.py "$@" --list-file /tmp/selected-tests.txt
       - name: Lint
         run: |
           uv run ruff check .
           uv run ruff format --check .
       - name: Migrate the test database
+        if: >-
+          steps.verify_candidate.outcome == 'success' ||
+          (github.event_name != 'workflow_dispatch' &&
+          !(github.event_name == 'pull_request' && github.base_ref == 'main' &&
+          (github.head_ref == 'feature/library-on-disk' ||
+          github.head_ref == 'feature/knowledge-network') &&
+          github.event.pull_request.head.repo.full_name == github.repository &&
+          github.event.pull_request.base.repo.full_name == github.repository) &&
+          steps.select_tests.outputs.has_tests == 'true')
         env:
           LORE_LIBRARY_MIGRATION_URL: host=/var/run/postgresql user=postgres dbname=lore_library_test
         run: uv run python -m lore_library.migrate
       - name: Test the selected tests
-        if: github.event_name != 'workflow_dispatch' && !(github.event_name == 'pull_request' && github.base_ref == 'main')
+        if: >-
+          github.event_name != 'workflow_dispatch' &&
+          !(github.event_name == 'pull_request' && github.base_ref == 'main' &&
+          (github.head_ref == 'feature/library-on-disk' ||
+          github.head_ref == 'feature/knowledge-network') &&
+          github.event.pull_request.head.repo.full_name == github.repository &&
+          github.event.pull_request.base.repo.full_name == github.repository)
         env:
           LORELIBRARY_TEST_DATABASE_URL: postgresql://lore_library_test:ci@127.0.0.1:5432/lore_library_test
           LORELIBRARY_TEST_ADMIN_URL: host=/var/run/postgresql user=postgres
         run: |
           if [ ! -s /tmp/selected-tests.txt ]; then
-            echo "本次改动没有选中的用例（只有文档改动等）；只跑了 Lint。"
+            echo "verify 分组未执行：没有选中落在 tests/files 之外的用例（只有文件或文档改动等）；文档检查由 Lint 负责，不算运行了测试。"
             exit 0
           fi
           # Use the identity of the isolated PostgreSQL instance provisioned by this job.
@@ -124,8 +211,15 @@ jobs:
           exec su --preserve-environment postgres -c "$PWD/.venv/bin/python -m pytest -q \
             -p no:cacheprovider --rootdir='$PWD' -c '$PWD/pyproject.toml' \
             -m 'not llm and not llm_basic and not llm_integration' \$(tr '\n' ' ' < /tmp/selected-tests.txt)"
-      - name: Test the full suite (feature/library-on-disk -> main acceptance, manual or main-targeted PR)
-        if: github.event_name == 'workflow_dispatch' || (github.event_name == 'pull_request' && github.base_ref == 'main')
+      - name: Test the full suite (designated feature/library-on-disk or feature/knowledge-network -> main candidate or verified manual dispatch)
+        if: >-
+          steps.verify_candidate.outcome == 'success' &&
+          (github.event_name == 'workflow_dispatch' ||
+          (github.event_name == 'pull_request' && github.base_ref == 'main' &&
+          (github.head_ref == 'feature/library-on-disk' ||
+          github.head_ref == 'feature/knowledge-network') &&
+          github.event.pull_request.head.repo.full_name == github.repository &&
+          github.event.pull_request.base.repo.full_name == github.repository))
         env:
           LORELIBRARY_TEST_DATABASE_URL: postgresql://lore_library_test:ci@127.0.0.1:5432/lore_library_test
           LORELIBRARY_TEST_ADMIN_URL: host=/var/run/postgresql user=postgres
@@ -139,6 +233,27 @@ jobs:
           # not root, so the tests run as the image's unprivileged PostgreSQL user.
           exec su --preserve-environment postgres -c "$PWD/.venv/bin/python -m pytest -q \
             -p no:cacheprovider --rootdir='$PWD' -c '$PWD/pyproject.toml' '$PWD/tests'"
+      - name: Recheck acceptance candidate
+        if: >-
+          steps.verify_candidate.outcome == 'success' &&
+          (github.event_name == 'workflow_dispatch' ||
+          (github.event_name == 'pull_request' && github.base_ref == 'main' &&
+          (github.head_ref == 'feature/library-on-disk' ||
+          github.head_ref == 'feature/knowledge-network') &&
+          github.event.pull_request.head.repo.full_name == github.repository &&
+          github.event.pull_request.base.repo.full_name == github.repository))
+        env:
+          GITHUB_EVENT_NAME: ${{ github.event_name }}
+          GITHUB_REPOSITORY: ${{ github.repository }}
+          CANDIDATE_PR: ${{ github.event.pull_request.number || inputs.pr_number }}
+          CANDIDATE_SOURCE_SHA: ${{ github.event.pull_request.head.sha || inputs.source_sha }}
+          CANDIDATE_TARGET_SHA: ${{ github.event.pull_request.base.sha || inputs.target_sha }}
+          CANDIDATE_HEAD_REF: ${{ github.event.pull_request.head.ref }}
+          CANDIDATE_BASE_REF: ${{ github.event.pull_request.base.ref }}
+          CANDIDATE_HEAD_REPO: ${{ github.event.pull_request.head.repo.full_name }}
+          CANDIDATE_BASE_REPO: ${{ github.event.pull_request.base.repo.full_name }}
+          CANDIDATE_STATE: ${{ github.event.pull_request.state }}
+        run: uv run python tools/acceptance_candidate.py verify-ci
   # The ``files`` storage keeps libraries below LORE_LIBRARY_ROOT and reaches no database: this job
   # has no PostgreSQL and no variable, so that the tests cannot use one.
   verify-files:
@@ -147,13 +262,49 @@ jobs:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           fetch-depth: 0
+      - name: Check out the specified candidate merge
+        if: github.event_name == 'workflow_dispatch'
+        env:
+          CANDIDATE_PR: ${{ inputs.pr_number }}
+        run: |
+          case "$CANDIDATE_PR" in ''|*[!0-9]*) echo 'Invalid candidate PR number' >&2; exit 1;; esac
+          git -c safe.directory="$PWD" fetch --no-tags origin "refs/pull/$CANDIDATE_PR/merge"
+          git -c safe.directory="$PWD" checkout --detach FETCH_HEAD
       - uses: astral-sh/setup-uv@d4b2f3b6ecc6e67c4457f6d3e41ec42d3d0fcb86 # v5
         with:
           python-version: "3.12"
       - name: Sync locked dependencies
         run: uv sync --frozen
+      - name: Verify acceptance candidate
+        id: verify_candidate
+        if: >-
+          github.event_name == 'workflow_dispatch' ||
+          (github.event_name == 'pull_request' && github.base_ref == 'main' &&
+          (github.head_ref == 'feature/library-on-disk' ||
+          github.head_ref == 'feature/knowledge-network') &&
+          github.event.pull_request.head.repo.full_name == github.repository &&
+          github.event.pull_request.base.repo.full_name == github.repository)
+        env:
+          GITHUB_EVENT_NAME: ${{ github.event_name }}
+          GITHUB_REPOSITORY: ${{ github.repository }}
+          CANDIDATE_PR: ${{ github.event.pull_request.number || inputs.pr_number }}
+          CANDIDATE_SOURCE_SHA: ${{ github.event.pull_request.head.sha || inputs.source_sha }}
+          CANDIDATE_TARGET_SHA: ${{ github.event.pull_request.base.sha || inputs.target_sha }}
+          CANDIDATE_HEAD_REF: ${{ github.event.pull_request.head.ref }}
+          CANDIDATE_BASE_REF: ${{ github.event.pull_request.base.ref }}
+          CANDIDATE_HEAD_REPO: ${{ github.event.pull_request.head.repo.full_name }}
+          CANDIDATE_BASE_REPO: ${{ github.event.pull_request.base.repo.full_name }}
+          CANDIDATE_STATE: ${{ github.event.pull_request.state }}
+        run: uv run python tools/acceptance_candidate.py verify-ci
       - name: Select tests for this change
-        if: github.event_name != 'workflow_dispatch' && !(github.event_name == 'pull_request' && github.base_ref == 'main')
+        id: select_tests
+        if: >-
+          github.event_name != 'workflow_dispatch' &&
+          !(github.event_name == 'pull_request' && github.base_ref == 'main' &&
+          (github.head_ref == 'feature/library-on-disk' ||
+          github.head_ref == 'feature/knowledge-network') &&
+          github.event.pull_request.head.repo.full_name == github.repository &&
+          github.event.pull_request.base.repo.full_name == github.repository)
         env:
           PR_BODY: ${{ github.event.pull_request.body }}
           BASE_REF: ${{ github.base_ref }}
@@ -168,17 +319,59 @@ jobs:
           else
             set -- "$BEFORE_SHA...$AFTER_SHA"
           fi
+          # The same selection as the verify job, keeping only tests/files.
           uv run python tools/select_tests.py "$@" --only-under tests/files --list-file /tmp/selected-files.txt
+          if [ -s /tmp/selected-files.txt ]; then
+            echo "has_tests=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "has_tests=false" >> "$GITHUB_OUTPUT"
+            echo "verify-files 分组未执行：没有落在 tests/files 下的选中用例（不算通过）。"
+            echo "verify-files 分组未执行：没有落在 tests/files 下的选中用例（不算通过）。" >> "${GITHUB_STEP_SUMMARY:-/dev/null}"
+          fi
       - name: Test the selected files-storage tests
-        if: github.event_name != 'workflow_dispatch' && !(github.event_name == 'pull_request' && github.base_ref == 'main')
+        if: >-
+          github.event_name != 'workflow_dispatch' &&
+          !(github.event_name == 'pull_request' && github.base_ref == 'main' &&
+          (github.head_ref == 'feature/library-on-disk' ||
+          github.head_ref == 'feature/knowledge-network') &&
+          github.event.pull_request.head.repo.full_name == github.repository &&
+          github.event.pull_request.base.repo.full_name == github.repository)
         run: |
           if [ ! -s /tmp/selected-files.txt ]; then
-            echo "本次改动没有落在 tests/files 下的选中用例；跳过。"
+            echo "verify-files 分组未执行：没有落在 tests/files 下的选中用例（不算通过）。"
             exit 0
           fi
           exec uv run python -m pytest -q -p no:cacheprovider --rootdir "$PWD" -c "$PWD/pyproject.toml" \
             -m 'not llm and not llm_basic and not llm_integration' \
             $(tr '\n' ' ' < /tmp/selected-files.txt)
-      - name: Test the full files storage (feature/library-on-disk -> main acceptance, manual or main-targeted PR)
-        if: github.event_name == 'workflow_dispatch' || (github.event_name == 'pull_request' && github.base_ref == 'main')
+      - name: Test the full files storage (designated feature/library-on-disk or feature/knowledge-network -> main candidate or verified manual dispatch)
+        if: >-
+          steps.verify_candidate.outcome == 'success' &&
+          (github.event_name == 'workflow_dispatch' ||
+          (github.event_name == 'pull_request' && github.base_ref == 'main' &&
+          (github.head_ref == 'feature/library-on-disk' ||
+          github.head_ref == 'feature/knowledge-network') &&
+          github.event.pull_request.head.repo.full_name == github.repository &&
+          github.event.pull_request.base.repo.full_name == github.repository))
         run: uv run pytest -q tests/files
+      - name: Recheck acceptance candidate
+        if: >-
+          steps.verify_candidate.outcome == 'success' &&
+          (github.event_name == 'workflow_dispatch' ||
+          (github.event_name == 'pull_request' && github.base_ref == 'main' &&
+          (github.head_ref == 'feature/library-on-disk' ||
+          github.head_ref == 'feature/knowledge-network') &&
+          github.event.pull_request.head.repo.full_name == github.repository &&
+          github.event.pull_request.base.repo.full_name == github.repository))
+        env:
+          GITHUB_EVENT_NAME: ${{ github.event_name }}
+          GITHUB_REPOSITORY: ${{ github.repository }}
+          CANDIDATE_PR: ${{ github.event.pull_request.number || inputs.pr_number }}
+          CANDIDATE_SOURCE_SHA: ${{ github.event.pull_request.head.sha || inputs.source_sha }}
+          CANDIDATE_TARGET_SHA: ${{ github.event.pull_request.base.sha || inputs.target_sha }}
+          CANDIDATE_HEAD_REF: ${{ github.event.pull_request.head.ref }}
+          CANDIDATE_BASE_REF: ${{ github.event.pull_request.base.ref }}
+          CANDIDATE_HEAD_REPO: ${{ github.event.pull_request.head.repo.full_name }}
+          CANDIDATE_BASE_REPO: ${{ github.event.pull_request.base.repo.full_name }}
+          CANDIDATE_STATE: ${{ github.event.pull_request.state }}
+        run: uv run python tools/acceptance_candidate.py verify-ci

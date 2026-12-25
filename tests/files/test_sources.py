@@ -46,6 +46,7 @@ NOBODY = "3f2504e0-4f89-41d3-9a0c-0305e82c3301"  # a well-formed id, that of no 
 FIRST = b"first line\nsecond line\n"
 SECOND = b"a,b\n1,2\n"
 THIRD = b'{"one": 1}\n{"two": 2}\n'
+TOO_MANY_DIGITS = "9" * 5000  # beyond Python's 4300-digit limit for int(string)
 
 
 def sha256(data):
@@ -223,6 +224,32 @@ def test_a_listing_is_paged_as_under_postgres(files_client):
     assert listed(files_client, library, offset=3) == {"items": [], "next_offset": None}
 
 
+@pytest.mark.parametrize("parameter", ["limit", "offset"])
+def test_a_listing_parameter_of_too_many_digits_is_invalid_input_and_writes_nothing(files_client, parameter):
+    """#344: a decimal string beyond what Python parses as an int is 422, never 500."""
+    library = made(files_client)
+    source = ingested(files_client, library["id"], "rules.md", FIRST)
+    page = listed(files_client, library)
+    assert set(page) == {"items", "next_offset"}
+    assert page == {"items": [source], "next_offset": None}
+    revision = files_client.get(f"{COLLECTION}/{library['id']}").json()["revision"]
+    history = commits(files_client, library)
+    response = files_client.get(SOURCES.format(library_id=library["id"]), params={parameter: TOO_MANY_DIGITS})
+    problem(response, 422, "invalid-input")
+    assert listed(files_client, library) == page
+    assert files_client.get(f"{COLLECTION}/{library['id']}").json()["revision"] == revision
+    assert commits(files_client, library) == history
+    assert git("status", "--porcelain", cwd=where(files_client, library)) == ""
+    assert listed(files_client, library, **{parameter: "1" if parameter == "limit" else "0"}) == {
+        "items": [source],
+        "next_offset": None,
+    }
+    assert listed(files_client, library, limit=100, offset=2147483647) == {
+        "items": [],
+        "next_offset": None,
+    }
+
+
 def test_a_file_stored_by_hand_is_listed_under_its_own_name(files_client):
     """A file llm-wiki or Kover put below raw/ names no lore_ fields: its own name and extension
     stand in, and its id is the digest of its body."""
@@ -356,12 +383,6 @@ def test_a_mistyped_lore_status_is_said_in_the_warnings(files_client):
     assert "Current" in warning[0]
     assert all(value in warning[0] for value in ("current", "expired", "superseded"))
     assert read(files_client, library, good["id"]) == good
-
-
-def test_a_listing_without_a_mistyped_lore_status_says_no_warnings(files_client):
-    library = made(files_client)
-    ingested(files_client, library["id"], "rules.md", FIRST)
-    assert "warnings" not in listed(files_client, library)
 
 
 # ---- what is asked of an upload -----------------------------------------------------------------

@@ -15,9 +15,12 @@ from lore_library.citations import (
     Article,
     Citation,
     CitationError,
+    QuoteLocation,
     RawSource,
     check_citation,
     clean_quote,
+    footnote_keys,
+    locate_quote,
     make_citation,
     normalize,
     parse_article,
@@ -409,6 +412,25 @@ def test_the_digits_of_a_quote_must_be_those_of_the_original():
     assert (check.ok, check.code) == (False, "quote_not_found")
 
 
+def test_a_quote_that_is_one_continuous_passage_is_located_on_its_lines():
+    assert locate_quote(BODY, HOURS) == QuoteLocation((3,), True)
+    assert locate_quote(BODY, "每个工作日工作八小时。\n工作时间：上午九点到下午六点。") == QuoteLocation(
+        (3, 4), True
+    )
+    assert locate_quote(BODY, "部门负责人审批。\n加班时长的计算见") == QuoteLocation((5, 6), True)
+
+
+def test_a_quote_that_skips_lines_is_located_by_each_line_and_not_continuous():
+    quote = f"{HOURS}\n{LEAVE}"
+
+    assert locate_quote(BODY, quote) == QuoteLocation((3, 5), False)
+
+
+def test_a_quote_that_is_not_in_the_body_has_no_location():
+    assert locate_quote(BODY, "没有这样的一行字。") is None
+    assert locate_quote(BODY, "   ") is None
+
+
 def test_a_range_of_exactly_50_lines_and_a_quote_of_exactly_6_characters_pass():
     long = _long_source()
 
@@ -421,6 +443,12 @@ def test_a_range_of_exactly_50_lines_and_a_quote_of_exactly_6_characters_pass():
     )
     assert check_citation(citation(quote="每个工作日工"), source()).ok
     assert check_citation(citation(quote="每个工作日"), source()).code == "quote_too_short"
+
+
+def test_footnote_keys_are_read_by_the_rules_of_parse_article():
+    body = '正文[^k1] 和 `代码 [^k2]`。\n```\n[^k3]\n```\n[^k4]: "引文" — [标题](x)\n又一句[^k18b]。\n'
+
+    assert footnote_keys(body) == ("k1", "k18b")
 
 
 @pytest.mark.parametrize(

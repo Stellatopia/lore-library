@@ -20,6 +20,7 @@ from lore_library.library_git import LibraryError
 COLLECTION = "/v1/libraries"
 SOURCES = COLLECTION + "/{library_id}/sources"
 SOURCE = SOURCES + "/{source_id}"
+CONTENT = SOURCE + "/content"
 RESOLVE = SOURCES + "/resolve"
 OCTET_STREAM = {"Content-Type": "application/octet-stream"}
 MOST = 6
@@ -285,3 +286,44 @@ def test_a_corrupted_file_keeps_the_errors_of_a_full_listing(files_client):
         studio.record(source["id"])
     assert raised.value.reason == "source-not-found"
     assert str(raised.value) == f"source-not-found: {source['id']}"
+
+
+# ---- one broken source is left out of the library, the healthy ones are read ------------------
+
+
+def test_a_list_id_is_isolated_with_a_diagnostic_and_the_other_source_still_reads(files_client):
+    library, sources = synthetic(files_client, count=2)
+    good, bad = sources
+    path = disk(files_client, library).path / bad["path"]
+    original = path.read_bytes()
+    corrupted = original.replace(
+        f'lore_sha256: "{bad["id"]}"'.encode(), f'lore_sha256: ["{bad["id"]}"]'.encode()
+    )
+    path.write_bytes(corrupted)
+
+    detail = files_client.get(SOURCE.format(library_id=library["id"], source_id=good["id"]))
+    assert detail.status_code == 200, detail.text
+    assert detail.json()["id"] == good["id"] and detail.json()["path"] == good["path"]
+    content = files_client.get(CONTENT.format(library_id=library["id"], source_id=good["id"]))
+    assert content.status_code == 200 and content.content == body_of(0)
+    resolved = files_client.post(
+        RESOLVE.format(library_id=library["id"]),
+        json={"source_ref": {"source_id": good["id"], "start_line": 1, "end_line": 1}},
+    )
+    assert resolved.status_code == 200, resolved.text
+    assert resolved.json()["status"] == "resolved" and resolved.json()["text"] == "source 0 first line"
+
+    listed = files_client.get(SOURCES.format(library_id=library["id"]))
+    assert listed.status_code == 200, listed.text
+    assert [item["id"] for item in listed.json()["items"]] == [good["id"]]
+    assert listed.json()["warnings"] == [bad["path"]]
+    broken = files_client.get(SOURCE.format(library_id=library["id"], source_id=bad["id"]))
+    assert broken.status_code == 422, broken.text
+    assert broken.json()["type"] == "urn:lorelibrary:problem:invalid-source-file"
+    assert broken.json()["detail"] == f"invalid-source-file: {bad['path']}"
+
+    path.write_bytes(original)
+    repaired = files_client.get(SOURCE.format(library_id=library["id"], source_id=bad["id"]))
+    assert repaired.status_code == 200, repaired.text
+    assert repaired.json()["id"] == bad["id"]
+    assert "warnings" not in files_client.get(SOURCES.format(library_id=library["id"])).json()
