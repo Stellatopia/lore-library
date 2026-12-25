@@ -1,11 +1,16 @@
-"""Loopback HTTP interface for library management and the knowledge pipeline."""
+"""Loopback HTTP interface for library management and the knowledge pipeline.
+
+The application is made for one storage, named by ``LORE_LIBRARY_STORAGE``: under ``postgres`` it
+serves the routes of the database implementation and reads the contracts of ``specs/contracts/``;
+under ``files`` it serves the routes of ``lore_library.files_api`` and reads those of
+``specs/contracts/files/``. The two sets of routes and contracts do not mix.
+"""
 
 import json
 import logging
 import re
 from contextlib import asynccontextmanager
 from copy import deepcopy
-from pathlib import Path
 from typing import Annotated
 from uuid import UUID
 
@@ -13,18 +18,16 @@ from fastapi import Depends, FastAPI, Request
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 
-from lore_library import knowledge_api
-from lore_library.config import Settings, connect_database
+from lore_library import contracts, knowledge_api
+from lore_library.config import FILES, Settings, configured_storage, connect_database
+from lore_library.files_api import register as register_files
+from lore_library.files_api import served_contract as files_contract
+from lore_library.files_api import started as files_started
 from lore_library.knowledge import runtime as knowledge_runtime
 from lore_library.knowledge.service import KnowledgeService
 from lore_library.knowledge.toolapi import build_runtime_app
 from lore_library.problems import Problem
 from lore_library.repository import Repository
-
-CONTRACTS = sorted(
-    (Path(__file__).resolve().parents[1] / "specs/contracts").glob("*.openapi.json"),
-    key=lambda path: path.name != "library-management.openapi.json",
-)
 
 COLLECTION = "/v1/libraries"
 ITEM = COLLECTION + "/{library_id}"
@@ -116,24 +119,58 @@ def library_response(body, *, created=False):
 
 
 def served_contract():
-    """The served OpenAPI document: the library contract plus each additive capability contract."""
-    primary = json.loads(CONTRACTS[0].read_text(encoding="utf-8"))  # the accepted F17 contract
-    for path in CONTRACTS[1:]:
-        document = json.loads(path.read_text(encoding="utf-8"))
-        assert not set(document["paths"]) & set(primary["paths"]), path  # capabilities never overlap
-        primary["paths"].update(document["paths"])
-        for kind, items in document.get("components", {}).items():
-            for name, schema in items.items():
-                current = primary["components"].setdefault(kind, {}).setdefault(name, schema)
-                assert current == schema, f"component {kind}/{name} differs in {path.name}"
-    return primary
+    """The served OpenAPI document of ``postgres``: the library contract plus each additive
+    capability contract."""
+    return contracts.merged(contracts.SPECS, "library-management.openapi.json")
 
 
-def create_app(*, connect=None, knowledge=None):
-    """`knowledge`: None reads the runtime settings from the environment, False disables them."""
+def create_app(
+    *,
+    storage=None,
+    library_root=None,
+    runtime_dir=None,
+    max_upload_bytes=None,
+    page_context_pages=None,
+    connect=None,
+    knowledge=None,
+    libraries=None,
+    model=None,
+    hooks=None,
+    qmd=None,
+):
+    """The application of one storage.
+
+    ``storage``: None reads ``LORE_LIBRARY_STORAGE``; a test passes ``"files"`` or ``"postgres"``.
+    ``library_root``, ``runtime_dir`` and ``max_upload_bytes``: None reads ``LORE_LIBRARY_ROOT``,
+    ``LORE_LIBRARY_RUNTIME_DIR`` and ``LORE_LIBRARY_MAX_UPLOAD_BYTES``; a test passes temporary
+    directories and a limit (``files`` only).
+    ``knowledge``: None reads the runtime settings from the environment, False disables them.
+    ``connect``: the connection factory of the repository (``postgres`` only).
+    ``libraries``: what routes take an open library from (``files`` only); None makes one.
+    ``model`` and ``hooks``: what the compile calls and calls back (``files`` only); None makes
+    them, the model from the environment, the hooks empty (LL-L4b-2 #141).
+    Parameters replace the environment, so that a test changes no variable.
+    """
+    storage = configured_storage(storage)
+    files = storage == FILES  # decided here: the routes and the contract depend on it
+    contract = files_contract() if files else served_contract()
 
     @asynccontextmanager
     async def lifespan(app):
+        if files:
+            with files_started(
+                app,
+                root=library_root,
+                runtime_dir=runtime_dir,
+                libraries=libraries,
+                max_upload_bytes=max_upload_bytes,
+                page_context_pages=page_context_pages,
+                model=model,
+                hooks=hooks,
+                qmd=qmd,
+            ):
+                yield
+            return
         settings = Settings.from_env()
         repo = Repository(connect if connect is not None else lambda: connect_database(settings.database_url))
         repo.check_ready()
@@ -145,8 +182,6 @@ def create_app(*, connect=None, knowledge=None):
             settings.source_root,
         )
         yield
-
-    contract = served_contract()
 
     app = FastAPI(
         title=contract["info"]["title"],
@@ -172,66 +207,59 @@ def create_app(*, connect=None, knowledge=None):
             LOGGER.error("Unexpected internal failure", exc_info=True)
             return Problem("internal-error").response()
 
-    @app.post(COLLECTION, status_code=201, operation_id="createLibrary")
-    def create_library(request: Request, values: Metadata):
-        return library_response(request.app.state.repository.create(values), created=True)
+    if files:
+        register_files(app)
+    else:
+        # The routes of the library management of the database. ``files`` has its own, in files_api.
+        @app.post(COLLECTION, status_code=201, operation_id="createLibrary")
+        def create_library(request: Request, values: Metadata):
+            return library_response(request.app.state.repository.create(values), created=True)
 
-    @app.get(COLLECTION, operation_id="listLibraries")
-    def list_libraries(request: Request):
-        status = request.query_params.get("status", "active")
-        if status not in ("active", "archived", "all"):
-            raise invalid()
-        limit = integer_parameter(request, "limit", 50, 1, 100)
-        offset = integer_parameter(request, "offset", 0, 0, 2147483647)
-        return request.app.state.repository.list(status, limit, offset)
+        @app.get(COLLECTION, operation_id="listLibraries")
+        def list_libraries(request: Request):
+            status = request.query_params.get("status", "active")
+            if status not in ("active", "archived", "all"):
+                raise invalid()
+            limit = integer_parameter(request, "limit", 50, 1, 100)
+            offset = integer_parameter(request, "offset", 0, 0, 2147483647)
+            return request.app.state.repository.list(status, limit, offset)
 
-    @app.get(ITEM, operation_id="getLibrary")
-    def get_library(request: Request, library_id: str):
-        return library_response(request.app.state.repository.get(parse_id(library_id)))
+        @app.get(ITEM, operation_id="getLibrary")
+        def get_library(request: Request, library_id: str):
+            return library_response(request.app.state.repository.get(parse_id(library_id)))
 
-    @app.patch(ITEM, operation_id="updateLibrary")
-    def update_library(request: Request, library_id: str, values: Metadata):
-        body = request.app.state.repository.change(parse_id(library_id), precondition(request), values=values)
-        return library_response(body)
+        @app.patch(ITEM, operation_id="updateLibrary")
+        def update_library(request: Request, library_id: str, values: Metadata):
+            body = request.app.state.repository.change(
+                parse_id(library_id), precondition(request), values=values
+            )
+            return library_response(body)
 
-    @app.post(ITEM + "/archive", operation_id="archiveLibrary")
-    def archive_library(request: Request, library_id: str):
-        body = request.app.state.repository.change(
-            parse_id(library_id), precondition(request), target="archived"
+        @app.post(ITEM + "/archive", operation_id="archiveLibrary")
+        def archive_library(request: Request, library_id: str):
+            body = request.app.state.repository.change(
+                parse_id(library_id), precondition(request), target="archived"
+            )
+            return library_response(body)
+
+        @app.post(ITEM + "/restore", operation_id="restoreLibrary")
+        def restore_library(request: Request, library_id: str):
+            body = request.app.state.repository.change(
+                parse_id(library_id), precondition(request), target="active"
+            )
+            return library_response(body)
+
+        # This is a contract-first API. Check the actual registered operations before
+        # publishing the approved contract, including their method, path and operation ID.
+        # Sources, wiki, index, search, resolution and answers are additive capability contracts.
+        knowledge_api.register(
+            app,
+            repository=lambda: app.state.repository,
+            knowledge=lambda: app.state.knowledge,
+            store=lambda: app.state.store,
         )
-        return library_response(body)
-
-    @app.post(ITEM + "/restore", operation_id="restoreLibrary")
-    def restore_library(request: Request, library_id: str):
-        body = request.app.state.repository.change(
-            parse_id(library_id), precondition(request), target="active"
-        )
-        return library_response(body)
-
-    # This is a contract-first API. Check the actual registered operations before
-    # publishing the approved contract, including their method, path and operation ID.
-    # Sources, wiki, index, search, resolution and answers are additive capability contracts.
-    knowledge_api.register(
-        app,
-        repository=lambda: app.state.repository,
-        knowledge=lambda: app.state.knowledge,
-        store=lambda: app.state.store,
-    )
-    app.mount("/runtime", build_runtime_app(lambda: app.state.knowledge))
-    declared = {
-        (method.upper(), path, operation["operationId"])
-        for path, item in contract["paths"].items()
-        for method, operation in item.items()
-        if isinstance(operation, dict) and "operationId" in operation
-    }
-    registered = {
-        (method, route.path, route.operation_id)
-        for route in app.routes
-        if getattr(route, "include_in_schema", False)
-        for method in route.methods
-    }
-    if registered != declared:
-        raise ValueError("Registered operations differ from the API contract")
+        app.mount("/runtime", build_runtime_app(lambda: app.state.knowledge))
+    contracts.assert_registered(app, contract)
 
     def openapi():
         return deepcopy(contract)

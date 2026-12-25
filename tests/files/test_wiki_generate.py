@@ -1,0 +1,2870 @@
+"""The compile of the Wiki over ``files`` (LL-L4b-2 #141), the main path with a scripted model.
+
+No real model is called: one object answers per ``label``, as the design asks the tests to do.
+"""
+
+import json
+from contextlib import contextmanager
+
+import pytest
+from fake_llm import FakeLlmServer, say
+from files_tools import service
+from llm_harness import env_for, model_for
+
+from lore_library import frontmatter
+from lore_library.knowledge.llm import ModelError, ModelResponse
+from lore_library.runtime_locks import LOCKS
+
+ATTENDANCE = "全职员工每个工作日工作八小时。\n\n加班每天不超过两小时。\n"
+OVERTIME = "加班需要部门负责人批准。\n"
+SLUG = "attendance-policy"
+
+
+class ScriptedModel:
+    """The model of the test: one written answer per ``label``, and the labels of every call.
+
+    ``hand`` holds one callable per label, run before the reply is given: it is how a test edits
+    the library while the compile is running. Every prompt is kept under its label.
+    """
+
+    def __init__(self, replies, hand=None):
+        self.replies = dict(replies)
+        self.labels = []
+        self.prompts = {}
+        self.hand = dict(hand or {})
+
+    def complete(self, request):
+        self.labels.append(request.label)
+        self.prompts[request.label] = request.prompt
+        action = self.hand.get(request.label)
+        if action is not None:
+            action()
+        text = self.replies[request.label]
+        return ModelResponse(
+            text=text,
+            usage={"input_tokens": 10, "output_tokens": 5, "reasoning_tokens": 0, "cached_tokens": None},
+            record={"label": request.label, "outcome": "ok"},
+        )
+
+
+class ErroringModel:
+    """The model that fails every call the way ``HttpModel`` does after the retries: one
+    ``ModelError`` with the record of the failed call."""
+
+    def __init__(self, code, detail="the provider said no"):
+        self.code = code
+        self.detail = detail
+        self.labels = []
+
+    def complete(self, request):
+        self.labels.append(request.label)
+        raise ModelError(
+            self.code,
+            self.detail,
+            record={
+                "label": request.label,
+                "outcome": "failed",
+                "error": {"code": self.code, "detail": self.detail},
+            },
+        )
+
+
+@pytest.fixture
+def compiled(tmp_path, monkeypatch):
+    """A service with a library of two sources, and the model that writes one article from them."""
+    model = ScriptedModel({})
+    with service(monkeypatch, tmp_path, model=model) as client:
+        made = client.post("/v1/libraries", json={"name": "attendance"})
+        assert made.status_code == 201
+        library_id = made.json()["id"]
+
+        def upload(name, body):
+            answer = client.post(
+                f"/v1/libraries/{library_id}/sources",
+                params={"filename": name},
+                content=body.encode("utf-8"),
+                headers={"Content-Type": "application/octet-stream"},
+            )
+            assert answer.status_code == 201
+            return answer.json()["path"]
+
+        paths = [upload("attendance.md", ATTENDANCE), upload("overtime.md", OVERTIME)]
+        yield client, library_id, model, paths
+
+
+def plan_reply(paths):
+    return json.dumps(
+        {
+            "articles": [
+                {
+                    "slug": SLUG,
+                    "action": "create",
+                    "title": "考勤制度",
+                    "category": "reference",
+                    "sources": list(paths),
+                    "reason": "新入库的来源，没有文章覆盖它",
+                }
+            ],
+            "drop": [],
+            "not_covered": [],
+        },
+        ensure_ascii=False,
+    )
+
+
+def write_reply(paths, *, quote_ok=True, see_also=()):
+    citations = [
+        {
+            "key": "k1",
+            "path": paths[0],
+            "start_line": 1,
+            "end_line": 1,
+            "quote": "全职员工每个工作日工作八小时。" if quote_ok else "这句引文不在来源里。",
+        }
+    ]
+    if len(paths) > 1:
+        citations.append(
+            {
+                "key": "k2",
+                "path": paths[1],
+                "start_line": 1,
+                "end_line": 1,
+                "quote": "加班需要部门负责人批准。",
+            }
+        )
+    if len(paths) > 2:
+        citations.append(
+            {"key": "k3", "path": paths[2], "start_line": 1, "end_line": 1, "quote": "请假要提前一天申请。"}
+        )
+    body = "全职员工每天工作八小时。[^k1]\n"
+    if len(paths) > 1:
+        body += "\n加班需要部门负责人批准。[^k2]\n"
+    if len(paths) > 2:
+        body += "\n请假要提前一天申请。[^k3]\n"
+    return json.dumps(
+        {
+            "title": "考勤制度",
+            "summary": "全职员工的工作时间、请假和加班规定。",
+            "body": body,
+            "citations": citations,
+            "tags": ["hr"],
+            "aliases": ["考勤管理办法"],
+            "confidence": "high",
+            "volatility": "cold",
+            "see_also": list(see_also),
+            "source_notes": [{"path": paths[0], "note": "工作时间的规定"}],
+            "relations": [],
+        },
+        ensure_ascii=False,
+    )
+
+
+def generate(client, library_id, scope=None):
+    body = {"scope": scope} if scope else {}
+    return client.post(f"/v1/libraries/{library_id}/wiki/generate", json=body)
+
+
+def upload_source(client, library_id, name, body):
+    answer = client.post(
+        f"/v1/libraries/{library_id}/sources",
+        params={"filename": name},
+        content=body.encode("utf-8"),
+        headers={"Content-Type": "application/octet-stream"},
+    )
+    assert answer.status_code == 201
+    return answer.json()["path"]
+
+
+def http_reply(content, finish="stop", reasoning=None):
+    """The body of a reply of the fake HTTP endpoint, one choice."""
+    message = {"content": content}
+    if reasoning is not None:
+        message["reasoning_content"] = reasoning
+    return say(
+        {
+            "choices": [{"message": message, "finish_reason": finish}],
+            "model": "glm-5.4",
+        }
+    )
+
+
+@contextmanager
+def http_compiled(monkeypatch, tmp_path, **env):
+    """A service with a library of two sources whose compile calls an ``HttpModel`` aimed at the
+    fake HTTP endpoint. ``env`` changes the model settings; replies are appended to
+    ``server.script`` once the paths of the uploaded sources are known."""
+    with FakeLlmServer() as server:
+        model = model_for(server, env=env_for(server, **env), sleep=lambda seconds: None)
+        with service(monkeypatch, tmp_path, model=model) as client:
+            made = client.post("/v1/libraries", json={"name": "attendance"})
+            assert made.status_code == 201
+            library_id = made.json()["id"]
+            paths = [
+                upload_source(client, library_id, "attendance.md", ATTENDANCE),
+                upload_source(client, library_id, "overtime.md", OVERTIME),
+            ]
+            yield client, library_id, server, paths
+
+
+def test_the_main_path_compiles_two_sources_into_one_article(compiled):
+    client, library_id, model, paths = compiled
+    revision_before = client.get(f"/v1/libraries/{library_id}").json()["revision"]
+    model.replies = {"plan": plan_reply(paths), f"write:{SLUG}": write_reply(paths)}
+
+    answer = generate(client, library_id)
+
+    assert answer.status_code == 200
+    report = answer.json()
+    assert report["status"] == "completed"
+    assert report["published"] is True
+    assert report["model_calls"] == 2
+    assert model.labels == ["plan", f"write:{SLUG}"]
+    assert report["articles"] == [
+        {
+            "slug": SLUG,
+            "action": "create",
+            "path": f"wiki/references/{SLUG}.md",
+            "attempts": 1,
+            "citations": 2,
+            "relations": 0,
+        }
+    ]
+    library = client.app.state.libraries.get(library_id)
+    assert library.revision() == revision_before + 1
+    article = library.read_bytes(f"wiki/references/{SLUG}.md").decode("utf-8")
+    assert "title: " in article and "sources:" in article
+    assert "[^k1]: " in article and "[^k2]: " in article  # the definitions, after the body
+    assert "## Sources" in article and "raw/articles" in article
+    assert "verified" not in article  # nobody has verified it
+    # The record of the run is written beside the report, with the calls of the model.
+    assert report["run_id"]
+    run = json.loads(
+        (client.app.state.settings.runtime_dir / "runs" / f"compile-{report['run_id']}.json").read_text(
+            encoding="utf-8"
+        )
+    )
+    assert run["kind"] == "compile" and len(run["calls"]) == 2
+
+
+def test_a_second_compile_has_nothing_to_do(compiled):
+    client, library_id, model, paths = compiled
+    model.replies = {"plan": plan_reply(paths), f"write:{SLUG}": write_reply(paths)}
+    assert generate(client, library_id).json()["published"] is True
+    model.replies = {}  # any call would fail the test loudly
+
+    report = generate(client, library_id).json()
+
+    assert report["status"] == "completed"
+    assert report["published"] is False
+    assert report["model_calls"] == 0
+    assert report["survey"] == {"uncovered": 0, "flagged": 0, "stale": 0}
+
+
+def test_a_citation_that_does_not_verify_is_repaired_once(compiled):
+    client, library_id, model, paths = compiled
+    model.replies = {
+        "plan": plan_reply(paths),
+        f"write:{SLUG}": write_reply(paths, quote_ok=False),
+        f"write:{SLUG}:repair": write_reply(paths),
+    }
+
+    report = generate(client, library_id).json()
+
+    assert report["status"] == "completed"
+    assert report["articles"][0]["attempts"] == 2
+    assert model.labels == ["plan", f"write:{SLUG}", f"write:{SLUG}:repair"]
+
+
+def test_the_write_prompt_says_how_to_turn_shown_lines_into_a_quote(compiled):
+    client, library_id, model, paths = compiled
+    model.replies = {"plan": plan_reply(paths), f"write:{SLUG}": write_reply(paths)}
+
+    assert generate(client, library_id).json()["published"] is True
+
+    prompt = model.prompts[f"write:{SLUG}"]
+    assert "只写 L<行号>| 后面的内容，不要带 L<行号>| 前缀" in prompt
+    assert "quote 是 start_line 到 end_line 里连续的一段原文" in prompt
+    assert "quote 必须从给出的 L<行号>| 行逐字照抄，覆盖 start_line 到 end_line 里连续的一段" in prompt
+    assert "不要截断跨行句子或只取其中部分行" in prompt
+    assert "PDF 断行处保留来源里的行尾连字符原样，不要去掉、添加连字符或合并断词" in prompt
+    assert "遇到 ## Page N 页面标记等中间行" in prompt
+    assert "要么把该行原样包含在 quote 里，要么把引用缩到不含标记的连续一段" in prompt
+    assert "不要跳过中间行拼接" in prompt
+    assert "回复必须是合法 JSON；字符串里的换行写成转义 \\n，不要直接放原始换行" in prompt
+
+
+def test_the_repair_prompt_keeps_the_quote_rules_and_the_not_found_hint(compiled):
+    client, library_id, model, paths = compiled
+    model.replies = {
+        "plan": plan_reply(paths),
+        f"write:{SLUG}": write_reply(paths, quote_ok=False),
+        f"write:{SLUG}:repair": write_reply(paths),
+    }
+
+    report = generate(client, library_id).json()
+
+    assert report["status"] == "completed"
+    assert report["articles"][0]["attempts"] == 2
+    repair_prompt = model.prompts[f"write:{SLUG}:repair"]
+    rules = [
+        "回复必须是合法 JSON；字符串里的换行写成转义 \\n，不要直接放原始换行",
+        "quote 必须从给出的 L<行号>| 行逐字照抄，覆盖 start_line 到 end_line 里连续的一段",
+        "不要截断跨行句子或只取其中部分行",
+        "PDF 断行处保留来源里的行尾连字符原样，不要去掉、添加连字符或合并断词",
+        "遇到 ## Page N 页面标记等中间行",
+        "要么把该行原样包含在 quote 里，要么把引用缩到不含标记的连续一段",
+        "不要跳过中间行拼接",
+    ]
+    for rule in rules:
+        assert rule in repair_prompt
+    hint = repair_prompt.split("# 错误清单", 1)[1]
+    assert "quote 在来源正文里找不到，逐字照抄来源里的原文，不要改字或漏字" in hint
+    for rule in rules[1:]:
+        assert rule in hint
+
+
+def test_a_quote_that_drops_the_line_break_hyphen_is_refused_and_told_why(compiled):
+    client, library_id, model, paths = compiled
+    paper = upload_source(client, library_id, "paper.md", "PDF 断行保留 perfor-\nmance 这个词。\n")
+    plan = json.loads(plan_reply([paper]))
+    plan["not_covered"] = [{"path": path, "reason": "先不覆盖"} for path in paths]
+    model.replies = {
+        "plan": json.dumps(plan, ensure_ascii=False),
+        f"write:{SLUG}": one_article_reply(
+            paper, "PDF 断行保留 performance 这个词。", start_line=1, end_line=2
+        ),
+        f"write:{SLUG}:repair": one_article_reply(
+            paper, "PDF 断行保留 perfor-\nmance 这个词。", start_line=1, end_line=2
+        ),
+    }
+
+    report = generate(client, library_id).json()
+
+    assert report["status"] == "completed"
+    assert report["articles"][0]["attempts"] == 2
+    repair_prompt = model.prompts[f"write:{SLUG}:repair"]
+    assert "k1: quote_not_found，the quote is not in the cited lines" in repair_prompt
+    assert "PDF 断行处保留来源里的行尾连字符原样" in repair_prompt.split("# 错误清单", 1)[1]
+
+
+def test_a_quote_that_skips_a_page_marker_is_refused_and_told_why(compiled):
+    client, library_id, model, paths = compiled
+    pages = upload_source(
+        client,
+        library_id,
+        "report.md",
+        "## Page 1\n第一页的规定。\n## Page 2\n第二页的规定。\n",
+    )
+    plan = json.loads(plan_reply([pages]))
+    plan["not_covered"] = [{"path": path, "reason": "先不覆盖"} for path in paths]
+    model.replies = {
+        "plan": json.dumps(plan, ensure_ascii=False),
+        f"write:{SLUG}": one_article_reply(pages, "第一页的规定。第二页的规定。", start_line=2, end_line=4),
+        f"write:{SLUG}:repair": one_article_reply(
+            pages, "第一页的规定。## Page 2 第二页的规定。", start_line=2, end_line=4
+        ),
+    }
+
+    report = generate(client, library_id).json()
+
+    assert report["status"] == "completed"
+    assert report["articles"][0]["attempts"] == 2
+    repair_prompt = model.prompts[f"write:{SLUG}:repair"]
+    assert "k1: quote_not_found，the quote is not in the cited lines" in repair_prompt
+    hint = repair_prompt.split("# 错误清单", 1)[1]
+    assert "遇到 ## Page N 页面标记等中间行" in hint
+    assert "不要跳过中间行拼接" in hint
+
+
+def test_a_quote_whose_line_is_off_by_one_is_repaired_with_the_line_it_is_on(compiled):
+    client, library_id, model, paths = compiled
+    model.replies = {
+        "plan": plan_reply(paths),
+        f"write:{SLUG}": one_article_reply(
+            paths[0], "全职员工每个工作日工作八小时。", body="八小时工作制。[^k1]\n", start_line=2
+        ),
+        f"write:{SLUG}:repair": write_reply(paths),
+    }
+
+    report = generate(client, library_id).json()
+
+    assert report["status"] == "completed"
+    assert report["articles"][0]["attempts"] == 2
+    repair_prompt = model.prompts[f"write:{SLUG}:repair"]
+    assert "k1: quote_not_found，the quote is not in the cited lines；" in repair_prompt
+    assert "这条 quote 实际在来源正文的 L1（回复里标的是 L2–L2）" in repair_prompt
+    assert "按上面来源的 L<行号>| 重新对照行号和 quote" in repair_prompt
+
+
+def test_a_quote_that_skips_a_line_is_repaired_with_the_lines_it_lies_on(compiled):
+    client, library_id, model, paths = compiled
+    rules = upload_source(
+        client, library_id, "rules.md", "第一条 考勤制度。\n第二条 中间的一行。\n第三条 加班规定。\n"
+    )
+    plan = json.loads(plan_reply([rules]))
+    plan["not_covered"] = [
+        {"path": paths[0], "reason": "先不覆盖"},
+        {"path": paths[1], "reason": "先不覆盖"},
+    ]
+    whole = "第一条 考勤制度。\n第二条 中间的一行。\n第三条 加班规定。"
+    model.replies = {
+        "plan": json.dumps(plan, ensure_ascii=False),
+        f"write:{SLUG}": one_article_reply(
+            rules,
+            "第一条 考勤制度。\n第三条 加班规定。",
+            body="考勤与加班。[^k1]\n",
+            start_line=1,
+            end_line=3,
+        ),
+        f"write:{SLUG}:repair": one_article_reply(
+            rules, whole, body="考勤与加班。[^k1]\n", start_line=1, end_line=3
+        ),
+    }
+
+    report = generate(client, library_id).json()
+
+    assert report["status"] == "completed"
+    assert report["articles"][0]["attempts"] == 2
+    repair_prompt = model.prompts[f"write:{SLUG}:repair"]
+    assert "这条 quote 不是连续的一段原文：它的各行分别出现在 L1、L3" in repair_prompt
+    assert "quote 必须是 start_line 到 end_line 里连续的一段原文" in repair_prompt
+
+
+def test_a_quote_with_l_line_labels_is_repaired_by_dropping_them(compiled):
+    client, library_id, model, paths = compiled
+    model.replies = {
+        "plan": plan_reply(paths),
+        f"write:{SLUG}": one_article_reply(
+            paths[0], "L1|全职员工每个工作日工作八小时。", body="八小时工作制。[^k1]\n"
+        ),
+        f"write:{SLUG}:repair": write_reply(paths),
+    }
+
+    report = generate(client, library_id).json()
+
+    assert report["status"] == "completed"
+    repair_prompt = model.prompts[f"write:{SLUG}:repair"]
+    assert "这条 quote 实际在来源正文的 L1（回复里标的是 L1–L1）" in repair_prompt
+    assert "quote 里不要带 L<行号>| 前缀，只写行号后面的原文" in repair_prompt
+
+
+def test_a_citation_names_body_lines_after_the_lore_front_matter(compiled):
+    client, library_id, model, paths = compiled
+    rules = upload_source(
+        client, library_id, "rules.md", "第一条 考勤制度。\n第二条 中间的一行。\n第三条 加班规定。\n"
+    )
+    plan = json.loads(plan_reply([rules]))
+    plan["not_covered"] = [
+        {"path": paths[0], "reason": "先不覆盖"},
+        {"path": paths[1], "reason": "先不覆盖"},
+    ]
+    model.replies = {
+        "plan": json.dumps(plan, ensure_ascii=False),
+        f"write:{SLUG}": one_article_reply(
+            rules, "第三条 加班规定。", body="加班规定。[^k1]\n", start_line=3, end_line=3
+        ),
+    }
+
+    report = generate(client, library_id).json()
+
+    assert report["status"] == "completed"
+    assert report["articles"][0]["attempts"] == 1
+    library = client.app.state.libraries.get(library_id)
+    assert library.read_source(rules).line_offset > 0  # the lore front matter is above the body
+
+
+def test_a_citation_that_never_verifies_leaves_the_article_out(compiled):
+    client, library_id, model, paths = compiled
+    model.replies = {
+        "plan": plan_reply(paths),
+        f"write:{SLUG}": write_reply(paths, quote_ok=False),
+        f"write:{SLUG}:repair": write_reply(paths, quote_ok=False),
+    }
+
+    report = generate(client, library_id).json()
+
+    assert report["status"] == "failed"
+    assert report["published"] is False
+    assert report["failure_reason"] == "none-accepted"
+    assert report["not_accepted"][0]["errors"][0]["key"] == "k1"
+
+
+def test_a_plan_that_is_not_valid_is_answered_as_failed(compiled):
+    client, library_id, model, paths = compiled
+    plan = json.loads(plan_reply(paths))
+    plan["articles"][0]["category"] = "essay"
+    model.replies = {"plan": json.dumps(plan, ensure_ascii=False)}
+
+    answer = generate(client, library_id)
+
+    assert answer.status_code == 200
+    report = answer.json()
+    assert report["status"] == "failed"
+    assert report["failure_reason"] == "compile-plan-invalid"
+    assert report["errors"][0]["path"] == "articles[0].category"
+    assert report["errors"][0]["code"] == "invalid-category"
+
+
+def test_a_see_also_that_names_no_article_is_taken_out_and_said(compiled):
+    client, library_id, model, paths = compiled
+    model.replies = {
+        "plan": plan_reply(paths),
+        f"write:{SLUG}": write_reply(
+            paths, see_also=[{"slug": "no-such-article", "note": "别的文章", "back_note": "反过来"}]
+        ),
+    }
+
+    report = generate(client, library_id).json()
+
+    assert report["status"] == "completed"
+    assert any(note["code"] == "see-also-missing" for note in report["notes"])
+    library = client.app.state.libraries.get(library_id)
+    assert "## See Also" not in library.read_bytes(f"wiki/references/{SLUG}.md").decode("utf-8")
+
+
+def test_a_compile_while_one_is_running_is_answered_busy(compiled):
+    client, library_id, model, paths = compiled
+    with LOCKS["model"]:
+        answer = generate(client, library_id)
+
+    assert answer.status_code == 503
+    assert answer.json()["title"] == "Runtime busy"
+
+
+def test_a_scope_that_is_not_one_of_the_two_is_refused(compiled):
+    client, library_id, model, paths = compiled
+
+    assert generate(client, library_id, scope="both").status_code == 422
+
+
+def test_an_update_keeps_what_a_hand_added(compiled):
+    client, library_id, model, paths = compiled
+    model.replies = {"plan": plan_reply(paths), f"write:{SLUG}": write_reply(paths)}
+    assert generate(client, library_id).json()["published"] is True
+    library = client.app.state.libraries.get(library_id)
+    path = f"wiki/references/{SLUG}.md"
+    text = library.read_bytes(path).decode("utf-8")
+    from lore_library import frontmatter
+
+    created = frontmatter.load(frontmatter.split(text)[0])["created"]
+    library.apply(
+        {path: frontmatter.replace(text, {"hand_added": "由手加"}).encode("utf-8")}, "ingest", "a hand edit"
+    )
+    third = client.post(
+        f"/v1/libraries/{library_id}/sources",
+        params={"filename": "leave.md"},
+        content="请假要提前一天申请。\n".encode(),
+        headers={"Content-Type": "application/octet-stream"},
+    )
+    all_paths = [*paths, third.json()["path"]]
+    plan = json.loads(plan_reply(all_paths))
+    plan["articles"][0]["action"] = "update"
+    model.replies = {"plan": json.dumps(plan, ensure_ascii=False), f"write:{SLUG}": write_reply(all_paths)}
+
+    report = generate(client, library_id).json()
+
+    assert report["status"] == "completed"
+    fields = frontmatter.load(frontmatter.split(library.read_bytes(path).decode("utf-8"))[0])
+    assert fields["created"] == created  # the day it was made is kept
+    assert fields["hand_added"] == "由手加"  # what a hand added stays, in its place
+    assert len(fields["sources"]) == 3
+    assert "verified" not in fields  # the verification of a hand does not carry over
+
+
+def test_a_see_also_is_answered_with_a_backlink(compiled):
+    client, library_id, model, paths = compiled
+    plan = {
+        "articles": [
+            {
+                "slug": SLUG,
+                "action": "create",
+                "title": "考勤制度",
+                "category": "reference",
+                "sources": [paths[0]],
+                "reason": "新来源",
+            },
+            {
+                "slug": "overtime-rules",
+                "action": "create",
+                "title": "加班规定",
+                "category": "reference",
+                "sources": [paths[1]],
+                "reason": "新来源",
+            },
+        ],
+        "drop": [],
+        "not_covered": [],
+    }
+    overtime_reply = json.dumps(
+        {
+            "title": "加班规定",
+            "summary": "加班的批准和时长。",
+            "body": "加班需要部门负责人批准。[^k1]\n",
+            "citations": [
+                {
+                    "key": "k1",
+                    "path": paths[1],
+                    "start_line": 1,
+                    "end_line": 1,
+                    "quote": "加班需要部门负责人批准。",
+                }
+            ],
+            "tags": [],
+            "aliases": [],
+            "confidence": "high",
+            "volatility": "warm",
+            "see_also": [],
+            "source_notes": [],
+            "relations": [],
+        },
+        ensure_ascii=False,
+    )
+    model.replies = {
+        "plan": json.dumps(plan, ensure_ascii=False),
+        f"write:{SLUG}": write_reply(
+            paths[:1], see_also=[{"slug": "overtime-rules", "note": "加班", "back_note": "考勤的规定"}]
+        ),
+        "write:overtime-rules": overtime_reply,
+    }
+
+    report = generate(client, library_id).json()
+
+    assert report["status"] == "completed"
+    assert len(report["articles"]) == 2
+    library = client.app.state.libraries.get(library_id)
+    other = library.read_bytes("wiki/references/overtime-rules.md").decode("utf-8")
+    assert "## See Also" in other and "[[attendance-policy|考勤的规定]]" in other
+
+
+def test_remove_links_to_deleted():
+    from lore_library.files_compile import remove_links_to_deleted
+
+    text = (
+        "---\ntitle: 考勤制度\n---\n\n八小时。[^k1]\n\n"
+        "见 [[overtime|加班]] ([加班](../topics/overtime.md))。\n"
+        "又见 [[overtime]] 和 [考勤](../../raw/articles/a.md)。\n\n"
+        '[^k1]: "八小时。"—[考勤](../../raw/articles/a.md#L1)\n\n'
+        "## See Also\n\n- [[overtime|加班]] ([加班](../topics/overtime.md)) — 时长\n- [[other|别的]]\n"
+    )
+    cleaned = remove_links_to_deleted(text, {"overtime"})
+    assert "[[overtime" not in cleaned
+    assert "加班。$NOPE" not in cleaned  # nothing is made up here; the line holds the name alone
+    assert "见 加班。" in cleaned
+    assert "又见 overtime 和 [考勤](../../raw/articles/a.md)。" in cleaned
+    assert "[^k1]: " in cleaned  # the footnote definition is not touched
+    assert "- [[other|别的]]" in cleaned  # the line of a link that stays is kept
+    assert "## See Also" in cleaned  # one line is left, so the section stays
+    emptied = remove_links_to_deleted(text.replace("- [[other|别的]]\n", ""), {"overtime"})
+    assert "## See Also" not in emptied  # nothing is left, so the title goes with it
+
+
+# -- what changed while the compile ran (the ``skipped`` of the release) ------------------------
+
+
+def overwrite(library, path, body):
+    """A hand edit of the library while the compile runs, uncommitted: the second ``sync`` of the
+    release commits it, and the digest the survey took no longer matches."""
+    (library.path / path).write_text(body, encoding="utf-8")
+
+
+def test_a_raw_file_changed_during_the_compile_skips_its_article(compiled):
+    client, library_id, model, paths = compiled
+    library = client.app.state.libraries.get(library_id)
+    plan = two_article_plan(paths)
+    model.hand = {f"write:{SLUG}": lambda: overwrite(library, paths[0], "考勤制度在编译期间被整个换掉了。\n")}
+    model.replies = {
+        "plan": json.dumps(plan, ensure_ascii=False),
+        f"write:{SLUG}": one_article_reply(paths[0], "考勤制度在编译期间被整个换掉了。"),
+        "write:overtime-rules": one_article_reply(paths[1], "加班需要部门负责人批准。"),
+    }
+
+    report = generate(client, library_id).json()
+
+    assert report["status"] == "partial"
+    assert report["published"] is True
+    assert report["skipped"] == [{"slug": SLUG, "code": "changed-during-compile", "path": paths[0]}]
+    assert [item["slug"] for item in report["articles"]] == ["overtime-rules"]
+    assert not (library.path / f"wiki/references/{SLUG}.md").exists()  # the skipped one is not written
+
+
+def test_an_article_changed_during_the_compile_is_skipped(compiled):
+    client, library_id, model, paths = compiled
+    model.replies = {"plan": plan_reply(paths), f"write:{SLUG}": write_reply(paths)}
+    assert generate(client, library_id).json()["published"] is True
+    library = client.app.state.libraries.get(library_id)
+    path = f"wiki/references/{SLUG}.md"
+    text = library.read_bytes(path).decode("utf-8")
+    library.apply(
+        {path: frontmatter.replace(text, {"lore_needs_recompile": "true"}).encode("utf-8")},
+        "ingest",
+        "a hand edit",
+    )
+    third = client.post(
+        f"/v1/libraries/{library_id}/sources",
+        params={"filename": "leave.md"},
+        content="请假要提前一天申请。\n".encode(),
+        headers={"Content-Type": "application/octet-stream"},
+    )
+    leave = third.json()["path"]
+    plan = json.loads(plan_reply([*paths, leave]))
+    plan["articles"][0]["action"] = "update"
+    plan["articles"][0]["sources"] = [paths[0]]
+    plan["not_covered"] = [
+        {"path": paths[1], "reason": "不要动它"},
+        {"path": leave, "reason": "不要动它"},
+    ]
+    model.hand = {f"write:{SLUG}": lambda: overwrite(library, path, text + "\n手改的一行。\n")}
+    model.replies = {"plan": json.dumps(plan, ensure_ascii=False), f"write:{SLUG}": write_reply([paths[0]])}
+
+    report = generate(client, library_id).json()
+
+    assert report["status"] == "failed"  # the one planned article was skipped: nothing was published
+    assert report["failure_reason"] == "none-accepted"
+    assert report["skipped"] == [{"slug": SLUG, "code": "changed-during-compile", "path": path}]
+    assert "手改的一行" in library.read_bytes(path).decode("utf-8")  # the hand edit is not overwritten
+
+
+def test_a_file_at_the_create_path_blocks_the_article(compiled):
+    client, library_id, model, paths = compiled
+    library = client.app.state.libraries.get(library_id)
+    model.hand = {f"write:{SLUG}": lambda: overwrite(library, f"wiki/references/{SLUG}.md", "有人先写了。\n")}
+    model.replies = {"plan": plan_reply(paths), f"write:{SLUG}": write_reply(paths)}
+
+    report = generate(client, library_id).json()
+
+    assert report["status"] == "failed"
+    assert report["failure_reason"] == "none-accepted"
+    assert report["skipped"] == [
+        {"slug": SLUG, "code": "changed-during-compile", "path": f"wiki/references/{SLUG}.md"}
+    ]
+    assert "有人先写了。" in library.read_bytes(f"wiki/references/{SLUG}.md").decode("utf-8")
+
+
+def test_a_source_added_during_the_compile_hurts_nothing(compiled):
+    client, library_id, model, paths = compiled
+    library = client.app.state.libraries.get(library_id)
+    model.hand = {
+        f"write:{SLUG}": lambda: overwrite(library, "raw/articles/late.md", "编译期间入库的一份来源。\n")
+    }
+    model.replies = {"plan": plan_reply(paths), f"write:{SLUG}": write_reply(paths)}
+
+    report = generate(client, library_id).json()
+
+    assert report["status"] == "completed"
+    assert report["published"] is True
+    assert report["skipped"] == []
+
+
+# -- one article of several that never passes ---------------------------------------------------
+
+
+def two_article_plan(paths):
+    return {
+        "articles": [
+            {
+                "slug": SLUG,
+                "action": "create",
+                "title": "考勤制度",
+                "category": "reference",
+                "sources": [paths[0]],
+                "reason": "新来源",
+            },
+            {
+                "slug": "overtime-rules",
+                "action": "create",
+                "title": "加班规定",
+                "category": "reference",
+                "sources": [paths[1]],
+                "reason": "新来源",
+            },
+        ],
+        "drop": [],
+        "not_covered": [],
+    }
+
+
+def one_article_reply(
+    path, quote, title="加班规定", summary="加班的批准。", body=None, start_line=1, end_line=None
+):
+    return json.dumps(
+        {
+            "title": title,
+            "summary": summary,
+            "body": body or "加班需要部门负责人批准。[^k1]\n",
+            "citations": [
+                {
+                    "key": "k1",
+                    "path": path,
+                    "start_line": start_line,
+                    "end_line": start_line if end_line is None else end_line,
+                    "quote": quote,
+                }
+            ],
+            "tags": [],
+            "aliases": [],
+            "confidence": "high",
+            "volatility": "warm",
+            "see_also": [],
+            "source_notes": [],
+            "relations": [],
+        },
+        ensure_ascii=False,
+    )
+
+
+def test_one_article_that_never_passes_leaves_the_others_published(compiled):
+    client, library_id, model, paths = compiled
+    model.replies = {
+        "plan": json.dumps(two_article_plan(paths), ensure_ascii=False),
+        f"write:{SLUG}": write_reply([paths[0]]),
+        "write:overtime-rules": one_article_reply(paths[1], "这句引文不在来源里。"),
+        "write:overtime-rules:repair": one_article_reply(paths[1], "还是不对的一句。"),
+    }
+
+    report = generate(client, library_id).json()
+
+    assert report["status"] == "partial"
+    assert report["published"] is True
+    assert [item["slug"] for item in report["articles"]] == [SLUG]
+    refused = report["not_accepted"][0]
+    assert refused["slug"] == "overtime-rules"
+    assert refused["attempts"] == 2  # one write and one repair, never three
+    assert refused["errors"][0]["key"] == "k1"
+
+
+# -- a reply that is not a JSON object is asked once more ---------------------------------------
+
+
+def test_a_plan_that_is_not_json_is_asked_once_more(compiled):
+    client, library_id, model, paths = compiled
+    model.replies = {
+        "plan": "我想一想——这不是一个 JSON 对象。",
+        "plan:retry": plan_reply(paths),
+        f"write:{SLUG}": write_reply(paths),
+    }
+
+    report = generate(client, library_id).json()
+
+    assert report["status"] == "completed"
+    assert model.labels[:2] == ["plan", "plan:retry"]
+
+
+def test_a_write_that_is_not_json_is_asked_once_more(compiled):
+    client, library_id, model, paths = compiled
+    model.replies = {
+        "plan": plan_reply(paths),
+        f"write:{SLUG}": "以下是文章：不是 JSON。",
+        f"write:{SLUG}:repair": write_reply(paths),
+    }
+
+    report = generate(client, library_id).json()
+
+    assert report["status"] == "completed"
+    assert report["articles"][0]["attempts"] == 2
+    assert model.labels == ["plan", f"write:{SLUG}", f"write:{SLUG}:repair"]
+
+
+def test_a_write_that_is_never_json_leaves_the_article_out(compiled):
+    client, library_id, model, paths = compiled
+    model.replies = {
+        "plan": plan_reply(paths),
+        f"write:{SLUG}": "不是 JSON。",
+        f"write:{SLUG}:repair": "还不是 JSON。",
+    }
+
+    report = generate(client, library_id).json()
+
+    assert report["status"] == "failed"
+    assert report["failure_reason"] == "none-accepted"
+    assert report["not_accepted"][0]["attempts"] == 2
+    assert report["not_accepted"][0]["errors"][0]["code"] == "invalid_output"
+
+
+# -- the faults of a plan, one code each --------------------------------------------------------
+
+
+def test_a_plan_that_misses_a_source_is_refused(compiled):
+    client, library_id, model, paths = compiled
+    plan = json.loads(plan_reply(paths))
+    plan["articles"][0]["sources"] = [paths[0]]
+    model.replies = {"plan": json.dumps(plan, ensure_ascii=False)}
+
+    report = generate(client, library_id).json()
+
+    assert report["failure_reason"] == "compile-plan-invalid"
+    assert {"path": "not_covered", "code": "uncovered-source-missing", "detail": paths[1]} in report["errors"]
+
+
+def test_a_plan_that_misspells_a_source_path_names_the_item_and_the_path(compiled):
+    client, library_id, model, paths = compiled
+    wrong = "raw/articles/attandance.md"
+    plan = json.loads(plan_reply(paths))
+    plan["articles"][0]["sources"] = [paths[0], wrong]
+    plan["not_covered"] = [{"path": paths[1], "reason": "先不覆盖"}]
+    model.replies = {"plan": json.dumps(plan, ensure_ascii=False)}
+    revision = client.get(f"/v1/libraries/{library_id}").json()["revision"]
+
+    report = generate(client, library_id).json()
+
+    assert report["status"] == "failed"
+    assert report["published"] is False
+    assert report["failure_reason"] == "compile-plan-invalid"
+    assert report["errors"] == [{"path": "articles[0].sources", "code": "source-not-found", "detail": wrong}]
+    detail = report["failure_detail"]
+    assert "articles[0].sources" in detail
+    assert "考勤制度" in detail
+    assert wrong in detail
+    assert client.get(f"/v1/libraries/{library_id}").json()["revision"] == revision
+    assert client.get(f"/v1/libraries/{library_id}/wiki").json()["items"] == []
+
+
+def test_an_item_of_not_covered_whose_path_is_not_a_string_refuses_the_plan(compiled):
+    """A path that is a list cannot even join the set of covered paths: the plan is refused by
+    name, not a 500 with the model's answer lost."""
+    client, library_id, model, paths = compiled
+    plan = json.loads(plan_reply(paths))
+    plan["articles"] = []
+    plan["not_covered"] = [{"path": [paths[0]], "reason": "无关"}]
+    model.replies = {"plan": json.dumps(plan, ensure_ascii=False)}
+
+    report = generate(client, library_id).json()
+
+    assert report["status"] == "failed"
+    assert report["failure_reason"] == "compile-plan-invalid"
+    faulted = [error for error in report["errors"] if error["path"] == "not_covered[0]"]
+    assert len(faulted) == 1
+    assert faulted[0]["code"] == "invalid-plan"
+    assert str(paths[0]) in faulted[0]["detail"]
+
+
+def test_an_item_of_not_covered_without_a_reason_refuses_the_plan(compiled):
+    client, library_id, model, paths = compiled
+    plan = json.loads(plan_reply(paths))
+    plan["articles"] = []
+    plan["not_covered"] = [{"path": paths[0]}]
+    model.replies = {"plan": json.dumps(plan, ensure_ascii=False)}
+
+    report = generate(client, library_id).json()
+
+    assert report["status"] == "failed"
+    assert report["failure_reason"] == "compile-plan-invalid"
+    assert any(
+        error["path"] == "not_covered[0]" and error["code"] == "invalid-plan" for error in report["errors"]
+    )
+
+
+def test_an_item_of_not_covered_that_is_not_an_object_refuses_the_plan(compiled):
+    client, library_id, model, paths = compiled
+    plan = json.loads(plan_reply(paths))
+    plan["articles"] = []
+    plan["not_covered"] = [paths[0]]
+    model.replies = {"plan": json.dumps(plan, ensure_ascii=False)}
+
+    report = generate(client, library_id).json()
+
+    assert report["status"] == "failed"
+    assert report["failure_reason"] == "compile-plan-invalid"
+    assert any(
+        error["path"] == "not_covered[0]" and error["code"] == "invalid-plan" for error in report["errors"]
+    )
+
+
+def test_a_create_of_a_slug_that_is_taken_is_refused(compiled):
+    client, library_id, model, paths = compiled
+    model.replies = {"plan": plan_reply(paths), f"write:{SLUG}": write_reply(paths)}
+    assert generate(client, library_id).json()["published"] is True
+    third = client.post(
+        f"/v1/libraries/{library_id}/sources",
+        params={"filename": "leave.md"},
+        content="请假要提前一天申请。\n".encode(),
+        headers={"Content-Type": "application/octet-stream"},
+    )
+    leave = third.json()["path"]
+    plan = {
+        "articles": [
+            {
+                "slug": SLUG,
+                "action": "create",
+                "title": "考勤制度",
+                "category": "reference",
+                "sources": [leave],
+                "reason": "再有",
+            },
+        ],
+        "drop": [],
+        "not_covered": [],
+    }
+    model.replies = {"plan": json.dumps(plan, ensure_ascii=False)}
+
+    report = generate(client, library_id).json()
+
+    assert report["failure_reason"] == "compile-plan-invalid"
+    assert {
+        "path": "articles[0].slug",
+        "code": "slug-exists",
+        "detail": SLUG,
+    } in report["errors"]
+
+
+def test_a_plan_with_an_unusable_slug_is_refused(compiled):
+    client, library_id, model, paths = compiled
+    plan = json.loads(plan_reply(paths))
+    plan["articles"][0]["slug"] = "Bad Slug!"
+    model.replies = {"plan": json.dumps(plan, ensure_ascii=False)}
+
+    report = generate(client, library_id).json()
+
+    assert report["errors"][0]["code"] == "invalid-slug"
+    assert report["errors"][0]["path"] == "articles[0].slug"
+
+
+def test_a_plan_with_a_slug_twice_is_refused(compiled):
+    client, library_id, model, paths = compiled
+    plan = json.loads(plan_reply(paths))
+    plan["articles"].append(dict(plan["articles"][0]))
+    model.replies = {"plan": json.dumps(plan, ensure_ascii=False)}
+
+    report = generate(client, library_id).json()
+
+    assert {"path": "articles[1].slug", "code": "duplicate-slug", "detail": SLUG} in report["errors"]
+
+
+def test_a_plan_with_no_sources_is_refused(compiled):
+    client, library_id, model, paths = compiled
+    plan = json.loads(plan_reply(paths))
+    plan["articles"][0]["sources"] = []
+    model.replies = {"plan": json.dumps(plan, ensure_ascii=False)}
+
+    report = generate(client, library_id).json()
+
+    assert {"path": "articles[0].sources", "code": "empty-sources"} in [
+        {"path": error["path"], "code": error["code"]} for error in report["errors"]
+    ]
+
+
+def test_a_plan_that_misses_a_flagged_article_is_refused(compiled):
+    client, library_id, model, paths = compiled
+    model.replies = {"plan": plan_reply(paths), f"write:{SLUG}": write_reply(paths)}
+    assert generate(client, library_id).json()["published"] is True
+    library = client.app.state.libraries.get(library_id)
+    path = f"wiki/references/{SLUG}.md"
+    text = library.read_bytes(path).decode("utf-8")
+    library.apply(
+        {path: frontmatter.replace(text, {"lore_needs_recompile": "true"}).encode("utf-8")},
+        "ingest",
+        "a hand edit",
+    )
+    third = client.post(
+        f"/v1/libraries/{library_id}/sources",
+        params={"filename": "leave.md"},
+        content="请假要提前一天申请。\n".encode(),
+        headers={"Content-Type": "application/octet-stream"},
+    )
+    leave = third.json()["path"]
+    plan = {
+        "articles": [
+            {
+                "slug": "leave-notes",
+                "action": "create",
+                "title": "请假",
+                "category": "reference",
+                "sources": [leave],
+                "reason": "新来源",
+            },
+        ],
+        "drop": [],
+        "not_covered": [],
+    }
+    model.replies = {"plan": json.dumps(plan, ensure_ascii=False)}
+
+    report = generate(client, library_id).json()
+
+    assert report["failure_reason"] == "compile-plan-invalid"
+    assert {"path": "articles", "code": "flagged-article-missing", "detail": SLUG} in report["errors"]
+
+
+def shown_chars_of(library, paths):
+    """The characters of the sources as the write puts them into the prompt: ``L<n>|`` per line."""
+    total = 0
+    for path in paths:
+        body = library.read_source(path).body
+        lines = body.split("\n")
+        if lines and lines[-1] == "":
+            lines.pop()
+        total += sum(len(f"L{number}|{line}\n") for number, line in enumerate(lines, start=1))
+    return total
+
+
+def test_sources_over_the_limit_are_refused_at_the_edge(compiled, monkeypatch):
+    client, library_id, model, paths = compiled
+    library = client.app.state.libraries.get(library_id)
+    size = shown_chars_of(library, paths)
+    plan = plan_reply(paths)
+    model.replies = {"plan": plan, f"write:{SLUG}": write_reply(paths)}
+
+    monkeypatch.setenv("LORE_LIBRARY_COMPILE_INPUT_CHARS", str(size - 1))
+    report = generate(client, library_id).json()
+    assert report["status"] == "failed"
+    assert report["failure_reason"] == "compile-plan-invalid"
+    assert report["errors"][0]["code"] == "input-too-large"
+    assert report["errors"][0]["path"] == "articles[0].sources"
+
+    # The limit at exactly the size of the sources passes, and the compile goes on to publish.
+    model.replies = {"plan": plan, f"write:{SLUG}": write_reply(paths)}
+    monkeypatch.setenv("LORE_LIBRARY_COMPILE_INPUT_CHARS", str(size))
+    assert generate(client, library_id).json()["status"] == "completed"
+
+
+def body_lines(library, path):
+    body = library.read_source(path).body
+    lines = body.split("\n")
+    if lines and lines[-1] == "":
+        lines.pop()
+    return lines
+
+
+def test_an_over_limit_report_says_which_source_by_how_much_and_what_to_do(compiled, monkeypatch):
+    client, library_id, model, paths = compiled
+    library = client.app.state.libraries.get(library_id)
+    s1, s2 = shown_chars_of(library, [paths[0]]), shown_chars_of(library, [paths[1]])
+    limit = max(s1, s2)  # neither one alone is over it; the two together are
+    monkeypatch.setenv("LORE_LIBRARY_COMPILE_INPUT_CHARS", str(limit))
+    model.replies = {"plan": plan_reply(paths)}
+
+    report = generate(client, library_id).json()
+
+    assert report["status"] == "failed"
+    assert report["failure_reason"] == "compile-plan-invalid"
+    total = s1 + s2
+    assert {
+        "path": "articles[0].sources",
+        "code": "input-too-large",
+        "detail": f"{SLUG}: {total} characters",
+    } in report["errors"]
+    detail = report["failure_detail"]
+    assert "articles[0]" in detail and SLUG in detail and "考勤制度" in detail
+    assert str(total) in detail and str(limit) in detail and str(total - limit) in detail
+    for path, size in ((paths[0], s1), (paths[1], s2)):
+        lines = body_lines(library, path)
+        assert f"- {path}：{size} 个字符（{len(lines)} 行）" in detail
+    bigger, smaller = (paths[0], paths[1]) if s1 > s2 else (paths[1], paths[0])
+    assert detail.index(f"- {bigger}：") < detail.index(f"- {smaller}：")  # from large to small
+    assert "没有哪一份单独超过" in detail
+    assert "一份就超过上限" not in detail
+    assert "。。" not in detail and "。；" not in detail and "。，" not in detail
+    assert report["model_calls"] == 1
+
+
+def test_an_over_limit_report_names_a_source_that_alone_is_over(compiled, monkeypatch):
+    client, library_id, model, paths = compiled
+    library = client.app.state.libraries.get(library_id)
+    s1, s2 = shown_chars_of(library, [paths[0]]), shown_chars_of(library, [paths[1]])
+    big = paths[0] if s1 > s2 else paths[1]
+    if s1 == s2:  # the fixture does not promise which one is bigger; make one bigger here
+        body = library.read_source(paths[1]).body
+        client.post(
+            f"/v1/libraries/{library_id}/sources",
+            params={"filename": "overtime.md"},
+            content=body.encode("utf-8") + "再补充一段。\n".encode(),
+            headers={"Content-Type": "application/octet-stream"},
+        )
+        s1, s2 = shown_chars_of(library, [paths[0]]), shown_chars_of(library, [paths[1]])
+        big = paths[0] if s1 > s2 else paths[1]
+    monkeypatch.setenv("LORE_LIBRARY_COMPILE_INPUT_CHARS", str(max(s1, s2) - 1))
+    model.replies = {"plan": plan_reply(paths)}
+
+    report = generate(client, library_id).json()
+
+    assert report["status"] == "failed"
+    assert report["failure_reason"] == "compile-plan-invalid"
+    detail = report["failure_detail"]
+    assert "一份就超过上限" in detail and big in detail and "拆成几份" in detail
+    assert "没有哪一份单独超过" not in detail
+    assert report["model_calls"] == 1
+
+
+def test_two_over_limit_articles_get_a_block_each_in_order(compiled, monkeypatch):
+    client, library_id, model, paths = compiled
+    library = client.app.state.libraries.get(library_id)
+    size = shown_chars_of(library, paths)
+    monkeypatch.setenv("LORE_LIBRARY_COMPILE_INPUT_CHARS", str(size - 1))
+    plan = json.loads(plan_reply(paths))
+    second = dict(plan["articles"][0])
+    second["slug"] = "overtime-rules"
+    plan["articles"].append(second)
+    model.replies = {"plan": json.dumps(plan, ensure_ascii=False)}
+
+    report = generate(client, library_id).json()
+
+    assert report["failure_reason"] == "compile-plan-invalid"
+    detail = report["failure_detail"]
+    assert "第 1 篇" in detail and "第 2 篇" in detail
+    assert detail.index("articles[0].sources input-too-large：第 1 篇") < detail.index(
+        "articles[1].sources input-too-large：第 2 篇"
+    )
+    assert "。。" not in detail and "。；" not in detail and "。，" not in detail
+
+
+def test_a_source_missing_from_the_library_is_not_listed_in_the_size_report(compiled, monkeypatch):
+    client, library_id, model, paths = compiled
+    library = client.app.state.libraries.get(library_id)
+    s1 = shown_chars_of(library, [paths[0]])
+    monkeypatch.setenv("LORE_LIBRARY_COMPILE_INPUT_CHARS", str(s1 - 1))
+    plan = json.loads(plan_reply([paths[0]]))
+    plan["articles"][0]["sources"] = [paths[0], "raw/articles/no-such-file.md"]
+    model.replies = {"plan": json.dumps(plan, ensure_ascii=False)}
+
+    report = generate(client, library_id).json()
+
+    codes = [error["code"] for error in report["errors"]]
+    assert "source-not-found" in codes and "input-too-large" in codes
+    detail = report["failure_detail"]
+    assert "no-such-file.md：0 个字符" not in detail
+    assert f"- {paths[0]}：" in detail
+
+
+def test_the_default_limit_of_80000_is_said_in_the_report(compiled, monkeypatch):
+    client, library_id, model, paths = compiled
+    made = client.post("/v1/libraries", json={"name": "annual"})
+    library_id_2 = made.json()["id"]
+    big = "".join(f"第{number}行" + "字" * 94 + "\n" for number in range(1, 901))
+    answer = client.post(
+        f"/v1/libraries/{library_id_2}/sources",
+        params={"filename": "annual-report.md"},
+        content=big.encode("utf-8"),
+        headers={"Content-Type": "application/octet-stream"},
+    )
+    assert answer.status_code == 201
+    big_path = answer.json()["path"]
+    monkeypatch.delenv("LORE_LIBRARY_COMPILE_INPUT_CHARS", raising=False)
+    model.replies = {"plan": plan_reply([big_path])}
+
+    report = generate(client, library_id_2).json()
+
+    assert report["status"] == "failed"
+    assert report["failure_reason"] == "compile-plan-invalid"
+    assert "80000" in report["failure_detail"]
+
+
+def test_plan_fault_lines_without_the_numbers_falls_back_to_one_line():
+    from lore_library.files_compile import _plan_fault_lines
+
+    plan = {"articles": [{"slug": SLUG, "title": "考勤制度", "category": "reference", "sources": []}]}
+    errors = [{"path": "articles[0].sources", "code": "input-too-large", "detail": f"{SLUG}: 9 characters"}]
+
+    detail = _plan_fault_lines(errors, plan)
+
+    assert detail.splitlines() == [
+        "articles[0].sources input-too-large："
+        "这一篇的来源加起来太长；把其中一些分给别的文章或放进 not_covered，这篇给的标题是“考勤制度”。"
+    ]
+
+
+@pytest.mark.parametrize(
+    "article",
+    [
+        {"slug": SLUG, "category": "reference", "sources": ["raw/articles/attendance.md"]},
+        {"slug": SLUG, "title": 123, "category": "reference", "sources": ["raw/articles/attendance.md"]},
+    ],
+)
+def test_an_over_limit_block_omits_a_missing_or_non_string_title(article):
+    from lore_library.files_compile import _plan_fault_lines
+
+    path = "raw/articles/attendance.md"
+    plan = {"articles": [article]}
+    errors = [{"path": "articles[0].sources", "code": "input-too-large", "detail": f"{SLUG}: 10 characters"}]
+
+    detail = _plan_fault_lines(errors, plan, {path: {"line_count": 1}}, {path: 10}, 5)
+
+    assert f"第 1 篇（{SLUG}）的来源" in detail
+    assert "标题“None”" not in detail and "标题“123”" not in detail
+
+
+@pytest.mark.parametrize(
+    "plan,index",
+    [
+        ({}, 0),
+        ({"articles": []}, 0),
+        ({"articles": [{"slug": SLUG, "title": "考勤制度", "sources": []}]}, 1),
+    ],
+)
+def test_an_over_limit_block_without_a_matching_article_falls_back_to_one_line(plan, index):
+    from lore_library.files_compile import _plan_fault_lines
+
+    path = "raw/articles/attendance.md"
+    errors = [
+        {
+            "path": f"articles[{index}].sources",
+            "code": "input-too-large",
+            "detail": f"{SLUG}: 10 characters",
+        }
+    ]
+
+    detail = _plan_fault_lines(errors, plan, {path: {"line_count": 1}}, {path: 10}, 5)
+
+    assert detail == (
+        f"articles[{index}].sources input-too-large："
+        "这一篇的来源加起来太长；把其中一些分给别的文章或放进 not_covered。"
+    )
+
+
+def test_the_plan_prompt_tells_how_to_write_a_slug(compiled):
+    client, library_id, model, paths = compiled
+    model.replies = {"plan": plan_reply(paths), f"write:{SLUG}": write_reply(paths)}
+
+    report = generate(client, library_id).json()
+
+    assert report["published"] is True
+    prompt = model.prompts["plan"]
+    assert "小写字母" in prompt and "连字符" in prompt and "字母开头" in prompt and "60" in prompt
+    assert "来源的路径" in prompt and "不写进" in prompt
+    assert "不能一样" in prompt
+    assert "也不能和上面“库里现有的文章”里的任何一个一样" in prompt
+
+
+def test_the_plan_prompt_tells_how_long_the_sources_of_one_article_may_be(compiled, monkeypatch):
+    client, library_id, model, paths = compiled
+    monkeypatch.setenv("LORE_LIBRARY_COMPILE_INPUT_CHARS", "123456")
+    model.replies = {"plan": plan_reply(paths), f"write:{SLUG}": write_reply(paths)}
+
+    report = generate(client, library_id).json()
+
+    assert report["published"] is True
+    prompt = model.prompts["plan"]
+    library = client.app.state.libraries.get(library_id)
+    line = [item for item in prompt.splitlines() if item.startswith(f"- {paths[0]}，")][0]
+    assert f"{shown_chars_of(library, [paths[0]])} 个字符" in line  # the size the check counts
+    assert "一篇文章的 sources 加起来不超过 123456 个字符" in prompt  # and the limit itself
+    assert "分给别的文章" in prompt and "分不出去的放进 not_covered" in prompt
+
+
+def test_a_report_of_a_duplicate_slug_names_both_articles(compiled):
+    client, library_id, model, paths = compiled
+    plan = json.loads(plan_reply(paths))
+    plan["articles"].append(dict(plan["articles"][0]))
+    model.replies = {"plan": json.dumps(plan, ensure_ascii=False)}
+
+    report = generate(client, library_id).json()
+
+    assert report["status"] == "failed"
+    assert report["failure_reason"] == "compile-plan-invalid"
+    assert {"path": "articles[1].slug", "code": "duplicate-slug", "detail": SLUG} in report["errors"]
+    detail = report["failure_detail"]
+    assert "articles[1]" in detail and "duplicate-slug" in detail and "articles[0]" in detail
+    line = [item for item in detail.splitlines() if "duplicate-slug" in item][0]
+    assert line.index("articles[0]") < line.index("要不一样")  # who is at fault, then the rule
+    assert "。。" not in detail and "。；" not in detail and "。，" not in detail
+    assert report["model_calls"] == 1
+
+
+def test_an_invalid_slug_of_a_path_no_longer_hides_its_sources(compiled):
+    client, library_id, model, paths = compiled
+    plan = json.loads(plan_reply(paths))
+    plan["articles"][0]["slug"] = paths[0]
+    model.replies = {"plan": json.dumps(plan, ensure_ascii=False)}
+
+    report = generate(client, library_id).json()
+
+    assert report["failure_reason"] == "compile-plan-invalid"
+    assert report["errors"][0] == {"path": "articles[0].slug", "code": "invalid-slug", "detail": paths[0]}
+    assert "uncovered-source-missing" not in [error["code"] for error in report["errors"]]
+    detail = report["failure_detail"]
+    assert "articles[0]" in detail and "invalid-slug" in detail and "小写字母" in detail
+
+
+# -- a source that is expired or superseded -----------------------------------------------------
+
+
+def mark_superseded(library, old, new, until=None):
+    """A hand edit of the front matter of a raw file, the fields [L8a-1] #147 will write."""
+    head, body = frontmatter.split(library.read_bytes(old).decode("utf-8"))
+    fields = frontmatter.load(head)
+    fields["lore_status"] = "superseded"
+    fields["lore_superseded_by"] = new
+    if until:
+        fields["lore_valid_until"] = until
+    text = "\n".join([frontmatter.DELIMITER, frontmatter.dump(fields), frontmatter.DELIMITER, "", body])
+    library.apply({old: text.encode("utf-8")}, "ingest", "a hand edit")
+
+
+def test_an_article_of_a_superseded_source_says_so_and_recompiles_to_nothing(compiled):
+    client, library_id, model, paths = compiled
+    library = client.app.state.libraries.get(library_id)
+    mark_superseded(library, paths[0], paths[1], until="2026-06-30")
+    model.replies = {
+        "plan": plan_reply([paths[0], paths[1]]),
+        f"write:{SLUG}": write_reply([paths[0], paths[1]]),
+    }
+
+    report = generate(client, library_id).json()
+
+    assert report["status"] == "completed"
+    fields = frontmatter.load(
+        frontmatter.split(library.read_bytes(f"wiki/references/{SLUG}.md").decode("utf-8"))[0]
+    )
+    assert fields["lore_stale_sources"] == [paths[0]]
+    model.replies = {}
+
+    second = generate(client, library_id).json()
+
+    assert second["status"] == "completed"
+    assert second["published"] is False
+    assert second["model_calls"] == 0
+    assert second["survey"] == {"uncovered": 0, "flagged": 0, "stale": 0}
+
+
+def test_an_article_of_current_sources_has_no_stale_field(compiled):
+    client, library_id, model, paths = compiled
+    library = client.app.state.libraries.get(library_id)
+    model.replies = {"plan": plan_reply(paths), f"write:{SLUG}": write_reply(paths)}
+    assert generate(client, library_id).json()["published"] is True
+
+    fields = frontmatter.load(
+        frontmatter.split(library.read_bytes(f"wiki/references/{SLUG}.md").decode("utf-8"))[0]
+    )
+
+    assert "lore_stale_sources" not in fields
+
+
+def test_the_prompt_says_the_validity_and_the_succession_of_a_source(compiled):
+    client, library_id, model, paths = compiled
+    library = client.app.state.libraries.get(library_id)
+    mark_superseded(library, paths[0], paths[1], until="2026-06-30")
+    model.replies = {
+        "plan": plan_reply([paths[0], paths[1]]),
+        f"write:{SLUG}": write_reply([paths[0], paths[1]]),
+    }
+    assert generate(client, library_id).json()["published"] is True
+
+    prompt = model.prompts[f"write:{SLUG}"]
+
+    assert "有效到 2026-06-30（含当天）" in prompt
+    assert f"被 {paths[1]} 取代" in prompt
+
+
+def test_the_prompt_of_plain_sources_says_none_of_it(compiled):
+    client, library_id, model, paths = compiled
+    model.replies = {"plan": plan_reply(paths), f"write:{SLUG}": write_reply(paths)}
+    assert generate(client, library_id).json()["published"] is True
+
+    prompt = model.prompts[f"write:{SLUG}"]
+
+    assert "有效到" not in prompt
+    assert "被 " + paths[0] + " 取代" not in prompt
+    assert "，原因：" not in prompt
+
+
+# -- what the compile sends to the HTTP model --------------------------------------------------
+
+
+def test_a_write_asks_the_http_model_for_low_effort_and_16384_tokens(monkeypatch, tmp_path):
+    with http_compiled(monkeypatch, tmp_path) as (client, library_id, server, paths):
+        server.script.extend([http_reply(plan_reply(paths)), http_reply(write_reply(paths))])
+
+        report = generate(client, library_id).json()
+
+        assert report["published"] is True
+        assert report["model"] == "glm-5.4"
+        assert len(server.received) == 2
+        plan_body, write_body = (request["body"] for request in server.received)
+        assert [
+            (body["model"], body.get("reasoning_effort"), body["max_tokens"])
+            for body in (plan_body, write_body)
+        ] == [("glm-5.4", None, 16000), ("glm-5.4", "low", 16384)]
+        calls = client.get(f"/v1/runs/{report['run_id']}").json()["calls"]
+        assert [
+            (
+                call["label"],
+                call["request"]["model"],
+                call["request"]["reasoning_effort"],
+                call["request"]["max_tokens"],
+            )
+            for call in calls
+        ] == [
+            ("plan", "glm-5.4", None, 16000),
+            (f"write:{SLUG}", "glm-5.4", "low", 16384),
+        ]
+
+
+def test_a_write_repair_also_asks_for_low_effort_and_16384_tokens(monkeypatch, tmp_path):
+    with http_compiled(monkeypatch, tmp_path) as (client, library_id, server, paths):
+        server.script.extend(
+            [
+                http_reply(plan_reply(paths)),
+                http_reply("不是 JSON 对象"),
+                http_reply(write_reply(paths)),
+            ]
+        )
+
+        report = generate(client, library_id).json()
+
+        assert report["published"] is True
+        assert [
+            (request["body"].get("reasoning_effort"), request["body"]["max_tokens"])
+            for request in server.received
+        ] == [(None, 16000), ("low", 16384), ("low", 16384)]
+        calls = client.get(f"/v1/runs/{report['run_id']}").json()["calls"]
+        assert [call["label"] for call in calls] == ["plan", f"write:{SLUG}", f"write:{SLUG}:repair"]
+        assert (calls[2]["request"]["reasoning_effort"], calls[2]["request"]["max_tokens"]) == (
+            "low",
+            16384,
+        )
+
+
+def test_a_validation_failure_repair_also_asks_for_low_effort_and_16384_tokens(monkeypatch, tmp_path):
+    with http_compiled(monkeypatch, tmp_path) as (client, library_id, server, paths):
+        server.script.extend(
+            [
+                http_reply(plan_reply(paths)),
+                http_reply(write_reply(paths, quote_ok=False)),
+                http_reply(write_reply(paths)),
+            ]
+        )
+
+        report = generate(client, library_id).json()
+
+        assert report["status"] == "completed"
+        assert report["published"] is True
+        assert report["articles"][0]["attempts"] == 2
+        _, write_body, repair_body = (request["body"] for request in server.received)
+        assert (write_body.get("reasoning_effort"), write_body["max_tokens"]) == ("low", 16384)
+        assert (repair_body.get("reasoning_effort"), repair_body["max_tokens"]) == ("low", 16384)
+        calls = client.get(f"/v1/runs/{report['run_id']}").json()["calls"]
+        assert [call["label"] for call in calls] == ["plan", f"write:{SLUG}", f"write:{SLUG}:repair"]
+        assert (calls[1]["request"]["reasoning_effort"], calls[1]["request"]["max_tokens"]) == (
+            "low",
+            16384,
+        )
+        assert (calls[2]["request"]["reasoning_effort"], calls[2]["request"]["max_tokens"]) == (
+            "low",
+            16384,
+        )
+
+
+def test_a_configured_32768_output_limit_reaches_the_write_request(monkeypatch, tmp_path):
+    with http_compiled(monkeypatch, tmp_path, LORE_LIBRARY_MODEL_OUTPUT_LIMIT="32768") as (
+        client,
+        library_id,
+        server,
+        paths,
+    ):
+        server.script.extend([http_reply(plan_reply(paths)), http_reply(write_reply(paths))])
+
+        report = generate(client, library_id).json()
+
+        assert report["published"] is True
+        plan_body, write_body = (request["body"] for request in server.received)
+        assert (plan_body.get("reasoning_effort"), plan_body["max_tokens"]) == (None, 16000)
+        assert (write_body.get("reasoning_effort"), write_body["max_tokens"]) == ("low", 32768)
+        calls = client.get(f"/v1/runs/{report['run_id']}").json()["calls"]
+        assert calls[1]["request"]["max_tokens"] == 32768
+        assert calls[1]["request"]["reasoning_effort"] == "low"
+
+
+def test_an_incompatible_output_limit_is_reported_when_the_compile_needs_the_model(monkeypatch, tmp_path):
+    with service(monkeypatch, tmp_path) as client:
+        made = client.post("/v1/libraries", json={"name": "attendance"})
+        assert made.status_code == 201
+        library_id = made.json()["id"]
+        upload_source(client, library_id, "attendance.md", ATTENDANCE)
+        monkeypatch.setenv("LORE_LIBRARY_MODEL", "zhipuai-coding-plan/glm-5.4")
+        monkeypatch.setenv("LORE_LIBRARY_LLM_BASE_URL", "http://127.0.0.1:9/v1")
+        monkeypatch.setenv("LORE_LIBRARY_TOKEN_COMMAND", "/bin/echo not-a-key")
+        monkeypatch.setenv("LORE_LIBRARY_MODEL_OUTPUT_LIMIT", "40000")
+
+        report = generate(client, library_id).json()
+
+        assert report["status"] == "failed"
+        assert report["published"] is False
+        assert report["failure_reason"] == "runtime-unavailable"
+        assert report["failure_detail"] == (
+            "LORE_LIBRARY_MODEL_OUTPUT_LIMIT must be an integer from 1 to 32768"
+        )
+
+
+@pytest.mark.parametrize(
+    "reply, detail",
+    [
+        (
+            http_reply("", "stop", reasoning="很长的思考" * 100),
+            "content is empty",
+        ),
+        (http_reply('{"title": "考点', "length"), "finish_reason is 'length'"),
+    ],
+    ids=["thinking-used-all-and-content-empty", "output-truncated"],
+)
+def test_a_failed_write_keeps_the_old_article_and_publishes_nothing(monkeypatch, tmp_path, reply, detail):
+    with http_compiled(monkeypatch, tmp_path) as (client, library_id, server, paths):
+        server.script.extend([http_reply(plan_reply(paths)), http_reply(write_reply(paths))])
+        assert generate(client, library_id).json()["published"] is True
+        library = client.app.state.libraries.get(library_id)
+        old_path = f"wiki/references/{SLUG}.md"
+        old_text = library.read_bytes(old_path)
+        leave = upload_source(client, library_id, "leave.md", "请假要提前一天申请。\n")
+        revision = client.get(f"/v1/libraries/{library_id}").json()["revision"]
+        plan = {
+            "articles": [
+                {
+                    "slug": "leave-policy",
+                    "action": "create",
+                    "title": "请假规定",
+                    "category": "reference",
+                    "sources": [leave],
+                    "reason": "新来源",
+                }
+            ],
+            "drop": [],
+            "not_covered": [],
+        }
+        server.script.extend([http_reply(json.dumps(plan, ensure_ascii=False)), reply])
+
+        report = generate(client, library_id).json()
+
+        assert report["status"] == "failed"
+        assert report["published"] is False
+        assert report["failure_reason"] == "runtime-failed"
+        assert report["failure_detail"] == detail
+        assert report["model_calls"] == 2
+        assert library.read_bytes(old_path) == old_text
+        assert not (library.path / "wiki/references/leave-policy.md").exists()
+        assert client.get(f"/v1/libraries/{library_id}").json()["revision"] == revision
+
+
+# -- a call to the model that fails -------------------------------------------------------------
+
+
+@pytest.mark.parametrize("reported", [True, False])
+def test_failed_write_usage_is_included_or_left_unknown(monkeypatch, tmp_path, reported):
+    def reply(text, finish, usage):
+        return say(
+            {
+                "choices": [{"message": {"content": text}, "finish_reason": finish}],
+                "usage": usage,
+            }
+        )
+
+    with http_compiled(monkeypatch, tmp_path) as (client, library_id, server, paths):
+        server.script.extend(
+            [
+                reply(plan_reply(paths), "stop", {"prompt_tokens": 10, "completion_tokens": 5}),
+                reply(
+                    "partial", "length", {"prompt_tokens": 17, "completion_tokens": 23} if reported else None
+                ),
+            ]
+        )
+        report = generate(client, library_id).json()
+        assert report["failure_reason"] == "runtime-failed"
+        assert report["model_calls"] == 2
+        assert report["usage"]["input_tokens"] == (27 if reported else None)
+        assert report["usage"]["output_tokens"] == (28 if reported else None)
+        assert report["usage"]["cached_tokens"] is None
+        run = client.get(f"/v1/runs/{report['run_id']}").json()
+        assert run["usage"] == report["usage"]
+        assert [row["outcome"] for row in run["calls"]] == ["ok", "failed"]
+
+
+@pytest.mark.parametrize("code", ["runtime-rejected", "runtime-failed", "runtime-unavailable"])
+def test_a_failing_model_fails_the_compile_without_publishing(monkeypatch, tmp_path, code):
+    failing = ErroringModel(code)
+    with service(monkeypatch, tmp_path, model=failing) as own:
+        made = own.post("/v1/libraries", json={"name": "once"})
+        assert made.status_code == 201
+        own_id = made.json()["id"]
+        own.post(
+            f"/v1/libraries/{own_id}/sources",
+            params={"filename": "attendance.md"},
+            content=ATTENDANCE.encode("utf-8"),
+            headers={"Content-Type": "application/octet-stream"},
+        )
+        revision = own.get(f"/v1/libraries/{own_id}").json()["revision"]
+
+        answer = own.post(f"/v1/libraries/{own_id}/wiki/generate", json={})
+
+        assert answer.status_code == 200
+        report = answer.json()
+        assert report["status"] == "failed"
+        assert report["published"] is False
+        assert report["failure_reason"] == code
+        assert report["failure_detail"] == "the provider said no"
+        assert report["model_calls"] == 1
+        assert report["revision"] is not None and report["commit"] is not None
+        run = json.loads(
+            (own.app.state.settings.runtime_dir / "runs" / f"compile-{report['run_id']}.json").read_text(
+                encoding="utf-8"
+            )
+        )
+        assert len(run["calls"]) == report["model_calls"]  # the failed call is recorded all the same
+        assert run["calls"][0]["outcome"] == "failed"
+        assert own.app.state.libraries.get(own_id).revision() == revision
+
+
+def test_a_model_that_answers_with_another_name_is_said_in_the_notes(compiled):
+    client, library_id, model, paths = compiled
+    model.replies = {"plan": plan_reply(paths), f"write:{SLUG}": write_reply(paths)}
+
+    def record_with_the_wrong_name(request):
+        model.labels.append(request.label)
+        return ModelResponse(
+            text=model.replies[request.label],
+            usage=None,
+            record={
+                "label": request.label,
+                "outcome": "ok",
+                "request": {"model": "glm-5.4"},
+                "response": {"model": "glm-other"},
+            },
+        )
+
+    model.complete = record_with_the_wrong_name
+
+    report = generate(client, library_id).json()
+
+    assert report["status"] == "completed"
+    mismatches = [note for note in report["notes"] if note["code"] == "model-mismatch"]
+    assert len(mismatches) == 2
+    assert mismatches[0]["detail"] == "asked glm-5.4, the provider answered glm-other"
+
+
+# -- the links to a dropped article are cleaned in the release ----------------------------------
+
+
+def test_a_dropped_article_has_its_links_taken_out_in_the_release(compiled):
+    client, library_id, model, paths = compiled
+    library = client.app.state.libraries.get(library_id)
+    plan = two_article_plan(paths)
+    attendance = json.loads(one_article_reply(paths[0], "全职员工每个工作日工作八小时。"))
+    attendance["title"] = "考勤制度"
+    attendance["summary"] = "工作时间。"
+    attendance["body"] = "全职员工每个工作日工作八小时。[^k1]\n"
+    attendance["see_also"] = [{"slug": "overtime-rules", "note": "加班", "back_note": "考勤的规定"}]
+    model.replies = {
+        "plan": json.dumps(plan, ensure_ascii=False),
+        f"write:{SLUG}": json.dumps(attendance, ensure_ascii=False),
+        "write:overtime-rules": one_article_reply(paths[1], "加班需要部门负责人批准。"),
+    }
+    assert generate(client, library_id).json()["published"] is True
+    other = "wiki/references/overtime-rules.md"
+    assert "## See Also" in library.read_bytes(other).decode("utf-8")
+
+    drop = {
+        "articles": [],
+        "drop": [{"slug": "overtime-rules", "reason": "来源没有了"}],
+        "not_covered": [],
+    }
+    other_text = library.read_bytes(other).decode("utf-8")
+    library.apply(
+        {other: frontmatter.replace(other_text, {"lore_needs_recompile": "true"}).encode("utf-8")},
+        "ingest",
+        "a hand edit",
+    )
+    model.replies = {"plan": json.dumps(drop, ensure_ascii=False)}
+
+    report = generate(client, library_id).json()
+
+    assert report["status"] == "completed"
+    assert [item["slug"] for item in report["dropped"]] == ["overtime-rules"]
+    kept = library.read_bytes(f"wiki/references/{SLUG}.md").decode("utf-8")
+    assert "[[overtime-rules" not in kept
+    assert "## See Also" not in kept  # the only line went, and the title with it
+    assert "考勤的规定" not in kept  # neither the back note of the line that went
+    fields = frontmatter.load(frontmatter.split(kept)[0])
+    assert fields["sources"] == [paths[0]]  # nothing of the dropped article is left in the header
+    assert not (library.path / other).exists()  # the dropped article is gone
+
+
+# -- LL-187 #187: the compile answers 200 and a report whatever the error ------------------------
+
+
+def library_of(client, library_id):
+    return client.app.state.libraries.get(library_id)
+
+
+def test_generate_answers_failed_internal_error_when_schema_md_is_missing(compiled):
+    client, library_id, model, paths = compiled
+    library = library_of(client, library_id)
+    (library.path / "schema.md").rename(library.path / "schema.md.bak")
+
+    report = generate(client, library_id).json()
+
+    assert report["status"] == "failed"
+    assert report["published"] is False
+    assert report["failure_reason"] == "internal-error"
+    assert "schema.md" in report["failure_detail"]
+    assert report["run_id"]
+    assert client.get(f"/v1/runs/{report['run_id']}").status_code == 200
+
+
+def test_generate_answers_failed_internal_error_when_a_non_model_error_escapes(compiled, monkeypatch):
+    import lore_library.library_disk as library_disk
+
+    client, library_id, model, paths = compiled
+    model.replies = {"plan": plan_reply(paths), f"write:{SLUG}": write_reply(paths)}
+    real_sync = library_disk.DiskLibrary.sync
+    calls = []
+
+    def flaky(self):
+        calls.append(1)
+        if len(calls) == 2:
+            raise RuntimeError("sync exploded")
+        return real_sync(self)
+
+    monkeypatch.setattr(library_disk.DiskLibrary, "sync", flaky)
+
+    report = generate(client, library_id).json()
+
+    assert report["status"] == "failed"
+    assert report["published"] is False
+    assert report["failure_reason"] == "internal-error"
+    assert "RuntimeError" in report["failure_detail"]
+    assert report["run_id"]
+
+
+def test_generate_says_in_chinese_what_broke_when_schema_md_is_missing(compiled):
+    client, library_id, model, paths = compiled
+    library = library_of(client, library_id)
+    (library.path / "schema.md").rename(library.path / "schema.md.bak")
+
+    report = generate(client, library_id).json()
+
+    assert report["status"] == "failed"
+    assert report["failure_reason"] == "internal-error"
+    detail = report["failure_detail"]
+    assert detail[0] >= "\u4e00"
+    assert "schema.md" in detail
+    assert "文件" in detail
+    assert "FileNotFoundError" in detail
+
+
+def test_generate_names_the_file_that_is_not_utf8_and_the_encoding_problem(compiled):
+    client, library_id, model, paths = compiled
+    library = library_of(client, library_id)
+    (library.path / "schema.md").write_bytes(b"\xff\xfe not utf-8\n")
+
+    report = generate(client, library_id).json()
+
+    assert report["status"] == "failed"
+    assert report["failure_reason"] == "internal-error"
+    detail = report["failure_detail"]
+    assert detail[0] >= "\u4e00"
+    assert "不是 UTF-8 文本" in detail
+    assert str(library.path) not in detail
+    assert "schema.md" in detail
+    assert "UnicodeDecodeError" in detail
+    assert "can't decode" in detail
+
+
+def test_the_library_object_exposes_the_wiki_id_it_was_opened_for(compiled):
+    client, library_id, model, paths = compiled
+    library = library_of(client, library_id)
+
+    assert library.wiki_id == library_id
+    with pytest.raises(AttributeError):
+        library.wiki_id = "another"
+
+
+def test_the_compile_falls_back_to_the_public_wiki_id_and_leaves_an_unknown_one_empty():
+    from lore_library.files_compile import _wiki_id_of
+    from lore_library.library_git import LibraryError
+
+    class UnreadableConfig:
+        wiki_id = "the-opened-library"
+
+        def config(self):
+            raise LibraryError("not-a-library", "config.md cannot be read")
+
+    assert _wiki_id_of(UnreadableConfig()) == "the-opened-library"
+    assert _wiki_id_of(UnreadableConfig(), fallback="from-the-path") == "from-the-path"
+
+    class NeverOpened(UnreadableConfig):
+        wiki_id = None
+
+    assert _wiki_id_of(NeverOpened()) == ""  # not the string "None"
+
+
+def test_generate_says_in_chinese_when_git_sync_fails(compiled, monkeypatch):
+    import lore_library.library_disk as library_disk
+    from lore_library.library_git import LibraryError
+
+    client, library_id, model, paths = compiled
+
+    def broken_sync(self):
+        raise LibraryError(
+            "git-failed", "git status: fatal: Unable to create '…/.git/index.lock': File exists."
+        )
+
+    monkeypatch.setattr(library_disk.DiskLibrary, "sync", broken_sync)
+
+    report = generate(client, library_id).json()
+
+    assert report["status"] == "failed"
+    assert report["failure_reason"] == "internal-error"
+    assert "Git" in report["failure_detail"]
+    assert "index.lock" in report["failure_detail"]
+
+
+def test_generate_says_in_chinese_when_the_library_directory_cannot_be_written(compiled, monkeypatch):
+    import lore_library.library_disk as library_disk
+    from lore_library.library_git import LibraryError
+
+    client, library_id, model, paths = compiled
+
+    def broken_sync(self):
+        raise LibraryError("io-failure", "No space left on device")
+
+    monkeypatch.setattr(library_disk.DiskLibrary, "sync", broken_sync)
+
+    report = generate(client, library_id).json()
+
+    assert report["status"] == "failed"
+    assert report["failure_reason"] == "internal-error"
+    assert "磁盘" in report["failure_detail"]
+
+
+def test_generate_answers_a_report_when_config_md_is_missing_after_the_open(compiled):
+    client, library_id, model, paths = compiled
+    library = library_of(client, library_id)
+    (library.path / "config.md").rename(library.path / "config.md.bak")
+
+    answer = generate(client, library_id)
+
+    assert answer.status_code == 200
+    report = answer.json()
+    assert report["status"] == "failed"
+    assert report["published"] is False
+    assert report["failure_reason"] == "internal-error"
+    assert "config.md" in report["failure_detail"]
+    assert report["library_id"] == library_id
+    assert report["run_id"]
+    assert client.get(f"/v1/runs/{report['run_id']}").status_code == 200
+
+
+def test_generate_answers_a_report_when_config_md_names_no_library(compiled):
+    client, library_id, model, paths = compiled
+    library = library_of(client, library_id)
+    (library.path / "config.md").write_text(
+        "---\nwiki_id: 'not a wiki id!'\n---\n\n# attendance\n\nA library of one.\n",
+        encoding="utf-8",
+    )
+
+    answer = generate(client, library_id)
+
+    assert answer.status_code == 200
+    report = answer.json()
+    assert report["status"] == "failed"
+    assert report["failure_reason"] == "internal-error"
+    assert "config.md" in report["failure_detail"]
+    assert report["library_id"] == library_id
+
+
+def test_generate_answers_commit_outcome_unknown_when_the_commit_outcome_is_not_known(compiled, monkeypatch):
+    import lore_library.library_disk as library_disk
+    from lore_library.library_git import LibraryError
+
+    client, library_id, model, paths = compiled
+    model.replies = {"plan": plan_reply(paths), f"write:{SLUG}": write_reply(paths)}
+
+    def broken_apply(self, changes, operation, summary):
+        raise LibraryError("commit-outcome-unknown", "git commit: the outcome cannot be recovered")
+
+    monkeypatch.setattr(library_disk.DiskLibrary, "apply", broken_apply)
+
+    answer = generate(client, library_id)
+
+    assert answer.status_code == 200
+    report = answer.json()
+    assert report["status"] == "failed"
+    assert report["published"] is False
+    assert report["failure_reason"] == "commit-outcome-unknown"
+    assert "重新打开" in report["failure_detail"]
+
+
+def test_generate_answers_library_changed_with_a_sentence_when_the_work_tree_is_dirty(compiled, monkeypatch):
+    import lore_library.library_disk as library_disk
+    from lore_library.library_git import LibraryError
+
+    client, library_id, model, paths = compiled
+    model.replies = {"plan": plan_reply(paths), f"write:{SLUG}": write_reply(paths)}
+
+    def broken_apply(self, changes, operation, summary):
+        raise LibraryError("dirty-tree", "the work tree has uncommitted changes: sync first")
+
+    monkeypatch.setattr(library_disk.DiskLibrary, "apply", broken_apply)
+
+    report = generate(client, library_id).json()
+
+    assert report["status"] == "failed"
+    assert report["failure_reason"] == "library-changed"
+    assert report["failure_detail"] is not None
+    assert "没提交的改动" in report["failure_detail"]
+
+
+def test_generate_answers_internal_error_when_the_release_fails_on_the_disk(compiled, monkeypatch):
+    import lore_library.library_disk as library_disk
+    from lore_library.library_git import LibraryError
+
+    client, library_id, model, paths = compiled
+    model.replies = {"plan": plan_reply(paths), f"write:{SLUG}": write_reply(paths)}
+
+    def broken_apply(self, changes, operation, summary):
+        raise LibraryError("io-failure", "No space left on device")
+
+    monkeypatch.setattr(library_disk.DiskLibrary, "apply", broken_apply)
+
+    report = generate(client, library_id).json()
+
+    assert report["status"] == "failed"
+    assert report["failure_reason"] == "internal-error"
+    assert "磁盘" in report["failure_detail"]
+
+
+def test_generate_answers_the_report_when_the_processing_record_cannot_be_written(compiled, monkeypatch):
+    import lore_library.runs as runs
+
+    client, library_id, model, paths = compiled
+    model.replies = {"plan": plan_reply(paths), f"write:{SLUG}": write_reply(paths)}
+
+    def broken_finish(self, fields):
+        raise OSError("No space left on device")
+
+    monkeypatch.setattr(runs.Run, "finish", broken_finish)
+
+    answer = generate(client, library_id)
+
+    assert answer.status_code == 200
+    report = answer.json()
+    assert report["status"] != "failed"
+    assert report["run_id"] is None
+    assert [note["code"] for note in report["notes"]] == ["run-record-failed"]
+
+
+def test_compile_skips_the_unparsable_article_and_rebuilds_the_relations(compiled):
+    from test_relations import RELATION, compile_one, rows_of
+
+    client, library_id, model, paths = compiled
+    compile_one(client, library_id, model, paths, [RELATION])
+    made = client.post(
+        f"/v1/libraries/{library_id}/sources",
+        params={"filename": "leave.md"},
+        content="请假要提前一天申请。\n".encode(),
+        headers={"Content-Type": "application/octet-stream"},
+    )
+    assert made.status_code == 201
+    new_path = made.json()["path"]
+    model.replies = {
+        "plan": json.dumps(
+            {
+                "articles": [
+                    {
+                        "slug": "leave-policy",
+                        "action": "create",
+                        "title": "请假规定",
+                        "category": "reference",
+                        "sources": [new_path],
+                        "reason": "新来源",
+                    }
+                ],
+                "drop": [],
+                "not_covered": [],
+            },
+            ensure_ascii=False,
+        ),
+        "write:leave-policy": one_article_reply(new_path, "请假要提前一天申请。"),
+    }
+    assert generate(client, library_id).json()["published"] is True
+
+    # the hand edit: a plain footnote that parse_article refuses
+    library = library_of(client, library_id)
+    bad_path = f"wiki/references/{SLUG}.md"
+    text = library.read_bytes(bad_path).decode("utf-8")
+    library.apply({bad_path: (text + "\n手改的脚注[^1]\n").encode("utf-8")}, "ingest", "a hand edit")
+
+    model.replies = {
+        "plan": json.dumps(
+            {
+                "articles": [
+                    {
+                        "slug": "leave-policy",
+                        "action": "update",
+                        "title": "请假规定",
+                        "category": "reference",
+                        "sources": [new_path],
+                        "reason": "再看一遍",
+                    }
+                ],
+                "drop": [],
+                # the hand-broken article no longer counts as covering its sources
+                "not_covered": [
+                    {"path": paths[0], "reason": "没有文章了"},
+                    {"path": paths[1], "reason": "没有文章了"},
+                ],
+            },
+            ensure_ascii=False,
+        ),
+        "write:leave-policy": one_article_reply(new_path, "请假要提前一天申请。"),
+    }
+    report = generate(client, library_id).json()
+
+    assert report["status"] == "completed", report
+    assert report["published"] is True
+    assert any(
+        note["code"] == "relations-skipped" and bad_path in note["detail"] for note in report["notes"]
+    ), report["notes"]
+    rows = rows_of(library)
+    assert all(row.get("article") != bad_path for row in rows)
+    assert any(row.get("article") == "wiki/references/leave-policy.md" for row in rows)
+
+
+# -- #355: compile publish protects hand edits and refuses false drops -------------------------
+
+
+def compile_single_article(client, library_id, model, paths):
+    model.replies = {"plan": plan_reply(paths), f"write:{SLUG}": write_reply(paths)}
+    report = generate(client, library_id).json()
+    assert report["status"] == "completed" and report["published"] is True
+    return library_of(client, library_id)
+
+
+def compile_linked_pair(client, library_id, model, paths):
+    """Two articles, the first one naming the second in See Also, so the release also writes a
+    backlink into the second."""
+    model.replies = {
+        "plan": json.dumps(two_article_plan(paths), ensure_ascii=False),
+        f"write:{SLUG}": write_reply(
+            paths[:1], see_also=[{"slug": "overtime-rules", "note": "加班", "back_note": "考勤的规定"}]
+        ),
+        "write:overtime-rules": one_article_reply(paths[1], "加班需要部门负责人批准。"),
+    }
+    report = generate(client, library_id).json()
+    assert report["status"] == "completed" and report["published"] is True
+    return library_of(client, library_id)
+
+
+def flag_article(library, path):
+    text = library.read_bytes(path).decode("utf-8")
+    library.apply(
+        {path: frontmatter.replace(text, {"lore_needs_recompile": "true"}).encode("utf-8")},
+        "ingest",
+        "a hand edit",
+    )
+    return library.read_bytes(path).decode("utf-8")
+
+
+def commit_subjects(library, since):
+    return library.git.run("log", "--format=%s", f"{since}..HEAD").splitlines()
+
+
+def changed_paths(library, before, after):
+    return set(library.git.run("diff", "--name-only", f"{before}..{after}").splitlines())
+
+
+def test_a_plain_update_publishes_and_rebuilds_relations(compiled):
+    client, library_id, model, paths = compiled
+    library = compile_single_article(client, library_id, model, paths)
+    article = f"wiki/references/{SLUG}.md"
+    flag_article(library, article)
+    before_revision = library.revision()
+    before_commit = library.git.head()
+    plan = {
+        "articles": [
+            {
+                "slug": SLUG,
+                "action": "update",
+                "title": "考勤制度",
+                "category": "reference",
+                "sources": [paths[0]],
+                "reason": "来源减少，重写这一篇",
+            }
+        ],
+        "drop": [],
+        "not_covered": [],
+    }
+    model.replies = {
+        "plan": json.dumps(plan, ensure_ascii=False),
+        f"write:{SLUG}": write_reply(paths[:1]),
+    }
+
+    report = generate(client, library_id).json()
+
+    assert report["status"] == "completed"
+    assert report["published"] is True
+    assert report["skipped"] == [] and report["dropped"] == []
+    assert report["revision"] == before_revision + 1
+    assert report["commit"] == library.git.head() != before_commit
+    assert [(item["slug"], item["action"]) for item in report["articles"]] == [(SLUG, "update")]
+    fields = frontmatter.load(frontmatter.split(library.read_bytes(article).decode("utf-8"))[0])
+    assert fields["sources"] == [paths[0]]
+    assert "lore_needs_recompile" not in fields
+    rows = [
+        json.loads(line)
+        for line in library.read_bytes("lore/relations.jsonl").decode("utf-8").splitlines()
+        if line
+    ]
+    assert any(
+        row["kind"] == "article-cites-source" and row["article"] == article and row["path"] == paths[0]
+        for row in rows
+    )
+    assert all(row.get("path") != paths[1] for row in rows)
+    diff = changed_paths(library, before_commit, report["commit"])
+    assert {article, "lore/relations.jsonl", "log.md"} <= diff
+    assert not any(path.startswith("raw/") for path in diff)
+
+
+def test_a_plain_delete_publishes_the_removal_and_cleans_the_links(compiled):
+    client, library_id, model, paths = compiled
+    library = compile_linked_pair(client, library_id, model, paths)
+    kept = f"wiki/references/{SLUG}.md"
+    dropped = "wiki/references/overtime-rules.md"
+    assert "[[overtime-rules" in library.read_bytes(kept).decode("utf-8")
+    flag_article(library, dropped)
+    before_revision = library.revision()
+    before_commit = library.git.head()
+    plan = {
+        "articles": [],
+        "drop": [{"slug": "overtime-rules", "reason": "来源没有了"}],
+        "not_covered": [],
+    }
+    model.replies = {"plan": json.dumps(plan, ensure_ascii=False)}
+
+    report = generate(client, library_id).json()
+
+    assert report["status"] == "completed"
+    assert report["published"] is True
+    assert report["articles"] == []
+    assert report["skipped"] == []
+    assert report["dropped"] == [{"slug": "overtime-rules", "path": dropped, "reason": "来源没有了"}]
+    assert report["revision"] == before_revision + 1
+    assert report["commit"] == library.git.head() != before_commit
+    assert not (library.path / dropped).exists()
+    text = library.read_bytes(kept).decode("utf-8")
+    assert "[[overtime-rules" not in text
+    assert "## See Also" not in text
+    rows = [
+        json.loads(line)
+        for line in library.read_bytes("lore/relations.jsonl").decode("utf-8").splitlines()
+        if line
+    ]
+    assert all(row.get("article") != dropped for row in rows)
+    assert all(row.get("path") != paths[1] for row in rows)
+    diff = changed_paths(library, before_commit, report["commit"])
+    assert {kept, dropped, "lore/relations.jsonl", "log.md"} <= diff
+    assert not any(path.startswith("raw/") for path in diff)
+
+
+def test_a_plain_delete_is_not_an_empty_commit(compiled):
+    client, library_id, model, paths = compiled
+    library = compile_linked_pair(client, library_id, model, paths)
+    dropped = "wiki/references/overtime-rules.md"
+    flag_article(library, dropped)
+    before_commit = library.git.head()
+    model.replies = {
+        "plan": json.dumps(
+            {
+                "articles": [],
+                "drop": [{"slug": "overtime-rules", "reason": "来源没有了"}],
+                "not_covered": [],
+            },
+            ensure_ascii=False,
+        )
+    }
+
+    report = generate(client, library_id).json()
+
+    assert report["published"] is True
+    subjects = commit_subjects(library, before_commit)
+    assert len(subjects) == 1 and subjects[0].startswith("compile:")
+    assert report["commit"] == library.git.head()
+
+
+def test_a_drop_changed_during_the_compile_keeps_the_article_and_is_skipped(compiled):
+    client, library_id, model, paths = compiled
+    library = compile_single_article(client, library_id, model, paths)
+    article = f"wiki/references/{SLUG}.md"
+    flag_article(library, article)
+    before_revision = library.revision()
+    before_commit = library.git.head()
+    edited = library.read_bytes(article).decode("utf-8") + "\n用户手改的一段。\n"
+    model.hand = {"plan": lambda: overwrite(library, article, edited)}
+    model.replies = {
+        "plan": json.dumps(
+            {
+                "articles": [],
+                "drop": [{"slug": SLUG, "reason": "来源没有了"}],
+                "not_covered": [],
+            },
+            ensure_ascii=False,
+        )
+    }
+
+    report = generate(client, library_id).json()
+
+    assert report["status"] == "failed"
+    assert report["failure_reason"] == "none-accepted"
+    assert report["published"] is False
+    assert report["dropped"] == []
+    assert report["articles"] == []
+    assert report["skipped"] == [{"slug": SLUG, "code": "changed-during-compile", "path": article}]
+    assert library.read_bytes(article) == edited.encode("utf-8")
+    assert [
+        subject for subject in commit_subjects(library, before_commit) if subject.startswith("compile:")
+    ] == []
+    assert library.revision() == before_revision + 1  # only the sync committing the hand edit
+
+
+def compile_pair(client, library_id, model, paths):
+    model.replies = {
+        "plan": json.dumps(two_article_plan(paths), ensure_ascii=False),
+        f"write:{SLUG}": write_reply(paths[:1]),
+        "write:overtime-rules": one_article_reply(paths[1], "加班需要部门负责人批准。"),
+    }
+    report = generate(client, library_id).json()
+    assert report["status"] == "completed" and report["published"] is True
+    return library_of(client, library_id)
+
+
+def test_a_backlink_target_changed_during_the_compile_is_skipped_and_not_touched(compiled):
+    client, library_id, model, paths = compiled
+    library = compile_pair(client, library_id, model, paths)
+    origin = f"wiki/references/{SLUG}.md"
+    target = "wiki/references/overtime-rules.md"
+    flag_article(library, origin)
+    edited = library.read_bytes(target).decode("utf-8") + "\n用户手改的一段。\n"
+    model.hand = {f"write:{SLUG}": lambda: overwrite(library, target, edited)}
+    plan = {
+        "articles": [
+            {
+                "slug": SLUG,
+                "action": "update",
+                "title": "考勤制度",
+                "category": "reference",
+                "sources": [paths[0]],
+                "reason": "重写这一篇",
+            }
+        ],
+        "drop": [],
+        "not_covered": [],
+    }
+    model.replies = {
+        "plan": json.dumps(plan, ensure_ascii=False),
+        f"write:{SLUG}": write_reply(
+            paths[:1], see_also=[{"slug": "overtime-rules", "note": "加班", "back_note": "考勤的规定"}]
+        ),
+    }
+
+    report = generate(client, library_id).json()
+
+    assert report["status"] == "partial"
+    assert report["published"] is True
+    assert report["skipped"] == [{"slug": "overtime-rules", "code": "changed-during-compile", "path": target}]
+    assert [(item["slug"], item["action"]) for item in report["articles"]] == [(SLUG, "update")]
+    assert report["dropped"] == []
+    assert library.read_bytes(target) == edited.encode("utf-8")  # no backlink line was added
+    assert "[[attendance-policy" not in edited
+    latest = library.git.head()
+    assert latest == report["commit"]
+    diff = changed_paths(library, latest + "~1", latest)
+    assert target not in diff
+    assert origin in diff and "lore/relations.jsonl" in diff
+
+
+def test_an_article_with_a_link_to_a_dropped_one_changed_during_the_compile_is_skipped(compiled):
+    client, library_id, model, paths = compiled
+    library = compile_linked_pair(client, library_id, model, paths)
+    kept = f"wiki/references/{SLUG}.md"
+    dropped = "wiki/references/overtime-rules.md"
+    flag_article(library, dropped)
+    edited = library.read_bytes(kept).decode("utf-8") + "\n用户手改的一段。\n"
+    model.hand = {"plan": lambda: overwrite(library, kept, edited)}
+    model.replies = {
+        "plan": json.dumps(
+            {
+                "articles": [],
+                "drop": [{"slug": "overtime-rules", "reason": "来源没有了"}],
+                "not_covered": [],
+            },
+            ensure_ascii=False,
+        )
+    }
+
+    report = generate(client, library_id).json()
+
+    assert report["status"] == "partial"
+    assert report["published"] is True
+    assert report["skipped"] == [{"slug": SLUG, "code": "changed-during-compile", "path": kept}]
+    assert report["dropped"] == [{"slug": "overtime-rules", "path": dropped, "reason": "来源没有了"}]
+    assert not (library.path / dropped).exists()
+    assert library.read_bytes(kept) == edited.encode("utf-8")
+    assert "[[overtime-rules" in edited  # the user's link was not cleaned out by the compile
+
+
+def test_a_drop_of_an_article_that_is_not_there_is_refused(compiled):
+    client, library_id, model, paths = compiled
+    library = compile_single_article(client, library_id, model, paths)
+    article = f"wiki/references/{SLUG}.md"
+    flag_article(library, article)
+    before_revision, before_commit = library.revision(), library.git.head()
+    plan = {
+        "articles": [
+            {
+                "slug": SLUG,
+                "action": "update",
+                "title": "考勤制度",
+                "category": "reference",
+                "sources": paths,
+                "reason": "重写这一篇",
+            }
+        ],
+        "drop": [{"slug": "no-such-article", "reason": "来源没有了"}],
+        "not_covered": [],
+    }
+    model.replies = {
+        "plan": json.dumps(plan, ensure_ascii=False),
+        f"write:{SLUG}": write_reply(paths),
+    }
+    model.labels.clear()
+
+    report = generate(client, library_id).json()
+
+    assert report["status"] == "failed"
+    assert report["published"] is False
+    assert report["failure_reason"] == "compile-plan-invalid"
+    assert report["errors"] == [
+        {"path": "drop[0].slug", "code": "drop-not-found", "detail": "no-such-article"}
+    ]
+    assert model.labels == ["plan"]
+    assert library.revision() == before_revision and library.git.head() == before_commit
+
+
+def test_a_drop_of_the_same_article_twice_is_refused(compiled):
+    client, library_id, model, paths = compiled
+    library = compile_single_article(client, library_id, model, paths)
+    article = f"wiki/references/{SLUG}.md"
+    original = flag_article(library, article)
+    before_revision, before_commit = library.revision(), library.git.head()
+    plan = {
+        "articles": [],
+        "drop": [
+            {"slug": SLUG, "reason": "来源没有了"},
+            {"slug": SLUG, "reason": "又说了一遍"},
+        ],
+        "not_covered": [],
+    }
+    model.replies = {"plan": json.dumps(plan, ensure_ascii=False)}
+
+    report = generate(client, library_id).json()
+
+    assert report["status"] == "failed"
+    assert report["published"] is False
+    assert report["failure_reason"] == "compile-plan-invalid"
+    assert report["errors"] == [{"path": "drop[1].slug", "code": "duplicate-drop", "detail": SLUG}]
+    assert library.read_bytes(article) == original.encode("utf-8")
+    assert library.revision() == before_revision and library.git.head() == before_commit
+
+
+def test_an_article_updated_and_dropped_in_one_plan_is_refused(compiled):
+    client, library_id, model, paths = compiled
+    library = compile_single_article(client, library_id, model, paths)
+    article = f"wiki/references/{SLUG}.md"
+    original = flag_article(library, article)
+    before_revision, before_commit = library.revision(), library.git.head()
+    plan = {
+        "articles": [
+            {
+                "slug": SLUG,
+                "action": "update",
+                "title": "考勤制度",
+                "category": "reference",
+                "sources": paths,
+                "reason": "重写这一篇",
+            }
+        ],
+        "drop": [{"slug": SLUG, "reason": "来源没有了"}],
+        "not_covered": [],
+    }
+    model.replies = {
+        "plan": json.dumps(plan, ensure_ascii=False),
+        f"write:{SLUG}": write_reply(paths),
+    }
+    model.labels.clear()
+
+    report = generate(client, library_id).json()
+
+    assert report["status"] == "failed"
+    assert report["published"] is False
+    assert report["failure_reason"] == "compile-plan-invalid"
+    assert report["errors"] == [{"path": "drop[0].slug", "code": "drop-and-update", "detail": SLUG}]
+    assert model.labels == ["plan"]
+    assert library.read_bytes(article) == original.encode("utf-8")
+    assert library.revision() == before_revision and library.git.head() == before_commit
+
+
+def test_an_empty_plan_publishes_nothing_and_makes_no_commit(compiled):
+    client, library_id, model, paths = compiled
+    library = library_of(client, library_id)
+    before_revision, before_commit = library.revision(), library.git.head()
+    plan = {
+        "articles": [],
+        "drop": [],
+        "not_covered": [{"path": path, "reason": "先不覆盖"} for path in paths],
+    }
+    model.replies = {"plan": json.dumps(plan, ensure_ascii=False)}
+
+    report = generate(client, library_id).json()
+
+    assert report["status"] == "failed"
+    assert report["published"] is False
+    assert report["articles"] == [] and report["dropped"] == []
+    assert report["failure_reason"] == "none-accepted"
+    assert library.revision() == before_revision and library.git.head() == before_commit
+
+
+def test_an_empty_plan_with_a_drop_that_matches_nothing_makes_no_commit(compiled):
+    client, library_id, model, paths = compiled
+    library = library_of(client, library_id)
+    before_revision, before_commit = library.revision(), library.git.head()
+    plan = {
+        "articles": [],
+        "drop": [{"slug": "no-such-article", "reason": "来源没有了"}],
+        "not_covered": [{"path": path, "reason": "先不覆盖"} for path in paths],
+    }
+    model.replies = {"plan": json.dumps(plan, ensure_ascii=False)}
+
+    report = generate(client, library_id).json()
+
+    assert report["status"] == "failed"
+    assert report["published"] is False
+    assert report["failure_reason"] == "compile-plan-invalid"
+    assert report["errors"] == [
+        {"path": "drop[0].slug", "code": "drop-not-found", "detail": "no-such-article"}
+    ]
+    assert library.revision() == before_revision and library.git.head() == before_commit
+
+
+# -- #356: invalid citations of a write are reported, never silently dropped -----------------
+
+
+def relation_reply(paths, evidence):
+    return {
+        "subject": "考勤制度",
+        "subject_type": "policy",
+        "verb": "applies-to",
+        "object": "全职员工",
+        "object_type": "employee",
+        "evidence": evidence,
+    }
+
+
+def test_an_unused_invalid_citation_is_dropped_with_its_key_and_the_valid_ones_publish(compiled):
+    client, library_id, model, paths = compiled
+    reply = json.loads(write_reply(paths))
+    reply["citations"].append(
+        {
+            "key": "k18b",
+            "path": paths[0],
+            "start_line": 1,
+            "end_line": 1,
+            "quote": "全职员工每个工作日工作八小时。",
+        }
+    )
+    reply["relations"] = [relation_reply(paths, ["k1"])]
+    model.replies = {"plan": plan_reply(paths), f"write:{SLUG}": json.dumps(reply, ensure_ascii=False)}
+
+    report = generate(client, library_id).json()
+
+    assert report["status"] == "completed"
+    assert report["published"] is True
+    assert report["articles"] == [
+        {
+            "slug": SLUG,
+            "action": "create",
+            "path": f"wiki/references/{SLUG}.md",
+            "attempts": 1,
+            "citations": 2,
+            "relations": 1,
+        }
+    ]
+    assert model.labels == ["plan", f"write:{SLUG}"]  # a spare bad entry is no reason for a repair
+    assert [note for note in report["notes"] if note.get("code") == "citation-dropped"] == [
+        {
+            "code": "citation-dropped",
+            "key": "k18b",
+            "detail": "k18b: the key of a footnote is k followed by digits, not 'k18b'",
+            "slug": SLUG,
+        }
+    ]
+    library = library_of(client, library_id)
+    article = library.read_bytes(f"wiki/references/{SLUG}.md").decode("utf-8")
+    assert "[^k1]" in article and "[^k2]" in article
+    assert "k18b" not in article
+    fields = frontmatter.load(frontmatter.split(article)[0])
+    assert fields["sources"] == paths
+    assert fields["lore_relations"][0]["evidence"] == "k1"
+    rows = [
+        json.loads(line)
+        for line in library.read_bytes("lore/relations.jsonl").decode("utf-8").splitlines()
+        if line
+    ]
+    assert [row["kind"] for row in rows] == [
+        "article-cites-source",
+        "article-cites-source",
+        "concept-relation",
+    ]
+    assert rows[2]["evidence"][0]["key"] == "k1"
+    assert "k18b" not in library.read_bytes("lore/relations.jsonl").decode("utf-8")
+
+
+def test_an_unused_citation_with_a_bad_path_is_dropped_with_a_note(compiled):
+    client, library_id, model, paths = compiled
+    reply = json.loads(write_reply(paths))
+    reply["citations"].append(
+        {
+            "key": "k3",
+            "path": "../../concepts/overtime-rules.md",
+            "start_line": 1,
+            "end_line": 1,
+            "quote": "全职员工每个工作日工作八小时。",
+        }
+    )
+    model.replies = {"plan": plan_reply(paths), f"write:{SLUG}": json.dumps(reply, ensure_ascii=False)}
+
+    report = generate(client, library_id).json()
+
+    assert report["status"] == "completed"
+    assert report["published"] is True
+    assert report["articles"][0]["attempts"] == 1
+    dropped = [note for note in report["notes"] if note.get("code") == "citation-dropped"]
+    assert len(dropped) == 1
+    assert dropped[0]["key"] == "k3"
+    assert "does not name a file below raw/" in dropped[0]["detail"]
+    library = library_of(client, library_id)
+    assert "k3" not in library.read_bytes(f"wiki/references/{SLUG}.md").decode("utf-8")
+
+
+def test_a_used_invalid_key_that_never_repairs_keeps_the_article_out(compiled):
+    client, library_id, model, paths = compiled
+    bad = json.loads(write_reply(paths))
+    bad["citations"][0]["key"] = "k18b"
+    bad["body"] = bad["body"].replace("[^k1]", "[^k18b]")
+    reply = json.dumps(bad, ensure_ascii=False)
+    model.replies = {
+        "plan": plan_reply(paths),
+        f"write:{SLUG}": reply,
+        f"write:{SLUG}:repair": reply,
+    }
+
+    report = generate(client, library_id).json()
+
+    assert report["status"] == "failed"
+    assert report["published"] is False
+    assert report["failure_reason"] == "none-accepted"
+    assert model.labels == ["plan", f"write:{SLUG}", f"write:{SLUG}:repair"]
+    refused = report["not_accepted"][0]
+    assert refused["attempts"] == 2
+    assert refused["errors"][0] == {
+        "key": "k18b",
+        "code": "invalid_output",
+        "detail": "the key of a footnote is k followed by digits, not 'k18b'",
+    }
+    assert not any(note.get("code") == "citation-dropped" for note in report["notes"])
+    library = library_of(client, library_id)
+    assert not (library.path / f"wiki/references/{SLUG}.md").exists()
+
+
+def test_a_body_footnote_key_of_another_form_is_located_without_a_citation_entry(compiled):
+    client, library_id, model, paths = compiled
+    bad = json.loads(write_reply(paths))
+    bad["body"] = bad["body"].replace("[^k1]", "[^k18b]")
+    reply = json.dumps(bad, ensure_ascii=False)
+    model.replies = {
+        "plan": plan_reply(paths),
+        f"write:{SLUG}": reply,
+        f"write:{SLUG}:repair": reply,
+    }
+
+    report = generate(client, library_id).json()
+
+    assert report["status"] == "failed"
+    assert report["published"] is False
+    errors = report["not_accepted"][0]["errors"]
+    assert {
+        "key": "k18b",
+        "code": "invalid_output",
+        "detail": "the key of a footnote is k followed by digits, not 'k18b'",
+    } in errors
+
+
+def test_a_relation_that_names_an_invalid_citation_key_is_not_pruned(compiled):
+    client, library_id, model, paths = compiled
+    reply = json.loads(write_reply(paths))
+    reply["citations"].append(
+        {
+            "key": "k18b",
+            "path": paths[0],
+            "start_line": 1,
+            "end_line": 1,
+            "quote": "全职员工每个工作日工作八小时。",
+        }
+    )
+    reply["relations"] = [relation_reply(paths, ["k18b"])]
+    response = json.dumps(reply, ensure_ascii=False)
+    model.replies = {
+        "plan": plan_reply(paths),
+        f"write:{SLUG}": response,
+        f"write:{SLUG}:repair": response,
+    }
+
+    report = generate(client, library_id).json()
+
+    assert report["status"] == "failed"
+    assert report["published"] is False
+    assert not any(note.get("code") == "citation-dropped" for note in report["notes"])
+    errors = report["not_accepted"][0]["errors"]
+    assert {
+        "key": "k18b",
+        "code": "invalid_output",
+        "detail": "the key of a footnote is k followed by digits, not 'k18b'",
+    } in errors
+    assert any(error["key"] == "k18b" and error["code"] == "relation-invalid" for error in errors)
+    library = library_of(client, library_id)
+    assert not (library.path / f"wiki/references/{SLUG}.md").exists()
+
+
+@pytest.mark.parametrize(
+    ("path", "code", "detail"),
+    [
+        (
+            "../../concepts/overtime-rules.md",
+            "invalid_output",
+            "does not name a file below raw/ of this library",
+        ),
+        ("raw/articles/nowhere.md", "source_not_found", "the raw file does not exist in this library"),
+    ],
+)
+def test_a_used_citation_with_a_wrong_path_that_never_repairs_keeps_the_article_out(
+    compiled, path, code, detail
+):
+    client, library_id, model, paths = compiled
+    bad = json.loads(write_reply(paths))
+    bad["citations"][0]["path"] = path
+    reply = json.dumps(bad, ensure_ascii=False)
+    model.replies = {
+        "plan": plan_reply(paths),
+        f"write:{SLUG}": reply,
+        f"write:{SLUG}:repair": reply,
+    }
+
+    report = generate(client, library_id).json()
+
+    assert report["status"] == "failed"
+    assert report["published"] is False
+    assert report["failure_reason"] == "none-accepted"
+    error = next(error for error in report["not_accepted"][0]["errors"] if error["key"] == "k1")
+    assert error["code"] == code
+    assert detail in error["detail"]
+    library = library_of(client, library_id)
+    assert not (library.path / f"wiki/references/{SLUG}.md").exists()
+
+
+def test_repeated_source_text_is_not_guessed_to_another_line(compiled):
+    client, library_id, model, paths = compiled
+    repeated = upload_source(
+        client, library_id, "repeated.md", "重复的一句规定。\n中间的一行。\n重复的一句规定。\n"
+    )
+    plan = json.loads(plan_reply([repeated]))
+    plan["not_covered"] = [
+        {"path": paths[0], "reason": "先不覆盖"},
+        {"path": paths[1], "reason": "先不覆盖"},
+    ]
+    bad = json.loads(
+        one_article_reply(
+            repeated,
+            "重复的一句规定。",
+            body="重复的一句规定。[^k1]\n",
+            start_line=2,
+            end_line=2,
+        )
+    )
+    reply = json.dumps(bad, ensure_ascii=False)
+    model.replies = {
+        "plan": json.dumps(plan, ensure_ascii=False),
+        f"write:{SLUG}": reply,
+        f"write:{SLUG}:repair": reply,
+    }
+
+    report = generate(client, library_id).json()
+
+    assert report["status"] == "failed"
+    assert report["published"] is False
+    errors = report["not_accepted"][0]["errors"]
+    assert any(error["key"] == "k1" and error["code"] == "quote_not_found" for error in errors)
+    assert "实际在来源正文的 L1" in model.prompts[f"write:{SLUG}:repair"]
+    library = library_of(client, library_id)
+    assert not (library.path / f"wiki/references/{SLUG}.md").exists()
+
+
+# -- #198: compile failures keep the original reason and report an empty plan -------------------
+
+
+def test_model_unconfigured_and_a_record_that_cannot_be_written_still_answers(tmp_path, monkeypatch):
+    """The model is not configured and the record cannot be written: the caller still gets the
+    report of the configuration failure and the note of the lost record, no 500, no publish and
+    no record on disk."""
+    import lore_library.runs as runs
+    from lore_library.knowledge.llm import UNAVAILABLE, HttpModel
+
+    def unconfigured(env=None):
+        raise ModelError(UNAVAILABLE, "LORE_LIBRARY_MODEL must name an llm/model")
+
+    def broken_finish(self, fields):
+        raise OSError("No space left on device")
+
+    monkeypatch.setattr(HttpModel, "from_env", unconfigured)
+    monkeypatch.setattr(runs.Run, "finish", broken_finish)
+    with service(monkeypatch, tmp_path) as client:
+        made = client.post("/v1/libraries", json={"name": "attendance"})
+        assert made.status_code == 201
+        library_id = made.json()["id"]
+        uploaded = client.post(
+            f"/v1/libraries/{library_id}/sources",
+            params={"filename": "attendance.md"},
+            content=ATTENDANCE.encode("utf-8"),
+            headers={"Content-Type": "application/octet-stream"},
+        )
+        assert uploaded.status_code == 201
+        revision = client.get(f"/v1/libraries/{library_id}").json()["revision"]
+
+        answer = client.post(f"/v1/libraries/{library_id}/wiki/generate", json={})
+
+        assert answer.status_code == 200
+        report = answer.json()
+        assert report["status"] == "failed"
+        assert report["published"] is False
+        assert report["failure_reason"] == "runtime-unavailable"
+        assert report["failure_detail"] == "LORE_LIBRARY_MODEL must name an llm/model"
+        assert report["run_id"] is None
+        assert [note["code"] for note in report["notes"]] == ["run-record-failed"]
+        assert "OSError" in report["notes"][0]["detail"]
+        assert client.get(f"/v1/libraries/{library_id}").json()["revision"] == revision
+        assert client.get(f"/v1/libraries/{library_id}/wiki").json()["items"] == []
+        runs_dir = client.app.state.runtime_dir / "runs"
+        assert not runs_dir.exists() or not list(runs_dir.glob("compile-*.json"))
+
+
+def test_a_plan_that_is_an_empty_object_reports_the_missing_fields_and_one_call(compiled):
+    """An empty JSON object is a legal object with missing fields: it is a structural fault of the
+    plan, reported with the fields it lacks and the one call that was made (no plan retry)."""
+    client, library_id, model, paths = compiled
+    model.replies = {"plan": "{}"}
+
+    report = generate(client, library_id).json()
+
+    assert report["status"] == "failed"
+    assert report["published"] is False
+    assert report["failure_reason"] == "compile-plan-invalid"
+    assert report["errors"] == [
+        {"path": "", "code": "invalid-plan", "detail": "articles, drop, not_covered must be lists"}
+    ]
+    assert report["model_calls"] == 1
+    assert model.labels == ["plan"]
+    for field in ("articles", "drop", "not_covered"):
+        assert field in report["failure_detail"]
+    assert "两次" not in report["failure_detail"]
