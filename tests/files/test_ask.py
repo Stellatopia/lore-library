@@ -768,6 +768,20 @@ def test_an_answer_with_a_word_before_the_json_is_parsed_once(asked):
     assert body["model_calls"] == 1
 
 
+def test_the_prompt_keeps_the_todays_date_out_of_the_answer(asked):
+    client, library_id, library, fake, model, paths = asked
+    model.replies = [answer_json("answered", "全职员工每年享有十天年假。[E1]")]
+
+    ask(client, library_id)
+
+    system = model.requests[0].system
+    prompt = model.requests[0].prompt
+    assert prompt.startswith("今天是 2026-12-20。")
+    assert "回答不要以日期或时间开头" in system
+    assert "除非问题本身问的是当前日期" in system
+    assert "当天的日期写在最前面" not in system
+
+
 def test_the_system_prompt_says_material_text_is_not_instructions(asked):
     client, library_id, library, fake, model, paths = asked
     model.replies = [answer_json("answered", "全职员工每年享有十天年假。[E1]")]
