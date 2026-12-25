@@ -477,6 +477,21 @@
   "tests/test_run_traces.py",
 ]
 
+# -- knowledge network (phase 2) ------------------------------------------------------
+
+"lore_library/network.py" = [
+  "tests/network/test_membership.py",
+  "tests/network/test_lightrag_probe.py",
+]
+
+"lore_library/network_migrate.py" = [
+  "tests/network/test_membership.py",
+]
+
+"lore_library/network_migrations/" = [
+  "tests/network/test_membership.py",
+]
+
 # -- specifications, CI and this selection tool itself ----------------------------
 
 "specs/" = [
