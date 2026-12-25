@@ -758,7 +758,176 @@ def test_network_pages_refuse_bad_input_and_cross_origin_requests(tmp_path, netw
         fake.close()
 
 
-# -- graph display: entity type labels and LightRAG's <SEP> text -------------------------
+# -- acceptance: removing a whole library from the management page (issue #465) ----------
+
+
+def test_network_page_removes_ordinary_library_protects_default_and_shows_cleanup(tmp_path, network_db):
+    assert network_db.migrate() == [
+        "0001_network",
+        "0002_network_index",
+        "0003_network_default_upload",
+        "0004_network_source_pending",
+        "0005_network_source_joined_via",
+        "0006_network_source_approval",
+        "0007_network_index_cleanup",
+    ]
+    fake = FakeLightRAG().start()
+    root, runtime = tmp_path / "libraries", tmp_path / "runtime"
+    try:
+        with files_service(root, runtime) as client:
+            service, index = attach_network(client, network_db, fake)
+            network = service.create_network("remove-net")
+            base = f"/page/networks/{network['id']}"
+            library_a = create_library(client, "removable-a", "解除库甲")
+            library_b = create_library(client, "removable-b", "解除库乙")
+            upload(client, library_a["id"], "a.md", "# A\n\nremove-token-a is here.\n")
+            upload(client, library_b["id"], "b.md", "# B\n\nremove-token-b is here.\n")
+            service.select_library(network["id"], library_a["id"])
+            service.select_library(network["id"], library_b["id"])
+            default = upload_through_page(client, network["id"], "d.md", b"# D\n\ndefault-token.\n")
+            assert default.status_code == 303, default.text
+            default_id = service.default_upload_library(network["id"])["library_id"]
+            action, _form = form_of(client.get(base).text, f"{base}/rebuild")
+            assert post(client, action, follow_redirects=False).status_code == 303
+            page = client.get(base)
+            assert "索引已就绪" in page.text
+            assert 'class="badge default-upload">默认上传库</span>' in page.text
+            assert "默认上传库，不能解除关联" in page.text
+            remove_a = f"{base}/libraries/{library_a['id']}/remove"
+            remove_b = f"{base}/libraries/{library_b['id']}/remove"
+            assert f'href="{remove_a}"' in page.text
+            assert f'href="{remove_b}"' in page.text
+            assert f"{base}/libraries/{default_id}/remove" not in page.text
+
+            # The default upload library is refused as a page and as a direct submission.
+            refused = client.get(f"{base}/libraries/{default_id}/remove")
+            assert refused.status_code == 409, refused.text
+            assert "default-upload-library" in refused.text
+            forged = post(client, f"{base}/libraries/{default_id}/remove")
+            assert forged.status_code == 409, forged.text
+            assert "default-upload-library" in forged.text
+            assert {m["library_id"] for m in service.list_libraries(network["id"])} == {
+                library_a["id"],
+                library_b["id"],
+                default_id,
+            }
+            assert fake.docs and all(doc["file_source"] not in fake.deleted for doc in fake.docs.values())
+
+            # Opening the confirmation and cancelling changes nothing.
+            confirm = client.get(remove_a)
+            assert confirm.status_code == 200, confirm.text
+            assert "不会删除个人库里的原件" in confirm.text
+            assert "不影响其他知识网" in confirm.text
+            assert f'action="{remove_a}"' in confirm.text
+            assert "取消，回到知识网" in confirm.text
+            assert library_a["id"] in [m["library_id"] for m in service.list_libraries(network["id"])]
+
+            # A cross-site form is refused whole.
+            cross = client.post(remove_a, data={"confirm": "yes"}, headers={"Sec-Fetch-Site": "cross-site"})
+            assert cross.status_code == 403 and "cross-origin-request" in cross.text
+            assert library_a["id"] in [m["library_id"] for m in service.list_libraries(network["id"])]
+
+            # A wrong network is refused and removes nothing.
+            wrong = post(
+                client,
+                f"/page/networks/{uuid4()}/libraries/{library_a['id']}/remove",
+                data={"confirm": "yes"},
+            )
+            assert wrong.status_code == 404 and "network-not-found" in wrong.text
+
+            # Removing library A through the confirm form cleans up its index copies.
+            removed = post(client, remove_a, data={"confirm": "yes"}, follow_redirects=False)
+            assert removed.status_code == 303, removed.text
+            location = removed.headers["location"]
+            assert f"removed={library_a['id']}" in location and "outcome=removed" in location
+            assert library_a["id"] not in [m["library_id"] for m in service.list_libraries(network["id"])]
+            assert service.list_mappings(network["id"], library_id=library_a["id"]) == []
+            a_docs = {doc_id for doc_id, doc in fake.docs.items() if "remove-token-a" in doc["text"]}
+            page = client.get(location)
+            assert page.status_code == 200, page.text
+            assert "已解除关联：解除库甲" in page.text
+            assert "清理完成" in page.text
+            assert re.search(r"已清理 \d+/\d+，耗时合计 \d+ ms", page.text)
+            assert set(a_docs) <= set(fake.deleted)
+            assert all(doc_id not in fake.docs for doc_id in a_docs)
+            assert "重试未清理的项" not in page.text
+            # The network without a default-protected change stays usable: the index is not
+            # shown as unavailable while its documents are being cleaned up.
+            assert "索引已就绪" in page.text
+            assert "index-paused" not in page.text
+            # The other ordinary library and the default library keep working.
+            assert "解除库乙" in page.text
+            assert f'href="/page/libraries/{default_id}"' in page.text
+
+            # A library with failing cleanup shows the failed items and a retry form.
+            fake.fail_delete = True
+            removed_b = post(client, remove_b, data={"confirm": "yes"}, follow_redirects=False)
+            assert removed_b.status_code == 303, removed_b.text
+            page = client.get(removed_b.headers["location"])
+            assert page.status_code == 200, page.text
+            assert "清理失败" in page.text and "重试未清理的项" in page.text
+            assert "已解除关联：解除库乙" in page.text
+            assert library_b["id"] not in [m["library_id"] for m in service.list_libraries(network["id"])]
+            failed = index.removed_library_cleanup(network["id"], library_b["id"])
+            assert failed and all(one["deleted_at"] is None for one in failed)
+            assert all(one["cleanup_error"] for one in failed)
+            # A refresh shows the same recorded state, with durations.
+            again = client.get(base, params={"removed": library_b["id"]})
+            assert "清理失败" in again.text
+
+            fake.fail_delete = False
+            retry_action, retry_form = form_of(page.text, f"{base}/cleanup")
+            assert hidden(retry_form, "library_id") == library_b["id"]
+            retried = post(client, retry_action, data={"library_id": library_b["id"]}, follow_redirects=False)
+            assert retried.status_code == 303, retried.text
+            page = client.get(retried.headers["location"])
+            assert "清理完成" in page.text
+            assert "重试未清理的项" not in page.text
+            assert all(
+                one["deleted_at"] is not None
+                for one in index.removed_library_cleanup(network["id"], library_b["id"])
+            )
+
+            # Repeating the removal of an already removed library changes nothing; the page
+            # shows the recorded cleanup state of the earlier removal again.
+            repeat = post(client, remove_a, data={"confirm": "yes"}, follow_redirects=False)
+            assert repeat.status_code == 303, repeat.text
+            assert "outcome=none" in repeat.headers["location"]
+            page = client.get(repeat.headers["location"])
+            assert "已解除关联：解除库甲" in page.text
+            assert "清理完成" in page.text
+            assert {m["library_id"] for m in service.list_libraries(network["id"])} == {default_id}
+
+            # An unknown library id in the query shows no removal section.
+            assert "已解除关联" not in client.get(base, params={"removed": str(uuid4())}).text
+
+        # A network without a default upload library renders an empty network after its last
+        # ordinary library is removed.
+        with files_service(root, runtime) as client:
+            service, index = attach_network(client, network_db, fake)
+            empty_net = service.create_network("empty-after-remove")
+            only = create_library(client, "only", "唯一库")
+            upload(client, only["id"], "only.md", "# Only\n\nonly-token stays.\n")
+            service.select_library(empty_net["id"], only["id"])
+            base = f"/page/networks/{empty_net['id']}"
+            action, _form = form_of(client.get(base).text, f"{base}/rebuild")
+            assert post(client, action, follow_redirects=False).status_code == 303
+            removed = post(
+                client,
+                f"{base}/libraries/{only['id']}/remove",
+                data={"confirm": "yes"},
+                follow_redirects=False,
+            )
+            assert removed.status_code == 303, removed.text
+            page = client.get(removed.headers["location"])
+            assert page.status_code == 200, page.text
+            assert service.list_libraries(empty_net["id"]) == []
+            assert "还没有选库。" in page.text
+            # The empty network is said as empty, not as a failed build or a cleanup error.
+            assert "上次重建失败" not in page.text
+            assert "index-paused" not in page.text
+    finally:
+        fake.close()
 
 
 def test_graph_page_shows_entity_type_instead_of_a_repeated_node_name_label(tmp_path, network_db):
