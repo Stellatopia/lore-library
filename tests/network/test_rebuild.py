@@ -756,8 +756,6 @@ def test_rebuild_indexes_approved_content_skips_unapproved_and_does_not_duplicat
         "0002_network_index",
         "0003_network_default_upload",
         "0004_network_source_pending",
-        "0005_network_source_joined_via",
-        "0006_network_upload_generation",
     ]
     with prepared_world(tmp_path, monkeypatch) as world:
         service, network, index, pending, _marker = prepare_network(world, network_db, fake_lightrag)
@@ -956,8 +954,6 @@ def test_identical_content_across_libraries_and_generations_is_marked_unique(
         "0002_network_index",
         "0003_network_default_upload",
         "0004_network_source_pending",
-        "0005_network_source_joined_via",
-        "0006_network_upload_generation",
     ]
     with prepared_world(tmp_path, monkeypatch) as world:
         _service, network, index, _pending, _marker = prepare_network(world, network_db, fake_lightrag)
@@ -1014,8 +1010,6 @@ def test_mid_build_failure_reports_failed_cleans_partial_and_pauses_queries(
         "0002_network_index",
         "0003_network_default_upload",
         "0004_network_source_pending",
-        "0005_network_source_joined_via",
-        "0006_network_upload_generation",
     ]
     with prepared_world(tmp_path, monkeypatch) as world:
         _service, network, index, _pending, _marker = prepare_network(world, network_db, fake_lightrag)
@@ -1077,8 +1071,6 @@ def test_failed_cleanup_keeps_index_paused_and_next_rebuild_removes_leftovers(
         "0002_network_index",
         "0003_network_default_upload",
         "0004_network_source_pending",
-        "0005_network_source_joined_via",
-        "0006_network_upload_generation",
     ]
     with prepared_world(tmp_path, monkeypatch) as world:
         _service, network, index, _pending, _marker = prepare_network(world, network_db, fake_lightrag)
@@ -1113,8 +1105,6 @@ def test_source_supersedes_lists_and_see_also_are_filtered(tmp_path, monkeypatch
         "0002_network_index",
         "0003_network_default_upload",
         "0004_network_source_pending",
-        "0005_network_source_joined_via",
-        "0006_network_upload_generation",
     ]
     with prepared_world(tmp_path, monkeypatch) as world:
         _service, network, index, pending, _marker = prepare_network(world, network_db, fake_lightrag)
@@ -1242,8 +1232,6 @@ def test_unverified_approved_sources_are_skipped_with_derived_content(
         "0002_network_index",
         "0003_network_default_upload",
         "0004_network_source_pending",
-        "0005_network_source_joined_via",
-        "0006_network_upload_generation",
     ]
     with prepared_world(tmp_path, monkeypatch) as world:
         _service, network, index, pending, _marker = prepare_network(world, network_db, fake_lightrag)
@@ -1314,8 +1302,6 @@ def test_query_without_build_and_insert_failure_are_reported_and_paused(
         "0002_network_index",
         "0003_network_default_upload",
         "0004_network_source_pending",
-        "0005_network_source_joined_via",
-        "0006_network_upload_generation",
     ]
     with prepared_world(tmp_path, monkeypatch) as world:
         _service, network, index, _pending, _marker = prepare_network(world, network_db, fake_lightrag)
@@ -1363,8 +1349,6 @@ def test_removing_library_excludes_its_documents_and_keeps_cleanup_identity(
         "0002_network_index",
         "0003_network_default_upload",
         "0004_network_source_pending",
-        "0005_network_source_joined_via",
-        "0006_network_upload_generation",
     ]
     with prepared_world(tmp_path, monkeypatch) as world:
         service, network, index, _pending, _marker = prepare_network(world, network_db, fake_lightrag)
@@ -1373,7 +1357,7 @@ def test_removing_library_excludes_its_documents_and_keeps_cleanup_identity(
         first = index.rebuild(network["id"])
         assert first["status"] == "succeeded", first
         assert first["generation"] == 1 and first["documents_succeeded"] == 8
-        service.register_default_upload_library(network["id"], library_b)
+        assert service.default_upload_library(network["id"]) is None
         status_before = index.status(network["id"])
         build_id = status_before["latest_build"]["build_id"]
         b_documents = [
@@ -1391,7 +1375,7 @@ def test_removing_library_excludes_its_documents_and_keeps_cleanup_identity(
             "library_id": library_b,
             "removed": True,
             "mappings_removed": 2,
-            "was_default": True,
+            "was_default": False,
         }
         assert service.default_upload_library(network["id"]) is None
         status = index.status(network["id"])
@@ -1455,6 +1439,79 @@ def test_removing_library_excludes_its_documents_and_keeps_cleanup_identity(
         assert remaining == (8, 0)
 
 
+def test_removing_own_default_upload_library_is_refused_with_index_unchanged(
+    tmp_path, monkeypatch, network_db, fake_lightrag
+):
+    assert network_db.migrate() == [
+        "0001_network",
+        "0002_network_index",
+        "0003_network_default_upload",
+        "0004_network_source_pending",
+    ]
+    with prepared_world(tmp_path, monkeypatch) as world:
+        service, network, index, _pending, _marker = prepare_network(world, network_db, fake_lightrag)
+        library_a = world.libraries["a"]["id"]
+        library_b = world.libraries["b"]["id"]
+        service.register_default_upload_library(network["id"], library_b)
+        first = index.rebuild(network["id"])
+        assert first["status"] == "succeeded", first
+        status_before = index.status(network["id"])
+        libraries_before = service.list_libraries(network["id"])
+        mappings_before = service.list_mappings(network["id"])
+        default_before = service.default_upload_library(network["id"])
+        docs_before = sorted(fake_lightrag.docs)
+        inserted_before = len(fake_lightrag.inserted)
+        with network_db.admin_connect() as conn:
+            rows_before = {
+                table: conn.execute(
+                    f"SELECT * FROM public.{table} WHERE network_id = %s ORDER BY 1, 2",
+                    (network["id"],),
+                ).fetchall()
+                for table in (
+                    "network_library",
+                    "network_source",
+                    "network_index_build",
+                    "network_index_document",
+                )
+            }
+
+        with pytest.raises(NetworkError) as refused:
+            service.remove_library(network["id"], library_b)
+        assert refused.value.reason == "default-upload-library"
+        assert refused.value.detail == library_b
+
+        assert index.status(network["id"]) == status_before
+        assert service.list_libraries(network["id"]) == libraries_before
+        assert service.list_mappings(network["id"]) == mappings_before
+        assert service.default_upload_library(network["id"]) == default_before
+        assert len(fake_lightrag.inserted) == inserted_before == 8
+        assert fake_lightrag.deleted == []
+        assert sorted(fake_lightrag.docs) == docs_before
+        with network_db.admin_connect() as conn:
+            rows_after = {
+                table: conn.execute(
+                    f"SELECT * FROM public.{table} WHERE network_id = %s ORDER BY 1, 2",
+                    (network["id"],),
+                ).fetchall()
+                for table in (
+                    "network_library",
+                    "network_source",
+                    "network_index_build",
+                    "network_index_document",
+                )
+            }
+        assert rows_after == rows_before
+
+        removed = service.remove_library(network["id"], library_a)
+        assert removed["removed"] is True and removed["was_default"] is False
+        assert removed["mappings_removed"] == 3
+        assert service.default_upload_library(network["id"])["library_id"] == library_b
+        remaining = service.list_libraries(network["id"])
+        assert [(row["library_id"], row["is_default"]) for row in remaining] == [(library_b, True)]
+        status = index.status(network["id"])
+        assert all(document["library_id"] == library_b for document in status["documents"])
+
+
 def test_removing_library_is_refused_while_rebuild_is_running(
     tmp_path, monkeypatch, network_db, fake_lightrag
 ):
@@ -1463,8 +1520,6 @@ def test_removing_library_is_refused_while_rebuild_is_running(
         "0002_network_index",
         "0003_network_default_upload",
         "0004_network_source_pending",
-        "0005_network_source_joined_via",
-        "0006_network_upload_generation",
     ]
     with prepared_world(tmp_path, monkeypatch) as world:
         service, network, index, _pending, _marker = prepare_network(world, network_db, fake_lightrag)
@@ -1516,8 +1571,6 @@ def test_rebuild_collected_before_removal_drops_removed_library(
         "0002_network_index",
         "0003_network_default_upload",
         "0004_network_source_pending",
-        "0005_network_source_joined_via",
-        "0006_network_upload_generation",
     ]
     with prepared_world(tmp_path, monkeypatch) as world:
         service, network, index, _pending, _marker = prepare_network(world, network_db, fake_lightrag)
@@ -1579,8 +1632,6 @@ def test_archived_selected_library_refuses_rebuild(tmp_path, monkeypatch, networ
         "0002_network_index",
         "0003_network_default_upload",
         "0004_network_source_pending",
-        "0005_network_source_joined_via",
-        "0006_network_upload_generation",
     ]
     with prepared_world(tmp_path, monkeypatch) as world:
         _service, network, index, _pending, _marker = prepare_network(world, network_db, fake_lightrag)

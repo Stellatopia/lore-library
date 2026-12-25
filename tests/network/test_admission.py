@@ -203,8 +203,6 @@ def test_later_upload_stays_pending_until_consented_and_is_approved_once(files, 
         "0002_network_index",
         "0003_network_default_upload",
         "0004_network_source_pending",
-        "0005_network_source_joined_via",
-        "0006_network_upload_generation",
     ]
     service = service_for(files, network_db)
     network = service.create_network("admission-net")
@@ -308,8 +306,6 @@ def test_approval_refuses_stale_version_and_admits_only_confirmed_version(files,
         "0002_network_index",
         "0003_network_default_upload",
         "0004_network_source_pending",
-        "0005_network_source_joined_via",
-        "0006_network_upload_generation",
     ]
     service = service_for(files, network_db)
     network = service.create_network("stale-net")
@@ -383,8 +379,6 @@ def test_approval_refuses_content_changed_under_the_same_version(files, network_
         "0002_network_index",
         "0003_network_default_upload",
         "0004_network_source_pending",
-        "0005_network_source_joined_via",
-        "0006_network_upload_generation",
     ]
     service = service_for(files, network_db)
     network = service.create_network("content-net")
@@ -418,8 +412,6 @@ def test_removed_and_expired_sources_are_refused(files, network_db):
         "0002_network_index",
         "0003_network_default_upload",
         "0004_network_source_pending",
-        "0005_network_source_joined_via",
-        "0006_network_upload_generation",
     ]
     service = service_for(files, network_db)
     network = service.create_network("gone-net")
@@ -457,8 +449,6 @@ def test_moved_and_unreachable_sources_are_refused(files, network_db):
         "0002_network_index",
         "0003_network_default_upload",
         "0004_network_source_pending",
-        "0005_network_source_joined_via",
-        "0006_network_upload_generation",
     ]
     service = service_for(files, network_db)
     network = service.create_network("moved-net")
@@ -517,8 +507,6 @@ def test_approval_validates_inputs_and_unknown_mappings(files, network_db):
         "0002_network_index",
         "0003_network_default_upload",
         "0004_network_source_pending",
-        "0005_network_source_joined_via",
-        "0006_network_upload_generation",
     ]
     service = service_for(files, network_db)
     network = service.create_network("input-net")
@@ -570,8 +558,6 @@ def test_upload_registers_pending_once_for_zero_one_and_two_networks(files, netw
         "0002_network_index",
         "0003_network_default_upload",
         "0004_network_source_pending",
-        "0005_network_source_joined_via",
-        "0006_network_upload_generation",
     ]
     service = attach_network(files, network_db)
     network_a = service.create_network("upload-net-a")
@@ -659,8 +645,6 @@ def test_missing_network_mapping_is_backfilled_pending_without_reopening_decisio
         "0002_network_index",
         "0003_network_default_upload",
         "0004_network_source_pending",
-        "0005_network_source_joined_via",
-        "0006_network_upload_generation",
     ]
     service = attach_network(files, network_db)
     network_a = service.create_network("backfill-net-a")
@@ -715,8 +699,6 @@ def test_failed_registration_rolls_back_and_retry_fills_all_networks(files, netw
         "0002_network_index",
         "0003_network_default_upload",
         "0004_network_source_pending",
-        "0005_network_source_joined_via",
-        "0006_network_upload_generation",
     ]
     service = attach_network(files, network_db)
     network_a = service.create_network("rollback-net-a")
@@ -789,8 +771,6 @@ def test_identical_content_in_different_libraries_is_approved_separately(files, 
         "0002_network_index",
         "0003_network_default_upload",
         "0004_network_source_pending",
-        "0005_network_source_joined_via",
-        "0006_network_upload_generation",
     ]
     service = attach_network(files, network_db)
     network = service.create_network("separate-net")
@@ -839,8 +819,6 @@ def test_first_selection_still_approves_existing_sources_after_successful_upload
         "0002_network_index",
         "0003_network_default_upload",
         "0004_network_source_pending",
-        "0005_network_source_joined_via",
-        "0006_network_upload_generation",
     ]
     service = attach_network(files, network_db)
     network_a = service.create_network("normal-net-a")

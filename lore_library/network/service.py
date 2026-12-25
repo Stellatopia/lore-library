@@ -22,15 +22,13 @@ creates one ordinary personal library through the library root and records it as
 default library; later uploads reuse it by its stable id.
 
 Removing a library from one network removes that network's approved and pending source mappings
-and its membership (including any default upload binding) in one transaction. Other networks'
-memberships and decisions and the personal library itself are untouched. A network whose index is
-rebuilding refuses the removal until the build ends, and repeating the removal changes nothing.
-When the removed library was the network's default upload library, the next valid upload creates
-a new ordinary personal library under the next generated name; the removed personal library and
-its sources stay untouched.
+and its membership in one transaction. Other networks' memberships and decisions and the
+personal library itself are untouched. A network whose index is rebuilding refuses the removal
+until the build ends, and repeating the removal changes nothing. While the network exists its
+default upload library cannot be removed from it (``default-upload-library``); another network
+that merely selects and maps that library may remove its ordinary association.
 """
 
-import hashlib
 from datetime import UTC
 from uuid import UUID, uuid4
 
@@ -112,18 +110,6 @@ def _same_snapshot(mapping, live):
 
 def _instant(value):
     return value.astimezone(UTC).isoformat(timespec="microseconds").replace("+00:00", "Z")
-
-
-def upload_library_name(network, generation):
-    """The deterministic personal-library name of an upload library generation.
-
-    Generation 0 keeps ``upload-<network uuid>``; later generations use a short digest of the
-    network and generation, because the name is a library-directory name of at most 39 chars.
-    """
-    if generation == 0:
-        return f"upload-{network.hex}"
-    digest = hashlib.sha256(f"{network.hex}:{generation}".encode()).hexdigest()[:24]
-    return f"upload-{digest}-g{generation}"
 
 
 def _mapping(row):
@@ -280,15 +266,14 @@ class NetworkService:
     def remove_library(self, network_id, library_id):
         """Remove the selected ``library_id`` from the network and drop its source mappings.
 
-        Approved and pending mappings and the membership are removed in one transaction, which
-        also clears the network's default upload binding when it pointed at this library. The
+        Approved and pending mappings and the membership are removed in one transaction. The
         personal library and every other network's memberships and mappings are untouched.
-        Repeating the call, or naming a library the network does not select, changes nothing and
-        reports ``removed`` false. While the network index is rebuilding the call is refused with
-        ``build-in-progress`` so a build that read the library earlier cannot publish it after
-        the removal commits. Removing the network's default upload library advances its upload
-        library generation so the next valid upload creates a new ordinary personal library
-        instead of reusing the removed one.
+        Removing the network's own default upload library is refused with
+        ``default-upload-library`` and changes nothing; another network that only associates it
+        may remove its membership. Repeating the call, or naming a library the network does not
+        select, changes nothing and reports ``removed`` false. While the network index is
+        rebuilding the call is refused with ``build-in-progress`` so a build that read the
+        library earlier cannot publish it after the removal commits.
         """
         network = _network_uuid(network_id)
         library_id = _library_id(library_id)
@@ -311,6 +296,8 @@ class NetworkService:
                     "mappings_removed": 0,
                     "was_default": False,
                 }
+            if membership[0]:
+                raise NetworkError("default-upload-library", library_id)
             build = conn.execute(
                 "SELECT status FROM public.network_index_build "
                 "WHERE network_id = %s ORDER BY generation DESC LIMIT 1",
@@ -327,18 +314,12 @@ class NetworkService:
                 "DELETE FROM public.network_library WHERE network_id = %s AND library_id = %s",
                 (network, library_id),
             )
-            if membership[0]:
-                conn.execute(
-                    "UPDATE public.network "
-                    "SET upload_library_generation = upload_library_generation + 1 WHERE id = %s",
-                    (network,),
-                )
         return {
             "network_id": str(network),
             "library_id": library_id,
             "removed": True,
             "mappings_removed": len(removed),
-            "was_default": membership[0],
+            "was_default": False,
         }
 
     def refresh(self, network_id, library_id=None):
@@ -613,15 +594,12 @@ class NetworkService:
 
         The network row is locked for the transaction, so concurrent first uploads create one
         ordinary personal library and every caller gets that same stable id. Without a default,
-        the library is made through the library root with the generated name
-        ``upload_library_name(network, generation)`` (``upload-<network uuid>`` first, a
-        deterministic digest name after a default upload library was removed) and title from
-        the network name, then recorded as the selected default in one transaction; a user
-        library of a similar name is never taken over. A failure to record it raises
-        ``upload-library-unregistered`` naming the created library, records no default and
-        deletes nothing; the generation is unchanged, so retrying still refuses an orphan
-        library with ``library-exists``. The library already bound is checked through the
-        open-library accessor, so an archived or missing one is refused rather than replaced.
+        the library is made through the library root with the generated name ``upload-<network
+        uuid>`` and title from the network name, then recorded as the selected default in one
+        transaction; a user library of a similar name is never taken over. A failure to record
+        it raises ``upload-library-unregistered`` naming the created library, records no default
+        and deletes nothing. The library already bound is checked through the open-library
+        accessor, so an archived or missing one is refused rather than replaced.
         """
         network = _network_uuid(network_id)
         created = None
@@ -629,8 +607,7 @@ class NetworkService:
             try:
                 with conn.transaction():
                     row = conn.execute(
-                        "SELECT name, upload_library_generation FROM public.network WHERE id = %s FOR UPDATE",
-                        (network,),
+                        "SELECT name FROM public.network WHERE id = %s FOR UPDATE", (network,)
                     ).fetchone()
                     if row is None:
                         raise NetworkError("network-not-found", str(network))
@@ -649,8 +626,7 @@ class NetworkService:
                     else:
                         if self.hub is None:
                             raise NetworkError("upload-unavailable", "the service holds no library root")
-                        generation = row[1]
-                        name = upload_library_name(network, generation)
+                        name = f"upload-{network.hex}"
                         library = self.hub.create(name=name, title=f"{row[0]} 上传库")
                         try:
                             library_id = library.config()["wiki_id"]
