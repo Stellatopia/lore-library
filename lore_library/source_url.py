@@ -13,9 +13,7 @@ name up again; TLS still uses the URL host name for SNI and certificate checks. 
 import inspect
 import ipaddress
 import posixpath
-import select
 import socket
-import ssl
 import time
 import unicodedata
 from dataclasses import dataclass
@@ -147,68 +145,6 @@ def check_host(url):
     return addresses
 
 
-class _FixedStream(httpcore.NetworkStream):
-    """The socket stream of one connection to an approved address. TLS is still set up with the
-    URL host name, so SNI and certificate verification use it rather than the address."""
-
-    def __init__(self, sock):
-        self._sock = sock
-
-    def read(self, max_bytes, timeout=None):
-        try:
-            self._sock.settimeout(timeout)
-            return self._sock.recv(max_bytes)
-        except TimeoutError:
-            raise httpcore.ReadTimeout("timed out") from None
-        except OSError as error:
-            raise httpcore.ReadError(str(error)) from None
-
-    def write(self, buffer, timeout=None):
-        try:
-            self._sock.settimeout(timeout)
-            view = memoryview(buffer)
-            while view:
-                sent = self._sock.send(view)
-                if sent == 0:
-                    raise OSError("socket connection broken")
-                view = view[sent:]
-        except TimeoutError:
-            raise httpcore.WriteTimeout("timed out") from None
-        except OSError as error:
-            raise httpcore.WriteError(str(error)) from None
-
-    def close(self):
-        self._sock.close()
-
-    def start_tls(self, ssl_context, server_hostname=None, timeout=None):
-        try:
-            self._sock.settimeout(timeout)
-            sock = ssl_context.wrap_socket(self._sock, server_hostname=server_hostname)
-        except TimeoutError:
-            self.close()
-            raise httpcore.ConnectTimeout("timed out") from None
-        except OSError as error:
-            self.close()
-            raise httpcore.ConnectError(str(error)) from None
-        return _FixedStream(sock)
-
-    def get_extra_info(self, info):
-        if info == "ssl_object" and isinstance(self._sock, ssl.SSLSocket):
-            return self._sock
-        if info == "client_addr":
-            return self._sock.getsockname()
-        if info == "server_addr":
-            return self._sock.getpeername()
-        if info == "socket":
-            return self._sock
-        if info == "is_readable":
-            try:
-                return bool(select.select([self._sock], [], [], 0)[0])
-            except (OSError, ValueError):
-                return True
-        return None
-
-
 class _PinnedBackend(httpcore.NetworkBackend):
     """Connects only to the addresses checked for one hop, in order, without looking the host
     name up again. The handshake name remains the URL host: httpcore passes ``host`` here only to
@@ -226,30 +162,25 @@ class _PinnedBackend(httpcore.NetworkBackend):
             raise httpcore.ConnectError("没有已检查的地址可连接")
         failures = []
         all_timeouts = True
+        backend = httpcore.SyncBackend()
         for address in self._addresses:
             if not isinstance(address, (ipaddress.IPv4Address, ipaddress.IPv6Address)):
                 failures.append(f"{address!r}: 不是 IP 地址")
                 all_timeouts = False
                 continue
-            family = socket.AF_INET6 if address.version == 6 else socket.AF_INET
-            sockaddr = (str(address), port, 0, 0) if family == socket.AF_INET6 else (str(address), port)
-            sock = socket.socket(family, socket.SOCK_STREAM)
             try:
-                sock.settimeout(timeout)
-                sock.connect(sockaddr)
-                for option in socket_options or ():
-                    sock.setsockopt(*option)
-                sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
-            except TimeoutError:
+                return backend.connect_tcp(
+                    str(address),
+                    port,
+                    timeout=timeout,
+                    local_address=None,
+                    socket_options=socket_options,
+                )
+            except httpcore.ConnectTimeout:
                 failures.append(f"{address}: timed out")
-                sock.close()
-                continue
-            except OSError as error:
+            except httpcore.ConnectError as error:
                 failures.append(f"{address}: {error}")
-                sock.close()
                 all_timeouts = False
-                continue
-            return _FixedStream(sock)
         reason = "；".join(failures) or "没有可用地址"
         if all_timeouts:
             raise httpcore.ConnectTimeout(reason)
