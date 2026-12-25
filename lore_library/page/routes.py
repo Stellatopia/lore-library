@@ -131,6 +131,7 @@ NETWORK_STATUS = {
     "network-not-found": 404,
     "mapping-not-found": 404,
     "library-not-selected": 409,
+    "default-upload-library": 409,
     "version-changed": 409,
     "source-changed": 409,
     "source-moved": 409,
@@ -1819,6 +1820,31 @@ def network_upload_feedback(runtime, labels, network_id, params):
     }
 
 
+def network_remove_feedback(runtime, hub, network_id, params):
+    """The cleanup state of a library this page removed or tried to remove (issue #465).
+
+    The state is read from the recorded document rows, so a refresh shows the same outcome with
+    its per-item errors and durations. A library the network selects again reports no rows.
+    """
+    library_id = params.get("removed")
+    if not library_id or runtime.index is None:
+        return None
+    try:
+        documents = runtime.index.removed_library_cleanup(network_id, library_id)
+    except NetworkError:
+        documents = []
+    outcome = params.get("outcome")
+    if not documents and outcome != "none":
+        return None
+    labels = library_labels(hub, [library_id])
+    return {
+        "library_id": library_id,
+        "label": labels.get(library_id, library_id),
+        "documents": documents,
+        "outcome": outcome,
+    }
+
+
 @pages.get("/page/networks/{network_id}")
 async def network_management_page(request: Request, network_id: str):
     runtime = await run_in_threadpool(network_runtime, request)
@@ -1827,6 +1853,9 @@ async def network_management_page(request: Request, network_id: str):
     data = await run_in_threadpool(network_page_data, runtime, request.app.state.hub, network_id)
     feedback = await run_in_threadpool(
         network_upload_feedback, runtime, data["labels"], network_id, request.query_params
+    )
+    remove_feedback = await run_in_threadpool(
+        network_remove_feedback, runtime, request.app.state.hub, network_id, request.query_params
     )
     return html(
         views.network_page(
@@ -1839,6 +1868,7 @@ async def network_management_page(request: Request, network_id: str):
             approved=data["approved"],
             index_error=runtime.lightrag_error if runtime.index is None else None,
             upload_feedback=feedback,
+            remove_feedback=remove_feedback,
         )
     )
 
@@ -1934,6 +1964,68 @@ async def network_rebuild_page(request: Request, network_id: str):
         )
     await run_in_threadpool(runtime.index.rebuild, network_id)
     return RedirectResponse(f"/page/networks/{network_id}", status_code=303)
+
+
+def _lightrag_unavailable():
+    return html(
+        views.error_page(
+            503,
+            "lightrag-unconfigured",
+            "LightRAG 未配置，无法清理本网的索引副本",
+        ),
+        503,
+    )
+
+
+@pages.get("/page/networks/{network_id}/libraries/{library_id}/remove")
+async def network_remove_library_confirm_page(request: Request, network_id: str, library_id: str):
+    """The confirmation of removing one ordinary associated library (issue #465)."""
+    runtime = await run_in_threadpool(network_runtime, request)
+    if runtime is None:
+        return network_unavailable()
+    members = await run_in_threadpool(runtime.service.list_libraries, network_id)
+    membership = next((one for one in members if one["library_id"] == library_id), None)
+    if membership is None:
+        return network_problem_response(NetworkError("library-not-selected", library_id))
+    if membership["is_default"]:
+        return network_problem_response(NetworkError("default-upload-library", library_id))
+    labels = await run_in_threadpool(library_labels, request.app.state.hub, [library_id])
+    network = await run_in_threadpool(runtime.service.get_network, network_id)
+    return html(views.network_remove_confirm_page(network, library_id, labels.get(library_id, library_id)))
+
+
+@pages.post("/page/networks/{network_id}/libraries/{library_id}/remove")
+async def network_remove_library_page(request: Request, network_id: str, library_id: str):
+    runtime = await run_in_threadpool(network_runtime, request)
+    if runtime is None:
+        return network_unavailable()
+    if runtime.index is None:
+        return _lightrag_unavailable()
+    try:
+        result = await run_in_threadpool(runtime.index.remove_library, network_id, library_id)
+    except NetworkError as error:
+        return network_problem_response(error)
+    outcome = "removed" if result["removed"] else "none"
+    query = urlencode({"removed": library_id, "outcome": outcome})
+    return RedirectResponse(f"/page/networks/{network_id}?{query}", status_code=303)
+
+
+@pages.post("/page/networks/{network_id}/cleanup")
+async def network_cleanup_page(request: Request, network_id: str):
+    """Retry the cleanup of a removed library's remaining index documents (issue #465)."""
+    runtime = await run_in_threadpool(network_runtime, request)
+    if runtime is None:
+        return network_unavailable()
+    if runtime.index is None:
+        return _lightrag_unavailable()
+    form = await form_text(request)
+    library_id = form.get("library_id") or ""
+    try:
+        await run_in_threadpool(runtime.index.cleanup_removed_library, network_id, library_id)
+    except NetworkError as error:
+        return network_problem_response(error)
+    query = urlencode({"removed": library_id})
+    return RedirectResponse(f"/page/networks/{network_id}?{query}", status_code=303)
 
 
 @pages.get("/page/networks/{network_id}/graph")

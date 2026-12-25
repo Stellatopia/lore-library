@@ -58,7 +58,7 @@ from lore_library.citations import parse_article, verify_article
 from lore_library.config import connect_database
 from lore_library.library_disk import LibraryError
 from lore_library.network.lightrag import LightRAGError
-from lore_library.network.service import NetworkError, NetworkService
+from lore_library.network.service import NetworkError, NetworkService, _library_id
 
 RELATIONS_FILE = "lore/relations.jsonl"
 CHUNK_SEPARATOR = "<SEP>"
@@ -418,6 +418,27 @@ class NetworkIndexService:
         with connect_database(self.conninfo) as conn:
             _require_network(conn, network)
         return self._cleanup_library_documents(network, library_id)
+
+    def removed_library_cleanup(self, network_id, library_id):
+        """The recorded index documents of ``library_id`` in this network, for the page's cleanup
+        view (issue #465).
+
+        A library the network selects again is reported as empty: its documents belong to the
+        current build, not to a removal. Every row keeps its ``deleted_at``, ``cleanup_error``
+        and ``cleanup_ms`` so the page can show what finished, what failed and how long it took.
+        """
+        network = network_uuid(network_id)
+        library_id = _library_id(library_id)
+        with connect_database(self.conninfo) as conn:
+            _require_network(conn, network)
+            if library_id in _selected_libraries(conn, network):
+                return []
+            rows = conn.execute(
+                f"SELECT {DOCUMENT_COLUMNS} FROM public.network_index_document "
+                "WHERE network_id = %s AND library_id = %s ORDER BY generation, item_key",
+                (network, library_id),
+            ).fetchall()
+        return [_document(row) for row in rows]
 
     def _cleanup_library_documents(self, network, library_id):
         with connect_database(self.conninfo) as conn:

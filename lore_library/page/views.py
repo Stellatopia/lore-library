@@ -1707,6 +1707,75 @@ def _network_upload_section(base, feedback):
     )
 
 
+def network_remove_confirm_page(network, library_id, label):
+    """The confirmation of removing one ordinary associated library (issue #465): what happens
+    to the network, the originals and the other networks, the confirm form and the way back."""
+    base = f"/page/networks/{escape(network['id'])}"
+    content = (
+        f"<h1>解除关联：{escape(label)}</h1>\n"
+        f'<p class="network-id">知识网：{_link(network["name"], base)}</p>\n'
+        '<section class="remove-confirm">\n'
+        '<ul class="remove-warning">\n'
+        "<li>这个库不再出现在本知识网，本网索引里它的副本会被逐项清理。</li>\n"
+        "<li>不会删除个人库里的原件，也不影响其他知识网对这个库的关联。</li>\n"
+        "</ul>\n"
+        f'<form method="post" action="{base}/libraries/{escape(library_id)}/remove" class="form" '
+        'data-waiting="#network-remove-waiting">\n'
+        '<label><input type="checkbox" name="confirm" value="yes" required> '
+        "我确认解除这个库与本网的关联</label>\n"
+        '<button type="submit">确认解除关联</button>\n'
+        '<span id="network-remove-waiting" class="waiting"></span>\n'
+        "</form>\n"
+        f'<p class="back-row">{_link("取消，回到知识网", base)}</p>\n'
+        "</section>"
+    )
+    return document(f"解除关联：{label}", content)
+
+
+def _network_removed_section(base, feedback):
+    """The cleanup outcome of a removed library: per-item state, durations and a retry form."""
+    if feedback is None:
+        return ""
+    label = feedback["label"]
+    if feedback.get("outcome") == "none" and not feedback["documents"]:
+        return (
+            '<section class="network-removed">\n<h2>解除关联</h2>\n'
+            f'<p class="empty">{escape(label)} 不在本网络的关联里，没有改动。</p>\n</section>'
+        )
+    documents = feedback["documents"]
+    if not documents:
+        return ""
+    deleted = [one for one in documents if one["deleted_at"] is not None]
+    failed = [one for one in documents if one["deleted_at"] is None and one["cleanup_error"]]
+    waiting = [one for one in documents if one["deleted_at"] is None and not one["cleanup_error"]]
+    elapsed = sum(one["cleanup_ms"] or 0 for one in deleted)
+    lines = [
+        f'<p class="removed-summary">索引副本清理：已清理 {escape(len(deleted))}/'
+        f"{escape(len(documents))}，耗时合计 {escape(elapsed)} ms。</p>"
+    ]
+    for one in failed:
+        lines.append(
+            '<p class="removed-failed">清理失败：'
+            f"{escape(one['path'])}（{escape(one['cleanup_error'])}，"
+            f"{escape(one['cleanup_ms'])} ms）</p>"
+        )
+    if waiting:
+        lines.append(f'<p class="removed-waiting">还有 {escape(len(waiting))} 项待清理。</p>')
+    if failed or waiting:
+        lines.append(
+            f'<form method="post" action="{base}/cleanup" class="form">\n'
+            f'<input type="hidden" name="library_id" value="{escape(feedback["library_id"])}">\n'
+            '<button type="submit">重试未清理的项</button>\n'
+            "</form>"
+        )
+    else:
+        lines.append('<p class="removed-done">清理完成，本网的检索不会再出现它的内容。</p>')
+    return (
+        '<section class="network-removed">\n<h2>已解除关联：'
+        f"{escape(label)}</h2>\n" + "\n".join(lines) + "\n</section>"
+    )
+
+
 def network_page(
     network,
     labels,
@@ -1718,6 +1787,7 @@ def network_page(
     approved=(),
     index_error=None,
     upload_feedback=None,
+    remove_feedback=None,
 ):
     """The management page of one knowledge network: its libraries, pending sources, the index
     state and the form that goes to the home page to search this network."""
@@ -1735,15 +1805,24 @@ def network_page(
     )
     library_rows = []
     for library in selected:
-        default_badge = (
-            ' <span class="badge default-upload">默认上传库</span>' if library.get("is_default") else ""
-        )
+        if library.get("is_default"):
+            default_badge = (
+                ' <span class="badge default-upload">默认上传库</span>'
+                ' <span class="default-upload-fixed">默认上传库，不能解除关联</span>'
+            )
+            remove_entry = ""
+        else:
+            default_badge = ""
+            remove_entry = (
+                f' <a class="library-remove" href="{base}/libraries/'
+                f'{escape(library["library_id"])}/remove">解除关联</a>'
+            )
         library_rows.append(
             '<li class="network-library">'
             f'<span class="library-title">{escape(library["label"])}</span> '
             f'<span class="badge approved">已批准 {escape(library["approved"])} 篇</span> '
             f'<span class="badge pending">待审 {escape(library["pending"])} 篇</span>'
-            f"{default_badge}"
+            f"{default_badge}{remove_entry}"
             "</li>"
         )
     libraries_listing = (
@@ -1838,6 +1917,7 @@ def network_page(
         '<section class="network-libraries-section">\n<h2>关联库</h2>\n'
         f"{libraries_listing}\n{default_line}\n{add_library}\n{refresh}\n</section>\n"
         f"{_network_upload_section(base, upload_feedback)}\n"
+        f"{_network_removed_section(base, remove_feedback)}\n"
         f"{pending_section}\n"
         f"{approved_section}\n"
         '<section class="network-index">\n<h2>索引更新</h2>\n'
