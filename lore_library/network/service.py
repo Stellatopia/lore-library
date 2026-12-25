@@ -179,6 +179,25 @@ class NetworkService:
         if conn.execute("SELECT 1 FROM public.network WHERE id = %s", (network_id,)).fetchone() is None:
             raise NetworkError("network-not-found", str(network_id))
 
+    def list_networks(self):
+        """Every network, oldest first."""
+        with connect_database(self.conninfo) as conn:
+            rows = conn.execute(
+                "SELECT id::text, name, created_at FROM public.network ORDER BY created_at, name"
+            ).fetchall()
+        return [{"id": row[0], "name": row[1], "created_at": _instant(row[2])} for row in rows]
+
+    def get_network(self, network_id):
+        """One network by id, ``network-not-found`` when no network has it."""
+        network = _network_uuid(network_id)
+        with connect_database(self.conninfo) as conn:
+            row = conn.execute(
+                "SELECT id::text, name, created_at FROM public.network WHERE id = %s", (network,)
+            ).fetchone()
+        if row is None:
+            raise NetworkError("network-not-found", str(network))
+        return {"id": row[0], "name": row[1], "created_at": _instant(row[2])}
+
     # -- selecting libraries and mapping sources ------------------------------------------
 
     def select_library(self, network_id, library_id):

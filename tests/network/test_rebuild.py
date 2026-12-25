@@ -3,7 +3,7 @@
 Real isolated PostgreSQL (a temporary database and least-privilege login per test, over the test
 migration authority) and real ``files`` storage in a temporary directory, with a local HTTP
 stand-in for the LightRAG public API (``/documents/text``, ``/documents/track_status/{track_id}``,
-``/documents/delete_document`` and ``/query/data``). No real LightRAG, model, vector or Docker
+``/documents/delete_document``, ``/query/data`` and ``/graphs``). No real LightRAG, model, vector or Docker
 service is called; the stand-in mirrors the response shapes read from LightRAG v1.5.8.
 """
 
@@ -19,7 +19,7 @@ import time
 from contextlib import contextmanager
 from datetime import date
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from urllib.parse import quote, unquote
+from urllib.parse import parse_qs, quote, unquote, urlsplit
 from uuid import uuid4
 
 import psycopg
@@ -149,6 +149,11 @@ class FakeLightRAG:
         self.process_after = 1
         self.delay = 0.0
         self.fail_next_insert = False
+        self.graph_nodes = []
+        self.graph_edges = []
+        self.graph_truncated = False
+        self.fail_graph = False
+        self.graph_requests = []
         self._track_counter = 0
         self._server = None
         self._thread = None
@@ -239,6 +244,8 @@ class FakeLightRAG:
                 self._insert(request)
             elif method == "GET" and path.startswith("/documents/track_status/"):
                 self._track(request, unquote(path.rsplit("/", 1)[-1]))
+            elif method == "GET" and path == "/graphs":
+                self._graph(request)
             elif method == "DELETE" and path == "/documents/delete_document":
                 self._delete(request)
             elif method == "POST" and path == "/query/data":
@@ -341,6 +348,22 @@ class FakeLightRAG:
                 "documents": [document],
                 "total_count": 1,
                 "status_summary": {status: 1},
+            },
+        )
+
+    def _graph(self, request):
+        parts = urlsplit(request.path)
+        self.graph_requests.append({key: values[0] for key, values in parse_qs(parts.query).items()})
+        if self.fail_graph:
+            self._send(request, 500, {"detail": "synthetic graph failure"})
+            return
+        self._send(
+            request,
+            200,
+            {
+                "nodes": self.graph_nodes,
+                "edges": self.graph_edges,
+                "is_truncated": self.graph_truncated,
             },
         )
 

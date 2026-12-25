@@ -417,3 +417,67 @@ body {
     padding: 0 0 1rem;
   }
 }
+
+.top .sections {
+  margin-left: 1rem;
+}
+
+.top .sections a {
+  margin-right: 0.75rem;
+}
+
+.network,
+.pending-source,
+.graph-node {
+  border: 1px solid var(--line);
+  border-radius: 0.25rem;
+  margin: 0.75rem 0;
+  padding: 0.5rem 1rem;
+}
+
+.network-id,
+.pending-path,
+.pending-library,
+.graph-labels,
+.graph-sources,
+.edge-sources,
+.form-note {
+  color: var(--muted);
+}
+
+.graph-nodes {
+  display: grid;
+  gap: 1rem;
+}
+
+.graph-neighbors {
+  list-style: none;
+  padding-left: 0;
+}
+
+.graph-edge {
+  border-top: 1px solid var(--line);
+  padding: 0.35rem 0;
+}
+
+.edge-neighbor,
+.edge-relation,
+.edge-sources {
+  display: block;
+}
+
+.index-state.ready,
+.graph-state.ready {
+  color: var(--ok);
+}
+
+.index-state.failed,
+.graph-state.failed,
+.index-error {
+  color: var(--failed);
+}
+
+.network-preselected {
+  border: 1px solid var(--line);
+  padding: 0.3rem 0.6rem;
+}
