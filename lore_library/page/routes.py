@@ -1660,6 +1660,7 @@ def network_page_data(runtime, hub, network_id):
             "label": labels.get(item["library_id"], item["library_id"]),
             "approved": approved_counts.get(item["library_id"], 0),
             "pending": pending_counts.get(item["library_id"], 0),
+            "is_default": item["is_default"],
         }
         for item in selected_records
     ]
@@ -1676,6 +1677,7 @@ def network_page_data(runtime, hub, network_id):
         "selected": selected,
         "choices": choices,
         "pending": pending,
+        "approved": [mapping for mapping in mappings if mapping["status"] == "approved"],
         "status": status,
     }
 
@@ -1829,6 +1831,7 @@ async def network_management_page(request: Request, network_id: str):
             data["choices"],
             data["pending"],
             data["status"],
+            approved=data["approved"],
             index_error=runtime.lightrag_error if runtime.index is None else None,
             upload_feedback=feedback,
         )
