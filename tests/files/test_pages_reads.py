@@ -210,11 +210,16 @@ def test_the_backlog_shows_a_plan_fault_for_the_article_it_names(env):
     assert "flagged-article-missing: flagged" in page.text
 
 
-def test_the_backlog_page_of_an_empty_library_says_none(env):
+@pytest.mark.parametrize(
+    ("page", "marker", "empty_count"),
+    [("backlog", '<p class="empty">没有', 3), ("relations", '<p class="empty">没有</p>', 4)],
+    ids=["backlog", "relations"],
+)
+def test_an_empty_library_page_says_none(env, page, marker, empty_count):
     client, library_id, *_ = env
-    response = client.get(f"/page/libraries/{library_id}/backlog")
+    response = client.get(f"/page/libraries/{library_id}/{page}")
     assert response.status_code == 200, response.text
-    assert response.text.count('<p class="empty">没有') == 3
+    assert response.text.count(marker) == empty_count
 
 
 def test_the_relations_page_groups_the_kinds_into_tables(env):
@@ -242,13 +247,6 @@ def test_the_relations_page_groups_the_kinds_into_tables(env):
     assert "raw/articles/x.md" in page
     assert f'href="/page/libraries/{library_id}/view?path=raw%2Farticles%2Fx.md"' not in page
     assert page.count('<p class="empty">没有</p>') == 2
-
-
-def test_the_relations_page_of_a_library_without_the_file_says_none(env):
-    client, library_id, *_ = env
-    response = client.get(f"/page/libraries/{library_id}/relations")
-    assert response.status_code == 200, response.text
-    assert response.text.count('<p class="empty">没有</p>') == 4
 
 
 def test_the_index_status_page_only_reads(env):

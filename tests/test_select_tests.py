@@ -318,22 +318,21 @@ def test_renaming_a_module_across_directories_selects_old_and_new_locations(repo
     assert "lore_library/c.py" in result.stdout
 
 
-def test_deleting_a_test_module_selects_the_existing_tests_that_import_it(repo):
+@pytest.mark.parametrize(
+    ("removed", "importers"),
+    [
+        ("tests/test_a.py", ["tests/test_user.py"]),
+        ("tests/helper.py", ["tests/test_a.py"]),
+    ],
+    ids=["test-module", "support-helper"],
+)
+def test_deleting_a_removed_file_selects_its_importers(repo, removed, importers):
     repo, map_path = repo
-    git(repo, "rm", "-q", "tests/test_a.py")
-    git(repo, "commit", "-qm", "delete test_a")
+    git(repo, "rm", "-q", removed)
+    git(repo, "commit", "-qm", f"delete {removed}")
     result = run(repo, map_path, "HEAD~1...HEAD")
     assert result.returncode == 0, result.stdout + result.stderr
-    assert selected_lines(result.stdout) == ["tests/test_user.py"]
-
-
-def test_deleting_a_test_helper_uses_the_support_list(repo):
-    repo, map_path = repo
-    git(repo, "rm", "-q", "tests/helper.py")
-    git(repo, "commit", "-qm", "delete helper")
-    result = run(repo, map_path, "HEAD~1...HEAD")
-    assert result.returncode == 0, result.stdout + result.stderr
-    assert selected_lines(result.stdout) == ["tests/test_a.py"]
+    assert selected_lines(result.stdout) == importers
 
 
 def test_deleting_an_unmapped_file_is_reported_with_exit_code_three(repo):
