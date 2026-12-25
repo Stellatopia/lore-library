@@ -1186,3 +1186,55 @@ def test_lightrag_outage_leaves_the_personal_library_and_its_ask_usable(
         assert body_json["references"][0]["source_id"] == source["id"]
         assert body_json["references"][0]["library_id"] == library_id
         check_reference(world, body_json["references"][0])
+
+
+# -- the graph verifier reuses the query layer's live checks (issue #533) ----------------
+
+
+def test_graph_verifier_drops_expired_source_with_its_wiki_and_relations(
+    tmp_path, monkeypatch, network_db, fake_lightrag
+):
+    from test_rebuild import add_shared_topic
+
+    assert network_db.migrate() == [
+        "0001_network",
+        "0002_network_index",
+        "0003_network_default_upload",
+        "0004_network_source_pending",
+        "0005_network_source_joined_via",
+        "0006_network_source_approval",
+    ]
+    with prepared_world(tmp_path, monkeypatch) as world:
+        add_shared_topic(world.client, world.libraries["a"]["id"], world.sources["a"]["shared-notes.md"], "a")
+        setup = build_network(world, network_db, fake_lightrag)
+        documents = setup["documents"]
+        assert {"raw", "wiki", "relations"} <= {document["kind"] for document in documents}
+        query = NetworkQueryService(
+            network_db.runtime_dsn, world.client.app.state.libraries, setup["lightrag"]
+        )
+        verify = query.graph_verifier(setup["network"]["id"])
+        assert all(verify(document["file_source"]) for document in documents)
+
+        # Expire raw A: its own document, the wiki citing it and the relation rows recomputed
+        # from the library all stop verifying, while B's documents stay verifiable.
+        source = world.sources["a"]["shared-notes.md"]
+        expired = world.client.post(
+            f"{COLLECTION}/{world.libraries['a']['id']}/sources/{source['id']}/expire", json={}
+        )
+        assert expired.status_code == 200, expired.text
+        verify = query.graph_verifier(setup["network"]["id"])
+        verdicts = {document["file_source"]: verify(document["file_source"]) for document in documents}
+        a_id = world.libraries["a"]["id"]
+        for document in documents:
+            # Only what the expired source proves stops verifying: its own raw document, the
+            # wiki citing it and the relation rows recomputed without it. Library A's other
+            # raw document and every document of library B still verify.
+            stale = document["kind"] in ("wiki", "relations") or document.get("source_id") == source["id"]
+            expected = not (document["library_id"] == a_id and stale)
+            assert verdicts[document["file_source"]] is expected, (
+                document["kind"],
+                verdicts[document["file_source"]],
+                expected,
+            )
+        # The verifier reuses its one build read and one cache across calls.
+        assert verify(documents[0]["file_source"]) is verdicts[documents[0]["file_source"]]

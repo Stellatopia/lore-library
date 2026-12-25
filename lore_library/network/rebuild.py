@@ -437,6 +437,17 @@ class NetworkIndexService:
 
     # -- what is fed --------------------------------------------------------------------------
 
+    def library_items(self, library_id, mappings):
+        """The items one library's current state yields for the given approved mappings.
+
+        The read-only part of a build collect: raw documents are re-verified against the
+        mapping, articles against their citations, and the relation rows are recomputed from
+        what survives (issue #533). Nothing is written.
+        """
+        items, _skipped = [], []
+        self._collect_library(library_id, mappings, items, _skipped)
+        return items
+
     def _collect(self, network_id):
         selected = self.network.list_libraries(network_id)
         approved = self.network.list_mappings(network_id, status="approved")
