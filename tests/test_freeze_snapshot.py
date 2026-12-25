@@ -325,10 +325,10 @@ def test_snapshot_refuses_a_missing_branch_and_unreadable_json(setup, tmp_path):
         "--commit",
         setup.feature,
         "--integration-branch",
-        "minion/missing",
+        "feature/knowledge-network",
     )
     assert missing.returncode == 1
-    assert "找不到分支 minion/missing" in missing.stderr
+    assert "找不到分支 feature/knowledge-network" in missing.stderr
     assert not setup.out.exists()
     assert not setup.log.exists()
 

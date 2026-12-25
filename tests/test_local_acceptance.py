@@ -684,7 +684,10 @@ def test_a_wrong_phase_two_source_branch_tip_is_refused(local_repo_phase2):
     result = run_script(local_repo_phase2)
 
     assert result.returncode == EXIT_ERROR
-    assert "错误" in result.stderr
+    assert (
+        "错误：refs/heads/feature/knowledge-network 应为 "
+        f"{local_repo_phase2.source}，实际为 {local_repo_phase2.target}"
+    ) in result.stderr
     assert calls_of(local_repo_phase2) == []
 
 

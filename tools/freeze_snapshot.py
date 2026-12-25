@@ -269,9 +269,9 @@ def phase_of(branch):
 
 
 def record(root, commit_ref, integration_branch, main_branch):
+    require_source_branch(integration_branch)
     commit = resolve_commit(root, commit_ref)
     integration_ref, integration_commit = resolve_branch(root, integration_branch)
-    require_source_branch(integration_branch)
     main_ref, main_commit = resolve_branch(root, main_branch)
     integration_ahead = count_commits(root, main_commit, integration_commit)
     main_ahead = count_commits(root, integration_commit, main_commit)
