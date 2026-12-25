@@ -11,8 +11,11 @@ concept with a different identifier never fills an edge in.
 
 ``one_hop`` reads one explicit step; ``shortest_paths`` walks those same steps layer by layer under
 a hop ceiling, an expansion budget and a result budget. Directions are preserved as the original
-relation wrote them. This module reads no library, builds no persistent index, merges no entities
-across libraries, recurses nowhere, and calls no HTTP endpoint, model or page.
+relation wrote them. ``path_inference`` marks an already chosen ordered path and each of its
+prefixes with where the first model pairing entered the path (issue #520), without walking,
+reading evidence anew or calling a model. This module reads no library, builds no persistent
+index, merges no entities across libraries, recurses nowhere, and calls no HTTP endpoint, model
+or page.
 """
 
 from collections.abc import Iterable, Mapping
@@ -153,6 +156,85 @@ def shortest_paths(start_ids, relations, *, max_hops, expansion_budget, result_b
         frontier = next_frontier
         depth += 1
     return result
+
+
+def path_inference(path, judgements):
+    """Mark each retained prefix of one chosen path with its first model-paired hop (issue #520).
+
+    ``path`` is one already selected ordered edge sequence, each edge shaped like a step of
+    ``one_hop``. ``judgements`` holds the per-edge determinations, aligned by position with
+    ``path``. A determination is a mapping whose ``inferred_here`` says explicitly, as a real
+    boolean, whether entering that edge depended on a model pairing; when true it must carry the
+    pairing basis as a non-blank string under ``basis``, taken only from that field of the
+    judgement itself and never from the relation's provenance or edge fields.
+
+    A direct hit is hop 0. Each edge with its own provenance advances the hop number by one; an
+    entry that is not such a relation, such as a word-sense display, adds no hop and is never
+    marked as an inference step or as a continuation of one. Every retained prefix is returned as
+    ``{"hop", "inferred_here", "first_inferred_hop"}`` in path order: ``inferred_here`` is true
+    only on an edge that itself relied on a model pairing, ``first_inferred_hop`` is the earliest
+    such hop up to and including that prefix or ``None`` when there is none, and later prefixes
+    keep that value while a further inference marks that edge again.
+
+    An inferred edge without a pairing basis is not returned as an explicit fact: the path is
+    truncated before it and only the marks of the retained prefixes are returned, so a missing or
+    malformed judgement truncates the same way. Each call reads only its own path and judgements.
+    """
+    steps = _path_entries(path)
+    decisions = _path_entries(judgements)
+    marks = []
+    first_inferred = None
+    hop = 0
+    for index, entry in enumerate(steps):
+        if index >= len(decisions):
+            break
+        if _provenance_step(entry) is None:
+            marks.append({"hop": hop, "inferred_here": False, "first_inferred_hop": first_inferred})
+            continue
+        inferred, basis = _inference_judgement(decisions[index])
+        if inferred is None:
+            break
+        if inferred and basis is None:
+            break
+        hop += 1
+        if inferred and first_inferred is None:
+            first_inferred = hop
+        marks.append({"hop": hop, "inferred_here": inferred, "first_inferred_hop": first_inferred})
+    return marks
+
+
+def _path_entries(value):
+    """The entries of an ordered path or judgement sequence, or ``[]`` when not one."""
+    if not _is_iterable(value):
+        return []
+    return list(value)
+
+
+def _provenance_step(entry):
+    """The normalized relation step when ``entry`` is a relation with its own provenance."""
+    if not isinstance(entry, Mapping):
+        return None
+    return _step(entry, entry.get("subject_id"))
+
+
+def _inference_judgement(judgement):
+    """The inference flag and pairing basis, or ``(None, None)`` when the judgement is unreadable."""
+    if not isinstance(judgement, Mapping):
+        return None, None
+    inferred = judgement.get("inferred_here")
+    if not isinstance(inferred, bool):
+        return None, None
+    if not inferred:
+        return False, None
+    basis = judgement.get("basis")
+    if not _is_basis(basis):
+        return True, None
+    return True, basis
+
+
+def _is_basis(value):
+    """Whether ``value`` is a usable pairing basis: a string with something other than blanks."""
+    return isinstance(value, str) and bool(value.strip())
 
 
 def _start_ids(start_ids):
