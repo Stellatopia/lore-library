@@ -3027,6 +3027,7 @@ def test_a_not_covered_source_over_the_limit_says_its_size_and_what_to_do(monkey
         assert len(notes) == 1
         detail = notes[0]["detail"]
         assert paper in detail and str(size) in detail and str(limit) in detail
+        assert "数的是写文章时放进提示的那部分：每份来源正文的每一行，前面加 L<行号>|、后面加换行。" in detail
         assert "拆成几份" in detail and "先不引用它" in detail
         assert "LORE_LIBRARY_COMPILE_INPUT_CHARS" in detail
         assert str(INPUT_LIMIT) in detail
@@ -3069,15 +3070,60 @@ def test_a_not_covered_source_is_said_over_the_limit_only_when_it_is(monkeypatch
 def test_sources_over_the_limit_together_get_no_not_covered_note(monkeypatch, tmp_path):
     with http_compiled(monkeypatch, tmp_path) as (client, library_id, server, paths):
         library = client.app.state.libraries.get(library_id)
-        s1 = shown_chars_of(library, [paths[0]])
-        s2 = shown_chars_of(library, [paths[1]])
-        monkeypatch.setenv("LORE_LIBRARY_COMPILE_INPUT_CHARS", str(max(s1, s2)))
-        assert s1 <= max(s1, s2) and s2 <= max(s1, s2) and s1 + s2 > max(s1, s2)
-        server.script.append(http_reply(plan_reply(paths)))
+        first = upload_source(client, library_id, "first.md", "甲" * 40)
+        second = upload_source(client, library_id, "second.md", "乙" * 40)
+        s1 = shown_chars_of(library, [first])
+        s2 = shown_chars_of(library, [second])
+        limit = 80
+        assert s1 == 44 and s2 == 44 and s1 <= limit and s2 <= limit and s1 + s2 > limit
+        monkeypatch.setenv("LORE_LIBRARY_COMPILE_INPUT_CHARS", str(limit))
+        plan = json.loads(plan_reply(paths))
+        plan["not_covered"] = [
+            {"path": first, "reason": "先不覆盖"},
+            {"path": second, "reason": "先不覆盖"},
+        ]
+        server.script.extend(
+            [
+                http_reply(json.dumps(plan, ensure_ascii=False)),
+                http_reply(write_reply(paths)),
+            ]
+        )
 
         report = generate(client, library_id).json()
 
-        assert report["status"] == "failed"
-        assert report["failure_reason"] == "compile-plan-invalid"
-        assert any(error["code"] == "input-too-large" for error in report["errors"])
+        assert report["status"] == "completed"
+        assert report["published"] is True
+        assert report["not_covered"] == plan["not_covered"]
         assert not any(note.get("code") == "source-too-large" for note in report["notes"])
+
+
+def test_a_not_covered_source_listed_twice_gets_one_note(monkeypatch, tmp_path):
+    with http_compiled(monkeypatch, tmp_path) as (client, library_id, server, paths):
+        library = client.app.state.libraries.get(library_id)
+        paper = upload_source(
+            client,
+            library_id,
+            "paper.md",
+            "".join(f"论文第{number}段。" + "字" * 20 + "\n" for number in range(1, 10)),
+        )
+        size = shown_chars_of(library, [paper])
+        limit = shown_chars_of(library, paths)
+        assert size > limit
+        monkeypatch.setenv("LORE_LIBRARY_COMPILE_INPUT_CHARS", str(limit))
+        plan = json.loads(plan_reply(paths))
+        plan["not_covered"] = [
+            {"path": paper, "reason": "先不覆盖"},
+            {"path": paper, "reason": "还是先不覆盖"},
+        ]
+        server.script.extend(
+            [
+                http_reply(json.dumps(plan, ensure_ascii=False)),
+                http_reply(write_reply(paths)),
+            ]
+        )
+
+        report = generate(client, library_id).json()
+
+        assert report["published"] is True
+        notes = [note for note in report["notes"] if note.get("code") == "source-too-large"]
+        assert len(notes) == 1 and paper in notes[0]["detail"]

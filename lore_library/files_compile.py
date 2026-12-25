@@ -495,6 +495,9 @@ def _split_advice():
     return "把它拆成几份小一点的文件分别上传（比如按章节拆），或者这一篇先不引用它。"
 
 
+SHOWN_CHARS_RULE = "数的是写文章时放进提示的那部分：每份来源正文的每一行，前面加 L<行号>|、后面加换行。"
+
+
 def _not_covered_over_limit_note(item, shown_chars, limit):
     """The deterministic note of a ``not_covered`` source larger than the per-article limit,
     or ``None`` when it is not one (or the numbers are not at hand)."""
@@ -509,6 +512,7 @@ def _not_covered_over_limit_note(item, shown_chars, limit):
         "path": path,
         "detail": (
             f"{path} 有 {size} 个字符，超过单篇上限 {limit} 个字符，这次放进了 not_covered。"
+            + SHOWN_CHARS_RULE
             + _split_advice()
             + "也可以把上限 LORE_LIBRARY_COMPILE_INPUT_CHARS 调大；"
             f"不过单次模型调用的系统提示和提示正文加起来不能超过 {INPUT_LIMIT} 个字符，"
@@ -536,8 +540,7 @@ def _input_too_large_block(error, plan, records, shown_chars, limit, titles):
     named = f"，标题“{title}”" if isinstance(title, str) and title else ""
     lines = [
         f"articles[{index}].sources input-too-large：第 {index + 1} 篇（{slug}{named}）"
-        f"的来源加起来 {total} 个字符，上限 {limit}，超了 {total - limit} 个。"
-        "数的是写文章时放进提示的那部分：每份来源正文的每一行，前面加 L<行号>|、后面加换行。"
+        f"的来源加起来 {total} 个字符，上限 {limit}，超了 {total - limit} 个。" + SHOWN_CHARS_RULE
     ]
     listed = [
         (path, shown_chars.get(path, 0)) for path in sources if isinstance(path, str) and path in records
@@ -1236,9 +1239,11 @@ def _compile(library, hooks, scope, report, call, env):
     report["planned_count"] = len(plan["articles"])
     report["not_covered"] = plan["not_covered"]
     report["notes"].extend(_assemble.notes)
+    noted_paths = set()
     for item in plan["not_covered"]:
         note = _not_covered_over_limit_note(item, shown_chars, limit)
-        if note is not None:
+        if note is not None and note["path"] not in noted_paths:
+            noted_paths.add(note["path"])
             report["notes"].append(note)
 
     categories_of = {slug: held["fields"].get("category") for slug, held in readable.items()}
