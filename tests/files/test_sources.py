@@ -17,7 +17,10 @@ from library_tools import git
 from files.files_tools import (
     files_client,  # noqa: F401 - the fixture, imported for pytest
 )
+from lore_library.files_api import check_upload, check_validity
 from lore_library.files_versions import CURRENT_PAST_DETAIL
+from lore_library.problems import Problem
+from lore_library.sources import MAX_BYTES
 
 COLLECTION = "/v1/libraries"
 SOURCES = COLLECTION + "/{library_id}/sources"
@@ -758,3 +761,79 @@ def test_an_empty_reason_is_refused(files_client):
     library = made(files_client)
     body = problem(upload(files_client, library["id"], "Rules.md", FIRST, reason="  "), 422, "invalid-input")
     assert "reason" in body["detail"], body
+
+
+# ---- the upload checks a network entry reuses before making a library (#456) ----------------
+
+
+def tree(root):
+    return sorted(path.relative_to(root).as_posix() for path in root.rglob("*"))
+
+
+def test_the_upload_checks_accept_valid_input_without_persisting(files_client):
+    """A network entry can check one upload with ``check_upload`` and ``check_validity`` before it
+    makes a library; valid input still goes through the ordinary upload afterwards."""
+    library = made(files_client)
+    root = where(files_client, library)
+    before = tree(root)
+    check_upload("Rules.md", None, FIRST, files_client.app.state.settings.max_upload_bytes)
+    assert check_validity("2026-01-01", None, None, "预检") == {
+        "lore_valid_from": "2026-01-01",
+        "lore_reason": "预检",
+    }
+    assert tree(root) == before
+    assert listed(files_client, library)["items"] == []
+
+    response = upload(files_client, library["id"], "Rules.md", FIRST, valid_from="2026-01-01", reason="预检")
+    assert response.status_code == 201, response.text
+    source = response.json()
+    assert source["valid_from"] == "2026-01-01"
+    assert source["reason"] == "预检"
+
+
+def test_the_upload_checks_take_the_shared_format_list(files_client):
+    limit = files_client.app.state.settings.max_upload_bytes
+    for filename, data in (
+        ("rules.md", FIRST),
+        ("table.csv", SECOND),
+        ("events.jsonl", THIRD),
+        ("report.pdf", b"%PDF-1.4\n"),
+        ("page.html", b"<p>hello</p>\n"),
+    ):
+        check_upload(filename, None, data, limit)
+    for filename in ("notes.txt", "document.docx"):
+        with pytest.raises(Problem) as refused:
+            check_upload(filename, None, FIRST, limit)
+        assert (refused.value.status, refused.value.kind) == (415, "unsupported-media-type")
+
+
+def test_the_upload_checks_refuse_what_the_upload_refuses_without_persisting(files_client):
+    library = made(files_client)
+    root = where(files_client, library)
+    before = tree(root)
+    limit = files_client.app.state.settings.max_upload_bytes
+    cases = [
+        ("", None, FIRST, 422, "invalid-input"),
+        ("rules.md", None, b"", 422, "invalid-input"),
+        ("big.md", None, b"x" * (MAX_BYTES + 1), 413, "source-too-large"),
+        ("notes.txt", None, FIRST, 415, "unsupported-media-type"),
+        ("report.pdf", "articles", b"%PDF-1.4\n", 422, "invalid-input"),
+        ("rules.md", "papers", FIRST, 422, "invalid-input"),
+        ("rules.md", None, b"\xff\xfe not utf-8", 422, "invalid-input"),
+        ("rules.md", None, "\ufefffirst line\n".encode("utf-8"), 422, "invalid-input"),
+        ("rules.md", None, b"first \0 line\n", 422, "invalid-input"),
+        ("rules.md", None, b"\n\n", 422, "invalid-input"),
+        ("report.pdf", None, b"not a pdf", 415, "unsupported-media-type"),
+    ]
+    for filename, kind, data, status, kind_error in cases:
+        with pytest.raises(Problem) as refused:
+            check_upload(filename, kind, data, limit)
+        assert (refused.value.status, refused.value.kind) == (status, kind_error), filename
+        parameters = {"type": kind} if kind is not None else {}
+        problem(upload(files_client, library["id"], filename, data, **parameters), status, kind_error)
+    with pytest.raises(Problem) as refused:
+        check_upload("report.pdf", None, b"%PDF-1.4 extra", 10)
+    assert (refused.value.status, refused.value.kind) == (413, "source-too-large")
+    assert tree(root) == before
+    assert listed(files_client, library)["items"] == []
+    assert len(files_client.get(COLLECTION).json()["items"]) == 1
