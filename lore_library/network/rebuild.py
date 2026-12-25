@@ -36,11 +36,18 @@ build: documents of a library removed from the network stay recorded, with their
 document identities and ``deleted_at`` unset, for later remote cleanup, but are left out of
 status and index queries. A rebuild drops items collected for a library removed before its build
 is recorded, and removing a library is refused while a build is running.
+
+Removing a library (``remove_library``) also deletes that network's recorded copies of the
+library from LightRAG right away, one recorded document at a time and only after the remote
+document matches the recorded identity; each item's outcome and actual duration are recorded on
+the document row and in the removal result. ``cleanup_removed_library`` retries only the items
+that are still not deleted, and skips a library that was associated again (issue #464).
 """
 
 import hashlib
 import json
 import posixpath
+import time
 from dataclasses import dataclass
 from datetime import UTC
 from uuid import UUID, uuid4
@@ -63,7 +70,8 @@ BUILD_COLUMNS = (
 )
 DOCUMENT_COLUMNS = (
     "build_id::text, network_id::text, generation, item_key, kind, library_id, source_id, path, "
-    "content_sha256, file_source, track_id, document_id, status, error, deleted_at"
+    "content_sha256, file_source, track_id, document_id, status, error, deleted_at, "
+    "cleanup_error, cleanup_ms"
 )
 MUTABLE_DOCUMENT_FIELDS = frozenset({"track_id", "document_id", "status", "error"})
 
@@ -164,6 +172,8 @@ def _document(row):
         "status": row[12],
         "error": row[13],
         "deleted_at": _instant(row[14]),
+        "cleanup_error": row[15],
+        "cleanup_ms": row[16],
     }
 
 
@@ -378,6 +388,89 @@ class NetworkIndexService:
             ).fetchone()
         return _build_report(row)
 
+    # -- removal and targeted cleanup ----------------------------------------------------------
+
+    def remove_library(self, network_id, library_id):
+        """Remove the library from the network, then clean up its index documents there.
+
+        The membership and mappings are removed by ``NetworkService.remove_library``; afterwards
+        this network's recorded raw, wiki and relations documents of the library are deleted from
+        LightRAG one by one (issue #464). Only documents this module recorded with matching track
+        and remote identities are deleted; the personal library, its originals and every other
+        network's copies are never touched. A document that cannot be proven to be this build's
+        copy is left in place with its error recorded. Repeating the call retries only the items
+        that are still not deleted, so a rerun after a failure is safe, and a library that was
+        associated again is skipped whole instead of deleting its newly built documents.
+        """
+        network = network_uuid(network_id)
+        result = self.network.remove_library(str(network), library_id)
+        result["cleanup"] = self._cleanup_library_documents(network, result["library_id"])
+        return result
+
+    def cleanup_removed_library(self, network_id, library_id):
+        """Retry the targeted cleanup of a removed library's index documents in this network.
+
+        Only documents that are still recorded and not yet deleted are processed, so a rerun
+        after a failure never repeats a finished deletion. A library that was associated again
+        is skipped whole instead of deleting its newly built documents.
+        """
+        network = network_uuid(network_id)
+        with connect_database(self.conninfo) as conn:
+            _require_network(conn, network)
+        return self._cleanup_library_documents(network, library_id)
+
+    def _cleanup_library_documents(self, network, library_id):
+        with connect_database(self.conninfo) as conn:
+            if library_id in _selected_libraries(conn, network):
+                return [
+                    {
+                        "library_id": library_id,
+                        "status": "skipped",
+                        "error": "library is selected again; its documents are kept",
+                    }
+                ]
+            rows = conn.execute(
+                f"SELECT {DOCUMENT_COLUMNS} FROM public.network_index_document "
+                "WHERE network_id = %s AND library_id = %s AND deleted_at IS NULL "
+                "ORDER BY generation, item_key",
+                (network, library_id),
+            ).fetchall()
+        entries = []
+        for document in [_document(row) for row in rows]:
+            started = time.monotonic()
+            error = None
+            try:
+                if document["track_id"] is not None or document["document_id"] is not None:
+                    self._delete_remote(document)
+                # Never submitted to LightRAG: nothing remote to delete.
+            except LightRAGError as failure:
+                error = str(failure)
+            elapsed = round((time.monotonic() - started) * 1000)
+            if error is None:
+                self._mark_deleted(document, cleanup_ms=elapsed)
+            else:
+                self._record_cleanup_failure(document, error, elapsed)
+            entries.append(
+                {
+                    "item_key": document["item_key"],
+                    "kind": document["kind"],
+                    "path": document["path"],
+                    "file_source": document["file_source"],
+                    "status": "failed" if error is not None else "deleted",
+                    "elapsed_ms": elapsed,
+                    "error": error,
+                }
+            )
+        return entries
+
+    def _record_cleanup_failure(self, document, error, elapsed_ms):
+        with connect_database(self.conninfo) as conn, conn.transaction():
+            conn.execute(
+                "UPDATE public.network_index_document SET cleanup_error = %s, cleanup_ms = %s "
+                "WHERE build_id = %s AND item_key = %s AND deleted_at IS NULL",
+                (error, elapsed_ms, document["build_id"], document["item_key"]),
+            )
+
     # -- remote cleanup -----------------------------------------------------------------------
 
     def _delete_older_documents(self, network, before_generation):
@@ -422,17 +515,20 @@ class NetworkIndexService:
             return
         if len(documents) > 1:
             raise LightRAGError("track holds more than one document")
+        if documents[0]["file_path"] != document["file_source"]:
+            raise LightRAGError("remote file_path does not match the recorded file_source")
         actual = documents[0]["id"]
         if document["document_id"] is not None and document["document_id"] != actual:
             raise LightRAGError("document id does not match the recorded id")
         self.lightrag.delete_document(actual, track_id=track_id)
 
-    def _mark_deleted(self, document):
+    def _mark_deleted(self, document, cleanup_ms=None):
         with connect_database(self.conninfo) as conn, conn.transaction():
             conn.execute(
-                "UPDATE public.network_index_document SET deleted_at = now() "
+                "UPDATE public.network_index_document SET deleted_at = now(), "
+                "cleanup_error = NULL, cleanup_ms = %s "
                 "WHERE build_id = %s AND item_key = %s AND deleted_at IS NULL",
-                (document["build_id"], document["item_key"]),
+                (cleanup_ms, document["build_id"], document["item_key"]),
             )
 
     # -- what is fed --------------------------------------------------------------------------

@@ -209,6 +209,7 @@ def test_later_upload_stays_pending_until_consented_and_is_approved_once(files, 
         "0004_network_source_pending",
         "0005_network_source_joined_via",
         "0006_network_source_approval",
+        "0007_network_index_cleanup",
     ]
     service = service_for(files, network_db)
     network = service.create_network("admission-net")
@@ -314,6 +315,7 @@ def test_approval_refuses_stale_version_and_admits_only_confirmed_version(files,
         "0004_network_source_pending",
         "0005_network_source_joined_via",
         "0006_network_source_approval",
+        "0007_network_index_cleanup",
     ]
     service = service_for(files, network_db)
     network = service.create_network("stale-net")
@@ -389,6 +391,7 @@ def test_approval_refuses_content_changed_under_the_same_version(files, network_
         "0004_network_source_pending",
         "0005_network_source_joined_via",
         "0006_network_source_approval",
+        "0007_network_index_cleanup",
     ]
     service = service_for(files, network_db)
     network = service.create_network("content-net")
@@ -424,6 +427,7 @@ def test_removed_and_expired_sources_are_refused(files, network_db):
         "0004_network_source_pending",
         "0005_network_source_joined_via",
         "0006_network_source_approval",
+        "0007_network_index_cleanup",
     ]
     service = service_for(files, network_db)
     network = service.create_network("gone-net")
@@ -463,6 +467,7 @@ def test_moved_and_unreachable_sources_are_refused(files, network_db):
         "0004_network_source_pending",
         "0005_network_source_joined_via",
         "0006_network_source_approval",
+        "0007_network_index_cleanup",
     ]
     service = service_for(files, network_db)
     network = service.create_network("moved-net")
@@ -523,6 +528,7 @@ def test_approval_validates_inputs_and_unknown_mappings(files, network_db):
         "0004_network_source_pending",
         "0005_network_source_joined_via",
         "0006_network_source_approval",
+        "0007_network_index_cleanup",
     ]
     service = service_for(files, network_db)
     network = service.create_network("input-net")
@@ -576,6 +582,7 @@ def test_upload_registers_pending_once_for_zero_one_and_two_networks(files, netw
         "0004_network_source_pending",
         "0005_network_source_joined_via",
         "0006_network_source_approval",
+        "0007_network_index_cleanup",
     ]
     service = attach_network(files, network_db)
     network_a = service.create_network("upload-net-a")
@@ -665,6 +672,7 @@ def test_missing_network_mapping_is_backfilled_pending_without_reopening_decisio
         "0004_network_source_pending",
         "0005_network_source_joined_via",
         "0006_network_source_approval",
+        "0007_network_index_cleanup",
     ]
     service = attach_network(files, network_db)
     network_a = service.create_network("backfill-net-a")
@@ -721,6 +729,7 @@ def test_failed_registration_rolls_back_and_retry_fills_all_networks(files, netw
         "0004_network_source_pending",
         "0005_network_source_joined_via",
         "0006_network_source_approval",
+        "0007_network_index_cleanup",
     ]
     service = attach_network(files, network_db)
     network_a = service.create_network("rollback-net-a")
@@ -795,6 +804,7 @@ def test_identical_content_in_different_libraries_is_approved_separately(files, 
         "0004_network_source_pending",
         "0005_network_source_joined_via",
         "0006_network_source_approval",
+        "0007_network_index_cleanup",
     ]
     service = attach_network(files, network_db)
     network = service.create_network("separate-net")
@@ -845,6 +855,7 @@ def test_first_selection_still_approves_existing_sources_after_successful_upload
         "0004_network_source_pending",
         "0005_network_source_joined_via",
         "0006_network_source_approval",
+        "0007_network_index_cleanup",
     ]
     service = attach_network(files, network_db)
     network_a = service.create_network("normal-net-a")
@@ -887,6 +898,7 @@ def test_direct_upload_writes_default_library_and_keeps_first_and_later_pending(
         "0004_network_source_pending",
         "0005_network_source_joined_via",
         "0006_network_source_approval",
+        "0007_network_index_cleanup",
     ]
     service = attach_network(files, network_db)
     network = service.create_network("direct-net")
@@ -935,6 +947,7 @@ def test_direct_upload_same_name_in_existing_library_is_distinct_by_library_and_
         "0004_network_source_pending",
         "0005_network_source_joined_via",
         "0006_network_source_approval",
+        "0007_network_index_cleanup",
     ]
     service = attach_network(files, network_db)
     network = service.create_network("same-name-net")
@@ -974,6 +987,7 @@ def test_direct_upload_duplicate_keeps_pending_and_approved_versions(files, netw
         "0004_network_source_pending",
         "0005_network_source_joined_via",
         "0006_network_source_approval",
+        "0007_network_index_cleanup",
     ]
     service = attach_network(files, network_db)
     network = service.create_network("duplicate-direct-net")
@@ -1012,6 +1026,7 @@ def test_direct_upload_two_networks_stay_pending_and_approval_is_per_network(fil
         "0004_network_source_pending",
         "0005_network_source_joined_via",
         "0006_network_source_approval",
+        "0007_network_index_cleanup",
     ]
     service = attach_network(files, network_db)
     network_a = service.create_network("shared-direct-a")
@@ -1057,6 +1072,7 @@ def test_personal_page_upload_in_shared_library_does_not_claim_direct_upload(fil
         "0004_network_source_pending",
         "0005_network_source_joined_via",
         "0006_network_source_approval",
+        "0007_network_index_cleanup",
     ]
     service = attach_network(files, network_db)
     network_a = service.create_network("personal-page-a")
@@ -1089,6 +1105,7 @@ def test_direct_upload_registration_failure_reports_state_and_retry_recovers(fil
         "0004_network_source_pending",
         "0005_network_source_joined_via",
         "0006_network_source_approval",
+        "0007_network_index_cleanup",
     ]
     service = attach_network(files, network_db)
     network_a = service.create_network("fail-direct-a")
@@ -1173,6 +1190,7 @@ def test_direct_upload_bad_html_or_pdf_content_creates_no_library(files, network
         "0004_network_source_pending",
         "0005_network_source_joined_via",
         "0006_network_source_approval",
+        "0007_network_index_cleanup",
     ]
     service = attach_network(files, network_db)
     network = service.create_network("bad-content-direct-net")
@@ -1224,6 +1242,7 @@ def test_direct_upload_precheck_refuses_invalid_or_unknown_before_creating_libra
         "0004_network_source_pending",
         "0005_network_source_joined_via",
         "0006_network_source_approval",
+        "0007_network_index_cleanup",
     ]
     service = attach_network(files, network_db)
     network = service.create_network("precheck-direct-net")
@@ -1472,7 +1491,7 @@ def test_migration_preserves_historical_sources_and_a_prior_manual_vote(
     initial_b = service.locate(b, library, source_id=mixed["id"])
     assert (initial_a["status"], initial_a["joined_via"]) == ("approved", "direct-upload")
     assert (initial_b["status"], initial_b["joined_via"]) == ("approved", "library")
-    assert network_db.migrate() == ["0006_network_source_approval"]
+    assert network_db.migrate() == ["0006_network_source_approval", "0007_network_index_cleanup"]
     ambiguous = (library, mixed["id"], mixed["version"])
     assert service.source_approval(*ambiguous) == {"effective": False, "network_ids": []}
     assert service.locate(a, library, source_id=mixed["id"]) == initial_a
