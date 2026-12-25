@@ -1383,6 +1383,64 @@ def test_graph_assembly_rejects_mixed_source_lists_with_any_bad_segment():
     assert [edge["description"] for edge in graph["adjacency"]["ids"]] == ["trusted list relation"]
 
 
+def test_graph_assembly_drops_items_the_library_no_longer_backs():
+    def document(name):
+        return {
+            "status": "processed",
+            "deleted_at": None,
+            "file_source": f"fs-{name}",
+            "document_id": f"doc-{name}",
+            "kind": "raw",
+            "library_id": "lib-1",
+            "source_id": name,
+            "path": f"raw/{name}.md",
+        }
+
+    documents = [document("a"), document("b")]
+    mappings = [
+        {"library_id": "lib-1", "source_id": "a", "path": "raw/a.md", "status": "approved"},
+        {"library_id": "lib-1", "source_id": "b", "path": "raw/b.md", "status": "approved"},
+    ]
+    payload = {
+        "nodes": [
+            {"id": "na", "labels": [], "properties": {"entity_name": "A", "file_path": "fs-a"}},
+            {"id": "nb", "labels": [], "properties": {"entity_name": "B", "file_path": "fs-b"}},
+            {"id": "nc", "labels": [], "properties": {"entity_name": "C", "file_path": "fs-b"}},
+        ],
+        "edges": [
+            # The mixed description is dropped whole, never trimmed to its surviving part.
+            {
+                "source": "na",
+                "target": "nb",
+                "properties": {
+                    "description": "stale mixed edge",
+                    "file_path": "fs-a<SEP>fs-b",
+                },
+            },
+            {"source": "nb", "target": "nc", "properties": {"description": "live edge", "file_path": "fs-b"}},
+        ],
+        "truncated": False,
+    }
+    calls = []
+
+    def verify(file_source):
+        calls.append(file_source)
+        return file_source != "fs-a"
+
+    graph = assemble_graph(documents, mappings, payload, verify=verify)
+    assert {node["id"] for node in graph["nodes"]} == {"nb", "nc"}
+    assert [edge["description"] for edge in graph["adjacency"]["nb"]] == ["live edge"]
+    assert [edge["description"] for edge in graph["adjacency"]["nc"]] == ["live edge"]
+    # Every occurrence is checked; the request-wide reuse lives in the verifier it is given.
+    assert calls == ["fs-a", "fs-b", "fs-b", "fs-b"]
+    # Without a verifier the assembly stays as it was.
+    assert {node["id"] for node in assemble_graph(documents, mappings, payload)["nodes"]} == {
+        "na",
+        "nb",
+        "nc",
+    }
+
+
 def test_graph_page_real_response_hides_mixed_untrusted_segments_and_keeps_valid_ones(tmp_path, network_db):
     assert network_db.migrate() == [
         "0001_network",
@@ -1632,6 +1690,113 @@ def test_graph_page_real_response_hides_mixed_untrusted_segments_and_keeps_valid
             assert "trusted-edge-marker" in chunk
             by_id = node_card(graph.text, "entity-by-id")
             assert "trusted-only-id-node" in by_id and "note-a.md" in by_id
+    finally:
+        fake.close()
+
+
+def test_graph_page_hides_expired_source_content_without_rebuild(tmp_path, network_db):
+    # Issue #533, on the #466 repro: the remote index still returns the old extraction after
+    # one source is expired; the graph drops what only that source proves and keeps the rest.
+    assert network_db.migrate() == [
+        "0001_network",
+        "0002_network_index",
+        "0003_network_default_upload",
+        "0004_network_source_pending",
+        "0005_network_source_joined_via",
+        "0006_network_source_approval",
+    ]
+    fake = FakeLightRAG().start()
+    root, runtime = tmp_path / "libraries", tmp_path / "runtime"
+    try:
+        with files_service(root, runtime) as client:
+            service, _index = attach_network(client, network_db, fake)
+            library = create_library(client, "stale-graph", "过期图谱库")
+            first = upload(client, library["id"], "note-a.md", "# Note A\n\nalpha-token-one.\n")
+            second = upload(client, library["id"], "note-b.md", "# Note B\n\nbeta-token-two.\n")
+            network = service.create_network("stale-graph-net")
+            service.select_library(network["id"], library["id"])
+            base = f"/page/networks/{network['id']}"
+            page = client.get(base)
+            action, _form = form_of(page.text, f"{base}/rebuild")
+            assert post(client, action, follow_redirects=False).status_code == 303
+            stale_fs = file_source(network["id"], f"raw:{library['id']}:{first['id']}", 1)
+            live_fs = file_source(network["id"], f"raw:{library['id']}:{second['id']}", 1)
+            fake.graph_nodes = [
+                {
+                    "id": "entity-a",
+                    "labels": ["entity"],
+                    "properties": {
+                        "entity_name": "Entity A",
+                        "description": "stale-alpha-node-marker",
+                        "file_path": stale_fs,
+                    },
+                },
+                {
+                    "id": "entity-b",
+                    "labels": ["entity"],
+                    "properties": {
+                        "entity_name": "Entity B",
+                        "description": "fresh-beta-node-marker",
+                        "file_path": live_fs,
+                    },
+                },
+                {
+                    "id": "entity-b2",
+                    "labels": ["entity"],
+                    "properties": {
+                        "entity_name": "Entity B2",
+                        "description": "fresh-beta2-node-marker",
+                        "file_path": live_fs,
+                    },
+                },
+            ]
+            fake.graph_edges = [
+                {
+                    "source": "entity-a",
+                    "target": "entity-b",
+                    "properties": {
+                        "description": "mixed-stale-edge-marker",
+                        "file_path": f"{stale_fs}<SEP>{live_fs}",
+                    },
+                },
+                {
+                    "source": "entity-b",
+                    "target": "entity-b2",
+                    "properties": {
+                        "description": "beta-only-edge-marker",
+                        "file_path": live_fs,
+                    },
+                },
+            ]
+
+            graph = client.get(f"{base}/graph")
+            assert graph.status_code == 200, graph.text
+            for marker in (
+                "stale-alpha-node-marker",
+                "fresh-beta-node-marker",
+                "fresh-beta2-node-marker",
+                "mixed-stale-edge-marker",
+                "beta-only-edge-marker",
+            ):
+                assert marker in graph.text
+
+            expired = client.post(f"{COLLECTION}/{library['id']}/sources/{first['id']}/expire", json={})
+            assert expired.status_code == 200, expired.text
+
+            graph = client.get(f"{base}/graph")
+            assert graph.status_code == 200, graph.text
+            # A's own node and the edge only it and the stale wiki mix prove are gone whole.
+            assert "stale-alpha-node-marker" not in graph.text
+            assert "mixed-stale-edge-marker" not in graph.text
+            assert "alpha-token-one" not in graph.text
+            # B's own content and the edge it proves on its own remain, still traceable.
+            for marker in (
+                "fresh-beta-node-marker",
+                "fresh-beta2-node-marker",
+                "beta-only-edge-marker",
+            ):
+                assert marker in graph.text
+            assert "note-b.md" in node_card(graph.text, "entity-b")
     finally:
         fake.close()
 
