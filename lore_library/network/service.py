@@ -1,0 +1,337 @@
+"""Knowledge networks, selected libraries and their source map (issue #149).
+
+A network names a selection of libraries of the ``files`` storage. Selecting a library records its
+registration in PostgreSQL and maps the sources the library holds: source identity, source version,
+original path, content digest and summary. The library registry and raw source headers are the
+owning reads; Wiki articles and relations stay in the original library and are not copied here.
+
+The first selection of one library into a network includes the current sources it already holds as
+``approved`` in that one step. Later readings of the library, repeated selection or ``refresh`` add
+a source that appeared afterwards as ``pending`` and never change an existing row: a pending source
+cannot become approved by reading the library again. Mapping identity is ``(network_id, library_id,
+source_id)`` with one path per ``(network_id, library_id)``, so same-named or byte-identical files
+of two libraries are located independently by network and library. Queries always join the selected
+libraries, so an unselected library is not visible in a network.
+"""
+
+from datetime import UTC
+from uuid import UUID, uuid4
+
+from lore_library.config import connect_database
+
+MAPPING_COLUMNS = (
+    "network_id::text, library_id, source_id, path, version, content_sha256, "
+    "title, filename, line_count, line_offset, summary, status, recorded_at"
+)
+MAPPING_SELECT = (
+    "s.network_id::text, s.library_id, s.source_id, s.path, s.version, s.content_sha256, "
+    "s.title, s.filename, s.line_count, s.line_offset, s.summary, s.status, s.recorded_at"
+)
+STATUSES = ("approved", "pending")
+
+
+class NetworkError(Exception):
+    """A network request the service refuses, with a stable reason and a readable detail."""
+
+    def __init__(self, reason, detail=""):
+        self.reason = reason
+        self.detail = detail
+        super().__init__(f"{reason}: {detail}" if detail else reason)
+
+
+def _network_uuid(value):
+    try:
+        return UUID(str(value))
+    except (TypeError, ValueError, AttributeError):
+        raise NetworkError("invalid-input", "network_id is not a UUID") from None
+
+
+def _network_name(name):
+    if not isinstance(name, str):
+        raise NetworkError("invalid-input", "a network name is text")
+    text = name.strip()
+    if not 1 <= len(text) <= 120 or "\0" in text:
+        raise NetworkError("invalid-input", "a network name is 1 to 120 characters")
+    return text
+
+
+def _library_id(value):
+    if not isinstance(value, str) or not value or "\0" in value:
+        raise NetworkError("invalid-input", "library_id is required text")
+    return value
+
+
+def _text(value):
+    return value if isinstance(value, str) else None
+
+
+def _instant(value):
+    return value.astimezone(UTC).isoformat(timespec="microseconds").replace("+00:00", "Z")
+
+
+def _mapping(row):
+    return {
+        "network_id": row[0],
+        "library_id": row[1],
+        "source_id": row[2],
+        "path": row[3],
+        "version": row[4],
+        "content_sha256": row[5],
+        "title": row[6],
+        "filename": row[7],
+        "line_count": row[8],
+        "line_offset": row[9],
+        "summary": row[10],
+        "status": row[11],
+        "recorded_at": _instant(row[12]),
+    }
+
+
+def _mapped_source(record, version):
+    return {
+        "source_id": record["source_id"],
+        "path": record["path"],
+        "version": version,
+        "content_sha256": record["content_sha256"],
+        "title": _text(record["title"]),
+        "filename": _text(record["filename"]),
+        "line_count": record["line_count"],
+        "line_offset": record["line_offset"],
+        "summary": _text(record["frontmatter"].get("summary")),
+    }
+
+
+class NetworkService:
+    """Networks of the ``files`` storage and their source map in PostgreSQL.
+
+    ``conninfo`` is the runtime connection to the migrated network schema. Each call uses its own
+    bounded connection, so a new service object after a restart reads the same persisted mapping.
+    ``libraries`` is the open-library accessor of the service (as ``files_api.OpenLibraries``):
+    ``libraries.get(library_id)`` returns the open ``DiskLibrary`` of a registered active library
+    and raises ``LibraryError`` for an unknown or archived one.
+    """
+
+    def __init__(self, conninfo, libraries):
+        self.conninfo = conninfo
+        self.libraries = libraries
+
+    # -- reads of the library -------------------------------------------------------------
+
+    def _current_sources(self, library_id):
+        library = self.libraries.get(library_id)
+        versions = library.source_versions()
+        revision = library.revision()
+        return [
+            _mapped_source(record, versions.get(record["path"], revision))
+            for record in library.sources()
+            if record["status"] == "current"
+        ]
+
+    # -- networks -------------------------------------------------------------------------
+
+    def create_network(self, name):
+        """Create a network, or return the one already named ``name``."""
+        name = _network_name(name)
+        with connect_database(self.conninfo) as conn, conn.transaction():
+            row = conn.execute(
+                "INSERT INTO public.network (id, name) VALUES (%s, %s) "
+                "ON CONFLICT (name) DO NOTHING RETURNING id::text, name, created_at",
+                (uuid4(), name),
+            ).fetchone()
+            if row is None:
+                row = conn.execute(
+                    "SELECT id::text, name, created_at FROM public.network WHERE name = %s",
+                    (name,),
+                ).fetchone()
+        return {"id": row[0], "name": row[1], "created_at": _instant(row[2])}
+
+    @staticmethod
+    def _require_network(conn, network_id):
+        if conn.execute("SELECT 1 FROM public.network WHERE id = %s", (network_id,)).fetchone() is None:
+            raise NetworkError("network-not-found", str(network_id))
+
+    # -- selecting libraries and mapping sources ------------------------------------------
+
+    def select_library(self, network_id, library_id):
+        """Select a library into the network and read its sources.
+
+        The first selection records the membership and adds the current sources the library has
+        now as ``approved``. Selecting the library again adds only sources that appeared since as
+        ``pending``; it never changes a status or duplicates a mapping.
+        """
+        network = _network_uuid(network_id)
+        library_id = _library_id(library_id)
+        self._require_network_alone(network)
+        sources = self._current_sources(library_id)
+        with connect_database(self.conninfo) as conn, conn.transaction():
+            inserted = conn.execute(
+                "INSERT INTO public.network_library (network_id, library_id) VALUES (%s, %s) "
+                "ON CONFLICT (network_id, library_id) DO NOTHING RETURNING selected_at",
+                (network, library_id),
+            ).fetchone()
+            first = inserted is not None
+            if first:
+                selected_at = inserted[0]
+            else:
+                selected_at = conn.execute(
+                    "SELECT selected_at FROM public.network_library "
+                    "WHERE network_id = %s AND library_id = %s",
+                    (network, library_id),
+                ).fetchone()[0]
+            added = self._record_sources(
+                conn, network, library_id, sources, "approved" if first else "pending"
+            )
+        return {
+            "network_id": str(network),
+            "library_id": library_id,
+            "selected_at": _instant(selected_at),
+            "first": first,
+            "added": added,
+        }
+
+    def refresh(self, network_id, library_id=None):
+        """Read selected libraries again and add sources that appeared since as ``pending``.
+
+        Existing mappings are left untouched whatever their status: re-reading a library never
+        approves a pending source. Returns the mappings added by this call.
+        """
+        network = _network_uuid(network_id)
+        with connect_database(self.conninfo) as conn:
+            self._require_network(conn, network)
+            if library_id is not None:
+                library_id = _library_id(library_id)
+                if not self._is_selected(conn, network, library_id):
+                    raise NetworkError("library-not-selected", library_id)
+                selected = [library_id]
+            else:
+                selected = [
+                    row[0]
+                    for row in conn.execute(
+                        "SELECT library_id FROM public.network_library "
+                        "WHERE network_id = %s ORDER BY library_id",
+                        (network,),
+                    ).fetchall()
+                ]
+        added = []
+        for one in selected:
+            sources = self._current_sources(one)
+            with connect_database(self.conninfo) as conn, conn.transaction():
+                if not self._is_selected(conn, network, one):
+                    continue
+                added.extend(self._record_sources(conn, network, one, sources, "pending"))
+        return added
+
+    def _require_network_alone(self, network_id):
+        with connect_database(self.conninfo) as conn:
+            self._require_network(conn, network_id)
+
+    @staticmethod
+    def _is_selected(conn, network_id, library_id):
+        return (
+            conn.execute(
+                "SELECT 1 FROM public.network_library WHERE network_id = %s AND library_id = %s",
+                (network_id, library_id),
+            ).fetchone()
+            is not None
+        )
+
+    @staticmethod
+    def _record_sources(conn, network_id, library_id, sources, status):
+        added = []
+        for source in sources:
+            row = conn.execute(
+                "INSERT INTO public.network_source ("
+                "network_id, library_id, source_id, path, version, content_sha256, title, filename, "
+                "line_count, line_offset, summary, status) "
+                "VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s) "
+                "ON CONFLICT DO NOTHING "
+                f"RETURNING {MAPPING_COLUMNS}",
+                (
+                    network_id,
+                    library_id,
+                    source["source_id"],
+                    source["path"],
+                    source["version"],
+                    source["content_sha256"],
+                    source["title"],
+                    source["filename"],
+                    source["line_count"],
+                    source["line_offset"],
+                    source["summary"],
+                    status,
+                ),
+            ).fetchone()
+            if row is not None:
+                added.append(_mapping(row))
+        return added
+
+    # -- reading the membership and mapping -----------------------------------------------
+
+    def list_libraries(self, network_id):
+        """The libraries selected in the network, ordered by selection time and then library."""
+        network = _network_uuid(network_id)
+        with connect_database(self.conninfo) as conn:
+            self._require_network(conn, network)
+            rows = conn.execute(
+                "SELECT network_id::text, library_id, selected_at FROM public.network_library "
+                "WHERE network_id = %s ORDER BY selected_at, library_id",
+                (network,),
+            ).fetchall()
+        return [{"network_id": row[0], "library_id": row[1], "selected_at": _instant(row[2])} for row in rows]
+
+    def list_mappings(self, network_id, *, library_id=None, status=None):
+        """The source mappings of selected libraries, optionally narrowed to one library or status."""
+        network = _network_uuid(network_id)
+        if library_id is not None:
+            library_id = _library_id(library_id)
+        if status is not None and status not in STATUSES:
+            raise NetworkError("invalid-input", f"status is one of {', '.join(STATUSES)}")
+        clauses = ["s.network_id = %s"]
+        parameters = [network]
+        if library_id is not None:
+            clauses.append("s.library_id = %s")
+            parameters.append(library_id)
+        if status is not None:
+            clauses.append("s.status = %s")
+            parameters.append(status)
+        query = (
+            f"SELECT {MAPPING_SELECT} FROM public.network_source s "
+            "JOIN public.network_library l "
+            "ON l.network_id = s.network_id AND l.library_id = s.library_id "
+            f"WHERE {' AND '.join(clauses)} "
+            "ORDER BY s.library_id, s.path, s.source_id"
+        )
+        with connect_database(self.conninfo) as conn:
+            self._require_network(conn, network)
+            rows = conn.execute(query, parameters).fetchall()
+        return [_mapping(row) for row in rows]
+
+    def locate(self, network_id, library_id, *, source_id=None, path=None):
+        """One mapping of a selected library by its source identity and/or original path.
+
+        Returns ``None`` when the network has no selected library matching ``library_id`` or no
+        source matching the given identity and path; an unselected library is not visible.
+        """
+        network = _network_uuid(network_id)
+        library_id = _library_id(library_id)
+        if source_id is None and path is None:
+            raise NetworkError("invalid-input", "a source_id or a path is required")
+        clauses = ["s.network_id = %s", "s.library_id = %s"]
+        parameters = [network, library_id]
+        for column, value in (("source_id", source_id), ("path", path)):
+            if value is None:
+                continue
+            if not isinstance(value, str) or not value:
+                raise NetworkError("invalid-input", f"{column} is non-empty text")
+            clauses.append(f"s.{column} = %s")
+            parameters.append(value)
+        query = (
+            f"SELECT {MAPPING_SELECT} FROM public.network_source s "
+            "JOIN public.network_library l "
+            "ON l.network_id = s.network_id AND l.library_id = s.library_id "
+            f"WHERE {' AND '.join(clauses)}"
+        )
+        with connect_database(self.conninfo) as conn:
+            self._require_network(conn, network)
+            row = conn.execute(query, parameters).fetchone()
+        return _mapping(row) if row is not None else None
