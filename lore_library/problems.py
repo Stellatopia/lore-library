@@ -16,6 +16,8 @@ PROBLEMS = {
     "source-too-large": (413, "Source too large"),
     "unsupported-media-type": (415, "Unsupported media type"),
     "upload-timeout": (408, "Upload timeout"),
+    "source-unreachable": (502, "Source unreachable"),
+    "source-fetch-timeout": (504, "Source fetch timeout"),
     "source-integrity-failure": (500, "Source integrity failure"),
     "wiki-not-found": (404, "Wiki article not found"),
     "run-not-found": (404, "Run not found"),

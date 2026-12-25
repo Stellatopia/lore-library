@@ -205,13 +205,19 @@
   "tests/files/test_source_view.py",
 ]
 
+"lore_library/source_url.py" = [
+  "tests/files/test_source_url.py",
+]
+
 # -- personal library on disk -----------------------------------------------------
 
 "lore_library/library_disk.py" = [
+  "tests/files/test_cross_library.py",
   "tests/files/test_library_reads.py",
   "tests/files/test_library_routes.py",
   "tests/files/test_problems.py",
   "tests/files/test_single_source_lookup.py",
+  "tests/files/test_source_url.py",
   "tests/files/test_source_view.py",
   "tests/files/test_wiki_generate.py",
   "tests/test_library_disk.py",
@@ -276,6 +282,7 @@
 "lore_library/files_api.py" = [
   "tests/files/test_citations_verify.py",
   "tests/files/test_contract.py",
+  "tests/files/test_cross_library.py",
   "tests/files/test_libraries.py",
   "tests/files/test_library_reads.py",
   "tests/files/test_library_routes.py",
@@ -286,7 +293,8 @@
   "tests/files/test_single_source_lookup.py",
   "tests/files/test_source_lines.py",
   "tests/files/test_sources.py",
-  "tests/files/test_startup.py"
+  "tests/files/test_source_url.py",
+  "tests/files/test_startup.py",
 ]
 
 "lore_library/files_ask.py" = [
@@ -366,6 +374,7 @@
 ]
 
 "lore_library/files_versions.py" = [
+  "tests/files/test_cross_library.py",
   "tests/files/test_pages_history.py",
   "tests/files/test_pages_sources.py",
   "tests/files/test_pages_versions.py",
@@ -386,6 +395,7 @@
   "tests/files/test_pages_search.py",
   "tests/files/test_pages_sources.py",
   "tests/files/test_pages_versions.py",
+  "tests/files/test_source_url.py",
   "tests/files/test_startup.py",
 ]
 

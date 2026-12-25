@@ -230,6 +230,19 @@ def test_every_operation_answers_the_fields_its_contract_declares(tmp_path, monk
             content=(quote + "\n每周工作五天。\n").encode("utf-8"),
             headers={"Content-Type": "application/octet-stream"},
         )
+        from test_source_url import serve, synthetic_server  # noqa: PLC0415
+
+        from lore_library import source_url  # noqa: PLC0415 - patched for the loopback test server
+
+        monkeypatch.setattr(source_url, "address_blocked", lambda address: False)
+        with synthetic_server() as (base, routes):
+            serve(routes, "/imported.md", "全职员工每年享有十天年假。\n".encode())
+            call(
+                "createSourceFromUrl",
+                "POST",
+                f"/v1/libraries/{library_id}/sources/url",
+                json={"url": f"{base}/imported.md"},
+            )
         call("listSources", "GET", f"/v1/libraries/{library_id}/sources")
         call("getSource", "GET", f"/v1/libraries/{library_id}/sources/{source['id']}")
         call(
