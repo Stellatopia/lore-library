@@ -10,6 +10,7 @@ and ``<SEP>``-joined document paths on cross-document entities and relationships
 
 from __future__ import annotations
 
+import copy
 import hashlib
 import json
 import re
@@ -32,6 +33,7 @@ from psycopg.conninfo import conninfo_to_dict, make_conninfo
 from lore_library import files_api, files_ask, frontmatter, network_migrate
 from lore_library.app import create_app
 from lore_library.config import FILES
+from lore_library.files_relations import relations_bytes
 from lore_library.knowledge.llm import HttpModel
 from lore_library.network.lightrag import LightRAGClient
 from lore_library.network.query import (
@@ -41,7 +43,7 @@ from lore_library.network.query import (
     NetworkQueryService,
 )
 from lore_library.network.rebuild import NetworkIndexService
-from lore_library.network.service import NetworkService
+from lore_library.network.service import NetworkError, NetworkService
 
 COLLECTION = "/v1/libraries"
 OCTET = {"Content-Type": "application/octet-stream"}
@@ -1015,3 +1017,423 @@ def test_lightrag_outage_leaves_the_personal_library_and_its_ask_usable(
         assert body_json["references"][0]["source_id"] == source["id"]
         assert body_json["references"][0]["library_id"] == library_id
         check_reference(world, body_json["references"][0])
+
+
+# -- issue #424: one explicit relation's original evidence and admission ---------------
+
+VALID_RELATION_WIKI = "wiki/topics/valid-relations.md"
+OTHER_RELATION_WIKI = "wiki/topics/other-relations.md"
+MISSING_KEY_WIKI = "wiki/topics/missing-key-relations.md"
+OTHER_NOTES = "# 另一记录\n\nhelion5 的合成状态是已登记。\n"
+
+
+def relation_article_text(title, statement, sources, citations, relations):
+    fields = {
+        "title": title,
+        "category": "topics",
+        "sources": list(sources),
+        "summary": "合成样例：关系原文取证。",
+        "tags": ["synthetic-424"],
+        "updated": SAMPLE_DATE.isoformat(),
+        "lore_relations": list(relations),
+    }
+    lines = [f"# {title}", "", statement, "", "## Sources", ""]
+    lines.extend(f"- [记录](../../{path})" for path in sources)
+    lines.append("")
+    for key, quote_text, raw_path, start_line, end_line in citations:
+        target = f"../../{raw_path}#L{start_line}"
+        if end_line != start_line:
+            target += f"-L{end_line}"
+        lines.append(f'[^{key}]: "{quote_text}" — [记录]({target})')
+    return f"---\n{frontmatter.dump(fields)}\n---\n\n" + "\n".join(lines) + "\n"
+
+
+def apply_relation_article(world, library_key, path, text):
+    library = world.client.app.state.libraries.get(world.libraries[library_key]["id"])
+    changes = {path: text.encode("utf-8")}
+    rows = relations_bytes(library, changes)
+    if rows is not None:
+        changes["lore/relations.jsonl"] = rows
+    library.apply(changes, "compile", "fixture: relation evidence")
+
+
+def relation_world(world, network_db, fake):
+    """Two valid-source Wiki articles, one relation missing its citation key, then a build."""
+    other = uploaded(world.client, world.libraries["a"]["id"], "other-notes.md", OTHER_NOTES.encode("utf-8"))
+    world.sources["a"]["other-notes.md"] = other
+    notes = world.sources["a"]["shared-notes.md"]
+    lines = sample_data.SAMPLE_FILES["a"]["shared-notes.md"].splitlines()
+    quote_3, quote_4 = lines[2], lines[3]
+    other_quote = OTHER_NOTES.splitlines()[2]
+    apply_relation_article(
+        world,
+        "a",
+        VALID_RELATION_WIKI,
+        relation_article_text(
+            "有效关系专题",
+            f"{quote_3}[^k1]{quote_4}[^k2]",
+            [notes["path"]],
+            [
+                ("k1", quote_3, notes["path"], 3, 3),
+                ("k2", quote_4, notes["path"], 4, 4),
+            ],
+            [
+                {
+                    "subject": "velunara7",
+                    "subject_type": "synthetic-token",
+                    "verb": "appears-in",
+                    "object": "shared-notes",
+                    "object_type": "document",
+                    "evidence": "k1,k2",
+                }
+            ],
+        ),
+    )
+    apply_relation_article(
+        world,
+        "a",
+        OTHER_RELATION_WIKI,
+        relation_article_text(
+            "待核关系专题",
+            f"{other_quote}[^k1]",
+            [other["path"]],
+            [("k1", other_quote, other["path"], 3, 3)],
+            [
+                {
+                    "subject": "helion5",
+                    "subject_type": "synthetic-token",
+                    "verb": "appears-in",
+                    "object": "other-notes",
+                    "object_type": "document",
+                    "evidence": "k1",
+                }
+            ],
+        ),
+    )
+    apply_relation_article(
+        world,
+        "a",
+        MISSING_KEY_WIKI,
+        relation_article_text(
+            "缺引文专题",
+            f"{quote_3}[^k1]",
+            [notes["path"]],
+            [("k1", quote_3, notes["path"], 3, 3)],
+            [
+                {
+                    "subject": "velunara7",
+                    "subject_type": "synthetic-token",
+                    "verb": "missing-key",
+                    "object": "shared-notes",
+                    "object_type": "document",
+                    "evidence": "k9",
+                }
+            ],
+        ),
+    )
+    return build_network(world, network_db, fake)
+
+
+def relation_rows(world, library_key):
+    library_id = world.libraries[library_key]["id"]
+    response = world.client.get(f"{COLLECTION}/{library_id}/relations", params={"kind": "concept-relation"})
+    assert response.status_code == 200, response.text
+    return response.json()["relations"]
+
+
+def relation_row(rows, article):
+    return copy.deepcopy(next(row for row in rows if row["article"] == article))
+
+
+def relation_query(network_db, world, setup):
+    return NetworkQueryService(network_db.runtime_dsn, world.client.app.state.libraries, setup["lightrag"])
+
+
+def test_relation_evidence_returns_the_original_lines_and_citation_of_every_required_key(
+    tmp_path, monkeypatch, network_db, fake_lightrag
+):
+    assert network_db.migrate() == ["0001_network", "0002_network_index"]
+    with prepared_world(tmp_path, monkeypatch) as world:
+        setup = relation_world(world, network_db, fake_lightrag)
+        network_id = setup["network"]["id"]
+        library_id = world.libraries["a"]["id"]
+        row = relation_row(relation_rows(world, "a"), VALID_RELATION_WIKI)
+        query = relation_query(network_db, world, setup)
+
+        result = query.relation_evidence(network_id, library_id, row)
+
+        assert result["status"] == "accepted", result
+        assert result["reason"] is None and result["detail"] == ""
+        assert result["network_id"] == network_id
+        assert result["build_id"] and result["generation"] == 1
+        assert result["library_id"] == library_id
+        source = world.sources["a"]["shared-notes.md"]
+        library = world.client.app.state.libraries.get(library_id)
+        record = next(one for one in library.sources() if one["path"] == source["path"])
+        lines = sample_data.SAMPLE_FILES["a"]["shared-notes.md"].splitlines()
+        assert result["evidence"] == [
+            {
+                "key": "k1",
+                "library_id": library_id,
+                "source_id": source["id"],
+                "version": source["version"],
+                "path": source["path"],
+                "start_line": 3,
+                "end_line": 3,
+                "file_line_start": 3 + record["line_offset"],
+                "file_line_end": 3 + record["line_offset"],
+                "quote": lines[2],
+                "text": lines[2],
+                "content_sha256": source["sha256"],
+                "source_status": "current",
+            },
+            {
+                "key": "k2",
+                "library_id": library_id,
+                "source_id": source["id"],
+                "version": source["version"],
+                "path": source["path"],
+                "start_line": 4,
+                "end_line": 4,
+                "file_line_start": 4 + record["line_offset"],
+                "file_line_end": 4 + record["line_offset"],
+                "quote": lines[3],
+                "text": lines[3],
+                "content_sha256": source["sha256"],
+                "source_status": "current",
+            },
+        ]
+
+        with pytest.raises(NetworkError) as missing_network:
+            query.relation_evidence(str(uuid4()), library_id, row)
+        assert missing_network.value.reason == "network-not-found"
+
+        with psycopg.connect(network_db.runtime_dsn, autocommit=True) as conn:
+            conn.execute(
+                "UPDATE public.network_index_build SET status = 'failed' WHERE id = %s",
+                (UUID(result["build_id"]),),
+            )
+        with pytest.raises(NetworkError) as paused:
+            query.relation_evidence(network_id, library_id, row)
+        assert paused.value.reason == "index-paused"
+
+
+@pytest.mark.parametrize(
+    "scenario,expected",
+    [
+        ("pending", "unapproved"),
+        ("expired", "source-not-current"),
+        ("removed", "unverifiable-document"),
+        ("deleted-mapping", "mapping-missing"),
+        ("version-changed", "version-mismatch"),
+        ("stale-wiki", "content-mismatch"),
+        ("other-network", "library-not-selected"),
+    ],
+)
+def test_unusable_relation_is_rejected_and_the_other_valid_edge_stays_usable(
+    tmp_path, monkeypatch, network_db, fake_lightrag, scenario, expected
+):
+    assert network_db.migrate() == ["0001_network", "0002_network_index"]
+    with prepared_world(tmp_path, monkeypatch) as world:
+        setup = relation_world(world, network_db, fake_lightrag)
+        network_id = setup["network"]["id"]
+        library_id = world.libraries["a"]["id"]
+        rows = relation_rows(world, "a")
+        valid = relation_row(rows, VALID_RELATION_WIKI)
+        bad = relation_row(rows, OTHER_RELATION_WIKI)
+        bad_library_id = library_id
+        other = world.sources["a"]["other-notes.md"]
+        if scenario == "pending":
+            with psycopg.connect(network_db.runtime_dsn, autocommit=True) as conn:
+                conn.execute(
+                    "UPDATE public.network_source SET status = 'pending' "
+                    "WHERE network_id = %s AND library_id = %s AND source_id = %s",
+                    (UUID(network_id), library_id, other["id"]),
+                )
+        elif scenario == "expired":
+            response = world.client.post(f"{COLLECTION}/{library_id}/sources/{other['id']}/expire", json={})
+            assert response.status_code == 200, response.text
+        elif scenario == "removed":
+            response = world.client.post(f"{COLLECTION}/{library_id}/sources/{other['id']}/remove", json={})
+            assert response.status_code == 200, response.text
+        elif scenario == "deleted-mapping":
+            with psycopg.connect(network_db.runtime_dsn, autocommit=True) as conn:
+                conn.execute(
+                    "DELETE FROM public.network_source "
+                    "WHERE network_id = %s AND library_id = %s AND source_id = %s",
+                    (UUID(network_id), library_id, other["id"]),
+                )
+        elif scenario == "version-changed":
+            with psycopg.connect(network_db.runtime_dsn, autocommit=True) as conn:
+                conn.execute(
+                    "UPDATE public.network_source SET version = version - 1 "
+                    "WHERE network_id = %s AND library_id = %s AND source_id = %s",
+                    (UUID(network_id), library_id, other["id"]),
+                )
+        elif scenario == "stale-wiki":
+            library = world.client.app.state.libraries.get(library_id)
+            stale = library.read_bytes(OTHER_RELATION_WIKI).decode("utf-8") + "\n改动。\n"
+            library.apply({OTHER_RELATION_WIKI: stale.encode("utf-8")}, "edit", "fixture: stale")
+        elif scenario == "other-network":
+            other_library = created_library(world.client, "synthetic-c", "合成库丙")
+            source = uploaded(
+                world.client,
+                other_library["id"],
+                "other-net.md",
+                OTHER_NOTES.encode("utf-8"),
+            )
+            quote_line = OTHER_NOTES.splitlines()[2]
+            text = relation_article_text(
+                "他网专题",
+                f"{quote_line}[^k1]",
+                [source["path"]],
+                [("k1", quote_line, source["path"], 3, 3)],
+                [
+                    {
+                        "subject": "helion5",
+                        "subject_type": "synthetic-token",
+                        "verb": "appears-in",
+                        "object": "other-net",
+                        "object_type": "document",
+                        "evidence": "k1",
+                    }
+                ],
+            )
+            library = world.client.app.state.libraries.get(other_library["id"])
+            changes = {VALID_RELATION_WIKI: text.encode("utf-8")}
+            rows_c = relations_bytes(library, changes)
+            changes["lore/relations.jsonl"] = rows_c
+            library.apply(changes, "compile", "fixture: other network relation")
+            service = NetworkService(network_db.runtime_dsn, world.client.app.state.libraries)
+            other_network = service.create_network("other-net")
+            service.select_library(other_network["id"], other_library["id"])
+            bad_library_id = other_library["id"]
+            response = world.client.get(
+                f"{COLLECTION}/{other_library['id']}/relations", params={"kind": "concept-relation"}
+            )
+            assert response.status_code == 200, response.text
+            bad = relation_row(response.json()["relations"], VALID_RELATION_WIKI)
+        query = relation_query(network_db, world, setup)
+
+        rejected = query.relation_evidence(network_id, bad_library_id, bad)
+        assert rejected["status"] == "rejected", rejected
+        assert rejected["reason"] == expected, rejected
+        assert rejected["detail"] and rejected["evidence"] == []
+
+        accepted = query.relation_evidence(network_id, library_id, valid)
+        assert accepted["status"] == "accepted", accepted
+        assert [item["key"] for item in accepted["evidence"]] == ["k1", "k2"]
+        assert accepted["evidence"][0]["source_id"] == world.sources["a"]["shared-notes.md"]["id"]
+
+
+def test_relation_evidence_rejects_tampered_rows_and_keeps_valid_edges_usable(
+    tmp_path, monkeypatch, network_db, fake_lightrag
+):
+    assert network_db.migrate() == ["0001_network", "0002_network_index"]
+    with prepared_world(tmp_path, monkeypatch) as world:
+        setup = relation_world(world, network_db, fake_lightrag)
+        network_id = setup["network"]["id"]
+        library_id = world.libraries["a"]["id"]
+        rows = relation_rows(world, "a")
+        valid = relation_row(rows, VALID_RELATION_WIKI)
+        bad = relation_row(rows, OTHER_RELATION_WIKI)
+        notes = world.sources["a"]["shared-notes.md"]
+        query = relation_query(network_db, world, setup)
+
+        def rejected(relation, expected):
+            result = query.relation_evidence(network_id, library_id, relation)
+            assert result["status"] == "rejected", result
+            assert result["reason"] == expected, result
+            assert result["detail"] and result["evidence"] == []
+            accepted = query.relation_evidence(network_id, library_id, valid)
+            assert accepted["status"] == "accepted", accepted
+            assert [item["key"] for item in accepted["evidence"]] == ["k1", "k2"]
+
+        quote_mismatch = copy.deepcopy(bad)
+        quote_mismatch["evidence"][0]["quote"] = "helion5 的合成状态是未登记。"
+        rejected(quote_mismatch, "quote-mismatch")
+
+        one_of_two_quotes_wrong = copy.deepcopy(valid)
+        one_of_two_quotes_wrong["evidence"][1]["quote"] = "quenlow3 的合成负责人是乙组。"
+        rejected(one_of_two_quotes_wrong, "quote-mismatch")
+
+        line_mismatch = copy.deepcopy(bad)
+        line_mismatch["evidence"][0]["start_line"] = 2
+        rejected(line_mismatch, "evidence-mismatch")
+
+        same_path_resourced = copy.deepcopy(bad)
+        same_path_resourced["evidence"][0]["source_id"] = notes["id"]
+        rejected(same_path_resourced, "source-mismatch")
+
+        without_evidence = copy.deepcopy(bad)
+        without_evidence.pop("evidence")
+        rejected(without_evidence, "relation-without-evidence")
+
+        empty_evidence = copy.deepcopy(bad)
+        empty_evidence["evidence"] = []
+        rejected(empty_evidence, "relation-without-evidence")
+
+        other_relation_evidence = copy.deepcopy(bad)
+        other_relation_evidence["evidence"].append(copy.deepcopy(valid["evidence"][1]))
+        rejected(other_relation_evidence, "evidence-mismatch")
+
+        other_path = copy.deepcopy(bad)
+        other_path["evidence"][0] = copy.deepcopy(valid["evidence"][0])
+        rejected(other_path, "evidence-mismatch")
+
+        not_recorded = copy.deepcopy(bad)
+        not_recorded["object"] = "another-object"
+        rejected(not_recorded, "relation-not-recorded")
+
+        wrong_kind = copy.deepcopy(bad)
+        wrong_kind["kind"] = "article-see-also"
+        rejected(wrong_kind, "relation-invalid")
+
+        endpoint_provenance = copy.deepcopy(bad)
+        endpoint_provenance.pop("evidence")
+        endpoint_provenance["description"] = "helion5 的合成状态是已登记。"
+        endpoint_provenance["endpoint_evidence"] = [copy.deepcopy(bad["evidence"][0])]
+        endpoint_provenance["subject_sources"] = [
+            {"source_id": bad["evidence"][0]["source_id"], "path": bad["evidence"][0]["path"]}
+        ]
+        rejected(endpoint_provenance, "relation-without-evidence")
+
+        lightrag_relation = {
+            "description": "helion5 的合成状态是已登记。",
+            "src_id": "helion5",
+            "tgt_id": "other-notes",
+            "source_id": "doc-chunk-000",
+            "file_path": "stellatopia-item-000000000000000000000000-g1",
+        }
+        rejected(lightrag_relation, "relation-invalid")
+
+        missing_citation = {
+            "kind": "concept-relation",
+            "article": MISSING_KEY_WIKI,
+            "n": 0,
+            "subject": "velunara7",
+            "subject_type": "synthetic-token",
+            "verb": "missing-key",
+            "object": "shared-notes",
+            "object_type": "document",
+            "evidence": [
+                {
+                    "key": "k9",
+                    "path": notes["path"],
+                    "start_line": 3,
+                    "end_line": 3,
+                    "quote": sample_data.SAMPLE_FILES["a"]["shared-notes.md"].splitlines()[2],
+                    "source_id": notes["id"],
+                    "source_status": "current",
+                }
+            ],
+        }
+        rejected(missing_citation, "citation-missing")
+
+        not_in_build = copy.deepcopy(bad)
+        not_in_build["article"] = "wiki/topics/never-built.md"
+        rejected(not_in_build, "article-outside-build")
+
+        wrong_library = query.relation_evidence(network_id, world.libraries["b"]["id"], bad)
+        assert wrong_library["status"] == "rejected", wrong_library
+        assert wrong_library["reason"] == "article-outside-build", wrong_library

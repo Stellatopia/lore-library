@@ -18,13 +18,22 @@ reference points back to the library, source, version and line range it came fro
 import hashlib
 import posixpath
 import time
+from collections.abc import Mapping
 from dataclasses import dataclass, field
 from datetime import date
 
 from lore_library import files_ask, frontmatter
-from lore_library.citations import CitationError, check_citation, parse_article, verify_article
+from lore_library.citations import (
+    CitationError,
+    check_citation,
+    clean_quote,
+    parse_article,
+    verify_article,
+)
 from lore_library.config import connect_database, network_max_hops
 from lore_library.files_ask import ADraft, EDraft
+from lore_library.files_relations import TEXT_FIELDS as RELATION_TEXT_FIELDS
+from lore_library.files_relations import relations_of
 from lore_library.frontmatter import FrontmatterError
 from lore_library.knowledge.llm import HttpModel, ModelError, ModelRequest
 from lore_library.library_disk import LibraryError
@@ -490,6 +499,156 @@ class NetworkQueryService:
             materials.append(("E", draft))
         return materials
 
+    # -- one explicit relation's original evidence ------------------------------------------
+
+    def relation_evidence(self, network_id, library_id, relation):
+        """Return the original evidence of one ``concept-relation`` recorded in a verified Wiki.
+
+        ``relation`` is a ``concept-relation`` row of ``lore/relations.jsonl``, which carries no
+        library; ``library_id`` names the library of its article. Only a Wiki of the current
+        successful build of ``network_id`` and a relation recorded in its front matter are taken;
+        every citation key the relation claims is checked against the article's verified citation,
+        the live approved source mapping, the current raw source and its lines and quote, and any
+        failure rejects the whole relation. LightRAG descriptions and provenance of endpoints or
+        other relations are never used. An accepted relation returns each original evidence entry.
+        """
+        network = network_uuid(network_id)
+        build = self._build(str(network))
+        response = {
+            "network_id": str(network),
+            "build_id": build["build_id"],
+            "generation": build["generation"],
+            "library_id": library_id,
+        }
+        try:
+            evidence = self._relation_evidence(build, library_id, relation)
+        except _Rejection as rejection:
+            return {
+                **response,
+                "status": "rejected",
+                "evidence": [],
+                "reason": rejection.reason,
+                "detail": rejection.detail,
+            }
+        return {**response, "status": "accepted", "evidence": evidence, "reason": None, "detail": ""}
+
+    def _relation_evidence(self, build, library_id, relation):
+        if not isinstance(library_id, str) or not library_id:
+            raise _Rejection("library-not-selected", "library_id is required")
+        if library_id not in build["selected"]:
+            raise _Rejection("library-not-selected", library_id)
+        if not isinstance(relation, Mapping):
+            raise _Rejection("relation-invalid", "a relation is an object")
+        if relation.get("kind") != "concept-relation":
+            raise _Rejection("relation-invalid", "the relation is not a concept-relation")
+        article_path = relation.get("article")
+        if not isinstance(article_path, str) or not article_path:
+            raise _Rejection("relation-invalid", "article is required")
+        document = next(
+            (
+                one
+                for one in build["documents"].values()
+                if one["kind"] == "wiki" and one["library_id"] == library_id and one["path"] == article_path
+            ),
+            None,
+        )
+        if document is None:
+            raise _Rejection(
+                "article-outside-build",
+                f"{library_id}: {article_path} is not a verified Wiki of the current build",
+            )
+        source = self._verified_document(document["file_source"], build, {})
+        given = relation.get("evidence")
+        if not isinstance(given, list) or not given:
+            raise _Rejection("relation-without-evidence", f"{article_path}: the relation has no evidence")
+        entries = {}
+        for entry in given:
+            if not isinstance(entry, Mapping):
+                raise _Rejection("evidence-invalid", f"{article_path}: an evidence entry is not an object")
+            key = entry.get("key")
+            if not isinstance(key, str) or not key:
+                raise _Rejection("evidence-invalid", f"{article_path}: an evidence key is required")
+            if key in entries:
+                raise _Rejection("evidence-invalid", f"{article_path}: evidence key {key} is repeated")
+            entries[key] = entry
+        candidates = [one for one in relations_of(source.fields) if _same_relation(one, relation)]
+        if not candidates:
+            raise _Rejection(
+                "relation-not-recorded", f"{article_path}: the Wiki does not record this concept-relation"
+            )
+        recorded = next(
+            (
+                one
+                for one in candidates
+                if isinstance(one.get("evidence"), list) and set(one["evidence"]) == set(entries)
+            ),
+            None,
+        )
+        if recorded is None:
+            raise _Rejection(
+                "evidence-mismatch",
+                f"{article_path}: the evidence keys are not those recorded for this relation",
+            )
+        if not recorded["evidence"]:
+            raise _Rejection("relation-without-evidence", f"{article_path}: the relation has no evidence")
+        citations = {
+            citation.key: (citation, mapping, record, raw)
+            for citation, mapping, record, raw in source.citations
+        }
+        evidence = []
+        for key in recorded["evidence"]:
+            if key not in citations:
+                raise _Rejection(
+                    "citation-missing", f"{article_path}: citation {key} is not verified in the article"
+                )
+            citation, mapping, record, raw = citations[key]
+            check = check_citation(citation, raw)
+            if not check.ok:
+                raise _Rejection(
+                    "citation-verification-failed", f"{citation.path}: {check.code}: {check.detail}"
+                )
+            entry = entries[key]
+            if entry.get("path") != citation.path:
+                raise _Rejection(
+                    "evidence-mismatch",
+                    f"{key}: path {entry.get('path')!r} is not {citation.path}",
+                )
+            if entry.get("start_line") != citation.start_line or entry.get("end_line") != citation.end_line:
+                raise _Rejection(
+                    "evidence-mismatch",
+                    f"{key}: lines {entry.get('start_line')}-{entry.get('end_line')} are not "
+                    f"{citation.start_line}-{citation.end_line}",
+                )
+            if entry.get("source_id") != mapping["source_id"]:
+                raise _Rejection(
+                    "source-mismatch",
+                    f"{key}: source id {entry.get('source_id')!r} is not {mapping['source_id']}",
+                )
+            quote = entry.get("quote")
+            if not isinstance(quote, str) or clean_quote(quote) != citation.quote:
+                raise _Rejection(
+                    "quote-mismatch", f"{key}: the quote is not the cited original in {citation.path}"
+                )
+            lines = read_lines(raw, citation.start_line, citation.end_line)
+            evidence.append(
+                {
+                    "key": key,
+                    "library_id": source.library_id,
+                    "source_id": mapping["source_id"],
+                    "version": mapping["version"],
+                    "path": mapping["path"],
+                    "start_line": citation.start_line,
+                    "end_line": citation.end_line,
+                    "file_line_start": check.file_line_start,
+                    "file_line_end": check.file_line_end,
+                    "quote": citation.quote,
+                    "text": "\n".join(line.text for line in lines),
+                    "content_sha256": mapping["content_sha256"],
+                    "source_status": record["status"],
+                }
+            )
+        return evidence
+
     # -- query materials --------------------------------------------------------------------
 
     def materials(self, network_id, query, *, mode="mix", top_k=None, max_hops=0):
@@ -836,6 +995,14 @@ def _provenance(source):
         "version": source.version,
         "content_sha256": source.content_sha256,
     }
+
+
+def _same_relation(first, second):
+    """Whether two relations name the same relation fields and qualifiers."""
+    for name in RELATION_TEXT_FIELDS:
+        if (first.get(name) or None) != (second.get(name) or None):
+            return False
+    return (first.get("qualifiers") or None) == (second.get("qualifiers") or None)
 
 
 def _material_key(kind, material):
