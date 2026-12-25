@@ -1,7 +1,10 @@
-"""记录一次一期冻结快照，并把人读摘要从存档 JSON 再渲染出来。
+"""记录一次发布候选冻结快照，并把人读摘要从存档 JSON 再渲染出来。
 
-    uv run python tools/freeze_snapshot.py --output-dir docs/freezes [--commit HEAD]
-    uv run python tools/freeze_snapshot.py --from-json docs/freezes/2026-12-24-6a97981.json
+    uv run python tools/freeze_snapshot.py --output-dir docs/freezes \
+        [--commit HEAD] [--integration-branch feature/library-on-disk]
+
+支持一期 `feature/library-on-disk` 和二期 `feature/knowledge-network` 两条源分支；
+快照和摘要写明实际源分支及其阶段，不能把一期结果标成二期或反之。
 
 记录一次快照只读：用 git 读提交、分支和契约文件，用 gh 读开放单和开放 PR，导出指定提交的
 tests/ 到临时目录后用 pytest 收集测试数量；只在 ``--output-dir`` 写一个 JSON 和一份 Markdown
@@ -27,6 +30,10 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 FORMAT = "lore-library-freeze-snapshot-1"
 DEFAULT_INTEGRATION = "feature/library-on-disk"
+SOURCE_BRANCHES = {
+    "feature/library-on-disk": "一期",
+    "feature/knowledge-network": "二期",
+}
 DEFAULT_MAIN = "main"
 CONTRACTS_DIR = "specs/contracts"
 COLLECTED = re.compile(r"(\d+)\s+tests?\s+collected")
@@ -250,7 +257,19 @@ def test_count(root, commit):
         raise SnapshotError(f"导出提交 {commit} 收集测试失败：{error}") from None
 
 
+def require_source_branch(name):
+    if name not in SOURCE_BRANCHES:
+        allowed = "、".join(f"{branch}（{phase}）" for branch, phase in SOURCE_BRANCHES.items())
+        raise SnapshotError(f"集成分支必须是 {allowed}，实际为 {name}")
+    return name
+
+
+def phase_of(branch):
+    return SOURCE_BRANCHES.get(branch, "未知阶段")
+
+
 def record(root, commit_ref, integration_branch, main_branch):
+    require_source_branch(integration_branch)
     commit = resolve_commit(root, commit_ref)
     integration_ref, integration_commit = resolve_branch(root, integration_branch)
     main_ref, main_commit = resolve_branch(root, main_branch)
@@ -260,6 +279,7 @@ def record(root, commit_ref, integration_branch, main_branch):
         "format": FORMAT,
         "generated_at": datetime.now(UTC).replace(microsecond=0).isoformat().replace("+00:00", "Z"),
         "commit": commit,
+        "source_phase": phase_of(integration_branch),
         "integration_branch": {
             "name": integration_branch,
             "ref": integration_ref,
@@ -305,6 +325,13 @@ def validate_snapshot(data):
         for field, kind in branch_fields.items():
             if not isinstance(branch.get(field), kind) or not branch[field]:
                 raise SnapshotError(f"快照的 {key}.{field} 缺失或类型不对")
+    integration_name = data["integration_branch"]["name"]
+    if integration_name not in SOURCE_BRANCHES:
+        allowed = "、".join(SOURCE_BRANCHES)
+        raise SnapshotError(f"快照的源分支必须是 {allowed}，实际为 {integration_name}")
+    phase = data.get("source_phase", phase_of(integration_name))
+    if phase != phase_of(integration_name):
+        raise SnapshotError(f"快照的 source_phase 与源分支 {integration_name} 不符：{phase!r}")
     between = data.get("commits_between")
     if not isinstance(between, dict):
         raise SnapshotError("快照的 commits_between 不是对象")
@@ -348,12 +375,16 @@ def render_summary(snapshot):
     pulls = snapshot["open_pull_requests"]
     contracts = snapshot["contracts"]
     tests = snapshot["tests"]
+    phase = snapshot.get("source_phase", phase_of(integration["name"]))
     lines = [
         "# 冻结快照",
         "",
         f"- 记录时间：{snapshot['generated_at']}",
         f"- 候选提交：`{snapshot['commit']}`",
-        f"- 集成分支 `{integration['name']}`：`{integration['commit']}`（引用 `{integration['ref']}`）",
+        (
+            f"- 源分支（{phase}）`{integration['name']}`：`{integration['commit']}`"
+            f"（引用 `{integration['ref']}`）"
+        ),
         f"- main 分支 `{main['name']}`：`{main['commit']}`（引用 `{main['ref']}`）",
         (
             f"- 两者相差：集成分支领先 main {between['integration_ahead']} 个提交，"
@@ -429,7 +460,13 @@ def build_parser():
     parser.add_argument("--from-json", dest="from_json", help="读取这个快照 JSON 并重新渲染摘要")
     parser.add_argument("--commit", default="HEAD", help="要记录的提交（默认 HEAD）")
     parser.add_argument(
-        "--integration-branch", default=DEFAULT_INTEGRATION, help=f"集成分支名（默认 {DEFAULT_INTEGRATION}）"
+        "--integration-branch",
+        default=DEFAULT_INTEGRATION,
+        help=(
+            f"源分支名（默认 {DEFAULT_INTEGRATION}；可选 "
+            + "、".join(f"{branch}（{phase}）" for branch, phase in SOURCE_BRANCHES.items())
+            + "）"
+        ),
     )
     parser.add_argument("--main-branch", default=DEFAULT_MAIN, help=f"main 分支名（默认 {DEFAULT_MAIN}）")
     return parser

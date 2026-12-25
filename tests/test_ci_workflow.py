@@ -29,10 +29,11 @@ GIT = [
     "-c",
     "init.defaultBranch=main",
 ]
+SOURCE_IF = "(github.head_ref == 'feature/library-on-disk' || github.head_ref == 'feature/knowledge-network')"
 FULL_IF = (
     "github.event_name == 'workflow_dispatch' || "
     "(github.event_name == 'pull_request' && github.base_ref == 'main' && "
-    "github.head_ref == 'feature/library-on-disk' && "
+    f"{SOURCE_IF} && "
     "github.event.pull_request.head.repo.full_name == github.repository && "
     "github.event.pull_request.base.repo.full_name == github.repository)"
 )
@@ -40,7 +41,7 @@ FULL_TEST_IF = f"steps.verify_candidate.outcome == 'success' && ({FULL_IF})"
 SELECTED_IF = (
     "github.event_name != 'workflow_dispatch' && "
     "!(github.event_name == 'pull_request' && github.base_ref == 'main' && "
-    "github.head_ref == 'feature/library-on-disk' && "
+    f"{SOURCE_IF} && "
     "github.event.pull_request.head.repo.full_name == github.repository && "
     "github.event.pull_request.base.repo.full_name == github.repository)"
 )
@@ -121,7 +122,7 @@ def test_the_full_suite_is_only_reachable_by_manual_dispatch_or_a_main_targeted_
         assert verify.get("id") == "verify_candidate", job_name
         assert normalize(verify["if"]) == normalize(FULL_IF), job_name
         assert normalize(recheck["if"]) == normalize(FULL_TEST_IF), job_name
-    assert "feature/library-on-disk" in text and "main" in text
+    assert "feature/library-on-disk" in text and "feature/knowledge-network" in text and "main" in text
     assert "由人" in text or "manual" in text.lower()
 
 
@@ -153,7 +154,16 @@ def test_a_pull_request_and_a_main_push_run_only_the_selected_tests():
             REPOSITORY,
             REPOSITORY,
             True,
-            id="designated-pull-request",
+            id="designated-phase-one-pull-request",
+        ),
+        pytest.param(
+            "pull_request",
+            "main",
+            "feature/knowledge-network",
+            REPOSITORY,
+            REPOSITORY,
+            True,
+            id="designated-phase-two-pull-request",
         ),
         pytest.param(
             "pull_request",
@@ -166,6 +176,15 @@ def test_a_pull_request_and_a_main_push_run_only_the_selected_tests():
         ),
         pytest.param(
             "pull_request",
+            "main",
+            "feature/not-a-release-candidate",
+            REPOSITORY,
+            REPOSITORY,
+            False,
+            id="unauthorized-main-targeted-branch",
+        ),
+        pytest.param(
+            "pull_request",
             "feature/library-on-disk",
             "feature/library-on-disk",
             REPOSITORY,
@@ -175,12 +194,30 @@ def test_a_pull_request_and_a_main_push_run_only_the_selected_tests():
         ),
         pytest.param(
             "pull_request",
+            "feature/library-on-disk",
+            "feature/knowledge-network",
+            REPOSITORY,
+            REPOSITORY,
+            False,
+            id="phase-two-into-phase-one-pull-request",
+        ),
+        pytest.param(
+            "pull_request",
             "main",
             "feature/library-on-disk",
             "SomeoneElse/lore-library",
             REPOSITORY,
             False,
             id="fork-pull-request",
+        ),
+        pytest.param(
+            "pull_request",
+            "main",
+            "feature/knowledge-network",
+            "SomeoneElse/lore-library",
+            REPOSITORY,
+            False,
+            id="fork-phase-two-pull-request",
         ),
         pytest.param(
             "pull_request",
@@ -242,6 +279,7 @@ def test_only_manual_dispatch_and_the_designated_pull_request_run_the_full_suite
     [
         ("workflow_dispatch", None, None),
         ("pull_request", "main", "feature/library-on-disk"),
+        ("pull_request", "main", "feature/knowledge-network"),
     ],
 )
 def test_a_failed_candidate_verification_never_triggers_the_full_suite(event_name, base_ref, head_ref):
@@ -325,8 +363,7 @@ def git(repo, *args, check=True):
     return subprocess.run([*GIT, "-C", str(repo), *args], check=check, capture_output=True, text=True)
 
 
-@pytest.fixture
-def ci_repo(tmp_path):
+def build_ci_repo(tmp_path, source_branch):
     origin = tmp_path / "origin.git"
     subprocess.run([*GIT, "init", "--bare", "-q", str(origin)], check=True, capture_output=True, text=True)
     seed = tmp_path / "seed"
@@ -336,7 +373,7 @@ def ci_repo(tmp_path):
     git(seed, "add", ".")
     git(seed, "commit", "-qm", "baseline")
     target = git(seed, "rev-parse", "HEAD").stdout.strip()
-    git(seed, "checkout", "-qb", "feature/library-on-disk")
+    git(seed, "checkout", "-qb", source_branch)
     (seed / "tools").mkdir()
     (seed / "tools" / "__init__.py").write_text("", encoding="utf-8")
     (seed / "tools" / "acceptance_candidate.py").write_text(
@@ -347,10 +384,10 @@ def ci_repo(tmp_path):
     git(seed, "commit", "-qm", "candidate helper and feature")
     source = git(seed, "rev-parse", "HEAD").stdout.strip()
     git(seed, "push", "-q", str(origin), "main")
-    git(seed, "push", "-q", str(origin), "feature/library-on-disk")
+    git(seed, "push", "-q", str(origin), source_branch)
     git(seed, "push", "-q", str(origin), f"{source}:refs/pull/{PR_NUMBER}/head")
     git(seed, "checkout", "-q", "main")
-    git(seed, "merge", "-q", "--no-ff", "--no-edit", "feature/library-on-disk")
+    git(seed, "merge", "-q", "--no-ff", "--no-edit", source_branch)
     merge_head = git(seed, "rev-parse", "HEAD").stdout.strip()
     git(seed, "push", "-q", str(origin), f"{merge_head}:refs/pull/{PR_NUMBER}/merge")
 
@@ -370,10 +407,21 @@ def ci_repo(tmp_path):
         tmp=tmp_path,
         repo=repo,
         origin=origin,
+        source_branch=source_branch,
         source=source,
         target=target,
         merge_head=merge_head,
     )
+
+
+@pytest.fixture
+def ci_repo(tmp_path):
+    return build_ci_repo(tmp_path, "feature/library-on-disk")
+
+
+@pytest.fixture
+def ci_repo_phase2(tmp_path):
+    return build_ci_repo(tmp_path, "feature/knowledge-network")
 
 
 def ci_env(setup, **overrides):
@@ -389,7 +437,7 @@ def ci_env(setup, **overrides):
             "CANDIDATE_PR": str(PR_NUMBER),
             "CANDIDATE_SOURCE_SHA": setup.source,
             "CANDIDATE_TARGET_SHA": setup.target,
-            "CANDIDATE_HEAD_REF": "feature/library-on-disk",
+            "CANDIDATE_HEAD_REF": setup.source_branch,
             "CANDIDATE_BASE_REF": "main",
             "CANDIDATE_HEAD_REPO": REPOSITORY,
             "CANDIDATE_BASE_REPO": REPOSITORY,
@@ -440,6 +488,21 @@ def test_a_normal_designated_candidate_passes_ci_verification(ci_repo):
 
 
 @pytest.mark.parametrize("event_name", ["pull_request", "workflow_dispatch"])
+def test_the_phase_two_candidate_passes_ci_verification(ci_repo_phase2, event_name):
+    overrides = {"GITHUB_EVENT_NAME": event_name}
+    if event_name == "workflow_dispatch":
+        overrides.update(dispatch_nulls())
+    result = run_ci(ci_repo_phase2, ci_env(ci_repo_phase2, **overrides))
+
+    assert result.returncode == 0, result.stderr
+    assert f"候选绑定: PR #{PR_NUMBER}" in result.stdout
+    assert f"源 feature/knowledge-network {ci_repo_phase2.source}" in result.stdout
+    assert f"目标 main {ci_repo_phase2.target}" in result.stdout
+    assert f"合并提交 {ci_repo_phase2.merge_head}" in result.stdout
+    assert "feature/library-on-disk" not in result.stdout
+
+
+@pytest.mark.parametrize("event_name", ["pull_request", "workflow_dispatch"])
 def test_a_manual_dispatch_uses_the_same_verified_candidate(ci_repo, event_name):
     overrides = {
         "GITHUB_EVENT_NAME": event_name,
@@ -464,6 +527,8 @@ def test_a_manual_dispatch_uses_the_same_verified_candidate(ci_repo, event_name)
     "overrides",
     [
         {"CANDIDATE_HEAD_REF": "minion/other"},
+        {"CANDIDATE_HEAD_REF": "feature/not-a-release-candidate"},
+        {"CANDIDATE_HEAD_REF": "feature/knowledge-network"},
         {"CANDIDATE_BASE_REF": "feature/library-on-disk"},
         {"CANDIDATE_HEAD_REPO": "SomeoneElse/lore-library"},
         {"CANDIDATE_BASE_REPO": "Other/lore-library"},
@@ -560,6 +625,26 @@ def test_missing_manual_dispatch_inputs_are_refused(ci_repo, missing):
     assert "候选校验失败" in result.stderr
 
 
+@pytest.mark.parametrize(
+    "overrides",
+    [
+        {"CANDIDATE_PR": "abc"},
+        {"CANDIDATE_PR": "0"},
+        {"CANDIDATE_SOURCE_SHA": "short"},
+        {"CANDIDATE_TARGET_SHA": "0" * 40},
+        {"CANDIDATE_HEAD_REF": "feature/not-a-release-candidate"},
+        {"CANDIDATE_HEAD_REF": "feature/knowledge-network"},
+    ],
+)
+def test_invalid_manual_dispatch_parameters_are_refused(ci_repo, overrides):
+    env = ci_env(ci_repo, GITHUB_EVENT_NAME="workflow_dispatch", **overrides)
+
+    result = run_ci(ci_repo, env)
+
+    assert result.returncode == 1
+    assert "候选校验失败" in result.stderr
+
+
 def test_a_change_after_a_passing_verification_is_detected(ci_repo):
     env = ci_env(ci_repo)
     assert run_ci(ci_repo, env).returncode == 0
@@ -605,3 +690,54 @@ def test_repository_url_parsing_requires_a_github_repository(url, expected):
     from tools.acceptance_candidate import parse_repo_url
 
     assert parse_repo_url(url) == expected
+
+
+def test_the_two_jobs_partition_the_same_daily_selection_without_overlap():
+    _, data, _ = load_workflow()
+    verify_job = data["jobs"]["verify"]
+    files_job = data["jobs"]["verify-files"]
+    assert "needs" not in verify_job and "needs" not in files_job, "jobs must run in parallel"
+
+    verify_steps = steps_of(verify_job)
+    files_steps = steps_of(files_job)
+    verify_select = verify_steps["Select tests for this change"]
+    files_select = files_steps["Select tests for this change"]
+    assert "--exclude-under tests/files" in verify_select["run"]
+    assert "--only-under tests/files" in files_select["run"]
+    for select in (verify_select, files_select):
+        assert "selected-tests.txt" in select["run"] or "selected-files.txt" in select["run"]
+        assert "has_tests=true" in select["run"] and "has_tests=false" in select["run"]
+        assert "未执行" in select["run"]
+
+    verify_selected = next(
+        step for name, step in verify_steps.items() if name.startswith("Test the selected")
+    )
+    assert "selected-tests.txt" in verify_selected["run"]
+    assert "--only-under" not in verify_selected["run"]
+    assert "未执行" in verify_selected["run"]
+
+    files_selected = next(step for name, step in files_steps.items() if name.startswith("Test the selected"))
+    assert "selected-files.txt" in files_selected["run"]
+    assert "未执行" in files_selected["run"]
+
+
+def test_postgresql_and_migration_only_run_when_there_is_a_selected_group_to_test():
+    _, data, _ = load_workflow()
+    verify_job = data["jobs"]["verify"]
+    verify_steps = steps_of(verify_job)
+    assert step_index(verify_job, "Select tests for this change") < step_index(verify_job, "Start PostgreSQL")
+    assert step_index(verify_job, "Start PostgreSQL") < step_index(verify_job, "Migrate the test database")
+    for name in ("Start PostgreSQL", "Migrate the test database"):
+        condition = normalize(verify_steps[name]["if"])
+        assert "steps.verify_candidate.outcome == 'success'" in condition
+        assert "steps.select_tests.outputs.has_tests == 'true'" in condition
+        assert normalize(SELECTED_IF) in condition
+
+    files_job = data["jobs"]["verify-files"]
+    files_steps = steps_of(files_job)
+    assert "container" not in files_job
+    assert "services" not in files_job
+    assert "Start PostgreSQL" not in files_steps
+    assert "Migrate the test database" not in files_steps
+    assert "LORE_LIBRARY_MIGRATION_URL" not in str(files_job)
+    assert "LORELIBRARY_TEST_DATABASE_URL" not in str(files_job)

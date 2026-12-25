@@ -181,6 +181,7 @@ def test_snapshot_records_the_commit_and_rereads_its_json(setup):
     snapshot = json.loads(json_path.read_text(encoding="utf-8"))
     assert snapshot["format"] == "lore-library-freeze-snapshot-1"
     assert snapshot["commit"] == setup.feature
+    assert snapshot["source_phase"] == "一期"
     assert snapshot["integration_branch"] == {
         "name": "feature/library-on-disk",
         "ref": "feature/library-on-disk",
@@ -265,6 +266,57 @@ def test_snapshot_records_the_commit_and_rereads_its_json(setup):
     assert git(setup.repo, "rev-parse", "HEAD").strip() == before_head
 
 
+def test_snapshot_records_the_phase_two_source_branch(setup, tmp_path):
+    git(setup.repo, "checkout", "-q", "-b", "feature/knowledge-network", setup.feature)
+    out = tmp_path / "phase2-freezes"
+
+    result = run_script(
+        setup,
+        "--output-dir",
+        str(out),
+        "--commit",
+        setup.feature,
+        "--integration-branch",
+        "feature/knowledge-network",
+    )
+
+    assert result.returncode == 0, result.stdout + result.stderr
+    json_path = next(path for path in out.iterdir() if path.suffix == ".json")
+    summary_path = next(path for path in out.iterdir() if path.suffix == ".md")
+    snapshot = json.loads(json_path.read_text(encoding="utf-8"))
+    assert snapshot["source_phase"] == "二期"
+    assert snapshot["integration_branch"] == {
+        "name": "feature/knowledge-network",
+        "ref": "feature/knowledge-network",
+        "commit": setup.feature,
+    }
+    summary = summary_path.read_text(encoding="utf-8")
+    assert "源分支（二期）`feature/knowledge-network`" in summary
+    assert "源分支（一期）" not in summary
+
+    reread = run_script(setup, "--from-json", str(json_path))
+    assert reread.returncode == 0, reread.stderr
+    assert reread.stdout == summary
+
+
+def test_snapshot_refuses_an_unauthorized_source_branch(setup, tmp_path):
+    git(setup.repo, "checkout", "-q", "-b", "feature/not-a-release-candidate", setup.feature)
+
+    result = run_script(
+        setup,
+        "--output-dir",
+        str(setup.out),
+        "--commit",
+        setup.feature,
+        "--integration-branch",
+        "feature/not-a-release-candidate",
+    )
+
+    assert result.returncode == 1
+    assert "集成分支必须是" in result.stderr
+    assert not setup.out.exists()
+
+
 def test_snapshot_refuses_a_missing_branch_and_unreadable_json(setup, tmp_path):
     missing = run_script(
         setup,
@@ -273,10 +325,10 @@ def test_snapshot_refuses_a_missing_branch_and_unreadable_json(setup, tmp_path):
         "--commit",
         setup.feature,
         "--integration-branch",
-        "minion/missing",
+        "feature/knowledge-network",
     )
     assert missing.returncode == 1
-    assert "找不到分支 minion/missing" in missing.stderr
+    assert "找不到分支 feature/knowledge-network" in missing.stderr
     assert not setup.out.exists()
     assert not setup.log.exists()
 
