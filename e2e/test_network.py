@@ -15,6 +15,7 @@ import uuid
 from urllib.parse import parse_qs, urlsplit
 
 import pytest
+from playwright.sync_api import Error as PlaywrightError
 from playwright.sync_api import TimeoutError as PlaywrightTimeoutError
 
 from e2e.support import (
@@ -185,7 +186,7 @@ def test_home_dialog_selects_libraries_by_at_or_name_and_asks_the_user_when_uncl
             second_source = _upload_and_compile(page, target, second_id)
 
         with ledger.step(STEPS[1]):
-            _ask_home(page, target, f"@{firstTitle} {QUESTION}")
+            _ask_home(page, target, f'@"{firstTitle}" {QUESTION}')
             page.wait_for_selector("section.home-answer", timeout=_ms())
             assert f"已选范围：个人库 {firstTitle}" in page.locator(".selected-scope").inner_text()
             assert page.locator(".chat-question .question").inner_text() == f"问题：{QUESTION}"
@@ -204,7 +205,7 @@ def test_home_dialog_selects_libraries_by_at_or_name_and_asks_the_user_when_uncl
             assert SOURCE_FILE.name not in page.locator("section.error").all_inner_texts()
 
         with ledger.step(STEPS[2]):
-            _ask_home(page, target, f"@{firstTitle} @{secondTitle} {QUESTION}")
+            _ask_home(page, target, f'@"{firstTitle}" @"{secondTitle}" {QUESTION}')
             page.wait_for_selector("section.home-answer", timeout=_ms())
             scope = page.locator(".selected-scope").inner_text()
             assert firstTitle in scope and secondTitle in scope and "个人库" in scope
@@ -268,13 +269,13 @@ def test_home_dialog_selects_libraries_by_at_or_name_and_asks_the_user_when_uncl
             _single_library_check(run, library_id=first_id, source=first_source, question=QUESTION)
 
         with ledger.step(STEPS[5]):
-            _ask_home(page, target, f"@{firstTitle} #some-network {QUESTION}")
+            _ask_home(page, target, f'@"{firstTitle}" #some-network {QUESTION}')
             page.wait_for_selector("section.error", timeout=_ms())
-            assert page.locator(".error-kind").inner_text() == "scope-mixed"
+            assert page.locator(".error-kind").inner_text() == "错误种类：scope-mixed"
             assert page.locator("section.home-answer").count() == 0
             _ask_home(page, target, f"#net-one #net-two {QUESTION}")
             page.wait_for_selector("section.error", timeout=_ms())
-            assert page.locator(".error-kind").inner_text() == "scope-too-many-networks"
+            assert page.locator(".error-kind").inner_text() == "错误种类：scope-too-many-networks"
     except BaseException as error:
         if isinstance(error, (KeyboardInterrupt, SystemExit)):
             raise
@@ -288,31 +289,60 @@ def test_home_dialog_selects_libraries_by_at_or_name_and_asks_the_user_when_uncl
 def test_home_dialog_asks_one_knowledge_network_on_a_configured_service(target, session):
     page = session.page
     verifier = target.verifier
-    page.goto(f"{target.base_url}/page/networks", wait_until="load")
-    if page.locator("section.error").count() or "知识网" not in page.locator("main").inner_text():
-        pytest.skip("隔离服务没有配置知识网（network-unavailable），网络检索场景未到达")
+    try:
+        response = page.goto(f"{target.base_url}/page/networks", wait_until="load")
+    except PlaywrightError as error:
+        pytest.fail(f"访问知识网页失败（连接异常）：{error}")
+    status = response.status if response is not None else None
+    if (
+        status != 200
+        or page.locator("section.error").count()
+        or "知识网" not in page.locator("main").inner_text()
+    ):
+        pytest.skip(f"隔离服务没有可用的知识网页面（HTTP {status}），网络检索场景未到达")
     token = uuid.uuid4().hex[:8]
     name, title = f"net-lib-{token}", f"网络库 {token}"
-    network_name = f"home-net-{token}"
+    network_name = f"home net {token}"
     library_id = _create_library(page, target, name, title)
     source = _upload_and_compile(page, target, library_id)
 
     page.goto(f"{target.base_url}/page/networks", wait_until="load")
     page.get_by_label("名字").fill(network_name)
     page.get_by_role("button", name="新建知识网", exact=True).click()
-    page.wait_for_url(re.compile(r"/page/networks/[0-9a-fA-F-]{36}$"), timeout=_ms())
+    try:
+        page.wait_for_url(re.compile(r"/page/networks/[0-9a-fA-F-]{36}$"), timeout=_ms())
+    except PlaywrightTimeoutError as error:
+        raise AssertionError(
+            f"新建知识网失败：页面地址 {page.url}，错误页 {page.locator('section.error').count()} 个"
+        ) from error
     network_id = page.url.rsplit("/", 1)[-1]
     page.get_by_label("个人库").select_option(library_id)
     page.get_by_role("button", name="加入知识网", exact=True).click()
-    page.wait_for_selector("text=已批准 1 篇", timeout=_ms())
+    try:
+        page.wait_for_selector("text=已批准 1 篇", timeout=_ms())
+    except PlaywrightTimeoutError as error:
+        text = page.locator("body").inner_text()
+        if "LightRAG 未配置" in text or page.locator("section.error").count():
+            pytest.skip("隔离服务没有配置 LightRAG 或网络数据库异常，网络检索场景未到达")
+        raise AssertionError(f"加入知识网后没有显示已批准：{text[:200]}") from error
     assert page.url == f"{target.base_url}/page/networks/{network_id}"
-    assert title in page.locator("main").inner_text()
+    main_text = page.locator("main").inner_text()
+    if (
+        page.locator("section.error").count()
+        or "LightRAG 未配置" in main_text
+        or page.locator(".index-error").count()
+    ):
+        pytest.skip("隔离服务没有配置 LightRAG 或网络数据库异常，网络检索场景未到达")
+    assert title in main_text
+    rebuild = page.get_by_role("button", name="重建 / 更新索引", exact=True)
+    if rebuild.count() == 0:
+        pytest.skip("知识网管理页没有重建入口（LightRAG 不可用），网络检索场景未到达")
     with page.expect_navigation(timeout=target.compile_timeout_s * 1000):
-        page.get_by_role("button", name="重建 / 更新索引", exact=True).click()
+        rebuild.click()
     page.wait_for_selector("text=索引已就绪", timeout=_ms())
     assert page.url == f"{target.base_url}/page/networks/{network_id}"
 
-    _ask_home(page, target, f"#{network_name} {QUESTION}")
+    _ask_home(page, target, f'#"{network_name}" {QUESTION}')
     page.wait_for_selector("section.home-answer", timeout=_ms())
     assert f"已选范围：知识网 {network_name}" in page.locator(".selected-scope").inner_text()
     assert page.locator(".chat-question .question").inner_text() == f"问题：{QUESTION}"
@@ -338,3 +368,13 @@ def test_home_dialog_asks_one_knowledge_network_on_a_configured_service(target, 
         for position in range(len(read["lines"]))
     ]
     assert shown_lines == [line["text"] for line in read["lines"]]
+
+    natural = f"在 {network_name} 里问 {QUESTION}"
+    _ask_home(page, target, natural)
+    page.wait_for_selector("section.home-answer", timeout=_ms())
+    assert f"已选范围：知识网 {network_name}" in page.locator(".selected-scope").inner_text()
+    assert page.locator(".chat-question .question").inner_text() == f"问题：{natural}"
+    assert page.locator(".chat-answer .answer-status").inner_text() == "有原文依据"
+    _check_layout(page)
+    check_answer_facts(page.locator(".chat-answer .answer").inner_text(), label="知识网自然语言答案")
+    assert page.locator("ul.references li.reference").count() >= 1

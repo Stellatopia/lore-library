@@ -87,8 +87,9 @@ def unsupported_page(path):
 
 
 def _home_mention(marker, name):
-    if any(character.isspace() or character in '"@#' for character in name):
-        return f'{marker}"{name}"'
+    if any(character.isspace() or character in '@#"\\' for character in name):
+        escaped = name.replace("\\", "\\\\").replace('"', '\\"')
+        return f'{marker}"{escaped}"'
     return f"{marker}{name}"
 
 
@@ -1282,7 +1283,7 @@ def _references_html(references, library_titles, default_library_id=None):
         return '<p class="empty">没有出处。</p>'
     parts = ['<ul class="references">']
     for reference in references:
-        library_id = reference.get("library_id") or default_library_id or ""
+        library_id = default_library_id or reference.get("library_id") or ""
         library_title = library_titles.get(library_id, "")
         path = reference.get("path") or ""
         start = reference.get("start_line")
@@ -1317,7 +1318,7 @@ def _articles_html(articles, library_titles, default_library_id=None, *, show_li
         return ""
     parts = ["<h2>用到的文章</h2>", '<ul class="used-articles">']
     for article in articles:
-        library_id = article.get("library_id") or default_library_id or ""
+        library_id = default_library_id or article.get("library_id") or ""
         path = article.get("path") or ""
         title = article.get("title") or path
         href = view_url(library_id, path) if library_id else ""

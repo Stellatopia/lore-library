@@ -2,8 +2,10 @@
 
 A message selects at most two active personal libraries or one knowledge network. It never mixes
 the two kinds and never falls back to every library when the scope is unclear: a missing,
-duplicated or ambiguous name returns the candidates for the user to choose from. Parsing only
-reads the given records; it does no retrieval and calls no model.
+duplicated or ambiguous name returns the candidates for the user to choose from. Explicit ``@`` and
+``#`` mentions are read only at the start of the message, so an e-mail address or an issue number
+inside the question is question text. Parsing only reads the given records; it does no retrieval
+and calls no model.
 """
 
 from __future__ import annotations
@@ -11,9 +13,9 @@ from __future__ import annotations
 import re
 from dataclasses import dataclass
 
-MENTION = re.compile(r'([@#])(?:"([^"]+)"|([^\s@#]+))')
-MENTION_END = ",，。.？?！!：:；;、"
-LEAD = " \t\r\n,，。；;：:、"
+MENTION_END = ",，。？?！!：:；;、"
+BETWEEN = " \t\r\n,，、;；"
+BODY_LEAD = " \t\r\n,，。？?！!：:；;、"
 
 
 class ScopeError(Exception):
@@ -77,37 +79,59 @@ def _selection(kind, chosen):
     return Selection(kind, tuple(item.id for item in chosen), tuple(item.label for item in chosen))
 
 
-def _mentions(message):
-    found, spans = [], []
-    for match in MENTION.finditer(message):
-        raw = match.group(2) if match.group(2) is not None else match.group(3)
-        name = raw.strip().strip("\"'").rstrip(MENTION_END).strip()
-        if not name:
-            continue
-        found.append((match.group(1), name))
-        spans.append(match.span())
-    return found, spans
-
-
-def _question_without(message, spans):
-    kept, start = [], 0
-    for left, right in spans:
-        kept.append(message[start:left])
-        start = right
-    kept.append(message[start:])
-    return re.sub(r"\s+", " ", "".join(kept)).strip().lstrip(LEAD).strip()
+def _mentions(text):
+    """The leading ``@``/``#`` mentions and the question left after them."""
+    found = []
+    index = 0
+    length = len(text)
+    while index < length and text[index] in BETWEEN:
+        index += 1
+    while index < length and text[index] in "@#":
+        marker = text[index]
+        index += 1
+        if index < length and text[index] == '"':
+            index += 1
+            chars = []
+            while index < length:
+                char = text[index]
+                if char == "\\" and index + 1 < length:
+                    chars.append(text[index + 1])
+                    index += 2
+                    continue
+                if char == '"':
+                    index += 1
+                    break
+                chars.append(char)
+                index += 1
+            name = "".join(chars).strip()
+        else:
+            start = index
+            while (
+                index < length
+                and not text[index].isspace()
+                and text[index] not in MENTION_END
+                and text[index] not in "@#"
+            ):
+                index += 1
+            name = text[start:index].strip()
+        if name:
+            found.append((marker, name))
+        while index < length and text[index] in BETWEEN:
+            index += 1
+        if index >= length or text[index] not in "@#":
+            break
+    rest = text[index:].strip().lstrip(BODY_LEAD).strip()
+    return found, re.sub(r"\s+", " ", rest)
 
 
 def _explicit(marker, names, libs, nets, question):
-    if marker == "@":
-        if len(names) > 2:
-            raise ScopeError("scope-too-many-libraries", "一次最多查两个个人库。")
-        pool = libs
-    else:
-        if len(names) > 1:
-            raise ScopeError("scope-too-many-networks", "一次只能查一个知识网。")
-        pool = nets
+    pool = libs if marker == "@" else nets
     chosen, missing, ambiguous = [], [], []
+
+    def remember(item):
+        if all(existing.id != item.id for existing in chosen):
+            chosen.append(item)
+
     for name in names:
         key = name.casefold()
         hits = [item for item in pool if key in item.aliases]
@@ -115,9 +139,10 @@ def _explicit(marker, names, libs, nets, question):
             missing.append(name)
         elif len(hits) > 1:
             ambiguous.append(name)
-            chosen.extend(item for item in hits if item not in chosen)
+            for item in hits:
+                remember(item)
         else:
-            chosen.append(hits[0])
+            remember(hits[0])
     if missing or ambiguous:
         offered = tuple(pool) if missing else tuple(chosen)
         parts = []
@@ -128,8 +153,13 @@ def _explicit(marker, names, libs, nets, question):
             parts.append(f"有多个范围叫这个名字：{'、'.join(marker + name for name in ambiguous)}")
         parts.append("请选择要查的范围。")
         return Outcome(question=question, candidates=offered, message="；".join(parts))
-    kind = "libraries" if marker == "@" else "network"
-    return Outcome(question=question, selected=_selection(kind, chosen))
+    if marker == "@":
+        if len(chosen) > 2:
+            raise ScopeError("scope-too-many-libraries", "一次最多查两个个人库。")
+        return Outcome(question=question, selected=_selection("libraries", chosen))
+    if len(chosen) > 1:
+        raise ScopeError("scope-too-many-networks", "一次只能查一个知识网。")
+    return Outcome(question=question, selected=_selection("network", chosen))
 
 
 def _occurrences(text, pool):
@@ -200,7 +230,7 @@ def _natural(message, libs, nets):
 def parse_message(message, libraries, networks):
     """Resolve one dialog message to a scope and its question, or to a chooser."""
     text = (message or "").strip()
-    found, spans = _mentions(text)
+    found, question = _mentions(text)
     libs = candidates(libraries, ())
     nets = candidates((), networks)
     if found:
@@ -209,7 +239,7 @@ def parse_message(message, libraries, networks):
             raise ScopeError("scope-mixed", "一次只查个人库或知识网中的一种，不能同时指定。")
         marker = next(iter(markers))
         names = list(dict.fromkeys(name for _marker, name in found))
-        return _explicit(marker, names, libs, nets, _question_without(text, spans))
+        return _explicit(marker, names, libs, nets, question)
     return _natural(text, libs, nets)
 
 

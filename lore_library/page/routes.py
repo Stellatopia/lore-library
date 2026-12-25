@@ -18,6 +18,7 @@ from tempfile import SpooledTemporaryFile
 from typing import cast
 from urllib.parse import urlencode, urlsplit
 
+import psycopg
 from fastapi import APIRouter, Request
 from fastapi.responses import HTMLResponse, RedirectResponse, Response
 from fastapi.routing import APIRoute
@@ -550,7 +551,7 @@ def home_scope_records(hub, runtime):
             networks = [
                 {"id": network["id"], "name": network["name"]} for network in runtime.service.list_networks()
             ]
-        except NetworkError:
+        except (NetworkError, psycopg.Error):
             networks = []
     return libraries, networks
 
@@ -583,7 +584,7 @@ async def libraries(request: Request):
         if runtime is not None:
             try:
                 network = await run_in_threadpool(runtime.service.get_network, network_id)
-            except NetworkError:
+            except (NetworkError, psycopg.Error):
                 network = None
     return await render_home(
         request,
@@ -608,11 +609,24 @@ def _scope_refusal(error):
 
 
 def _scope_violation(body, allowed):
-    """The first reference or article outside the selected scope, or ``None``."""
+    """Why the answer is outside the selected scope, or ``None`` when every entry is inside it.
+
+    Fails closed: a missing or malformed body, entry or ``library_id`` is a violation too.
+    """
+    if not isinstance(body, dict):
+        return "回答格式不对"
     for key in ("references", "articles", "evidence"):
-        for entry in body.get(key) or []:
-            if isinstance(entry, dict) and entry.get("library_id") not in allowed:
-                return entry.get("library_id")
+        entries = body.get(key)
+        if entries is None:
+            continue
+        if not isinstance(entries, list):
+            return f"{key} 格式不对"
+        for entry in entries:
+            if not isinstance(entry, dict):
+                return f"{key} 条目格式不对"
+            library_id = entry.get("library_id")
+            if not isinstance(library_id, str) or library_id not in allowed:
+                return f"{key} 条目缺少所选范围的库编号" if not isinstance(library_id, str) else library_id
     return None
 
 
@@ -650,6 +664,10 @@ async def home_ask_page(request: Request):
             return await render_home(request, message=message, chooser=chooser)
         selected = outcome.selected
     if selected.kind == "libraries":
+        if not 1 <= len(selected.ids) <= 2 or len(set(selected.ids)) != len(selected.ids):
+            return _scope_refusal(
+                home_scope.ScopeError("scope-too-many-libraries", "一次只能查一个或两个不同的个人库。")
+            )
         values = {"question": question, "library_ids": list(selected.ids)}
         body = await ask_libraries_route(request, values)
         allowed = set(selected.ids)

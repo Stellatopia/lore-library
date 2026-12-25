@@ -37,7 +37,7 @@ from lore_library.network.lightrag import LightRAGClient
 from lore_library.network.page_runtime import NetworkRuntime
 from lore_library.network.rebuild import NetworkIndexService
 from lore_library.network.service import NetworkService
-from lore_library.page import routes
+from lore_library.page import home_scope, routes, views
 
 COLLECTION = "/v1/libraries"
 SAME = {"Sec-Fetch-Site": "same-origin"}
@@ -335,6 +335,7 @@ def test_home_selects_one_library_by_at_or_name_and_chooses_on_duplicates(env):
     b = add_dossier(client, qmd, "overtime", "加班", "兼职员工每年享有五天年假，按入职日期折算。")
     c = add_dossier(client, qmd, "finance", "财务", "财务报销每天截止到下午五点。")
     d = add_dossier(client, qmd, "finance-2", "财务", "财务报销需要部门负责人签字。")
+    e = add_dossier(client, qmd, "leave-space", "连续 假期", "连续休假每年额外有三天年假。")
 
     # @library: one selected scope, the question on the right and the answer on the left.
     model.replies = [answer_json("answered", "全职员工每年享有十天年假。[E1]")]
@@ -353,6 +354,7 @@ def test_home_selects_one_library_by_at_or_name_and_chooses_on_duplicates(env):
     assert [entry["library_id"] for entry in recording["retrieval"]["libraries"]] == [a["wiki_id"]]
     prompt = model.requests[-1].prompt
     assert "十天年假" in prompt and "五天年假" not in prompt and "财务报销" not in prompt
+    single_search_count = len(qmd.searches)
 
     # The reference links back to the selected library's original source lines.
     links = reference_links(page)
@@ -367,6 +369,52 @@ def test_home_selects_one_library_by_at_or_name_and_chooses_on_duplicates(env):
     assert source_page.status_code == 200, source_page.text
     assert "全职员工每年享有十天年假，按入职日期折算。" in source_page.text
     assert 'class="source-line highlight"' in source_page.text
+
+    # Quoted names with spaces, Chinese punctuation after a mention, and @ inside a question.
+    qmd.searches.clear()
+    model.replies = [answer_json("answered", "连续休假每年额外有三天年假。[E1]")]
+    quoted = ask_home(client, '@"连续 假期" 年假有几天？')
+    assert quoted.status_code == 200, quoted.text
+    assert "已选范围：个人库 连续 假期" in quoted.text
+    assert "问题：年假有几天？" in quoted.text
+    assert searches_of(qmd) == [e["collection"]]
+
+    qmd.searches.clear()
+    model.replies = [answer_json("answered", "全职员工每年享有十天年假。[E1]")]
+    punct = ask_home(client, "@考勤和休假，年假有几天？")
+    assert punct.status_code == 200, punct.text
+    assert "已选范围：个人库 考勤和休假" in punct.text
+    assert "问题：年假有几天？" in punct.text
+
+    # Two aliases of the same library are one scope: deduplicated by library id.
+    qmd.searches.clear()
+    model.requests.clear()
+    model.replies = [answer_json("answered", "全职员工每年享有十天年假。[E1]")]
+    aliases = ask_home(client, "@attendance @考勤和休假 年假有几天？")
+    assert aliases.status_code == 200, aliases.text
+    assert "已选范围：个人库 考勤和休假<" in aliases.text
+    assert "考勤和休假、考勤和休假" not in aliases.text
+    assert len(qmd.searches) == single_search_count
+    recording = run_record(client, aliases.text)
+    assert [entry["library_id"] for entry in recording["retrieval"]["libraries"]] == [a["wiki_id"]]
+
+    qmd.searches.clear()
+    model.requests.clear()
+    model.replies = [answer_json("answered", "全职员工每年享有十天年假。[E1]")]
+    email = ask_home(client, "@考勤和休假 联系 a@example.com 年假有几天？")
+    assert email.status_code == 200, email.text
+    assert "已选范围：个人库 考勤和休假" in email.text
+    assert "联系 a@example.com 年假有几天？" in email.text
+    assert searches_of(qmd) == [a["collection"]]
+    assert "联系 a@example.com" in model.requests[-1].prompt
+
+    qmd.searches.clear()
+    model.requests.clear()
+    no_scope = ask_home(client, "联系 a@example.com 年假有几天？")
+    assert no_scope.status_code == 200, no_scope.text
+    assert "没有认出要查的范围" in no_scope.text
+    assert "没有找到个人库" not in no_scope.text
+    assert qmd.searches == [] and model.requests == []
 
     # Natural-language name selects the same single library; only it is searched.
     qmd.searches.clear()
@@ -392,6 +440,7 @@ def test_home_selects_one_library_by_at_or_name_and_chooses_on_duplicates(env):
         f"library:{b['id']}",
         f"library:{c['id']}",
         f"library:{d['id']}",
+        f"library:{e['id']}",
     }
     assert qmd.searches == [] and model.requests == []
 
@@ -469,9 +518,12 @@ def test_home_asks_two_libraries_together_and_never_searches_the_third(env):
         b["wiki_id"],
     ]
 
-    # Three personal libraries are refused before any search or model call.
+    # Three personal libraries are refused before any search or model call (explicit and named).
     qmd.searches.clear()
     model.requests.clear()
+    natural_many = ask_home(client, "考勤和休假和加班和财务 年假有几天？")
+    assert natural_many.status_code == 422, natural_many.text
+    assert "scope-too-many-libraries" in natural_many.text
     too_many = ask_home(client, "@考勤和休假 @加班 @财务 年假有几天？")
     assert too_many.status_code == 422, too_many.text
     assert "scope-too-many-libraries" in too_many.text
@@ -492,6 +544,103 @@ def test_home_without_valid_evidence_does_not_call_the_model(env):
     recording = run_record(client, page)
     assert recording["model_calls"] == 0
     assert recording["references"] == []
+
+
+def test_home_offers_only_active_libraries_and_refuses_an_archived_choice(env):
+    client, qmd, model = env["client"], env["qmd"], env["model"]
+    keep = add_dossier(client, qmd, "attendance", "考勤和休假", "全职员工每年享有十天年假。")
+    gone = add_dossier(client, qmd, "archived", "已归档库", "旧规定每年享有三天年假。")
+    record = client.get(f"/v1/libraries/{gone['id']}").json()
+    archived = client.post(
+        f"/v1/libraries/{gone['id']}/archive",
+        headers={"If-Match": f'"{record["revision"]}"'},
+    )
+    assert archived.status_code == 200, archived.text
+
+    chooser = ask_home(client, "年假有几天？")
+    assert chooser.status_code == 200, chooser.text
+    offered = re.findall(r'<button type="submit" name="scope" value="([^"]+)">', chooser.text)
+    assert offered == [f"library:{keep['id']}"]
+
+    stale = post(client, "/page/ask", data={"scope": f"library:{gone['id']}", "question": "年假有几天？"})
+    assert stale.status_code == 422, stale.text
+    assert "scope-invalid" in stale.text
+    assert qmd.searches == [] and model.requests == []
+
+
+def test_home_longer_library_name_wins_over_a_shorter_contained_name(env):
+    client, qmd, model = env["client"], env["qmd"], env["model"]
+    long = add_dossier(client, qmd, "long", "考勤和休假", "全职员工每年享有十天年假。")
+    short = add_dossier(client, qmd, "short", "考勤", "考勤打卡每天上午九点。")
+
+    model.replies = [answer_json("answered", "全职员工每年享有十天年假。[E1]")]
+    response = ask_home(client, "考勤和休假 年假有几天？")
+    assert response.status_code == 200, response.text
+    assert "已选范围：个人库 考勤和休假" in response.text
+    assert searches_of(qmd) == [long["collection"]]
+    assert short["collection"] not in searches_of(qmd)
+    recording = run_record(client, response.text)
+    assert [entry["library_id"] for entry in recording["retrieval"]["libraries"]] == [long["wiki_id"]]
+
+
+def test_home_keeps_explicit_mentions_at_the_start_of_the_message():
+    libs = [{"id": "lib-a", "name": "attendance", "title": "考勤和休假"}]
+    nets = [{"id": "net-1", "name": "net-one"}]
+
+    email = home_scope.parse_message("联系 a@example.com 年假有几天？", libs, nets)
+    assert email.selected is None and email.candidates
+    assert "没有认出要查的范围" in email.message
+
+    issue = home_scope.parse_message("#net-one 看 #123 是什么", libs, nets)
+    assert issue.selected is not None and issue.selected.ids == ("net-1",)
+    assert issue.question == "看 #123 是什么"
+
+    both = home_scope.parse_message("保 留 body @inside #also", libs, nets)
+    assert both.selected is None and both.question == "保 留 body @inside #also"
+
+    spaced = home_scope.parse_message('@"考勤和休假" 年假有几天？', libs, nets)
+    assert spaced.selected is not None and spaced.question == "年假有几天？"
+
+    escaped = home_scope.parse_message(
+        '@"带\\"引号的库" 问题', [{"id": "x", "name": "x", "title": '带"引号的库'}], []
+    )
+    assert escaped.selected is not None and escaped.selected.ids == ("x",)
+
+    question_hash = home_scope.parse_message("#net-one 问题里带 @ 和 #", libs, nets)
+    assert question_hash.question == "问题里带 @ 和 #"
+
+
+def test_single_library_answer_links_to_the_routed_library():
+    page = views.ask_result_page(
+        "route-library",
+        "路由库",
+        {
+            "grounding_status": "grounded",
+            "answer": "答案[E1]",
+            "question": "问题",
+            "references": [
+                {
+                    "evidence_id": "E1",
+                    "library_id": "foreign-library",
+                    "path": "raw/articles/leave.md",
+                    "title": "来源",
+                    "start_line": 1,
+                    "end_line": 1,
+                    "file_line_start": 1,
+                    "text": "原文",
+                }
+            ],
+            "articles": [
+                {
+                    "library_id": "foreign-library",
+                    "path": "wiki/references/a.md",
+                    "title": "文章",
+                }
+            ],
+        },
+    )
+    assert "/page/libraries/route-library/view" in page
+    assert "foreign-library" not in page
 
 
 # -- scope refusals and the chooser with knowledge networks ------------------------------
@@ -527,6 +676,16 @@ def test_home_refuses_mixed_or_multiple_network_scopes_and_offers_choices(tmp_pa
         assert "请选择要查的范围" in shared.text
         assert qmd.searches == [] and model.requests == []
 
+        # Different names of a library and a network mentioned together also ask to choose one.
+        add_dossier(client, qmd, "overtime", "加班", "兼职员工每年享有五天年假。")
+        mixed_natural = ask_home(client, "加班 和 net-one 年假有几天？")
+        assert mixed_natural.status_code == 200, mixed_natural.text
+        assert "同时提到了个人库和知识网" in mixed_natural.text
+        offered = re.findall(r'<button type="submit" name="scope" value="([^"]+)">', mixed_natural.text)
+        assert any(value.startswith("library:") for value in offered)
+        assert f"network:{net_one['id']}" in offered
+        assert qmd.searches == [] and model.requests == []
+
         # Unknown names offer the existing scopes of that kind instead of searching everything.
         unknown_library = ask_home(client, "@不存在 年假有几天？")
         assert unknown_library.status_code == 200, unknown_library.text
@@ -558,6 +717,19 @@ def test_home_refuses_mixed_or_multiple_network_scopes_and_offers_choices(tmp_pa
         assert cross.status_code == 403
         assert qmd.searches == [] and model.requests == []
 
+        # A network database outage does not break the personal-library home dialog.
+        def unavailable(*_arguments, **_options):
+            raise psycopg.OperationalError("database is down")
+
+        monkeypatch.setattr(service, "list_networks", unavailable)
+        monkeypatch.setattr(service, "get_network", unavailable)
+        degraded = ask_home(client, "@考勤和休假 年假有几天？")
+        assert degraded.status_code == 200, degraded.text
+        assert "已选范围：个人库 考勤和休假" in degraded.text
+        assert "状态码：500" not in degraded.text
+        home = client.get("/page/libraries", params={"network": net_one["id"]})
+        assert home.status_code == 200, home.text
+
 
 # -- knowledge network from the home dialog ----------------------------------------------
 
@@ -574,13 +746,15 @@ def test_home_selects_one_network_asks_its_index_and_returns_to_the_source(tmp_p
             upload(client, a_id, "notes.md", "# 同名记录\n\nvelunara7 的合成盘点结果是 12 箱。\n")
             upload(client, b_id, "notes.md", "# 同名记录\n\nbrimselk4 的合成盘点结果是 19 桶。\n")
             upload(client, c_id, "notes.md", "# 未选记录\n\nleakc9 的合成盘点结果是 99 箱。\n")
-            service, _index, network, recorder = build_network(client, network_db, fake, [a_id, b_id])
+            service, _index, network, recorder = build_network(
+                client, network_db, fake, [a_id, b_id], name="synthetic net"
+            )
 
             model.replies = [answer_json("answered", "velunara7 的合成盘点结果是 12 箱。[E1]")]
-            response = ask_home(client, "#synthetic-net velunara7 的合成盘点结果是什么？")
+            response = ask_home(client, '#"synthetic net" velunara7 的合成盘点结果是什么？')
             page = response.text
             assert response.status_code == 200, page
-            assert "已选范围：知识网 synthetic-net" in page
+            assert "已选范围：知识网 synthetic net" in page
             assert "问题：velunara7 的合成盘点结果是什么？" in page
             assert "velunara7 的合成盘点结果是 12 箱。" in page
             assert "有原文依据" in page
@@ -602,19 +776,28 @@ def test_home_selects_one_network_asks_its_index_and_returns_to_the_source(tmp_p
 
             # The natural-language network name selects the same one network.
             model.replies = [answer_json("answered", "velunara7 的合成盘点结果是 12 箱。[E1]")]
-            natural = ask_home(client, "在 synthetic-net 里问 velunara7 的合成盘点结果是什么？")
+            natural = ask_home(client, "在 synthetic net 里问 velunara7 的合成盘点结果是什么？")
             assert natural.status_code == 200, natural.text
-            assert "已选范围：知识网 synthetic-net" in natural.text
+            assert "已选范围：知识网 synthetic net" in natural.text
             assert len(recorder.queries) == 2
             assert qmd.searches == []
 
+            # A # inside the question is question text, not another network mention.
+            model.replies = [answer_json("answered", "velunara7 的合成盘点结果是 12 箱。[E1]")]
+            issue = ask_home(client, '#"synthetic net" 看 #123：velunara7 的合成盘点结果是什么？')
+            assert issue.status_code == 200, issue.text
+            assert "已选范围：知识网 synthetic net" in issue.text
+            assert "问题：看 #123：velunara7 的合成盘点结果是什么？" in issue.text
+            assert len(recorder.queries) == 3
+            assert recorder.queries[-1][0] == "看 #123：velunara7 的合成盘点结果是什么？"
+
             # No valid material means no model call and the fixed insufficient sentence.
             model.requests.clear()
-            empty = ask_home(client, "#synthetic-net zzzunknown 的合成盘点结果是什么？")
+            empty = ask_home(client, '#"synthetic net" zzzunknown 的合成盘点结果是什么？')
             assert empty.status_code == 200, empty.text
             assert "库里的材料不足以回答这个问题" in empty.text
             assert model.requests == []
-            assert len(recorder.queries) == 3
+            assert len(recorder.queries) == 4
 
             # A document outside the network's build is rejected, never shown as evidence.
             fake.docs["doc-rogue"] = {
@@ -627,12 +810,12 @@ def test_home_selects_one_network_asks_its_index_and_returns_to_the_source(tmp_p
                 "track_id": None,
                 "polls": 0,
             }
-            rogue = ask_home(client, "#synthetic-net leakc9 的合成盘点结果是什么？")
+            rogue = ask_home(client, '#"synthetic net" leakc9 的合成盘点结果是什么？')
             assert rogue.status_code == 200, rogue.text
             assert "库里的材料不足以回答这个问题" in rogue.text
             assert "99 箱" not in rogue.text and "未选库" not in rogue.text.split("<h2>提问</h2>")[-1]
             assert model.requests == []
-            assert service.get_network(network["id"])["name"] == "synthetic-net"
+            assert service.get_network(network["id"])["name"] == "synthetic net"
     finally:
         fake.close()
 
@@ -645,21 +828,24 @@ def test_home_wires_the_preselected_network_and_pending_query(tmp_path, monkeypa
         with home_world(tmp_path, monkeypatch, qmd=qmd, model=model) as client:
             a_id, _a = create_library(client, "synthetic-a", "合成库甲")
             upload(client, a_id, "notes.md", "# 同名记录\n\nvelunara7 的合成盘点结果是 12 箱。\n")
-            _service, _index, network, recorder = build_network(client, network_db, fake, [a_id])
+            network_name = 'synthetic "net"'
+            _service, _index, network, recorder = build_network(
+                client, network_db, fake, [a_id], name=network_name
+            )
 
             page = client.get("/page/libraries", params={"network": network["id"], "query": "alpha"})
             assert page.status_code == 200, page.text
-            assert "已为检索预选知识网" in page.text and "synthetic-net" in page.text
+            assert "已为检索预选知识网" in page.text and "synthetic" in page.text
             assert "待检索词：alpha" in page.text
             match = re.search(r'id="home-message"[^>]*>([^<]*)</textarea>', page.text)
             assert match, page.text
             prefilled = html_lib.unescape(match.group(1))
-            assert prefilled == "#synthetic-net alpha"
+            assert prefilled == '#"synthetic \\"net\\"" alpha'
             assert recorder.queries == [], "the pending query must wait for the user to submit"
 
             submitted = ask_home(client, prefilled)
             assert submitted.status_code == 200, submitted.text
-            assert "已选范围：知识网 synthetic-net" in submitted.text
+            assert '已选范围：知识网 synthetic "net"' in html_lib.unescape(submitted.text)
             assert "问题：alpha" in submitted.text
             assert len(recorder.queries) == 1 and recorder.queries[0][0] == "alpha"
             assert model.requests == []
@@ -673,35 +859,41 @@ def test_home_wires_the_preselected_network_and_pending_query(tmp_path, monkeypa
 def test_home_rejects_an_answer_from_outside_the_selected_scope(env, monkeypatch):
     client = env["client"]
     a = add_dossier(client, env["qmd"], "attendance", "考勤和休假", "全职员工每年享有十天年假。")
-    rogue = {
-        "grounding_status": "grounded",
-        "answer": "外库答案[E1]",
-        "question": "年假有几天？",
-        "references": [
-            {
-                "evidence_id": "E1",
-                "library_id": "some-other-library",
-                "path": "raw/articles/leave.md",
-                "title": "外库来源",
-                "start_line": 1,
-                "end_line": 1,
-                "file_line_start": 1,
-                "text": "外库原文",
-            }
-        ],
-        "articles": [],
-        "run_id": str(uuid4()),
+    good_reference = {
+        "evidence_id": "E1",
+        "library_id": a["id"],
+        "path": a["path"],
+        "title": "来源",
+        "start_line": 1,
+        "end_line": 1,
+        "file_line_start": 1,
+        "text": "全职员工每年享有十天年假。",
     }
+    cases = [
+        {**good_reference, "library_id": "some-other-library"},
+        {key: value for key, value in good_reference.items() if key != "library_id"},
+        "not-a-mapping",
+    ]
+    for index, reference in enumerate(cases):
+        rogue = {
+            "grounding_status": "grounded",
+            "answer": "外库答案[E1]",
+            "question": "年假有几天？",
+            "references": [reference],
+            "articles": [],
+            "evidence": [reference] if index == 0 else [],
+            "run_id": str(uuid4()),
+        }
 
-    async def fake_ask(request, values):
-        assert values["library_ids"] == [a["id"]]
-        return rogue
+        async def fake_ask(request, values, body=rogue):
+            assert values["library_ids"] == [a["id"]]
+            return body
 
-    monkeypatch.setattr(routes, "ask_libraries_route", fake_ask)
-    response = ask_home(client, "@考勤和休假 年假有几天？")
-    assert response.status_code == 502, response.text
-    assert "cross-scope-result" in response.text
-    assert "外库答案" not in response.text and "外库原文" not in response.text
+        monkeypatch.setattr(routes, "ask_libraries_route", fake_ask)
+        response = ask_home(client, "@考勤和休假 年假有几天？")
+        assert response.status_code == 502, (index, response.text)
+        assert "cross-scope-result" in response.text
+        assert "外库答案" not in response.text and "外库原文" not in response.text
 
 
 def test_home_puts_the_question_on_the_right_and_the_answer_on_the_left(env):
