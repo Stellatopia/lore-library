@@ -555,6 +555,7 @@ async def libraries(request: Request):
             archived=archived,
             archived_warnings=archived_warnings,
             preselected_network=network,
+            pending_query=request.query_params.get("query") or "",
         )
     )
 
@@ -1544,12 +1545,28 @@ def network_graph_data(runtime, hub, network_id):
         }
     status = runtime.index.status(network_id)
     build = status["latest_build"]
-    if build is None or build["status"] != "succeeded" or status["state"] != "ready":
+    if build is None:
         return {
             "network": network,
             "status": status,
-            "state": "empty" if build is None else "failed",
-            "why": "not-built" if build is None else "build",
+            "state": "empty",
+            "why": "not-built",
+            "labels": labels,
+        }
+    if build["status"] == "running":
+        return {
+            "network": network,
+            "status": status,
+            "state": "running",
+            "why": "build",
+            "labels": labels,
+        }
+    if build["status"] != "succeeded" or status["state"] != "ready":
+        return {
+            "network": network,
+            "status": status,
+            "state": "failed",
+            "why": "build",
             "labels": labels,
         }
     try:
@@ -1586,7 +1603,7 @@ def network_graph_data(runtime, hub, network_id):
 def _page_number(raw, default):
     if raw is None or raw == "":
         return default
-    if not raw.isdigit():
+    if not (raw.isascii() and raw.isdigit()):
         raise Problem("invalid-input")
     number = int(raw)
     if not 1 <= number <= network_graph.MOST_PAGE:

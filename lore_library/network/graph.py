@@ -139,7 +139,22 @@ def assemble_graph(documents, mappings, payload):
         if source not in names or target not in names:
             continue
         properties = raw["properties"]
-        sources = provenance(properties) or node_sources[source] + node_sources[target]
+        documents = provenance(properties)
+        if documents:
+            sources = _sources(documents)
+        else:
+            sources = []
+            seen = set()
+            for candidate in node_sources[source] + node_sources[target]:
+                key = (
+                    candidate["library_id"],
+                    candidate["kind"],
+                    candidate["path"],
+                    candidate["source_id"],
+                )
+                if key not in seen:
+                    seen.add(key)
+                    sources.append(candidate)
         edges.append(
             {
                 "source": source,
@@ -147,7 +162,7 @@ def assemble_graph(documents, mappings, payload):
                 "description": _text(properties.get("description")),
                 "keywords": _text(properties.get("keywords")),
                 "weight": properties.get("weight"),
-                "sources": _sources(sources),
+                "sources": sources,
             }
         )
 

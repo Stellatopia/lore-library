@@ -24,6 +24,7 @@ from test_rebuild import TEST_KEY, FakeLightRAG
 from lore_library import network_migrate
 from lore_library.app import create_app
 from lore_library.config import FILES
+from lore_library.network.graph import assemble_graph
 from lore_library.network.lightrag import LightRAGClient
 from lore_library.network.page_runtime import NetworkRuntime
 from lore_library.network.rebuild import NetworkIndexService
@@ -371,6 +372,7 @@ def test_network_page_builds_selects_approves_rebuilds_and_a_new_client_reads_th
             home = client.get(location)
             assert home.status_code == 200
             assert "已为检索预选知识网" in home.text and "synthetic-net" in home.text
+            assert "待检索词：alpha" in home.text
 
         # A new client on the same storage reads the same network, approvals and graph.
         with files_service(root, runtime) as client:
@@ -419,6 +421,21 @@ def test_graph_page_limits_expands_links_back_and_distinguishes_the_states(tmp_p
             assert "索引已就绪，但还没有可显示的节点" in graph.text
             assert "还没有重建过索引" not in graph.text
 
+            # A build still running is said as running, not as a failed build.
+            with psycopg.connect(network_db.admin_dsn, autocommit=True) as conn:
+                conn.execute(
+                    "INSERT INTO public.network_index_build "
+                    "(id, network_id, generation, status, documents_total) "
+                    "VALUES (%s, %s::uuid, 99, 'running', 0)",
+                    (uuid4(), empty_network["id"]),
+                )
+            running_page = client.get(f"/page/networks/{empty_network['id']}")
+            assert "索引正在重建" in running_page.text
+            assert "上次重建失败" not in running_page.text
+            running_graph = client.get(f"/page/networks/{empty_network['id']}/graph")
+            assert "索引正在重建" in running_graph.text
+            assert "上次重建失败" not in running_graph.text
+
             # A failed rebuild is said as a failure on the management page and the graph page.
             library = create_library(client, "many", "多来源库")
             for number in range(1, 14):
@@ -453,8 +470,12 @@ def test_graph_page_limits_expands_links_back_and_distinguishes_the_states(tmp_p
             fake.fail_graph = False
 
             # A graph with one hub and twelve leaves, plus a node from an unknown document.
-            docs = sorted(fake.docs.values(), key=lambda doc: doc["text"])
-            hub_doc, leaf_docs = docs[0], docs[1:]
+            docs = list(fake.docs.values())
+            hub_doc = next(doc for doc in docs if "many-token-01" in doc["text"])
+            leaf_docs = sorted(
+                (doc for doc in docs if doc is not hub_doc),
+                key=lambda doc: doc["text"].split("many-token-", 1)[1][:2],
+            )
             assert len(leaf_docs) == 12
             hub_id = "node-hub"
             nodes = [
@@ -554,8 +575,87 @@ def test_graph_page_limits_expands_links_back_and_distinguishes_the_states(tmp_p
             assert "many-token-02" in back.text
             assert "多来源库" in back.text or "Note 02" in back.text
 
+            # Truncation is said, and names and descriptions are escaped as text.
+            fake.graph_truncated = True
+            fake.graph_nodes = [
+                {
+                    "id": "node-xss",
+                    "labels": [],
+                    "properties": {
+                        "entity_name": '<script>alert("x")</script>',
+                        "description": '<b>quoted</b> & "q"',
+                        "source_id": f"{hub_doc['id']}-chunk-000",
+                        "file_path": hub_doc["file_source"],
+                    },
+                }
+            ]
+            fake.graph_edges = []
+            escaped = client.get(f"{base}/graph")
+            assert escaped.status_code == 200
+            assert "LightRAG 返回的图被截断" in escaped.text
+            assert "<script>alert" not in escaped.text
+            assert "&lt;script&gt;alert" in escaped.text
+            assert "<b>quoted</b>" not in escaped.text and "&lt;b&gt;quoted&lt;/b&gt;" in escaped.text
+
+            # Expansion links stop at the page cap of 200 and say so.
+            big_nodes = [
+                {
+                    "id": "node-hub",
+                    "labels": [],
+                    "properties": {
+                        "entity_name": "A-hub",
+                        "description": "hub",
+                        "source_id": f"{hub_doc['id']}-chunk-000",
+                        "file_path": hub_doc["file_source"],
+                    },
+                }
+            ]
+            big_edges = []
+            for number in range(1, 206):
+                node_id = f"node-leaf-{number:03d}"
+                big_nodes.append(
+                    {
+                        "id": node_id,
+                        "labels": [],
+                        "properties": {
+                            "entity_name": f"B-leaf-{number:03d}",
+                            "description": "",
+                            "source_id": f"{hub_doc['id']}-chunk-000",
+                            "file_path": hub_doc["file_source"],
+                        },
+                    }
+                )
+                big_edges.append(
+                    {
+                        "source": "node-hub",
+                        "target": node_id,
+                        "properties": {
+                            "description": f"many-edge-{number:03d}",
+                            "source_id": f"{hub_doc['id']}-chunk-000",
+                            "file_path": hub_doc["file_source"],
+                        },
+                    }
+                )
+            fake.graph_nodes = big_nodes
+            fake.graph_edges = big_edges
+            fake.graph_truncated = False
+            capped_nodes = client.get(f"{base}/graph", params={"nodes": "200"})
+            assert capped_nodes.status_code == 200, capped_nodes.text
+            assert capped_nodes.text.count('class="graph-node"') == 200
+            assert "最多显示前 200 个节点" in capped_nodes.text
+            assert "nodes=205" not in capped_nodes.text and "nodes=210" not in capped_nodes.text
+            capped_edges = client.get(
+                f"{base}/graph", params={"nodes": "10", "node": "node-hub", "neighbors": "200"}
+            )
+            assert capped_edges.status_code == 200, capped_edges.text
+            capped_hub = node_card(capped_edges.text, "node-hub")
+            assert capped_hub.count('class="graph-edge"') == 200
+            assert "最多显示前 200 个相邻节点" in capped_hub
+            assert "neighbors=205" not in capped_edges.text and "neighbors=210" not in capped_edges.text
+
             # Bad page parameters and unknown networks answer as error pages.
             assert client.get(f"{base}/graph", params={"nodes": "abc"}).status_code == 422
+            assert client.get(f"{base}/graph", params={"nodes": "²"}).status_code == 422
             assert client.get(f"/page/networks/{uuid4()}/graph").status_code == 404
     finally:
         fake.close()
@@ -571,7 +671,7 @@ def test_network_pages_refuse_bad_input_and_cross_origin_requests(tmp_path, netw
     try:
         with files_service(root, runtime) as client:
             service, _index = attach_network(client, network_db, fake)
-            library = create_library(client, "personal", "个人库")
+            library = create_library(client, "personal", '<script>alert("lib")</script>')
 
             cross = client.post(
                 "/page/networks", data={"name": "cross"}, headers={"Sec-Fetch-Site": "cross-site"}
@@ -607,6 +707,9 @@ def test_network_pages_refuse_bad_input_and_cross_origin_requests(tmp_path, netw
                 ).status_code
                 == 303
             )
+            selected_page = client.get(f"/page/networks/{network_id}")
+            assert "<script>alert" not in selected_page.text
+            assert "&lt;script&gt;alert" in selected_page.text
             bad_version = post(
                 client,
                 f"/page/networks/{network_id}/approve",
@@ -626,3 +729,83 @@ def test_network_pages_refuse_bad_input_and_cross_origin_requests(tmp_path, netw
             assert client.get("/page/networks/not-a-uuid").status_code == 422
     finally:
         fake.close()
+
+
+# -- graph assembly: the real LightRAG response shapes ------------------------------------
+
+
+def test_graph_assembly_understands_sep_lists_source_ids_and_filters_untrusted():
+    def document(name, *, kind="raw", library_id="lib-1", source_id=None):
+        return {
+            "status": "processed",
+            "deleted_at": None,
+            "file_source": f"fs-{name}",
+            "document_id": f"doc-{name}",
+            "kind": kind,
+            "library_id": library_id,
+            "source_id": source_id if source_id is not None else name,
+            "path": f"raw/{name}.md",
+        }
+
+    documents = [document("one"), document("two"), document("pending")]
+    mappings = [
+        {"library_id": "lib-1", "source_id": "one", "path": "raw/one.md", "status": "approved"},
+        {"library_id": "lib-1", "source_id": "two", "path": "raw/two.md", "status": "approved"},
+        {"library_id": "lib-1", "source_id": "pending", "path": "raw/pending.md", "status": "pending"},
+    ]
+    payload = {
+        "nodes": [
+            {
+                "id": "n1",
+                "labels": [],
+                "properties": {
+                    "entity_name": "Multi",
+                    "entity_type": "topic",
+                    "file_path": "fs-one<SEP>fs-two",
+                },
+            },
+            {
+                "id": "n2",
+                "labels": ["concept"],
+                "properties": {
+                    "entity_name": "List",
+                    "file_path": ["fs-two"],
+                    "source_id": "doc-two-chunk-000",
+                },
+            },
+            {
+                "id": "n3",
+                "labels": [],
+                "properties": {
+                    "entity_name": "Chunks",
+                    "source_id": ["doc-one-chunk-000<SEP>doc-two-chunk-000"],
+                },
+            },
+            {
+                "id": "n4",
+                "labels": [],
+                "properties": {"entity_name": "Pending", "file_path": "fs-pending"},
+            },
+            {
+                "id": "n5",
+                "labels": [],
+                "properties": {"entity_name": "Rogue", "file_path": "fs-unknown"},
+            },
+        ],
+        "edges": [
+            {"source": "n1", "target": "n2", "properties": {"description": "fallback edge"}},
+            {"source": "n1", "target": "n4", "properties": {"description": "to pending"}},
+        ],
+        "truncated": True,
+    }
+    graph = assemble_graph(documents, mappings, payload)
+    nodes = {node["id"]: node for node in graph["nodes"]}
+    assert set(nodes) == {"n1", "n2", "n3"}
+    assert [source["path"] for source in nodes["n1"]["sources"]] == ["raw/one.md", "raw/two.md"]
+    assert nodes["n1"]["labels"] == ["topic"] and nodes["n1"]["name"] == "Multi"
+    assert nodes["n2"]["labels"] == ["concept"] and len(nodes["n2"]["sources"]) == 1
+    assert len(nodes["n3"]["sources"]) == 2
+    incident = graph["adjacency"]["n1"]
+    assert [edge["description"] for edge in incident] == ["fallback edge"]
+    assert len(incident[0]["sources"]) == 2
+    assert graph["truncated"] is True

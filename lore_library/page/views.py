@@ -10,7 +10,7 @@ from urllib.parse import quote, urlencode
 from lore_library import frontmatter
 from lore_library.frontmatter import FrontmatterError
 from lore_library.library_disk import RAW_TYPES
-from lore_library.network.graph import NEIGHBOR_PAGE, NODE_PAGE
+from lore_library.network.graph import MOST_PAGE, NEIGHBOR_PAGE, NODE_PAGE
 from lore_library.page import render
 from lore_library.source_view import SourceFileError, make_raw_source
 
@@ -86,7 +86,9 @@ def unsupported_page(path):
     return document(path, unsupported_body(path))
 
 
-def libraries_page(items, warnings=(), archived=(), archived_warnings=(), preselected_network=None):
+def libraries_page(
+    items, warnings=(), archived=(), archived_warnings=(), preselected_network=None, pending_query=""
+):
     """The list of libraries: name, description, source count and article count; the libraries
     archived, each with its restore form; the form of a new library and the link to the page that
     adopts a directory of llm-wiki (LL-204)."""
@@ -125,11 +127,13 @@ def libraries_page(items, warnings=(), archived=(), archived_warnings=(), presel
     selected = ""
     if preselected_network is not None:
         href = f"/page/networks/{escape(preselected_network['id'])}"
-        selected = (
+        selected += (
             '<p class="network-preselected">已为检索预选知识网：'
             f"{_link(preselected_network['name'], href)}"
             "（搜索从首页发起，使用这个知识网）</p>\n"
         )
+    if pending_query:
+        selected += f'<p class="pending-query">待检索词：{escape(pending_query)}</p>\n'
     return document(
         "知识库",
         f"<h1>知识库</h1>\n{selected}{listing}\n{warning_html}\n"
@@ -1481,6 +1485,8 @@ def _network_index_summary(status, index_error=None):
         state = '<p class="index-state ready">索引已就绪</p>'
     elif build["status"] == "failed":
         state = '<p class="index-state failed">上次重建失败</p>'
+    elif build["status"] == "running":
+        state = '<p class="index-state running">索引正在重建，完成后再查看。</p>'
     else:
         state = f'<p class="index-state running">索引状态：{escape(build["status"])}</p>'
     lines = [
@@ -1648,6 +1654,8 @@ def network_graph_page(
             parts.append('<p class="graph-state empty">还没有重建过索引，图谱里还没有内容。</p>')
         else:
             parts.append('<p class="graph-state empty">索引已就绪，但还没有可显示的节点。</p>')
+    elif state == "running":
+        parts.append('<p class="graph-state running">索引正在重建，完成后再查看图谱。</p>')
     elif state == "failed":
         why = data.get("why")
         build = data["status"].get("latest_build") or {}
@@ -1702,26 +1710,33 @@ def network_graph_page(
                 if node["description"]
                 else ""
             )
+            controls = []
+            next_limit = min(len(incident), limit + NEIGHBOR_PAGE, MOST_PAGE)
             if len(incident) > limit:
-                next_limit = min(len(incident), limit + NEIGHBOR_PAGE)
-                expand = _link(
-                    f"展开更多相邻节点（还剩 {len(incident) - limit} 个）",
-                    _graph_href(
-                        network_id,
-                        nodes=node_limit,
-                        node=node_id,
-                        neighbors=next_limit,
-                    ),
-                    css="graph-expand",
+                if next_limit > limit:
+                    controls.append(
+                        _link(
+                            f"展开更多相邻节点（还剩 {len(incident) - limit} 个）",
+                            _graph_href(
+                                network_id,
+                                nodes=node_limit,
+                                node=node_id,
+                                neighbors=next_limit,
+                            ),
+                            css="graph-expand",
+                        )
+                    )
+                else:
+                    controls.append(f'<span class="graph-cap">最多显示前 {MOST_PAGE} 个相邻节点。</span>')
+            if is_expanded and len(incident) > NEIGHBOR_PAGE:
+                controls.append(
+                    _link(
+                        "收起相邻节点",
+                        _graph_href(network_id, nodes=node_limit),
+                        css="graph-collapse",
+                    )
                 )
-            elif is_expanded and len(incident) > NEIGHBOR_PAGE:
-                expand = _link(
-                    "收起相邻节点",
-                    _graph_href(network_id, nodes=node_limit),
-                    css="graph-collapse",
-                )
-            else:
-                expand = ""
+            expand = "　".join(controls)
             cards.append(
                 f'<article class="graph-node" id="{escape(anchor)}">\n'
                 f"<h3>{escape(node['name'])}</h3>\n"
@@ -1739,19 +1754,20 @@ def network_graph_page(
             )
         parts.append('<div class="graph-nodes">\n' + "\n".join(cards) + "\n</div>")
         if len(nodes) > node_limit:
-            parts.append(
-                '<p class="graph-more">'
-                + _link(
+            next_nodes = min(len(nodes), node_limit + NODE_PAGE, MOST_PAGE)
+            if next_nodes > node_limit:
+                more = _link(
                     f"显示更多节点（还剩 {len(nodes) - node_limit} 个）",
                     _graph_href(
                         network_id,
-                        nodes=min(len(nodes), node_limit + NODE_PAGE),
+                        nodes=next_nodes,
                         node=expanded,
                         neighbors=neighbor_limit if expanded else None,
                     ),
                     css="graph-more-nodes",
                 )
-                + "</p>"
-            )
+            else:
+                more = f'<span class="graph-cap">最多显示前 {MOST_PAGE} 个节点。</span>'
+            parts.append('<p class="graph-more">' + more + "</p>")
     parts.append("</section>")
     return document(f"知识网图谱：{network['name']}", "\n".join(parts))
