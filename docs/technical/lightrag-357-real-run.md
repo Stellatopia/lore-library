@@ -14,8 +14,8 @@
 | LightRAG 镜像 | `ghcr.io/hkuds/lightrag:v1.5.8` |
 | 镜像 digest | `ghcr.io/hkuds/lightrag@sha256:a7c3b98cd3f46a63c339d186b52d2048661b5de0c1297637b414119633d6248c` |
 | LightRAG 版本 | `core_version: 1.5.8`，`api_version: 0355` |
-| 合成库甲容器/端口 | `lightrag-kn-probe-a`，`127.0.0.1:9621`；数据目录 `/Users/kover/.local/share/stellatopia/runtime/knowledge-net/lightrag/probe-a/rag_storage` |
-| 合成库乙容器/端口 | `lightrag-kn-probe-b`，`127.0.0.1:9622`；数据目录 `/Users/kover/.local/share/stellatopia/runtime/knowledge-net/lightrag/probe-b/rag_storage` |
+| 合成库甲容器/端口 | `lightrag-kn-probe-a`，`127.0.0.1:9621`；数据目录 `~/.local/share/stellatopia/runtime/knowledge-net/lightrag/probe-a/rag_storage` |
+| 合成库乙容器/端口 | `lightrag-kn-probe-b`，`127.0.0.1:9622`；数据目录 `~/.local/share/stellatopia/runtime/knowledge-net/lightrag/probe-b/rag_storage` |
 | 生成模型 | `LLM_BINDING=openai`（OpenAI 兼容），`LLM_MODEL=glm-5.4`，host `https://open.bigmodel.cn/api/coding/paas/v4` |
 | 向量模型 | `EMBEDDING_BINDING=ollama`，`EMBEDDING_MODEL=bge-m3`，`EMBEDDING_DIM=1024`，host `http://host.docker.internal:11440` |
 | 存储后端（`/health` 实际报告） | `kv_storage`/`doc_status_storage`/`config_storage: JsonKVStorage`，`graph_storage: NetworkXStorage`，`vector_storage: NanoVectorDBStorage`；`enable_rerank: false`；`enable_llm_cache: true` |
@@ -63,11 +63,11 @@ docker stop lightrag-kn-probe-a lightrag-kn-probe-b
 PYTHONPATH=tests uv run python -m network.sample_data --out /tmp/lore-kn-357-samples
 ```
 
-上传字节的 sha256（与正式调用返回的 `Source.sha256` 一致）：
+上传字节的 sha256（与正式调用返回的 `Source.sha256` 一致；上传的原文长度分别是 101、100、107 字节，服务返回的 `Source.byte_size` 536、535、597 含库生成的 front matter）：
 
-- `library-a/shared-notes.md`：`f0df681b7fe5018d7158b88c18851294bf787d6ab5cd49a49604702dcc4ff264`（536 字节）
-- `library-b/shared-notes.md`：`31cb54bb338c18697743b0faa30172c28c106f46c205846ecf2aa17b15bf1f3a`（535 字节）
-- 两库 `common-glossary.md`：`f014ed231826ac87fc1d278afd462072156861de8353d254d84f9ad8b70145cd`（597 字节）
+- `library-a/shared-notes.md`：`f0df681b7fe5018d7158b88c18851294bf787d6ab5cd49a49604702dcc4ff264`（原文 101 字节；`byte_size` 536）
+- `library-b/shared-notes.md`：`31cb54bb338c18697743b0faa30172c28c106f46c205846ecf2aa17b15bf1f3a`（原文 100 字节；`byte_size` 535）
+- 两库 `common-glossary.md`：`f014ed231826ac87fc1d278afd462072156861de8353d254d84f9ad8b70145cd`（原文 107 字节；`byte_size` 597）
 
 ### 3.2 建库与上传（LoreLibrary 公开接口）
 
@@ -98,7 +98,7 @@ curl -sS -X POST "http://127.0.0.1:8797/v1/libraries/$LIB_ID/sources?filename=sh
 ### 3.3 导入 LightRAG（`POST /documents/text`，`file_source` = 服务返回的 `Source.path`）
 
 ```sh
-K=$(cat /Users/kover/.config/stellatopia/secrets/lightrag.key)
+K=$(cat ~/.config/stellatopia/secrets/lightrag.key)
 curl -sS -X POST http://127.0.0.1:9621/documents/text \
   -H "X-API-Key: $K" -H 'Content-Type: application/json' \
   --data-binary @- <<'JSON'
@@ -162,7 +162,7 @@ curl -sS -X POST http://127.0.0.1:9621/query/data \
 - 实体/关系的 `source_id`（如 `doc-3ebc2cc8...-chunk-000`）都能在同响应的 `chunks[].chunk_id` 中找到，
   8 个响应中无法解析的 chunk id 数为 0。
 
-脱敏后的实际响应样例（Q1，`entities`/`relationships` 各保留前 2 条并截断 `description`；
+脱敏后的实际响应样例（Q1，`entities`/`relationships` 各保留 1 条、`description` 原样未截断；
 完整原始响应仅保存在本机 `/private/tmp/lore-kn-357/evidence/`，未入库）：
 
 ```json
@@ -236,7 +236,7 @@ curl -sS -X POST http://127.0.0.1:9621/query/data \
 | a / b | `common-glossary.md` | 3 | 3 | 第 3 行/file_line 18：`这份词表在两座合成库中逐字节相同，用来确认来源身份按库区分。` |
 
 `resolve` 返回 `content_hash_verified: true`；`ResolvedSource.version` 为读取时库当前修订号（3），与
-`Source.version`（shared-notes 为 2）不同，已分别记录。跨库用甲库来源 id 向乙库读取返回 HTTP 404。
+`Source.version`（shared-notes 为 2）不同，已分别记录。跨库用甲库来源 id 向乙库读取返回 HTTP 404（执行时会话观察，未单独保存响应产物）。
 
 8 个查询响应中每份 chunk 的内容与该库对应来源原文逐字节比较：
 
@@ -268,13 +268,15 @@ LightRAG 片段不返回起止行号，因此行级定位**未验**；只能做�
 ## 5. 结论
 
 - 两库建库、上传、LightRAG 导入（4/4 `processed`）、8 次 `mix` 查询、LoreLibrary 原文/行级回读全部成功；
-  无导入失败、无查询失败、无重试、无跳过项。
+  已执行步骤无失败、无重试、无跳过项；未执行的 Wiki 编译与行级定位单列未验（见下）。
 - 唯一词归属正确，未观察到串库；实体/关系的 `source_id` 均能经同响应 `chunks[].chunk_id` 解析。
 - **不能按准备文档口径稳定回源的两点真实差异**：
   1. LightRAG 1.5.8 `POST /documents/text` 丢弃 `file_source` 的目录前缀，`POST /query/data` 全部返回裸
      文件名；字段级映射为 `unknown_mapping` / `cannot_verify`。若上层登记 `(library_id, basename)` 映射并
      带库上下文归一化，可唯一对应回本库来源。
   2. 片段正文相比回读原文缺少末尾换行，严格逐字节核对为 `content_mismatch`（仅末尾换行差异）。
+- 按 #357 验收口径，因无法按准备文档口径稳定回源，**暂停正式查询接入**，交二期主控决定是否允许上层登记 `(library_id, basename)` 并以末尾换行归一化后再比对。
+- 离线验证（CI 没覆盖项之一）：在基线 `54bfcb0` 执行 `uv run pytest -q tests/network/test_lightrag_probe.py`，5 passed（2026-12-25）；PR 的 CI `verify`、`verify-files` 也均通过。
 - 另记：`references[].content` 在 `/query/data` 中始终为 `null`；`chunks[]` 无 `chunk_index` 而有
   `reference_id`；`metadata` 无 `processing_time`/`total_results`；`doc_id` 由裸文件名 md5 生成，跨库同名文件
   及相同字节来源（`common-glossary.md`）都会得到相同 `doc_id`/`chunk_id`。
@@ -282,7 +284,9 @@ LightRAG 片段不返回起止行号，因此行级定位**未验**；只能做�
 - 未纳入：真实 Wiki 编译（`POST /v1/libraries/{id}/wiki/generate`）未执行，Wiki/关系对照未验；本实测未生成
   Wiki 文章，也未写入或修改任何 Wiki 文件。
 
-## 6. 停止与清理
+## 6. 回退、停止与清理
+
+- 提交回退：把本文所在提交（原实测提交 `55e550e`，以及后续修正提交）`git revert`，或关闭所在 PR；不影响产品代码。
 
 - LoreLibrary 服务已按第 2 节 `kill "$(cat /private/tmp/lore-kn-357/service.pid)"` 停止。
 - LightRAG 容器 `lightrag-kn-probe-a`、`lightrag-kn-probe-b` 如不再需要：`docker stop lightrag-kn-probe-a
