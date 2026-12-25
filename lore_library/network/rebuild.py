@@ -1,0 +1,782 @@
+"""Manual build and rebuild of a knowledge network's LightRAG index (issue #150).
+
+A rebuild reads only the selected libraries and the ``approved`` source mappings of one network
+from the phase-2 schema and the ``files`` storage. An approved raw source is fed from its parsed
+body, a Wiki article only when every cited source is approved and verifies against the library,
+and relations only when their article and every evidence source are approved and current. Derived
+content that mixes a non-approved source is skipped and named in the build report.
+
+Each rebuild uses a new generation and flat, network-unique ``file_source`` names
+(``stellatopia-item-<hash>-g<generation>``): LightRAG v1.5.8 keeps only the basename, so a flat
+unique name is the identity it returns. The earlier generation's documents are deleted from
+LightRAG only after every new document was processed. Any failure leaves the build ``failed``,
+removes the documents this build inserted, and pauses network queries: ``query`` refuses until a
+rebuild succeeds, so a half-built generation is never visible. A failed cleanup is recorded and
+retried by the next rebuild. The personal library storage and API are never read, written or
+paused by this module.
+
+The service is on-demand only: no watcher, timer, incremental sync, entity conflict resolution or
+second graph is maintained.
+"""
+
+import hashlib
+import json
+import posixpath
+from dataclasses import dataclass
+from datetime import UTC
+from uuid import UUID, uuid4
+
+from psycopg.types.json import Jsonb
+
+from lore_library.citations import parse_article, verify_article
+from lore_library.config import connect_database
+from lore_library.library_disk import LibraryError
+from lore_library.network.lightrag import LightRAGError
+from lore_library.network.service import NetworkError, NetworkService
+
+RELATIONS_FILE = "lore/relations.jsonl"
+CHUNK_SEPARATOR = "<SEP>"
+ITEM_PREFIX = "stellatopia-item-"
+BUILD_COLUMNS = (
+    "id::text, network_id::text, generation, status, documents_total, documents_succeeded, "
+    "documents_failed, skipped, error, started_at, finished_at"
+)
+DOCUMENT_COLUMNS = (
+    "build_id::text, network_id::text, generation, item_key, kind, library_id, source_id, path, "
+    "content_sha256, file_source, track_id, document_id, status, error, deleted_at"
+)
+MUTABLE_DOCUMENT_FIELDS = frozenset({"track_id", "document_id", "status", "error"})
+
+
+@dataclass(frozen=True)
+class Item:
+    """One approved document to feed LightRAG."""
+
+    item_key: str
+    kind: str
+    library_id: str
+    source_id: str | None
+    path: str
+    text: str
+
+
+def network_uuid(value):
+    try:
+        return UUID(str(value))
+    except (TypeError, ValueError, AttributeError):
+        raise NetworkError("invalid-input", "network_id is not a UUID") from None
+
+
+def file_source(network, item_key, generation):
+    """The flat, network-unique LightRAG ``file_source`` of one item in one generation."""
+    digest = hashlib.sha256(f"{network}:{item_key}".encode()).hexdigest()[:24]
+    return f"{ITEM_PREFIX}{digest}-g{generation}"
+
+
+def _instant(value):
+    return (
+        None
+        if value is None
+        else value.astimezone(UTC).isoformat(timespec="microseconds").replace("+00:00", "Z")
+    )
+
+
+def _require_network(conn, network):
+    if conn.execute("SELECT 1 FROM public.network WHERE id = %s", (network,)).fetchone() is None:
+        raise NetworkError("network-not-found", str(network))
+
+
+def _build_report(row):
+    return {
+        "build_id": row[0],
+        "network_id": row[1],
+        "generation": row[2],
+        "status": row[3],
+        "documents_total": row[4],
+        "documents_succeeded": row[5],
+        "documents_failed": row[6],
+        "skipped": row[7] if isinstance(row[7], list) else [],
+        "error": row[8],
+        "started_at": _instant(row[9]),
+        "finished_at": _instant(row[10]),
+    }
+
+
+def _document(row):
+    return {
+        "build_id": row[0],
+        "network_id": row[1],
+        "generation": row[2],
+        "item_key": row[3],
+        "kind": row[4],
+        "library_id": row[5],
+        "source_id": row[6],
+        "path": row[7],
+        "content_sha256": row[8],
+        "file_source": row[9],
+        "track_id": row[10],
+        "document_id": row[11],
+        "status": row[12],
+        "error": row[13],
+        "deleted_at": _instant(row[14]),
+    }
+
+
+def _public_document(document):
+    return {
+        key: document[key]
+        for key in (
+            "generation",
+            "item_key",
+            "kind",
+            "library_id",
+            "source_id",
+            "path",
+            "content_sha256",
+            "file_source",
+        )
+    }
+
+
+class NetworkIndexService:
+    """Rebuild, report and query the LightRAG index of one knowledge network.
+
+    ``conninfo`` is the runtime connection to the migrated network schema; ``libraries`` is the
+    open-library accessor (as ``files_api.OpenLibraries``) shared with ``NetworkService``; and
+    ``lightrag`` is a configured ``LightRAGClient``.
+    """
+
+    def __init__(self, conninfo, libraries, lightrag):
+        self.conninfo = conninfo
+        self.libraries = libraries
+        self.lightrag = lightrag
+        self.network = NetworkService(conninfo, libraries)
+
+    # -- status -------------------------------------------------------------------------------
+
+    def status(self, network_id):
+        """The current index state and the latest build with its actual per-document outcome."""
+        network = network_uuid(network_id)
+        with connect_database(self.conninfo) as conn:
+            _require_network(conn, network)
+            row = conn.execute(
+                f"SELECT {BUILD_COLUMNS} FROM public.network_index_build "
+                "WHERE network_id = %s ORDER BY generation DESC LIMIT 1",
+                (network,),
+            ).fetchone()
+            if row is None:
+                return {
+                    "network_id": str(network),
+                    "state": "paused",
+                    "generation": None,
+                    "latest_build": None,
+                    "documents": [],
+                }
+            documents = [
+                _document(one)
+                for one in conn.execute(
+                    f"SELECT {DOCUMENT_COLUMNS} FROM public.network_index_document "
+                    "WHERE build_id = %s ORDER BY item_key",
+                    (row[0],),
+                ).fetchall()
+            ]
+        build = _build_report(row)
+        ready = build["status"] == "succeeded"
+        return {
+            "network_id": str(network),
+            "state": "ready" if ready else "paused",
+            "generation": build["generation"] if ready else None,
+            "latest_build": build,
+            "documents": documents,
+        }
+
+    # -- build and rebuild --------------------------------------------------------------------
+
+    def rebuild(self, network_id):
+        """Build or rebuild the network index and return the recorded build report."""
+        network = network_uuid(network_id)
+        self.network.list_libraries(str(network))
+        items, skipped = self._collect(str(network))
+        with connect_database(self.conninfo) as conn, conn.transaction():
+            conn.execute("SELECT 1 FROM public.network WHERE id = %s FOR UPDATE", (network,))
+            generation = conn.execute(
+                "SELECT COALESCE(MAX(generation), 0) + 1 FROM public.network_index_build "
+                "WHERE network_id = %s",
+                (network,),
+            ).fetchone()[0]
+            build_id = uuid4()
+            conn.execute(
+                "INSERT INTO public.network_index_build "
+                "(id, network_id, generation, status, documents_total, skipped) "
+                "VALUES (%s, %s, %s, 'running', %s, %s)",
+                (build_id, network, generation, len(items), Jsonb(skipped)),
+            )
+            entries = []
+            for item in items:
+                name = file_source(network, item.item_key, generation)
+                conn.execute(
+                    "INSERT INTO public.network_index_document "
+                    "(build_id, network_id, generation, item_key, kind, library_id, source_id, path, "
+                    "content_sha256, file_source, status) "
+                    "VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, 'pending')",
+                    (
+                        build_id,
+                        network,
+                        generation,
+                        item.item_key,
+                        item.kind,
+                        item.library_id,
+                        item.source_id,
+                        item.path,
+                        hashlib.sha256(item.text.encode("utf-8")).hexdigest(),
+                        name,
+                    ),
+                )
+                entries.append({"item": item, "file_source": name})
+        succeeded = 0
+        failure = None
+        for entry in entries:
+            item = entry["item"]
+            try:
+                track_id = self.lightrag.insert_text(item.text, entry["file_source"])
+            except LightRAGError as error:
+                failure = ("insert_failed", str(error))
+                self._mark_document(build_id, item.item_key, status="failed", error=str(error))
+                break
+            self._mark_document(build_id, item.item_key, track_id=track_id)
+            try:
+                result = self.lightrag.wait_processed(track_id)
+            except LightRAGError as error:
+                failure = ("processing_failed", str(error))
+                self._mark_document(
+                    build_id, item.item_key, track_id=track_id, status="failed", error=str(error)
+                )
+                break
+            if result["status"] != "processed":
+                message = result.get("error") or "document processing failed"
+                failure = ("processing_failed", message)
+                self._mark_document(
+                    build_id,
+                    item.item_key,
+                    track_id=track_id,
+                    document_id=result.get("document_id"),
+                    status="failed",
+                    error=message,
+                )
+                break
+            self._mark_document(
+                build_id,
+                item.item_key,
+                track_id=track_id,
+                document_id=result["document_id"],
+                status="processed",
+            )
+            succeeded += 1
+        cleanup_errors = []
+        if failure is None:
+            cleanup_errors = self._delete_older_documents(network, generation)
+            if cleanup_errors:
+                failure = ("old_generation_cleanup_failed", "; ".join(cleanup_errors))
+        if failure is not None:
+            with connect_database(self.conninfo) as conn, conn.transaction():
+                conn.execute(
+                    "UPDATE public.network_index_document SET status = 'failed', error = %s "
+                    "WHERE build_id = %s AND status = 'pending'",
+                    (f"not attempted: {failure[1]}", build_id),
+                )
+            cleanup_errors.extend(self._delete_build_documents(network, build_id))
+            message = f"{failure[0]}: {failure[1]}"
+            if cleanup_errors:
+                message += f"; cleanup failed: {'; '.join(cleanup_errors)}"
+            return self._finish_build(build_id, "failed", succeeded, message)
+        return self._finish_build(build_id, "succeeded", succeeded, None)
+
+    def _mark_document(self, build_id, item_key, **fields):
+        if not fields or not set(fields) <= MUTABLE_DOCUMENT_FIELDS:
+            raise ValueError("unsupported document fields")
+        assignments = ", ".join(f"{column} = %s" for column in fields)
+        with connect_database(self.conninfo) as conn, conn.transaction():
+            conn.execute(
+                f"UPDATE public.network_index_document SET {assignments} "
+                "WHERE build_id = %s AND item_key = %s",
+                (*fields.values(), build_id, item_key),
+            )
+
+    def _finish_build(self, build_id, status, succeeded, error):
+        with connect_database(self.conninfo) as conn, conn.transaction():
+            conn.execute(
+                "UPDATE public.network_index_build SET status = %s, documents_succeeded = %s, "
+                "documents_failed = documents_total - %s, error = %s, finished_at = now() "
+                "WHERE id = %s",
+                (status, succeeded, succeeded, error, build_id),
+            )
+            row = conn.execute(
+                f"SELECT {BUILD_COLUMNS} FROM public.network_index_build WHERE id = %s", (build_id,)
+            ).fetchone()
+        return _build_report(row)
+
+    # -- remote cleanup -----------------------------------------------------------------------
+
+    def _delete_older_documents(self, network, before_generation):
+        with connect_database(self.conninfo) as conn:
+            rows = conn.execute(
+                f"SELECT {DOCUMENT_COLUMNS} FROM public.network_index_document "
+                "WHERE network_id = %s AND generation < %s AND deleted_at IS NULL "
+                "ORDER BY generation, item_key",
+                (network, before_generation),
+            ).fetchall()
+        return self._delete_documents([_document(row) for row in rows])
+
+    def _delete_build_documents(self, network, build_id):
+        with connect_database(self.conninfo) as conn:
+            rows = conn.execute(
+                f"SELECT {DOCUMENT_COLUMNS} FROM public.network_index_document "
+                "WHERE network_id = %s AND build_id = %s AND deleted_at IS NULL ORDER BY item_key",
+                (network, build_id),
+            ).fetchall()
+        return self._delete_documents([_document(row) for row in rows])
+
+    def _delete_documents(self, documents):
+        errors = []
+        for document in documents:
+            if document["track_id"] is None and document["document_id"] is None:
+                self._mark_deleted(document)
+                continue
+            try:
+                self._delete_remote(document)
+            except LightRAGError as error:
+                errors.append(f"{document['file_source']}: {error}")
+            else:
+                self._mark_deleted(document)
+        return errors
+
+    def _delete_remote(self, document):
+        track_id = document["track_id"]
+        if not track_id:
+            raise LightRAGError("track id is missing")
+        documents = self.lightrag.track_status(track_id)
+        if not documents:
+            return
+        if len(documents) > 1:
+            raise LightRAGError("track holds more than one document")
+        actual = documents[0]["id"]
+        if document["document_id"] is not None and document["document_id"] != actual:
+            raise LightRAGError("document id does not match the recorded id")
+        self.lightrag.delete_document(actual, track_id=track_id)
+
+    def _mark_deleted(self, document):
+        with connect_database(self.conninfo) as conn, conn.transaction():
+            conn.execute(
+                "UPDATE public.network_index_document SET deleted_at = now() "
+                "WHERE build_id = %s AND item_key = %s AND deleted_at IS NULL",
+                (document["build_id"], document["item_key"]),
+            )
+
+    # -- what is fed --------------------------------------------------------------------------
+
+    def _collect(self, network_id):
+        selected = self.network.list_libraries(network_id)
+        approved = self.network.list_mappings(network_id, status="approved")
+        by_library = {}
+        for mapping in approved:
+            by_library.setdefault(mapping["library_id"], []).append(mapping)
+        items = []
+        skipped = []
+        for selected_library in selected:
+            library_id = selected_library["library_id"]
+            self._collect_library(library_id, by_library.get(library_id, []), items, skipped)
+        return items, skipped
+
+    def _collect_library(self, library_id, mappings, items, skipped):
+        try:
+            library = self.libraries.get(library_id)
+        except LibraryError as error:
+            raise NetworkError("library-unavailable", f"{library_id}: {error.reason}") from None
+        unreadable = []
+        records = library.sources(unreadable=unreadable)
+        for path in unreadable:
+            skipped.append(
+                {"library_id": library_id, "kind": "raw", "path": path, "reason": "unreadable_source"}
+            )
+        records_by_path = {record["path"]: record for record in records}
+        approved_by_path, approved_by_source = {}, {}
+        for mapping in mappings:
+            record = records_by_path.get(mapping["path"])
+            if record is None or record["source_id"] != mapping["source_id"] or record["status"] != "current":
+                raise NetworkError("source-unverified", f"{library_id}: {mapping['path']}")
+            try:
+                body = library.source(mapping["source_id"])
+            except LibraryError:
+                raise NetworkError("source-unverified", f"{library_id}: {mapping['path']}") from None
+            digest = hashlib.sha256(body).hexdigest()
+            if digest != mapping["content_sha256"] or digest != record["content_sha256"]:
+                raise NetworkError("source-unverified", f"{library_id}: {mapping['path']}")
+            try:
+                text = body.decode("utf-8")
+            except UnicodeDecodeError:
+                raise NetworkError("source-unverified", f"{library_id}: {mapping['path']}") from None
+            if not text.strip():
+                raise NetworkError("source-unverified", f"{library_id}: {mapping['path']} is empty")
+            approved_by_path[mapping["path"]] = mapping
+            approved_by_source[mapping["source_id"]] = mapping
+            items.append(
+                Item(
+                    f"raw:{library_id}:{mapping['source_id']}",
+                    "raw",
+                    library_id,
+                    mapping["source_id"],
+                    mapping["path"],
+                    text,
+                )
+            )
+        included_articles = self._collect_articles(
+            library, library_id, approved_by_path, records_by_path, items, skipped
+        )
+        self._collect_relations(
+            library, library_id, included_articles, approved_by_path, approved_by_source, items, skipped
+        )
+
+    def _collect_articles(self, library, library_id, approved_by_path, records_by_path, items, skipped):
+        included = {}
+        unreadable = []
+        for record in library.articles(unreadable=unreadable):
+            path = record["path"]
+            try:
+                full_text = library.read_bytes(path).decode("utf-8")
+                article = parse_article(full_text, posixpath.dirname(path))
+            except Exception:
+                skipped.append(
+                    {
+                        "library_id": library_id,
+                        "kind": "wiki",
+                        "path": path,
+                        "reason": "unreadable_article",
+                    }
+                )
+                continue
+            declared = record["frontmatter"].get("sources")
+            referenced = {citation.path for citation in article.citations}
+            if isinstance(declared, list):
+                referenced |= {entry for entry in declared if isinstance(entry, str)}
+            elif declared is not None:
+                skipped.append(
+                    {
+                        "library_id": library_id,
+                        "kind": "wiki",
+                        "path": path,
+                        "reason": "invalid_sources",
+                    }
+                )
+                continue
+            if any(source not in approved_by_path for source in referenced):
+                skipped.append(
+                    {
+                        "library_id": library_id,
+                        "kind": "wiki",
+                        "path": path,
+                        "reason": "unapproved_source",
+                    }
+                )
+                continue
+            if not article.citations:
+                skipped.append(
+                    {"library_id": library_id, "kind": "wiki", "path": path, "reason": "no_citations"}
+                )
+                continue
+            try:
+                check = verify_article(article, _source_loader(library, records_by_path))
+            except Exception:
+                skipped.append(
+                    {
+                        "library_id": library_id,
+                        "kind": "wiki",
+                        "path": path,
+                        "reason": "citation_check_failed",
+                        "codes": ["error"],
+                    }
+                )
+                continue
+            if not check.ok:
+                codes = sorted(
+                    {one.code for one in check.checks if not one.ok and one.code}
+                    | {one.code for one in check.errors if one.code}
+                )
+                skipped.append(
+                    {
+                        "library_id": library_id,
+                        "kind": "wiki",
+                        "path": path,
+                        "reason": "citation_check_failed",
+                        "codes": codes or ["error"],
+                    }
+                )
+                continue
+            text = article.body
+            if not text.strip():
+                skipped.append(
+                    {"library_id": library_id, "kind": "wiki", "path": path, "reason": "empty_article"}
+                )
+                continue
+            included[path] = article
+            items.append(Item(f"wiki:{library_id}:{path}", "wiki", library_id, None, path, text))
+        for path in unreadable:
+            skipped.append(
+                {"library_id": library_id, "kind": "wiki", "path": path, "reason": "unreadable_article"}
+            )
+        return included
+
+    def _collect_relations(
+        self,
+        library,
+        library_id,
+        included_articles,
+        approved_by_path,
+        approved_by_source,
+        items,
+        skipped,
+    ):
+        try:
+            raw = library.read_bytes(RELATIONS_FILE).decode("utf-8")
+        except (LibraryError, UnicodeDecodeError):
+            return
+        rows = []
+        invalid = 0
+        for line in raw.split("\n"):
+            if not line.strip():
+                continue
+            try:
+                row = json.loads(line)
+            except ValueError:
+                invalid += 1
+                continue
+            if not isinstance(row, dict):
+                invalid += 1
+                continue
+            rows.append(row)
+        if invalid:
+            skipped.append(
+                {
+                    "library_id": library_id,
+                    "kind": "relations",
+                    "path": RELATIONS_FILE,
+                    "reason": "invalid_relation_row",
+                    "dropped_rows": invalid,
+                }
+            )
+        kept = []
+        dropped = {}
+        for row in rows:
+            verdict = _relation_verdict(row, included_articles, approved_by_path, approved_by_source)
+            if verdict is None:
+                kept.append(row)
+            else:
+                dropped[verdict] = dropped.get(verdict, 0) + 1
+        for reason, count in sorted(dropped.items()):
+            skipped.append(
+                {
+                    "library_id": library_id,
+                    "kind": "relations",
+                    "path": RELATIONS_FILE,
+                    "reason": reason,
+                    "dropped_rows": count,
+                }
+            )
+        if kept:
+            text = _relations_text(library_id, kept)
+            items.append(
+                Item(
+                    f"relations:{library_id}:{RELATIONS_FILE}",
+                    "relations",
+                    library_id,
+                    None,
+                    RELATIONS_FILE,
+                    text,
+                )
+            )
+
+    # -- query --------------------------------------------------------------------------------
+
+    def query(self, network_id, query, *, mode="mix", top_k=None):
+        """Query the current build; refuse while the index is paused and never expose unmapped data."""
+        network = network_uuid(network_id)
+        with connect_database(self.conninfo) as conn:
+            _require_network(conn, network)
+            build = conn.execute(
+                "SELECT id::text, generation, status FROM public.network_index_build "
+                "WHERE network_id = %s ORDER BY generation DESC LIMIT 1",
+                (network,),
+            ).fetchone()
+            if build is None or build[2] != "succeeded":
+                raise NetworkError("index-paused", "the knowledge network index is not ready")
+            documents = [
+                _document(row)
+                for row in conn.execute(
+                    f"SELECT {DOCUMENT_COLUMNS} FROM public.network_index_document "
+                    "WHERE build_id = %s AND status = 'processed' AND deleted_at IS NULL "
+                    "ORDER BY item_key",
+                    (build[0],),
+                ).fetchall()
+            ]
+        by_source = {document["file_source"]: document for document in documents}
+        response = self.lightrag.query_data(query, mode=mode, top_k=top_k)
+        data = response["data"]
+        chunks = data.get("chunks")
+        chunks = [] if chunks is None else chunks
+        if not isinstance(chunks, list):
+            raise NetworkError("index-untrusted", "LightRAG returned a malformed chunks section")
+        chunk_sources = {}
+        for chunk in chunks:
+            if not isinstance(chunk, dict):
+                continue
+            chunk_id = chunk.get("chunk_id")
+            file_path = chunk.get("file_path")
+            if isinstance(chunk_id, str) and isinstance(file_path, str) and file_path:
+                chunk_sources[chunk_id] = file_path
+        items = []
+        for section in ("chunks", "references", "entities", "relationships"):
+            entries = data.get(section)
+            entries = [] if entries is None else entries
+            if not isinstance(entries, list):
+                raise NetworkError("index-untrusted", f"LightRAG returned a malformed {section} section")
+            for index, entry in enumerate(entries):
+                if not isinstance(entry, dict):
+                    raise NetworkError("index-untrusted", f"LightRAG returned a malformed {section} item")
+                source = _entry_file_source(entry, chunk_sources)
+                document = by_source.get(source) if source is not None else None
+                if document is None:
+                    raise NetworkError(
+                        "index-untrusted", "LightRAG returned a document outside the current build"
+                    )
+                text = entry.get("content")
+                if not isinstance(text, str):
+                    text = entry.get("description") if isinstance(entry.get("description"), str) else ""
+                items.append(
+                    {
+                        "section": section,
+                        "index": index,
+                        "file_path": source,
+                        "text": text,
+                        "document": _public_document(document),
+                    }
+                )
+        unique = []
+        seen = set()
+        for item in items:
+            if item["file_path"] not in seen:
+                seen.add(item["file_path"])
+                unique.append(item["document"])
+        return {
+            "status": "mapped" if items else "empty",
+            "build_id": build[0],
+            "generation": build[1],
+            "items": items,
+            "documents": unique,
+        }
+
+
+def _source_loader(library, records_by_path):
+    def load(path):
+        if path not in records_by_path:
+            return None
+        try:
+            return library.raw_source(path)
+        except LibraryError:
+            return None
+
+    return load
+
+
+def _relation_verdict(row, included_articles, approved_by_path, approved_by_source):
+    kind = row.get("kind")
+    article = row.get("article")
+    if kind == "article-cites-source":
+        if article not in included_articles:
+            return "article_excluded"
+        path = row.get("path")
+        if path not in approved_by_path or row.get("source_status") not in (None, "current"):
+            return "unapproved_source"
+        source_id = row.get("source_id")
+        if source_id is not None and source_id != approved_by_path[path]["source_id"]:
+            return "source_mismatch"
+        return None
+    if kind == "article-see-also":
+        if article not in included_articles or row.get("target") not in included_articles:
+            return "article_excluded"
+        return None
+    if kind == "concept-relation":
+        if article not in included_articles:
+            return "article_excluded"
+        evidence = row.get("evidence")
+        if not isinstance(evidence, list) or not evidence:
+            return "unverifiable_relation"
+        for entry in evidence:
+            if not isinstance(entry, dict):
+                return "unverifiable_relation"
+            path = entry.get("path")
+            if path not in approved_by_path or entry.get("source_status") not in (None, "current"):
+                return "unapproved_source"
+            source_id = entry.get("source_id")
+            if source_id is not None and source_id != approved_by_path[path]["source_id"]:
+                return "source_mismatch"
+        return None
+    if kind == "source-supersedes":
+        if row.get("path") not in approved_by_path or row.get("source_status") not in (None, "current"):
+            return "unapproved_source"
+        supersedes = row.get("supersedes")
+        if supersedes not in approved_by_path and supersedes not in approved_by_source:
+            return "unapproved_source"
+        return None
+    return "unknown_relation_kind"
+
+
+def _relations_text(library_id, rows):
+    lines = [f"# Relations of library {library_id}"]
+    for row in rows:
+        kind = row["kind"]
+        if kind == "article-cites-source":
+            lines.append(
+                f"article-cites-source: article {row.get('article')} cites source {row.get('path')} "
+                f"(source_id {row.get('source_id')})"
+            )
+        elif kind == "article-see-also":
+            lines.append(f"article-see-also: article {row.get('article')} sees also {row.get('target')}")
+        elif kind == "concept-relation":
+            evidence = "; ".join(
+                f'"{entry.get("quote", "")}" — {entry.get("path")}#L{entry.get("start_line")}-'
+                f"L{entry.get('end_line')} (source_id {entry.get('source_id')})"
+                for entry in row.get("evidence", [])
+            )
+            lines.append(
+                f"concept-relation: {row.get('subject')} {row.get('verb')} {row.get('object')} "
+                f"(article {row.get('article')}) evidence: {evidence}"
+            )
+        elif kind == "source-supersedes":
+            lines.append(f"source-supersedes: {row.get('path')} supersedes {row.get('supersedes')}")
+    return "\n".join(lines) + "\n"
+
+
+def _entry_file_source(entry, chunk_sources):
+    direct = entry.get("file_path")
+    if isinstance(direct, str) and direct.strip():
+        return direct
+    if isinstance(direct, list):
+        unique = sorted({part for part in direct if isinstance(part, str) and part.strip()})
+        if len(unique) == 1:
+            return unique[0]
+        return None
+    raw_ids = entry.get("source_id")
+    identifiers = []
+    if isinstance(raw_ids, str):
+        identifiers = [part for part in raw_ids.split(CHUNK_SEPARATOR) if part]
+    elif isinstance(raw_ids, list):
+        for part in raw_ids:
+            if isinstance(part, str):
+                identifiers.extend(piece for piece in part.split(CHUNK_SEPARATOR) if piece)
+    if not identifiers:
+        return None
+    paths = set()
+    for identifier in identifiers:
+        if identifier not in chunk_sources:
+            return None
+        paths.add(chunk_sources[identifier])
+    return paths.pop() if len(paths) == 1 else None
