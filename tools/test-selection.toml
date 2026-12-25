@@ -526,6 +526,10 @@
   "tests/network/test_membership.py",
 ]
 
+"e2e/test_network.py" = [
+  "tests/network/test_home.py",
+]
+
 # -- specifications, CI and this selection tool itself ----------------------------
 
 "specs/" = [
