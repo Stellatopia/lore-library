@@ -20,6 +20,13 @@ A selected library may also be marked as the network's single default upload lib
 system upload flow; a network without one reads ``None``. The first valid upload of a network
 creates one ordinary personal library through the library root and records it as the empty
 default library; later uploads reuse it by its stable id.
+
+Removing a library from one network removes that network's approved and pending source mappings
+and its membership in one transaction. Other networks' memberships and decisions and the
+personal library itself are untouched. A network whose index is rebuilding refuses the removal
+until the build ends, and repeating the removal changes nothing. While the network exists its
+default upload library cannot be removed from it (``default-upload-library``); another network
+that merely selects and maps that library may remove its ordinary association.
 """
 
 from contextlib import ExitStack
@@ -265,6 +272,65 @@ class NetworkService:
             "selected_at": _instant(selected_at),
             "first": first,
             "added": added,
+        }
+
+    def remove_library(self, network_id, library_id):
+        """Remove the selected ``library_id`` from the network and drop its source mappings.
+
+        Approved and pending mappings and the membership are removed in one transaction. The
+        personal library and every other network's memberships and mappings are untouched.
+        Removing the network's own default upload library is refused with
+        ``default-upload-library`` and changes nothing; another network that only associates it
+        may remove its membership. Repeating the call, or naming a library the network does not
+        select, changes nothing and reports ``removed`` false. While the network index is
+        rebuilding the call is refused with ``build-in-progress`` so a build that read the
+        library earlier cannot publish it after the removal commits.
+        """
+        network = _network_uuid(network_id)
+        library_id = _library_id(library_id)
+        with connect_database(self.conninfo) as conn, conn.transaction():
+            locked = conn.execute(
+                "SELECT 1 FROM public.network WHERE id = %s FOR UPDATE", (network,)
+            ).fetchone()
+            if locked is None:
+                raise NetworkError("network-not-found", str(network))
+            membership = conn.execute(
+                "SELECT is_default FROM public.network_library "
+                "WHERE network_id = %s AND library_id = %s FOR UPDATE",
+                (network, library_id),
+            ).fetchone()
+            if membership is None:
+                return {
+                    "network_id": str(network),
+                    "library_id": library_id,
+                    "removed": False,
+                    "mappings_removed": 0,
+                    "was_default": False,
+                }
+            if membership[0]:
+                raise NetworkError("default-upload-library", library_id)
+            build = conn.execute(
+                "SELECT status FROM public.network_index_build "
+                "WHERE network_id = %s ORDER BY generation DESC LIMIT 1",
+                (network,),
+            ).fetchone()
+            if build is not None and build[0] == "running":
+                raise NetworkError("build-in-progress", str(network))
+            removed = conn.execute(
+                "DELETE FROM public.network_source WHERE network_id = %s AND library_id = %s "
+                "RETURNING source_id",
+                (network, library_id),
+            ).fetchall()
+            conn.execute(
+                "DELETE FROM public.network_library WHERE network_id = %s AND library_id = %s",
+                (network, library_id),
+            )
+        return {
+            "network_id": str(network),
+            "library_id": library_id,
+            "removed": True,
+            "mappings_removed": len(removed),
+            "was_default": False,
         }
 
     def refresh(self, network_id, library_id=None):

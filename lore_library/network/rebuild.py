@@ -26,6 +26,12 @@ whole response when any named document is not in the current trusted generation.
 
 The service is on-demand only: no watcher, timer, incremental sync, entity conflict resolution or
 second graph is maintained.
+
+Only documents of libraries currently selected in the network form the usable set of the latest
+build: documents of a library removed from the network stay recorded, with their track and
+document identities and ``deleted_at`` unset, for later remote cleanup, but are left out of
+status and index queries. A rebuild drops items collected for a library removed before its build
+is recorded, and removing a library is refused while a build is running.
 """
 
 import hashlib
@@ -112,6 +118,15 @@ def _require_network(conn, network):
         raise NetworkError("network-not-found", str(network))
 
 
+def _selected_libraries(conn, network):
+    return sorted(
+        row[0]
+        for row in conn.execute(
+            "SELECT library_id FROM public.network_library WHERE network_id = %s", (network,)
+        ).fetchall()
+    )
+
+
 def _build_report(row):
     return {
         "build_id": row[0],
@@ -185,12 +200,13 @@ class NetworkIndexService:
         network = network_uuid(network_id)
         with connect_database(self.conninfo) as conn:
             _require_network(conn, network)
+            selected = _selected_libraries(conn, network)
             row = conn.execute(
                 f"SELECT {BUILD_COLUMNS} FROM public.network_index_build "
                 "WHERE network_id = %s ORDER BY generation DESC LIMIT 1",
                 (network,),
             ).fetchone()
-            if row is None:
+            if row is None or not selected:
                 return {
                     "network_id": str(network),
                     "state": "paused",
@@ -202,8 +218,8 @@ class NetworkIndexService:
                 _document(one)
                 for one in conn.execute(
                     f"SELECT {DOCUMENT_COLUMNS} FROM public.network_index_document "
-                    "WHERE build_id = %s ORDER BY item_key",
-                    (row[0],),
+                    "WHERE build_id = %s AND library_id = ANY(%s) ORDER BY item_key",
+                    (row[0], selected),
                 ).fetchall()
             ]
         build = _build_report(row)
@@ -225,6 +241,21 @@ class NetworkIndexService:
         items, skipped = self._collect(str(network))
         with connect_database(self.conninfo) as conn, conn.transaction():
             conn.execute("SELECT 1 FROM public.network WHERE id = %s FOR UPDATE", (network,))
+            selected = set(_selected_libraries(conn, network))
+            kept = []
+            for item in items:
+                if item.library_id in selected:
+                    kept.append(item)
+                else:
+                    skipped.append(
+                        {
+                            "library_id": item.library_id,
+                            "kind": item.kind,
+                            "path": item.path,
+                            "reason": "library-not-selected",
+                        }
+                    )
+            items = kept
             generation = conn.execute(
                 "SELECT COALESCE(MAX(generation), 0) + 1 FROM public.network_index_build "
                 "WHERE network_id = %s",
@@ -657,13 +688,22 @@ class NetworkIndexService:
             ).fetchone()
             if build is None or build[2] != "succeeded":
                 raise NetworkError("index-paused", "the knowledge network index is not ready")
+            selected = _selected_libraries(conn, network)
+            if not selected:
+                return {
+                    "status": "empty",
+                    "build_id": build[0],
+                    "generation": build[1],
+                    "items": [],
+                    "documents": [],
+                }
             documents = [
                 _document(row)
                 for row in conn.execute(
                     f"SELECT {DOCUMENT_COLUMNS} FROM public.network_index_document "
                     "WHERE build_id = %s AND status = 'processed' AND deleted_at IS NULL "
-                    "ORDER BY item_key",
-                    (build[0],),
+                    "AND library_id = ANY(%s) ORDER BY item_key",
+                    (build[0], selected),
                 ).fetchall()
             ]
         by_source = {document["file_source"]: document for document in documents}

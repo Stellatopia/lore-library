@@ -16,6 +16,7 @@ import secrets
 import socket
 import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from datetime import date
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -64,6 +65,9 @@ class TemporaryDatabase:
 
     def migrate(self):
         return network_migrate.apply(self.admin_dsn)
+
+    def admin_connect(self):
+        return psycopg.connect(self.admin_dsn, autocommit=True)
 
 
 @pytest.fixture
@@ -1349,6 +1353,299 @@ def test_query_without_build_and_insert_failure_are_reported_and_paused(
         assert recovered["generation"] == 2
         assert len(fake_lightrag.docs) == 8
         assert index.query(network["id"], "velunara7")["status"] == "mapped"
+
+
+def test_removing_library_excludes_its_documents_and_keeps_cleanup_identity(
+    tmp_path, monkeypatch, network_db, fake_lightrag
+):
+    assert network_db.migrate() == [
+        "0001_network",
+        "0002_network_index",
+        "0003_network_default_upload",
+        "0004_network_source_pending",
+        "0005_network_source_joined_via",
+        "0006_network_source_approval",
+    ]
+    with prepared_world(tmp_path, monkeypatch) as world:
+        service, network, index, _pending, _marker = prepare_network(world, network_db, fake_lightrag)
+        library_a = world.libraries["a"]["id"]
+        library_b = world.libraries["b"]["id"]
+        first = index.rebuild(network["id"])
+        assert first["status"] == "succeeded", first
+        assert first["generation"] == 1 and first["documents_succeeded"] == 8
+        assert service.default_upload_library(network["id"]) is None
+        status_before = index.status(network["id"])
+        build_id = status_before["latest_build"]["build_id"]
+        b_documents = [
+            document for document in status_before["documents"] if document["library_id"] == library_b
+        ]
+        assert {document["kind"] for document in b_documents} == {"raw", "wiki", "relations"}
+        assert all(
+            document["track_id"] and document["document_id"] and document["deleted_at"] is None
+            for document in b_documents
+        )
+
+        removed = service.remove_library(network["id"], library_b)
+        assert removed == {
+            "network_id": network["id"],
+            "library_id": library_b,
+            "removed": True,
+            "mappings_removed": 2,
+            "was_default": False,
+        }
+        assert service.default_upload_library(network["id"]) is None
+        status = index.status(network["id"])
+        assert status["state"] == "ready"
+        assert status["generation"] == 1
+        assert status["latest_build"]["build_id"] == build_id
+        assert status["documents"]
+        assert all(document["library_id"] == library_a for document in status["documents"])
+        assert {document["kind"] for document in status["documents"]} == {"raw", "wiki", "relations"}
+        assert len(fake_lightrag.inserted) == 8
+        assert fake_lightrag.deleted == []
+        assert len(fake_lightrag.docs) == 8
+        with network_db.admin_connect() as conn:
+            assert (
+                conn.execute(
+                    "SELECT count(*) FROM public.network_index_build WHERE network_id = %s",
+                    (network["id"],),
+                ).fetchone()[0]
+                == 1
+            )
+            rows = conn.execute(
+                "SELECT kind, track_id, document_id, deleted_at FROM public.network_index_document "
+                "WHERE network_id = %s AND library_id = %s ORDER BY item_key",
+                (network["id"], library_b),
+            ).fetchall()
+        assert len(rows) == len(b_documents) == 4
+        assert {row[0] for row in rows} == {"raw", "wiki", "relations"}
+        assert all(row[1] and row[2] and row[3] is None for row in rows)
+
+        result = index.query(network["id"], "velunara7 的合成盘点结果是什么？")
+        assert result["status"] == "mapped"
+        assert result["generation"] == 1
+        assert all(
+            document["library_id"] == library_a for item in result["items"] for document in item["documents"]
+        )
+
+        last = service.remove_library(network["id"], library_a)
+        assert last["removed"] is True and last["mappings_removed"] == 3 and last["was_default"] is False
+        assert service.list_libraries(network["id"]) == []
+        assert service.list_mappings(network["id"]) == []
+        assert index.status(network["id"]) == {
+            "network_id": network["id"],
+            "state": "paused",
+            "generation": None,
+            "latest_build": None,
+            "documents": [],
+        }
+        assert index.query(network["id"], "velunara7") == {
+            "status": "empty",
+            "build_id": build_id,
+            "generation": 1,
+            "items": [],
+            "documents": [],
+        }
+        assert len(fake_lightrag.inserted) == 8 and fake_lightrag.deleted == []
+        with network_db.admin_connect() as conn:
+            remaining = conn.execute(
+                "SELECT count(*), count(deleted_at) FROM public.network_index_document WHERE network_id = %s",
+                (network["id"],),
+            ).fetchone()
+        assert remaining == (8, 0)
+
+
+def test_removing_own_default_upload_library_is_refused_with_index_unchanged(
+    tmp_path, monkeypatch, network_db, fake_lightrag
+):
+    assert network_db.migrate() == [
+        "0001_network",
+        "0002_network_index",
+        "0003_network_default_upload",
+        "0004_network_source_pending",
+        "0005_network_source_joined_via",
+        "0006_network_source_approval",
+    ]
+    with prepared_world(tmp_path, monkeypatch) as world:
+        service, network, index, _pending, _marker = prepare_network(world, network_db, fake_lightrag)
+        library_a = world.libraries["a"]["id"]
+        library_b = world.libraries["b"]["id"]
+        service.register_default_upload_library(network["id"], library_b)
+        first = index.rebuild(network["id"])
+        assert first["status"] == "succeeded", first
+        status_before = index.status(network["id"])
+        libraries_before = service.list_libraries(network["id"])
+        mappings_before = service.list_mappings(network["id"])
+        default_before = service.default_upload_library(network["id"])
+        docs_before = sorted(fake_lightrag.docs)
+        inserted_before = len(fake_lightrag.inserted)
+        with network_db.admin_connect() as conn:
+            rows_before = {
+                table: conn.execute(
+                    f"SELECT * FROM public.{table} WHERE network_id = %s ORDER BY 1, 2",
+                    (network["id"],),
+                ).fetchall()
+                for table in (
+                    "network_library",
+                    "network_source",
+                    "network_index_build",
+                    "network_index_document",
+                )
+            }
+
+        with pytest.raises(NetworkError) as refused:
+            service.remove_library(network["id"], library_b)
+        assert refused.value.reason == "default-upload-library"
+        assert refused.value.detail == library_b
+
+        assert index.status(network["id"]) == status_before
+        assert service.list_libraries(network["id"]) == libraries_before
+        assert service.list_mappings(network["id"]) == mappings_before
+        assert service.default_upload_library(network["id"]) == default_before
+        assert len(fake_lightrag.inserted) == inserted_before == 8
+        assert fake_lightrag.deleted == []
+        assert sorted(fake_lightrag.docs) == docs_before
+        with network_db.admin_connect() as conn:
+            rows_after = {
+                table: conn.execute(
+                    f"SELECT * FROM public.{table} WHERE network_id = %s ORDER BY 1, 2",
+                    (network["id"],),
+                ).fetchall()
+                for table in (
+                    "network_library",
+                    "network_source",
+                    "network_index_build",
+                    "network_index_document",
+                )
+            }
+        assert rows_after == rows_before
+
+        removed = service.remove_library(network["id"], library_a)
+        assert removed["removed"] is True and removed["was_default"] is False
+        assert removed["mappings_removed"] == 3
+        assert service.default_upload_library(network["id"])["library_id"] == library_b
+        remaining = service.list_libraries(network["id"])
+        assert [(row["library_id"], row["is_default"]) for row in remaining] == [(library_b, True)]
+        status = index.status(network["id"])
+        assert all(document["library_id"] == library_b for document in status["documents"])
+
+
+def test_removing_library_is_refused_while_rebuild_is_running(
+    tmp_path, monkeypatch, network_db, fake_lightrag
+):
+    assert network_db.migrate() == [
+        "0001_network",
+        "0002_network_index",
+        "0003_network_default_upload",
+        "0004_network_source_pending",
+        "0005_network_source_joined_via",
+        "0006_network_source_approval",
+    ]
+    with prepared_world(tmp_path, monkeypatch) as world:
+        service, network, index, _pending, _marker = prepare_network(world, network_db, fake_lightrag)
+        library_a = world.libraries["a"]["id"]
+        library_b = world.libraries["b"]["id"]
+        fake_lightrag.delay = 0.05
+
+        def rebuild_with_signal(network_id, started):
+            started.set()
+            return index.rebuild(network_id)
+
+        started = threading.Event()
+        try:
+            with ThreadPoolExecutor(max_workers=1) as pool:
+                future = pool.submit(rebuild_with_signal, network["id"], started)
+                assert started.wait(timeout=10)
+                deadline = time.monotonic() + 10
+                while True:
+                    status = index.status(network["id"])
+                    if status["latest_build"] and status["latest_build"]["status"] == "running":
+                        break
+                    assert time.monotonic() < deadline, "rebuild did not start"
+                    time.sleep(0.005)
+                with pytest.raises(NetworkError) as conflict:
+                    service.remove_library(network["id"], library_b)
+                assert conflict.value.reason == "build-in-progress"
+                assert [
+                    (row["library_id"], row["is_default"]) for row in service.list_libraries(network["id"])
+                ] == [(library_a, False), (library_b, False)]
+                assert len(service.list_mappings(network["id"])) == 5
+                fake_lightrag.delay = 0.0
+                report = future.result(timeout=15)
+        finally:
+            fake_lightrag.delay = 0.0
+        assert report["status"] == "succeeded", report
+        assert report["documents_total"] == 8 and report["documents_succeeded"] == 8
+        assert len(fake_lightrag.docs) == 8
+
+        removed = service.remove_library(network["id"], library_b)
+        assert removed["removed"] is True and removed["mappings_removed"] == 2
+        assert [row["library_id"] for row in service.list_libraries(network["id"])] == [library_a]
+
+
+def test_rebuild_collected_before_removal_drops_removed_library(
+    tmp_path, monkeypatch, network_db, fake_lightrag
+):
+    assert network_db.migrate() == [
+        "0001_network",
+        "0002_network_index",
+        "0003_network_default_upload",
+        "0004_network_source_pending",
+        "0005_network_source_joined_via",
+        "0006_network_source_approval",
+    ]
+    with prepared_world(tmp_path, monkeypatch) as world:
+        service, network, index, _pending, _marker = prepare_network(world, network_db, fake_lightrag)
+        library_a = world.libraries["a"]["id"]
+        library_b = world.libraries["b"]["id"]
+        collected = threading.Event()
+        release = threading.Event()
+        original_collect = index._collect
+
+        def paused_collect(network_id):
+            result = original_collect(network_id)
+            collected.set()
+            assert release.wait(timeout=10)
+            return result
+
+        monkeypatch.setattr(index, "_collect", paused_collect)
+        try:
+            with ThreadPoolExecutor(max_workers=1) as pool:
+                future = pool.submit(index.rebuild, network["id"])
+                assert collected.wait(timeout=10)
+                removed = service.remove_library(network["id"], library_b)
+                assert removed["removed"] is True and removed["mappings_removed"] == 2
+                release.set()
+                report = future.result(timeout=15)
+        finally:
+            release.set()
+
+        assert report["status"] == "succeeded", report
+        assert report["generation"] == 1
+        assert report["documents_total"] == report["documents_succeeded"] == 4
+        assert report["documents_failed"] == 0
+        dropped = [entry for entry in report["skipped"] if entry["reason"] == "library-not-selected"]
+        assert len(dropped) == 4
+        assert {entry["library_id"] for entry in dropped} == {library_b}
+        assert len(fake_lightrag.inserted) == 4
+        assert all(entry["file_source"].endswith("-g1") for entry in fake_lightrag.inserted)
+        fed = "\n".join(entry["text"] for entry in fake_lightrag.inserted)
+        assert "velunara7" in fed
+        assert "brimselk4" not in fed and "orvath9" not in fed and "zephyr42" not in fed
+        status = index.status(network["id"])
+        assert status["state"] == "ready" and status["generation"] == 1
+        assert len(status["documents"]) == 4
+        assert all(document["library_id"] == library_a for document in status["documents"])
+        with network_db.admin_connect() as conn:
+            assert (
+                conn.execute(
+                    "SELECT count(*) FROM public.network_index_document "
+                    "WHERE network_id = %s AND library_id = %s",
+                    (network["id"], library_b),
+                ).fetchone()[0]
+                == 0
+            )
+        assert index.query(network["id"], "velunara7 的合成盘点结果是什么？")["status"] == "mapped"
 
 
 def test_archived_selected_library_refuses_rebuild(tmp_path, monkeypatch, network_db, fake_lightrag):

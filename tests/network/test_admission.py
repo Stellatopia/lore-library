@@ -1315,11 +1315,13 @@ def test_vote_uses_current_members_even_when_a_mapping_is_absent(files, network_
     service, (a, b), source = shared_submission(files, network_db)
     assert not service.approve_with_result(a, *source)["effective"]
     c = service.create_network("later-member")["id"]
+    service.select_library(c, source[0])
     with network_db.admin_connect() as conn:
         conn.execute(
-            "INSERT INTO public.network_library (network_id, library_id) VALUES (%s, %s)", (c, source[0])
+            "DELETE FROM public.network_source WHERE network_id = %s AND library_id = %s AND source_id = %s",
+            (c, *source[:2]),
         )
-        conn.execute("DELETE FROM public.network_library WHERE network_id = %s", (b,))
+    assert service.remove_library(b, source[0])["removed"]
     assert service.locate(c, source[0], source_id=source[1]) is None
     assert service.source_approval(*source) == {"effective": False, "network_ids": []}
     assert service.approve_with_result(a, *source)["activated_network_ids"] == []
