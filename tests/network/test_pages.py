@@ -11,7 +11,7 @@ import html as html_lib
 import re
 import secrets
 from contextlib import contextmanager
-from urllib.parse import quote, urlencode
+from urllib.parse import quote
 from uuid import uuid4
 
 import psycopg
@@ -1862,9 +1862,7 @@ def test_network_page_distinguishes_direct_upload_and_library_sources(tmp_path, 
             base_a = f"/page/networks/{net_a['id']}"
 
             # A direct upload with the same filename goes to A's own default upload library.
-            uploaded = upload_through_page(
-                client, net_a["id"], "same.md", b"# New\n\ndirect-token.\n"
-            )
+            uploaded = upload_through_page(client, net_a["id"], "same.md", b"# New\n\ndirect-token.\n")
             assert uploaded.status_code == 303, uploaded.text
             pending_a = service.list_pending(net_a["id"])
             assert len(pending_a) == 1
@@ -1880,8 +1878,8 @@ def test_network_page_distinguishes_direct_upload_and_library_sources(tmp_path, 
 
             page = client.get(base_a)
             assert page.status_code == 200, page.text
-            pending_rows = source_items(page.text, "pending-source")
-            approved_rows = source_items(page.text, "approved-source")
+            pending_rows = source_items(page.text, "pending")
+            approved_rows = source_items(page.text, "approved")
             assert len(pending_rows) == 1 and len(approved_rows) == 1
             direct_row, library_row = pending_rows[0], approved_rows[0]
             assert "本网直接上传" in direct_row and "从已有库加入" not in direct_row
@@ -1925,8 +1923,8 @@ def test_network_page_distinguishes_direct_upload_and_library_sources(tmp_path, 
             )
             assert approved.status_code == 303, approved.text
             page = client.get(base_a)
-            assert source_items(page.text, "pending-source") == []
-            approved_rows = source_items(page.text, "approved-source")
+            assert source_items(page.text, "pending") == []
+            approved_rows = source_items(page.text, "approved")
             assert len(approved_rows) == 2
             direct_rows = [row for row in approved_rows if "本网直接上传" in row]
             library_rows = [row for row in approved_rows if "从已有库加入" in row]
@@ -1936,9 +1934,7 @@ def test_network_page_distinguishes_direct_upload_and_library_sources(tmp_path, 
 
             # Refresh and a library title change keep the origin, both rows and their targets.
             refresh_action, _refresh = form_of(page.text, f"{base_a}/refresh")
-            assert (
-                post(client, refresh_action, follow_redirects=False).status_code == 303
-            )
+            assert post(client, refresh_action, follow_redirects=False).status_code == 303
             detail = client.get(f"{COLLECTION}/{library['id']}").json()
             renamed = client.patch(
                 f"{COLLECTION}/{library['id']}",
@@ -1951,7 +1947,7 @@ def test_network_page_distinguishes_direct_upload_and_library_sources(tmp_path, 
             assert "<script>alert" not in page.text
             assert "&lt;script&gt;alert" in page.text
             assert "改名库" in page.text
-            approved_rows = source_items(page.text, "approved-source")
+            approved_rows = source_items(page.text, "approved")
             assert len(approved_rows) == 2
             direct_rows = [row for row in approved_rows if "本网直接上传" in row]
             library_rows = [row for row in approved_rows if "从已有库加入" in row]
@@ -1970,7 +1966,7 @@ def test_network_page_distinguishes_direct_upload_and_library_sources(tmp_path, 
             assert service.default_upload_library(net_b["id"]) is None
             shared_b = service.locate(net_b["id"], upload_library, source_id=direct["source_id"])
             assert shared_b["joined_via"] == "library"
-            b_approved = source_items(page_b.text, "approved-source")
+            b_approved = source_items(page_b.text, "approved")
             assert len(b_approved) == 1
             b_row = b_approved[0]
             assert "从已有库加入" in b_row and "本网直接上传" not in b_row
@@ -1987,16 +1983,16 @@ def test_network_page_distinguishes_direct_upload_and_library_sources(tmp_path, 
             assert b_default is not None and b_default["library_id"] != upload_library
             assert service.default_upload_library(net_a["id"])["library_id"] == upload_library
             page_b = client.get(base_b)
-            b_pending = source_items(page_b.text, "pending-source")
+            b_pending = source_items(page_b.text, "pending")
             assert len(b_pending) == 1 and "本网直接上传" in b_pending[0]
             assert f'href="/page/libraries/{b_default["library_id"]}"' in b_pending[0]
-            b_approved = source_items(page_b.text, "approved-source")
+            b_approved = source_items(page_b.text, "approved")
             assert len(b_approved) == 1 and "从已有库加入" in b_approved[0]
             assert f'href="/page/libraries/{upload_library}"' in b_approved[0]
 
             # A's own sources and default library remain unchanged after B's uploads.
             page_a = client.get(base_a)
-            assert len(source_items(page_a.text, "approved-source")) == 2
+            assert len(source_items(page_a.text, "approved")) == 2
             assert f'href="/page/libraries/{upload_library}"' in page_a.text
             assert service.default_upload_library(net_a["id"])["library_id"] == upload_library
     finally:

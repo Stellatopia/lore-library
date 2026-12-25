@@ -1551,8 +1551,7 @@ def _network_source_details(mapping, labels, prefix):
     locate = _link("查看原文", view_href, css="source-locate")
     if isinstance(filename, str) and filename.lower().endswith(".pdf"):
         original_href = (
-            f"/page/libraries/{escape(library_id)}/sources/"
-            f"{escape(mapping['source_id'])}/original"
+            f"/page/libraries/{escape(library_id)}/sources/{escape(mapping['source_id'])}/original"
         )
         locate += "　" + _link("下载原件", original_href, css="download")
     return (
@@ -1560,7 +1559,7 @@ def _network_source_details(mapping, labels, prefix):
         f'<p class="{prefix}-path source-path">{escape(path)}</p>\n'
         f'<p class="{prefix}-file source-file">文件：{escape(filename)}</p>\n'
         f'<p class="{prefix}-library source-library">实际库：'
-        f'{_link(library_label, f"/page/libraries/{escape(library_id)}")}</p>\n'
+        f"{_link(library_label, f'/page/libraries/{escape(library_id)}')}</p>\n"
         f'<p class="{prefix}-origin source-origin joined-via-{via_css}">'
         f"加入方式：{escape(via_text)}</p>\n"
         f'<p class="{prefix}-version source-version">来源版本 {escape(mapping["version"])}</p>\n'
@@ -1737,9 +1736,7 @@ def network_page(
     library_rows = []
     for library in selected:
         default_badge = (
-            ' <span class="badge default-upload">默认上传库</span>'
-            if library.get("is_default")
-            else ""
+            ' <span class="badge default-upload">默认上传库</span>' if library.get("is_default") else ""
         )
         library_rows.append(
             '<li class="network-library">'
@@ -1761,7 +1758,7 @@ def network_page(
         href = f"/page/libraries/{escape(default_library['library_id'])}"
         default_line = (
             '<p class="default-upload-library">本网络的默认上传库：'
-            f'{_link(default_library["label"], href)}</p>'
+            f"{_link(default_library['label'], href)}</p>"
         )
     if choices:
         options = "\n".join(
@@ -1811,9 +1808,7 @@ def network_page(
         + "\n</section>"
     )
     approved_rows = [
-        '<li class="approved-source">'
-        f"{_network_source_details(mapping, labels, 'approved')}"
-        "</li>"
+        f'<li class="approved-source">{_network_source_details(mapping, labels, "approved")}</li>'
         for mapping in approved
     ]
     approved_section = (
