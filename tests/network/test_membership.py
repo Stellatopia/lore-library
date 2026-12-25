@@ -1205,6 +1205,134 @@ def test_failed_registration_names_the_created_library_and_records_no_default(wo
     assert set(libraries_by_id(world.client)) - before == {created_id}
 
 
+def test_removing_own_default_upload_library_is_refused_with_zero_changes(world, network_db):
+    assert network_db.migrate() == [
+        "0001_network",
+        "0002_network_index",
+        "0003_network_default_upload",
+        "0004_network_source_pending",
+        "0005_network_source_joined_via",
+    ]
+    service = world.service(network_db)
+    network_a = service.create_network("default-refuse-a")
+    network_b = service.create_network("ordinary-unlink-b")
+    first = service.ensure_default_upload_library(network_a["id"])
+    assert first["created"] is True
+    default_id = first["library_id"]
+    assert world.client.get(f"{COLLECTION}/{default_id}").json()["name"] == (
+        f"upload-{UUID(network_a['id']).hex}"
+    )
+
+    kept = uploaded(world.client, default_id, "kept.md", b"# Kept\n\nkept-token.\n")
+    added = service.refresh(network_a["id"])
+    assert [(m["library_id"], m["source_id"], m["status"]) for m in added] == [
+        (default_id, kept["id"], "pending")
+    ]
+    approved = service.approve(network_a["id"], default_id, kept["id"], added[0]["version"])
+    assert approved["status"] == "approved"
+    later = uploaded(world.client, default_id, "later.md", b"# Later\n\nlater-token.\n")
+    assert [(m["source_id"], m["status"]) for m in service.refresh(network_a["id"])] == [
+        (later["id"], "pending")
+    ]
+    service.select_library(network_a["id"], world.libraries["b"]["id"])
+
+    # B is only an ordinary association of the same library, without a default of its own.
+    service.select_library(network_b["id"], default_id)
+    assert service.default_upload_library(network_b["id"]) is None
+    b_mappings = service.list_mappings(network_b["id"], library_id=default_id)
+    assert len(b_mappings) == 2
+
+    a_libraries_before = service.list_libraries(network_a["id"])
+    a_mappings_before = service.list_mappings(network_a["id"])
+    a_pending_before = service.list_pending(network_a["id"])
+    a_default_before = service.default_upload_library(network_a["id"])
+    library_record = world.client.get(f"{COLLECTION}/{default_id}").json()
+    library_revision = revision_of(world.client, default_id)
+    library_sources = world.client.get(f"{COLLECTION}/{default_id}/sources").json()["items"]
+    kept_raw = world.client.get(f"{COLLECTION}/{default_id}/sources/{kept['id']}/content")
+    assert kept_raw.status_code == 200
+    with network_db.admin_connect() as conn:
+        rows_before = {
+            table: conn.execute(
+                f"SELECT * FROM public.{table} WHERE network_id = %s ORDER BY 1, 2",
+                (network_a["id"],),
+            ).fetchall()
+            for table in (
+                "network_library",
+                "network_source",
+                "network_index_build",
+                "network_index_document",
+            )
+        }
+
+    with pytest.raises(NetworkError) as refused:
+        service.remove_library(network_a["id"], default_id)
+    assert refused.value.reason == "default-upload-library"
+    assert refused.value.detail == default_id
+
+    # Association, mappings, votes, originals, index and cleanup rows are unchanged.
+    assert service.list_libraries(network_a["id"]) == a_libraries_before
+    assert service.list_mappings(network_a["id"]) == a_mappings_before
+    assert service.list_pending(network_a["id"]) == a_pending_before
+    assert service.default_upload_library(network_a["id"]) == a_default_before
+    assert service.locate(network_a["id"], default_id, source_id=kept["id"]) == approved
+    assert {m["source_id"]: m["status"] for m in a_pending_before} == {later["id"]: "pending"}
+    assert world.client.get(f"{COLLECTION}/{default_id}").json() == library_record
+    assert revision_of(world.client, default_id) == library_revision
+    assert world.client.get(f"{COLLECTION}/{default_id}/sources").json()["items"] == library_sources
+    assert world.client.get(f"{COLLECTION}/{default_id}/sources/{kept['id']}/content").content == (
+        b"# Kept\n\nkept-token.\n"
+    )
+    with network_db.admin_connect() as conn:
+        rows_after = {
+            table: conn.execute(
+                f"SELECT * FROM public.{table} WHERE network_id = %s ORDER BY 1, 2",
+                (network_a["id"],),
+            ).fetchall()
+            for table in (
+                "network_library",
+                "network_source",
+                "network_index_build",
+                "network_index_document",
+            )
+        }
+    assert rows_after == rows_before
+
+    # The same default library stays in use for later uploads; no replacement is created.
+    libraries_before = libraries_by_id(world.client)
+    again = service.ensure_default_upload_library(network_a["id"])
+    assert again == {**first, "created": False}
+    assert libraries_by_id(world.client) == libraries_before
+    next_source = uploaded(world.client, default_id, "next.md", b"# Next\n\nnext-token.\n")
+    assert (
+        world.client.get(f"{COLLECTION}/{default_id}/sources/{next_source['id']}/content").status_code == 200
+    )
+    assert service.ensure_default_upload_library(network_a["id"])["library_id"] == default_id
+
+    # Archiving the default library does not bypass the refusal (#541).
+    archive_library(world.client, default_id)
+    with pytest.raises(NetworkError) as archived:
+        service.remove_library(network_a["id"], default_id)
+    assert archived.value.reason == "default-upload-library"
+    assert service.default_upload_library(network_a["id"])["library_id"] == default_id
+    restore_library(world.client, default_id)
+
+    # Another network with only an ordinary association may remove its membership.
+    unlinked = service.remove_library(network_b["id"], default_id)
+    assert unlinked == {
+        "network_id": network_b["id"],
+        "library_id": default_id,
+        "removed": True,
+        "mappings_removed": len(b_mappings),
+        "was_default": False,
+    }
+    assert service.list_libraries(network_b["id"]) == []
+    assert service.list_mappings(network_b["id"]) == []
+    assert service.default_upload_library(network_a["id"])["library_id"] == default_id
+    assert service.list_libraries(network_a["id"]) == a_libraries_before
+    assert service.locate(network_a["id"], default_id, source_id=kept["id"]) == approved
+
+
 def test_removing_one_library_membership_clears_only_its_mapping(world, network_db):
     assert network_db.migrate() == [
         "0001_network",
@@ -1284,6 +1412,220 @@ def test_removing_one_library_membership_clears_only_its_mapping(world, network_
     assert world.client.get(f"{COLLECTION}/{library_a}/relations").json() == relations_before
     wiki = world.client.get(f"{COLLECTION}/{library_a}/wiki/shared-topic.md")
     assert wiki.status_code == 200
+
+
+def test_remove_library_clears_only_this_network_mappings_and_keeps_default(world, network_db):
+    assert network_db.migrate() == [
+        "0001_network",
+        "0002_network_index",
+        "0003_network_default_upload",
+        "0004_network_source_pending",
+        "0005_network_source_joined_via",
+    ]
+    service = world.service(network_db)
+    network_a = service.create_network("remove-net-a")
+    network_b = service.create_network("keep-net-b")
+    library_a = world.libraries["a"]["id"]
+    library_b = world.libraries["b"]["id"]
+    service.select_library(network_a["id"], library_a)
+    service.select_library(network_a["id"], library_b)
+    service.select_library(network_b["id"], library_a)
+    service.register_default_upload_library(network_a["id"], library_b)
+    service.register_default_upload_library(network_b["id"], library_a)
+
+    later = uploaded(
+        world.client,
+        library_a,
+        "later-note.md",
+        b"# Later\n\nzephyr42 appears after selection.\n",
+    )
+    assert len(service.refresh(network_a["id"])) == 1
+    assert len(service.refresh(network_b["id"])) == 1
+    pending_b = service.list_pending(network_b["id"])
+    assert (
+        service.approve(network_b["id"], library_a, later["id"], pending_b[0]["version"])["status"]
+        == "approved"
+    )
+    assert [m["source_id"] for m in service.list_pending(network_a["id"])] == [later["id"]]
+
+    b_libraries_before = service.list_libraries(network_b["id"])
+    b_default_before = service.default_upload_library(network_b["id"])
+    a_default_before = service.default_upload_library(network_a["id"])
+    b_mappings_before = service.list_mappings(network_b["id"])
+    a_b_mappings_before = service.list_mappings(network_a["id"], library_id=library_b)
+    assert a_default_before["library_id"] == library_b
+    assert len(b_mappings_before) == 3
+    assert {m["source_id"]: m["status"] for m in b_mappings_before}[later["id"]] == "approved"
+    assert len(a_b_mappings_before) == 2
+
+    notes_a = world.sources["a"]["shared-notes.md"]
+    notes_b = world.sources["b"]["shared-notes.md"]
+    registry_before = world.client.get(COLLECTION).json()
+
+    def library_snapshot(library_id, source_id):
+        raw = world.client.get(f"{COLLECTION}/{library_id}/sources/{source_id}")
+        wiki = world.client.get(f"{COLLECTION}/{library_id}/wiki/shared-topic.md")
+        assert raw.status_code == 200 and wiki.status_code == 200
+        return {
+            "record": world.client.get(f"{COLLECTION}/{library_id}").json(),
+            "revision": revision_of(world.client, library_id),
+            "sources": world.client.get(f"{COLLECTION}/{library_id}/sources").json()["items"],
+            "raw": raw.content,
+            "wiki": wiki.content,
+            "relations": world.client.get(f"{COLLECTION}/{library_id}/relations").json(),
+        }
+
+    snapshots_before = {
+        library_a: library_snapshot(library_a, notes_a["id"]),
+        library_b: library_snapshot(library_b, notes_b["id"]),
+    }
+
+    removed = service.remove_library(network_a["id"], library_a)
+    assert removed == {
+        "network_id": network_a["id"],
+        "library_id": library_a,
+        "removed": True,
+        "mappings_removed": 3,
+        "was_default": False,
+    }
+    remaining_a = service.list_libraries(network_a["id"])
+    assert [(row["library_id"], row["is_default"]) for row in remaining_a] == [(library_b, True)]
+    assert service.default_upload_library(network_a["id"]) == a_default_before
+    assert service.list_mappings(network_a["id"], library_id=library_a) == []
+    assert service.list_mappings(network_a["id"]) == a_b_mappings_before
+    assert service.locate(network_a["id"], library_a, source_id=notes_a["id"]) is None
+    assert service.locate(network_a["id"], library_a, path=notes_a["path"]) is None
+    assert service.locate(network_a["id"], library_b, source_id=notes_b["id"]) is not None
+    assert service.refresh(network_a["id"]) == []
+    with pytest.raises(NetworkError) as unselected:
+        service.refresh(network_a["id"], library_a)
+    assert unselected.value.reason == "library-not-selected"
+    with pytest.raises(NetworkError) as unselected_approve:
+        service.approve(network_a["id"], library_a, later["id"], pending_b[0]["version"])
+    assert unselected_approve.value.reason == "library-not-selected"
+    with pytest.raises(NetworkError) as unselected_default:
+        service.register_default_upload_library(network_a["id"], library_a)
+    assert unselected_default.value.reason == "library-not-selected"
+
+    # Network B keeps every membership, decision and default upload binding.
+    assert service.list_libraries(network_b["id"]) == b_libraries_before
+    assert service.default_upload_library(network_b["id"]) == b_default_before
+    assert service.list_mappings(network_b["id"]) == b_mappings_before
+    assert service.list_pending(network_b["id"]) == []
+
+    # Personal libraries, their files, relations and versions are unchanged.
+    assert world.client.get(COLLECTION).json() == registry_before
+    assert library_snapshot(library_a, notes_a["id"]) == snapshots_before[library_a]
+    assert library_snapshot(library_b, notes_b["id"]) == snapshots_before[library_b]
+
+    # Repeating the call, naming an unselected library or another network changes nothing.
+    assert service.remove_library(network_a["id"], library_a) == {
+        "network_id": network_a["id"],
+        "library_id": library_a,
+        "removed": False,
+        "mappings_removed": 0,
+        "was_default": False,
+    }
+    assert service.remove_library(network_a["id"], world.other_library["id"])["removed"] is False
+    before_repeat = (
+        service.list_libraries(network_a["id"]),
+        service.list_mappings(network_a["id"]),
+        service.list_libraries(network_b["id"]),
+        service.list_mappings(network_b["id"]),
+    )
+    with pytest.raises(NetworkError) as missing_network:
+        service.remove_library(str(uuid4()), library_a)
+    assert missing_network.value.reason == "network-not-found"
+    for bad in ("", "bad\0id", 123, None):
+        with pytest.raises(NetworkError) as invalid:
+            service.remove_library(network_a["id"], bad)
+        assert invalid.value.reason == "invalid-input"
+    assert (
+        service.list_libraries(network_a["id"]),
+        service.list_mappings(network_a["id"]),
+        service.list_libraries(network_b["id"]),
+        service.list_mappings(network_b["id"]),
+    ) == before_repeat
+
+    with network_db.admin_connect() as conn:
+        for network_id, library_id, expected in (
+            (network_a["id"], library_a, 0),
+            (network_b["id"], library_a, 3),
+        ):
+            counts = (
+                conn.execute(
+                    "SELECT count(*) FROM public.network_library WHERE network_id = %s AND library_id = %s",
+                    (network_id, library_id),
+                ).fetchone()[0],
+                conn.execute(
+                    "SELECT count(*) FROM public.network_source WHERE network_id = %s AND library_id = %s",
+                    (network_id, library_id),
+                ).fetchone()[0],
+            )
+            assert counts == ((1 if expected else 0), expected)
+        assert conn.execute("SELECT count(*) FROM public.network_index_build").fetchone()[0] == 0
+
+    # A later upload in the removed library is registered only for the networks still selecting it.
+    after_removal = uploaded(
+        world.client, library_a, "after-removal.md", b"# After removal\n\nafterremoval9.\n"
+    )
+    assert service.list_mappings(network_a["id"], library_id=library_a) == []
+    assert service.refresh(network_a["id"]) == []
+    added_b = service.refresh(network_b["id"])
+    assert [m["source_id"] for m in added_b] == [after_removal["id"]]
+    assert added_b[0]["status"] == "pending"
+    assert service.locate(network_a["id"], library_b, source_id=notes_b["id"]) is not None
+
+
+def test_removing_last_non_default_library_leaves_empty_network(world, network_db):
+    assert network_db.migrate() == [
+        "0001_network",
+        "0002_network_index",
+        "0003_network_default_upload",
+        "0004_network_source_pending",
+        "0005_network_source_joined_via",
+    ]
+    service = world.service(network_db)
+    network = service.create_network("last-library-net")
+    library_a = world.libraries["a"]["id"]
+    library_b = world.libraries["b"]["id"]
+    service.select_library(network["id"], library_a)
+    service.select_library(network["id"], library_b)
+    notes_a = world.sources["a"]["shared-notes.md"]
+    notes_b = world.sources["b"]["shared-notes.md"]
+
+    first = service.remove_library(network["id"], library_a)
+    assert first["removed"] is True and first["was_default"] is False and first["mappings_removed"] == 2
+    assert service.default_upload_library(network["id"]) is None
+    remaining = service.list_libraries(network["id"])
+    assert [(row["library_id"], row["is_default"]) for row in remaining] == [(library_b, False)]
+
+    last = service.remove_library(network["id"], library_b)
+    assert last["removed"] is True and last["was_default"] is False and last["mappings_removed"] == 2
+    assert service.get_network(network["id"]) == network
+    assert service.list_libraries(network["id"]) == []
+    assert service.list_mappings(network["id"]) == []
+    assert service.list_pending(network["id"]) == []
+    assert service.default_upload_library(network["id"]) is None
+    assert service.locate(network["id"], library_a, source_id=notes_a["id"]) is None
+    assert service.locate(network["id"], library_b, source_id=notes_b["id"]) is None
+    assert service.refresh(network["id"]) == []
+    assert service.remove_library(network["id"], library_b)["removed"] is False
+    with network_db.admin_connect() as conn:
+        assert (
+            conn.execute(
+                "SELECT count(*) FROM public.network_library WHERE network_id = %s", (network["id"],)
+            ).fetchone()[0]
+            == 0
+        )
+        assert (
+            conn.execute(
+                "SELECT count(*) FROM public.network_source WHERE network_id = %s", (network["id"],)
+            ).fetchone()[0]
+            == 0
+        )
+    assert world.client.get(f"{COLLECTION}/{library_a}").status_code == 200
+    assert world.client.get(f"{COLLECTION}/{library_b}").status_code == 200
 
 
 def test_removing_network_a_record_at_database_layer_clears_only_its_rows(world, network_db):
