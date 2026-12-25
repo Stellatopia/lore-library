@@ -1,4 +1,4 @@
-"""Knowledge networks, selected libraries and their source map (issue #149).
+"""Knowledge networks, selected libraries and their source map (issues #149, #358).
 
 A network names a selection of libraries of the ``files`` storage. Selecting a library records its
 registration in PostgreSQL and maps the sources the library holds: source identity, source version,
@@ -8,10 +8,13 @@ owning reads; Wiki articles and relations stay in the original library and are n
 The first selection of one library into a network includes the current sources it already holds as
 ``approved`` in that one step. Later readings of the library, repeated selection or ``refresh`` add
 a source that appeared afterwards as ``pending`` and never change an existing row: a pending source
-cannot become approved by reading the library again. Mapping identity is ``(network_id, library_id,
-source_id)`` with one path per ``(network_id, library_id)``, so same-named or byte-identical files
-of two libraries are located independently by network and library. Queries always join the selected
-libraries, so an unselected library is not visible in a network.
+cannot become approved by reading the library again. Only ``approve`` for the source version the
+user confirms approves a pending source. Approval resolves the source in the library again; a
+version that changed, or a source that is no longer current, moved, removed or unreadable, is
+refused, and repeating the same approval changes nothing. Mapping identity is ``(network_id,
+library_id, source_id)`` with one path per ``(network_id, library_id)``, so same-named or
+byte-identical files of two libraries are located independently by network and library. Queries
+always join the selected libraries, so an unselected library is not visible in a network.
 """
 
 from datetime import UTC
@@ -28,6 +31,16 @@ MAPPING_SELECT = (
     "s.title, s.filename, s.line_count, s.line_offset, s.summary, s.status, s.recorded_at"
 )
 STATUSES = ("approved", "pending")
+SNAPSHOT_FIELDS = (
+    "path",
+    "version",
+    "content_sha256",
+    "title",
+    "filename",
+    "line_count",
+    "line_offset",
+    "summary",
+)
 
 
 class NetworkError(Exception):
@@ -63,6 +76,22 @@ def _library_id(value):
 
 def _text(value):
     return value if isinstance(value, str) else None
+
+
+def _source_id(value):
+    if not isinstance(value, str) or not value or "\0" in value:
+        raise NetworkError("invalid-input", "source_id is required text")
+    return value
+
+
+def _version(value):
+    if not isinstance(value, int) or isinstance(value, bool) or value < 1:
+        raise NetworkError("invalid-input", "version is a positive whole number")
+    return value
+
+
+def _same_snapshot(mapping, live):
+    return all(mapping[field] == live[field] for field in SNAPSHOT_FIELDS)
 
 
 def _instant(value):
@@ -220,6 +249,95 @@ class NetworkService:
                     continue
                 added.extend(self._record_sources(conn, network, one, sources, "pending"))
         return added
+
+    # -- admission of later sources -------------------------------------------------------
+
+    def list_pending(self, network_id, *, library_id=None):
+        """The mappings of selected libraries that wait for the user's consent."""
+        return self.list_mappings(network_id, library_id=library_id, status="pending")
+
+    def approve(self, network_id, library_id, source_id, version):
+        """Approve the pending source ``source_id`` of a selected library at ``version``.
+
+        The call names the version the user confirms. The source is resolved in the library
+        again: if the library now holds another version, the old action is refused and nothing is
+        approved. A source that is no longer current, has moved from its mapped path, was removed
+        or cannot be read is not a valid basis either. When the confirmed live version differs
+        from the pending snapshot, the snapshot is brought up to the confirmed source before the
+        mapping becomes ``approved``. Approving an already approved mapping of the same version
+        changes nothing.
+        """
+        network = _network_uuid(network_id)
+        library_id = _library_id(library_id)
+        source_id = _source_id(source_id)
+        version = _version(version)
+        with connect_database(self.conninfo) as conn, conn.transaction():
+            self._require_network(conn, network)
+            if not self._is_selected(conn, network, library_id):
+                raise NetworkError("library-not-selected", library_id)
+            row = conn.execute(
+                f"SELECT {MAPPING_SELECT} FROM public.network_source s "
+                "JOIN public.network_library l "
+                "ON l.network_id = s.network_id AND l.library_id = s.library_id "
+                "WHERE s.network_id = %s AND s.library_id = %s AND s.source_id = %s "
+                "FOR UPDATE OF s",
+                (network, library_id, source_id),
+            ).fetchone()
+            if row is None:
+                raise NetworkError("mapping-not-found", f"{library_id}/{source_id}")
+            mapping = _mapping(row)
+            library = self.libraries.get(library_id)
+            with library.locked():
+                live = self._live_source(library, source_id, mapping)
+                if live["version"] != version:
+                    raise NetworkError(
+                        "version-changed",
+                        f"source {source_id} is at version {live['version']}, not {version}",
+                    )
+                if mapping["version"] == version:
+                    if not _same_snapshot(mapping, live):
+                        raise NetworkError(
+                            "source-changed", f"source {source_id} changed without a new version"
+                        )
+                    if mapping["status"] == "approved":
+                        return mapping
+                updated = conn.execute(
+                    "UPDATE public.network_source SET version = %s, content_sha256 = %s, "
+                    "title = %s, filename = %s, line_count = %s, line_offset = %s, summary = %s, "
+                    "status = 'approved' "
+                    "WHERE network_id = %s AND library_id = %s AND source_id = %s "
+                    f"RETURNING {MAPPING_COLUMNS}",
+                    (
+                        live["version"],
+                        live["content_sha256"],
+                        live["title"],
+                        live["filename"],
+                        live["line_count"],
+                        live["line_offset"],
+                        live["summary"],
+                        network,
+                        library_id,
+                        source_id,
+                    ),
+                ).fetchone()
+                return _mapping(updated)
+
+    @staticmethod
+    def _live_source(library, source_id, mapping):
+        """The current source ``source_id`` of ``library``, for approval of ``mapping``.
+
+        The library raises its own ``LibraryError`` for a source that is gone or cannot be read.
+        A source that is not current or no longer lies at the mapped path is refused here. The
+        version is the commit that added the raw file, or the library revision when that commit
+        cannot be told.
+        """
+        record = library.record(source_id)
+        if record["status"] != "current":
+            raise NetworkError("source-not-current", f"{record['path']}: {record['status']}")
+        if record["path"] != mapping["path"]:
+            raise NetworkError("source-moved", record["path"])
+        version = library.source_versions().get(record["path"], library.revision())
+        return _mapped_source(record, version)
 
     def _require_network_alone(self, network_id):
         with connect_database(self.conninfo) as conn:
