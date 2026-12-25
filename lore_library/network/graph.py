@@ -4,8 +4,8 @@ LightRAG's graph endpoint names documents by its own ``file_source`` or by chunk
 the document id it assigned. Only the processed documents of the current build may be shown, and
 each shown node and relation keeps the approved source documents it came from, so that the page
 can link every piece of provenance back to its personal library. Pending mappings are never in a
-build, and a graph item whose provenance is unknown is dropped instead of being shown without a
-source.
+build, and every source segment a graph item names must be in the current build with its approved
+mapping; otherwise the whole item is dropped instead of being shown with its known sources only.
 """
 
 import re
@@ -75,18 +75,23 @@ def _approved_source(mappings, document):
 
 
 def _documents_of(properties, by_file_source, by_document_id):
+    """Every document named by ``properties``; ``None`` when any named segment is not in this build."""
     found = []
     seen = set()
     for file_source in _pieces(properties.get("file_path"), split_on_space=False):
         document = by_file_source.get(file_source)
-        if document is not None and document["file_source"] not in seen:
+        if document is None:
+            return None
+        if document["file_source"] not in seen:
             seen.add(document["file_source"])
             found.append(document)
     for identifier in _pieces(properties.get("source_id"), split_on_space=True):
         document = by_document_id.get(identifier)
         if document is None and CHUNK_MARK in identifier:
             document = by_document_id.get(identifier.rsplit(CHUNK_MARK, 1)[0])
-        if document is not None and document["file_source"] not in seen:
+        if document is None:
+            return None
+        if document["file_source"] not in seen:
             seen.add(document["file_source"])
             found.append(document)
     return found
@@ -114,11 +119,10 @@ def assemble_graph(documents, mappings, payload):
     by_file_source, by_document_id = _current_documents(documents)
 
     def provenance(properties):
-        return [
-            document
-            for document in _documents_of(properties, by_file_source, by_document_id)
-            if _approved_source(mappings, document)
-        ]
+        documents = _documents_of(properties, by_file_source, by_document_id)
+        if not documents or not all(_approved_source(mappings, document) for document in documents):
+            return []
+        return documents
 
     nodes = []
     for raw in payload["nodes"]:
