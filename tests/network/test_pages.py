@@ -929,6 +929,31 @@ def test_graph_assembly_understands_sep_lists_source_ids_and_filters_untrusted()
         "edges": [
             {"source": "n1", "target": "n2", "properties": {"description": "fallback edge"}},
             {"source": "n1", "target": "n4", "properties": {"description": "to pending"}},
+            {
+                "source": "n1",
+                "target": "n2",
+                "properties": {"description": "chunk source edge", "source_id": "doc-one-chunk-000"},
+            },
+            {
+                "source": "n1",
+                "target": "n2",
+                "properties": {"description": "doc source edge", "source_id": "doc-two"},
+            },
+            {
+                "source": "n1",
+                "target": "n2",
+                "properties": {"description": "file source edge", "file_path": "fs-two"},
+            },
+            {
+                "source": "n1",
+                "target": "n2",
+                "properties": {"description": "multi source edge", "file_path": "fs-one<SEP>fs-two"},
+            },
+            {
+                "source": "n1",
+                "target": "n2",
+                "properties": {"description": "pending source edge", "file_path": "fs-pending"},
+            },
         ],
         "truncated": True,
     }
@@ -940,6 +965,73 @@ def test_graph_assembly_understands_sep_lists_source_ids_and_filters_untrusted()
     assert nodes["n2"]["labels"] == ["concept"] and len(nodes["n2"]["sources"]) == 1
     assert len(nodes["n3"]["sources"]) == 2
     incident = graph["adjacency"]["n1"]
-    assert [edge["description"] for edge in incident] == ["fallback edge"]
-    assert len(incident[0]["sources"]) == 2
+    assert [edge["description"] for edge in incident] == [
+        "chunk source edge",
+        "doc source edge",
+        "file source edge",
+        "multi source edge",
+    ]
+    by_description = {edge["description"]: edge for edge in incident}
+    assert [source["path"] for source in by_description["chunk source edge"]["sources"]] == ["raw/one.md"]
+    assert [source["path"] for source in by_description["doc source edge"]["sources"]] == ["raw/two.md"]
+    assert [source["path"] for source in by_description["file source edge"]["sources"]] == ["raw/two.md"]
+    assert [source["path"] for source in by_description["multi source edge"]["sources"]] == [
+        "raw/one.md",
+        "raw/two.md",
+    ]
+    assert [edge["description"] for edge in graph["adjacency"]["n2"]] == [
+        edge["description"] for edge in incident
+    ]
+    assert graph["adjacency"]["n3"] == []
     assert graph["truncated"] is True
+
+
+def test_graph_assembly_drops_edges_without_their_own_approved_provenance():
+    def document(name):
+        return {
+            "status": "processed",
+            "deleted_at": None,
+            "file_source": f"fs-{name}",
+            "document_id": f"doc-{name}",
+            "kind": "raw",
+            "library_id": "lib-1",
+            "source_id": name,
+            "path": f"raw/{name}.md",
+        }
+
+    documents = [document("a"), document("b"), document("pending")]
+    mappings = [
+        {"library_id": "lib-1", "source_id": "a", "path": "raw/a.md", "status": "approved"},
+        {"library_id": "lib-1", "source_id": "b", "path": "raw/b.md", "status": "approved"},
+        {"library_id": "lib-1", "source_id": "pending", "path": "raw/pending.md", "status": "pending"},
+    ]
+    payload = {
+        "nodes": [
+            {"id": "na", "labels": [], "properties": {"entity_name": "A", "file_path": "fs-a"}},
+            {"id": "nb", "labels": [], "properties": {"entity_name": "B", "file_path": "fs-b"}},
+        ],
+        "edges": [
+            # Another network's documents are not part of this build or its approved sources.
+            {
+                "source": "na",
+                "target": "nb",
+                "properties": {
+                    "description": "other net path",
+                    "file_path": "fs-other-net",
+                    "source_id": "doc-other-net-chunk-000",
+                },
+            },
+            # A relation with no own provenance must not borrow its endpoints' sources.
+            {"source": "na", "target": "nb", "properties": {"description": "no provenance"}},
+            # A current-build document without an approved mapping is not an approved source.
+            {
+                "source": "na",
+                "target": "nb",
+                "properties": {"description": "pending provenance", "file_path": "fs-pending"},
+            },
+        ],
+        "truncated": False,
+    }
+    graph = assemble_graph(documents, mappings, payload)
+    assert {node["id"] for node in graph["nodes"]} == {"na", "nb"}
+    assert graph["adjacency"] == {"na": [], "nb": []}
