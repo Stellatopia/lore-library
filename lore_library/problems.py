@@ -6,6 +6,7 @@ PROBLEMS = {
     "malformed-json": (400, "Malformed JSON"),
     "invalid-input": (422, "Invalid input"),
     "library-not-found": (404, "Library not found"),
+    "network-not-found": (404, "Network not found"),
     "library-archived": (409, "Archived library metadata conflict"),
     "stale-revision": (412, "Stale precondition"),
     "missing-precondition": (428, "Missing precondition"),

@@ -1,0 +1,435 @@
+{
+  "openapi": "3.1.0",
+  "info": {
+    "title": "LoreLibrary on-disk library API, knowledge networks",
+    "version": "1.0.0"
+  },
+  "servers": [
+    {
+      "url": "http://127.0.0.1:8000"
+    }
+  ],
+  "paths": {
+    "/v1/networks": {
+      "get": {
+        "operationId": "listNetworks",
+        "summary": "List knowledge networks",
+        "description": "Every knowledge network, oldest first, from the same NetworkService and PostgreSQL schema as the knowledge network pages. LightRAG is not needed. No page cookie is needed. 503 persistence-unavailable when the network storage is not configured or cannot be reached.",
+        "responses": {
+          "200": {
+            "description": "The knowledge networks, oldest first",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/NetworkList"
+                },
+                "example": {
+                  "items": [
+                    {
+                      "id": "95c4f9df-1fbe-49d9-8275-f330287cc956",
+                      "name": "attendance",
+                      "created_at": "2026-12-22T01:02:03.000000Z"
+                    },
+                    {
+                      "id": "3f2504e0-4f89-41d3-9a0c-0305e82c3301",
+                      "name": "考勤",
+                      "created_at": "2026-12-22T01:03:04.000000Z"
+                    }
+                  ]
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "Unexpected internal failure",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                },
+                "example": {
+                  "type": "urn:lorelibrary:problem:internal-error",
+                  "title": "Unexpected internal failure",
+                  "status": 500
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "The knowledge network storage is not configured or cannot be reached",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                },
+                "examples": {
+                  "unconfigured": {
+                    "value": {
+                      "type": "urn:lorelibrary:problem:persistence-unavailable",
+                      "title": "Persistence unavailable",
+                      "status": 503,
+                      "detail": "knowledge network storage is not configured"
+                    }
+                  },
+                  "unreachable": {
+                    "value": {
+                      "type": "urn:lorelibrary:problem:persistence-unavailable",
+                      "title": "Persistence unavailable",
+                      "status": 503
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
+      },
+      "post": {
+        "operationId": "createNetwork",
+        "summary": "Create a knowledge network",
+        "description": "Create a knowledge network named by name and answer it with its stable UUID, name and creation time. The body takes only name; the same naming rule as the pages trims it, requires 1 to 120 characters and refuses text that is not a name. A name already used by a network returns that same network, with the same id and created_at, and creates no second one. LightRAG is not needed and no page cookie is needed. A missing or extra field or an invalid name is 422 invalid-input; a body that is not UTF-8 JSON is 400 malformed-json; unconfigured or unreachable network storage is 503 persistence-unavailable.",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/CreateNetwork"
+              },
+              "examples": {
+                "name": {
+                  "value": {
+                    "name": "attendance"
+                  }
+                },
+                "unicode": {
+                  "value": {
+                    "name": "考勤"
+                  }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "201": {
+            "description": "The network created, or the existing network of that name",
+            "headers": {
+              "Location": {
+                "description": "Knowledge network resource URI",
+                "schema": {
+                  "type": "string",
+                  "format": "uri-reference"
+                },
+                "example": "/v1/networks/95c4f9df-1fbe-49d9-8275-f330287cc956"
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Network"
+                },
+                "example": {
+                  "id": "95c4f9df-1fbe-49d9-8275-f330287cc956",
+                  "name": "attendance",
+                  "created_at": "2026-12-22T01:02:03.000000Z"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "The body is not JSON in UTF-8",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                },
+                "example": {
+                  "type": "urn:lorelibrary:problem:malformed-json",
+                  "title": "Malformed JSON",
+                  "status": 400
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "The body is not the name alone, name is missing, or the name is not valid",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                },
+                "examples": {
+                  "extra_field": {
+                    "value": {
+                      "type": "urn:lorelibrary:problem:invalid-input",
+                      "title": "Invalid input",
+                      "status": 422
+                    }
+                  },
+                  "blank_name": {
+                    "value": {
+                      "type": "urn:lorelibrary:problem:invalid-input",
+                      "title": "Invalid input",
+                      "status": 422,
+                      "detail": "invalid-input: a network name is 1 to 120 characters"
+                    }
+                  },
+                  "text_name": {
+                    "value": {
+                      "type": "urn:lorelibrary:problem:invalid-input",
+                      "title": "Invalid input",
+                      "status": 422,
+                      "detail": "invalid-input: a network name is text"
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "Unexpected internal failure",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                },
+                "example": {
+                  "type": "urn:lorelibrary:problem:internal-error",
+                  "title": "Unexpected internal failure",
+                  "status": 500
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "The knowledge network storage is not configured or cannot be reached",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                },
+                "examples": {
+                  "unconfigured": {
+                    "value": {
+                      "type": "urn:lorelibrary:problem:persistence-unavailable",
+                      "title": "Persistence unavailable",
+                      "status": 503,
+                      "detail": "knowledge network storage is not configured"
+                    }
+                  },
+                  "unreachable": {
+                    "value": {
+                      "type": "urn:lorelibrary:problem:persistence-unavailable",
+                      "title": "Persistence unavailable",
+                      "status": 503
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/networks/{network_id}": {
+      "parameters": [
+        {
+          "name": "network_id",
+          "in": "path",
+          "required": true,
+          "schema": {
+            "type": "string",
+            "description": "The stable UUID of the knowledge network. Text that is not a UUID is 422 invalid-input; a UUID that names no network is 404 network-not-found."
+          },
+          "example": "95c4f9df-1fbe-49d9-8275-f330287cc956"
+        }
+      ],
+      "get": {
+        "operationId": "getNetwork",
+        "summary": "Read one knowledge network",
+        "description": "One knowledge network by its stable UUID, from the same NetworkService and data as the pages. LightRAG is not needed and no page cookie is needed. A well-formed UUID of no network is 404 network-not-found; text that is not a UUID is 422 invalid-input; unconfigured or unreachable network storage is 503 persistence-unavailable.",
+        "responses": {
+          "200": {
+            "description": "The knowledge network",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Network"
+                },
+                "example": {
+                  "id": "95c4f9df-1fbe-49d9-8275-f330287cc956",
+                  "name": "attendance",
+                  "created_at": "2026-12-22T01:02:03.000000Z"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "No knowledge network has this UUID",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                },
+                "example": {
+                  "type": "urn:lorelibrary:problem:network-not-found",
+                  "title": "Network not found",
+                  "status": 404,
+                  "detail": "network-not-found: 3f2504e0-4f89-41d3-9a0c-0305e82c3301"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "The path id is not a UUID",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                },
+                "example": {
+                  "type": "urn:lorelibrary:problem:invalid-input",
+                  "title": "Invalid input",
+                  "status": 422,
+                  "detail": "invalid-input: network_id is not a UUID"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "Unexpected internal failure",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                },
+                "example": {
+                  "type": "urn:lorelibrary:problem:internal-error",
+                  "title": "Unexpected internal failure",
+                  "status": 500
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "The knowledge network storage is not configured or cannot be reached",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                },
+                "examples": {
+                  "unconfigured": {
+                    "value": {
+                      "type": "urn:lorelibrary:problem:persistence-unavailable",
+                      "title": "Persistence unavailable",
+                      "status": 503,
+                      "detail": "knowledge network storage is not configured"
+                    }
+                  },
+                  "unreachable": {
+                    "value": {
+                      "type": "urn:lorelibrary:problem:persistence-unavailable",
+                      "title": "Persistence unavailable",
+                      "status": 503
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  },
+  "components": {
+    "schemas": {
+      "Problem": {
+        "type": "object",
+        "required": [
+          "type",
+          "title",
+          "status"
+        ],
+        "properties": {
+          "type": {
+            "type": "string",
+            "format": "uri-reference"
+          },
+          "title": {
+            "type": "string"
+          },
+          "status": {
+            "type": "integer",
+            "minimum": 400,
+            "maximum": 599
+          },
+          "detail": {
+            "type": "string",
+            "description": "Why the library modules refused: their reason, what they say of it. A request that is not well formed carries none."
+          },
+          "instance": {
+            "type": "string",
+            "format": "uri-reference"
+          }
+        }
+      },
+      "CreateNetwork": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "name"
+        ],
+        "properties": {
+          "name": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 120,
+            "description": "The name of the network, trimmed; 1 to 120 characters and no NUL. The same name returns the existing network."
+          }
+        }
+      },
+      "Network": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "id",
+          "name",
+          "created_at"
+        ],
+        "properties": {
+          "id": {
+            "type": "string",
+            "format": "uuid",
+            "description": "The stable UUID of the knowledge network."
+          },
+          "name": {
+            "type": "string",
+            "description": "The trimmed name of the network."
+          },
+          "created_at": {
+            "type": "string",
+            "format": "date-time",
+            "description": "When the network was created, in UTC."
+          }
+        }
+      },
+      "NetworkList": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "items"
+        ],
+        "properties": {
+          "items": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/Network"
+            },
+            "description": "Every knowledge network, oldest first."
+          }
+        }
+      }
+    }
+  }
+}
