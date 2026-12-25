@@ -18,12 +18,14 @@ from test_wiki_generate import (
     SLUG,
     one_article_reply,
     plan_reply,
+    shown_chars_of,
     two_article_plan,
     write_reply,
 )
 from test_wiki_generate import ScriptedModel as CompileModel
 
 from lore_library.files_index import collection_names, read_state
+from lore_library.knowledge.llm import ModelError
 from lore_library.page import views
 
 CURRENT = "全职员工每个工作日工作八小时。\n"
@@ -355,6 +357,81 @@ def test_a_failed_full_compile_shows_the_reason(env):
     assert "失败原因" in response.text
     assert "检索索引：没执行" in response.text
     assert "检索索引：已更新" not in response.text
+
+
+def test_the_compile_page_explains_where_a_failed_write_stopped_and_how_to_recover(env):
+    client, library_id, _, _, model = env
+    paths = [
+        upload(client, library_id, "attendance.md", SOURCE_TEXT),
+        upload(client, library_id, "overtime.md", OVERTIME),
+    ]
+
+    def fail():
+        raise ModelError("runtime-unavailable", "timed out after 1 s")
+
+    model.replies = {
+        "plan": json.dumps(two_article_plan(paths), ensure_ascii=False),
+        f"write:{SLUG}": write_reply([paths[0]]),
+    }
+    model.hand = {"write:overtime-rules": fail}
+    response = post(client, f"/page/libraries/{library_id}/compile", data={"scope": "all"})
+    assert response.status_code == 200, response.text
+    page = response.text
+    assert "失败原因" in page
+    assert page.index("失败原因") < page.index("第 2 篇")
+    assert "第 2 篇" in page and "共 2 篇" in page
+    assert "overtime-rules" in page
+    assert "失败前已通过校验 1 篇" in page
+    assert "稍后重新发起编译" in page
+    assert "LORE_LIBRARY_MODEL_TIMEOUT_S" in page
+
+
+def test_the_compile_page_explains_a_not_covered_source_over_the_limit(env, monkeypatch):
+    client, library_id, library, _, model = env
+    paths = [
+        upload(client, library_id, "attendance.md", SOURCE_TEXT),
+        upload(client, library_id, "overtime.md", OVERTIME),
+    ]
+    paper = upload(
+        client,
+        library_id,
+        "paper.md",
+        "".join(f"论文第{number}段。" + "字" * 20 + "\n" for number in range(1, 10)),
+    )
+    limit = shown_chars_of(library, paths)
+    assert shown_chars_of(library, [paper]) > limit
+    monkeypatch.setenv("LORE_LIBRARY_COMPILE_INPUT_CHARS", str(limit))
+    plan = json.loads(plan_reply(paths))
+    plan["not_covered"] = [{"path": paper, "reason": "论文不可拆分，无法与其他来源合并"}]
+    model.replies = {
+        "plan": json.dumps(plan, ensure_ascii=False),
+        f"write:{SLUG}": write_reply(paths),
+    }
+    response = post(client, f"/page/libraries/{library_id}/compile", data={"scope": "all"})
+    assert response.status_code == 200, response.text
+    page = response.text
+    assert paper in page
+    assert "超过单篇上限" in page and str(limit) in page
+    assert "拆成几份" in page and "LORE_LIBRARY_COMPILE_INPUT_CHARS" in page
+
+    direct = views.compile_result_page(
+        "handbook",
+        {
+            "status": "completed",
+            "articles": [],
+            "survey": {},
+            "failure_reason": "runtime-unavailable",
+            "notes": [
+                "not a note",
+                {"code": "source-too-large", "detail": 3},
+                {"code": "run-record-failed", "detail": "别的说明不展示"},
+                {"code": "source-too-large", "detail": "<b>拆开</b>"},
+            ],
+        },
+    )
+    assert direct.index("失败原因") < direct.index("&lt;b&gt;拆开&lt;/b&gt;")
+    assert "<b>拆开</b>" not in direct
+    assert "别的说明不展示" not in direct
 
 
 def compile_two_sources(client, library_id, model):

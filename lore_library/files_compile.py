@@ -54,6 +54,7 @@ from lore_library.files_api import opened_library
 from lore_library.files_relations import check_relations, vocabulary_of
 from lore_library.frontmatter import FrontmatterError
 from lore_library.knowledge.llm import (
+    INPUT_LIMIT,
     LOW,
     OUTPUT_CEILING,
     Model,
@@ -489,6 +490,37 @@ PLAN_FAULTS = {
 }
 
 
+def _split_advice():
+    """What to do with a source that alone is over the compile's input limit."""
+    return "把它拆成几份小一点的文件分别上传（比如按章节拆），或者这一篇先不引用它。"
+
+
+SHOWN_CHARS_RULE = "数的是写文章时放进提示的那部分：每份来源正文的每一行，前面加 L<行号>|、后面加换行。"
+
+
+def _not_covered_over_limit_note(item, shown_chars, limit):
+    """The deterministic note of a ``not_covered`` source larger than the per-article limit,
+    or ``None`` when it is not one (or the numbers are not at hand)."""
+    if not isinstance(item, dict):
+        return None
+    path = item.get("path")
+    size = shown_chars.get(path) if isinstance(path, str) else None
+    if not isinstance(size, int) or size <= limit:
+        return None
+    return {
+        "code": "source-too-large",
+        "path": path,
+        "detail": (
+            f"{path} 有 {size} 个字符，超过单篇上限 {limit} 个字符，这次放进了 not_covered。"
+            + SHOWN_CHARS_RULE
+            + _split_advice()
+            + "也可以把上限 LORE_LIBRARY_COMPILE_INPUT_CHARS 调大；"
+            f"不过单次模型调用的系统提示和提示正文加起来不能超过 {INPUT_LIMIT} 个字符，"
+            "提示里除了来源正文还有模板和其他说明，来源本身太大时仍要拆开。"
+        ),
+    }
+
+
 def _input_too_large_block(error, plan, records, shown_chars, limit, titles):
     """The block about one ``input-too-large``: the account of the article, one line per source
     with its size and its lines, and the way out. ``None`` when the numbers are not at hand."""
@@ -508,8 +540,7 @@ def _input_too_large_block(error, plan, records, shown_chars, limit, titles):
     named = f"，标题“{title}”" if isinstance(title, str) and title else ""
     lines = [
         f"articles[{index}].sources input-too-large：第 {index + 1} 篇（{slug}{named}）"
-        f"的来源加起来 {total} 个字符，上限 {limit}，超了 {total - limit} 个。"
-        "数的是写文章时放进提示的那部分：每份来源正文的每一行，前面加 L<行号>|、后面加换行。"
+        f"的来源加起来 {total} 个字符，上限 {limit}，超了 {total - limit} 个。" + SHOWN_CHARS_RULE
     ]
     listed = [
         (path, shown_chars.get(path, 0)) for path in sources if isinstance(path, str) and path in records
@@ -521,10 +552,7 @@ def _input_too_large_block(error, plan, records, shown_chars, limit, titles):
     alone = sorted({path for path, size in listed if size > limit})
     if alone:
         names = "、".join(alone)
-        lines.append(
-            f"其中 {names} 一份就超过上限，任何文章都不能直接用它。"
-            "把它拆成几份小一点的文件分别上传（比如按章节拆），或者这一篇先不引用它。"
-        )
+        lines.append(f"其中 {names} 一份就超过上限，任何文章都不能直接用它。" + _split_advice())
     else:
         lines.append(
             "没有哪一份单独超过上限，是几份加起来超的：把其中一两份分给别的文章，或放进 not_covered。"
@@ -1211,6 +1239,12 @@ def _compile(library, hooks, scope, report, call, env):
     report["planned_count"] = len(plan["articles"])
     report["not_covered"] = plan["not_covered"]
     report["notes"].extend(_assemble.notes)
+    noted_paths = set()
+    for item in plan["not_covered"]:
+        note = _not_covered_over_limit_note(item, shown_chars, limit)
+        if note is not None and note["path"] not in noted_paths:
+            noted_paths.add(note["path"])
+            report["notes"].append(note)
 
     categories_of = {slug: held["fields"].get("category") for slug, held in readable.items()}
     for item in plan["articles"]:
@@ -1219,10 +1253,25 @@ def _compile(library, hooks, scope, report, call, env):
     # -- step 3: one article at a time ---------------------------------------------------------
     accepted, not_accepted = [], []
     vocabulary = vocabulary_of(schema)
-    for item in plan["articles"]:
-        result = _write_article(
-            library, item, readable, records, shown, categories_of, call, config, schema, vocabulary
-        )
+    for position, item in enumerate(plan["articles"], start=1):
+        try:
+            result = _write_article(
+                library, item, readable, records, shown, categories_of, call, config, schema, vocabulary
+            )
+        except ModelError as error:
+            detail = error.detail if isinstance(error.detail, str) else str(error.detail)
+            slug = item.get("slug") if isinstance(item, dict) else None
+            named = slug if isinstance(slug, str) else "未命名"
+            note = (
+                f"写第 {position} 篇（共 {len(plan['articles'])} 篇，{named}）时模型调用失败：{detail}。"
+                f"失败前已通过校验 {len(accepted)} 篇；"
+                "这次编译没有发布任何文章，库里已有的文章不受影响。"
+                "稍后重新发起编译，增量编译会重新处理所有未覆盖的来源。"
+            )
+            if detail.startswith("timed out after"):
+                note += "单次调用时限可以用 LORE_LIBRARY_MODEL_TIMEOUT_S 调大（单位秒）。"
+            report["notes"].append({"code": "write-model-failed", "detail": note})
+            raise
         if result["ok"]:
             accepted.append(result)
             report["notes"].extend(result["notes"])

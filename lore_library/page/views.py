@@ -1122,6 +1122,12 @@ def compile_result_page(library_id, report):
         detail = report.get("failure_detail")
         reason = f"{report['failure_reason']}" + (f"：{detail}" if detail else "")
         parts.append(f'<p class="compile-failure">失败原因：{escape(reason)}</p>')
+    for note in report.get("notes") or []:
+        if not isinstance(note, dict) or note.get("code") not in ("write-model-failed", "source-too-large"):
+            continue
+        detail = note.get("detail")
+        if isinstance(detail, str) and detail:
+            parts.append(f'<p class="compile-note">{escape(detail)}</p>')
     not_accepted = report.get("not_accepted") or []
     skipped = report.get("skipped") or []
     plan_errors = report.get("errors") or []
