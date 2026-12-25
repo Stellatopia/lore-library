@@ -713,10 +713,15 @@ class NetworkIndexService:
             ]
         selected = set(selected)
         by_source = {document["file_source"]: document for document in documents}
+        response = self.lightrag.query_data(query, mode=mode, top_k=top_k)
+        # The membership can change while the remote call is in flight (issue #463): the removed
+        # set is computed from the membership read after the response, so stale results of a
+        # removed library are never delivered as fresh ones.
+        with connect_database(self.conninfo) as conn:
+            selected = set(_selected_libraries(conn, network))
         removed = {
             document["file_source"] for document in documents if document["library_id"] not in selected
         }
-        response = self.lightrag.query_data(query, mode=mode, top_k=top_k)
         data = response["data"]
         chunks = data.get("chunks")
         chunks = [] if chunks is None else chunks
