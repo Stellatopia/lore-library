@@ -489,6 +489,10 @@ class NetworkQueryService:
         question = _question(query)
         build = self._build(str(network))
         response = self.lightrag.query_data(question, mode=mode, top_k=top_k)
+        # The membership can change while the remote call is in flight (issue #463): every
+        # candidate is verified against the membership read after the response, so material
+        # removed during the call is rejected instead of reaching the model.
+        build["selected"] = {entry["library_id"] for entry in self.network.list_libraries(str(network))}
         data = response["data"]
         chunk_sources = _chunk_sources(data)
         cache = {}
@@ -721,6 +725,18 @@ class NetworkQueryService:
                 model_calls=calls,
                 usage=files_ask._usage(usages),
             )
+        # The membership can change while the model call is in flight (issue #463): an answer
+        # citing material no longer selected is discarded and no answer is delivered.
+        try:
+            selected = {entry["library_id"] for entry in self.network.list_libraries(str(network_id))}
+        except NetworkError:
+            selected = set()
+        if any(
+            material.library_id not in selected for material in [*e_by_number.values(), *a_by_number.values()]
+        ):
+            payload = {"status": "insufficient_evidence", "answer": "", "missing": None}
+            used_e, used_a, second_no_marker = [], [], False
+            e_by_number, a_by_number = {}, {}
         if payload is None:
             payload = {"status": "insufficient_evidence", "answer": "", "missing": None}
         if used_e:

@@ -138,6 +138,7 @@ class FakeLightRAG:
         self.docs = {}
         self.tracks = {}
         self.scripted = []
+        self.on_query = None
         self.seen_keys = set()
         self.counter = 0
         self._server = None
@@ -276,6 +277,9 @@ class FakeLightRAG:
         self._send(request, 200, {"status": "deletion_started", "message": "deletion started"})
 
     def _query(self, request):
+        hook, self.on_query = self.on_query, None
+        if hook is not None:
+            hook()
         if self.scripted:
             self._send(request, 200, self.scripted.pop(0))
             return
@@ -347,6 +351,7 @@ class FakeModelServer:
 
     def __init__(self):
         self.script = []
+        self.on_request = None
         self.received = []
         server = self
 
@@ -363,6 +368,9 @@ class FakeModelServer:
                         "body": json.loads(raw.decode("utf-8")) if raw else None,
                     }
                 )
+                hook, server.on_request = server.on_request, None
+                if hook is not None:
+                    hook()
                 if not server.script:
                     payload = {"error": {"message": "no scripted reply"}}
                     status = 500
@@ -831,6 +839,120 @@ def test_one_valid_material_survives_while_an_unknown_item_is_rejected(
 
 
 # -- acceptance: <SEP>-joined cross-document entities and relationships ----------------
+
+
+def test_ask_during_cleanup_answers_from_kept_library_only(
+    tmp_path, monkeypatch, network_db, fake_lightrag, model_server, model
+):
+    """While the removed library waits for remote cleanup, the answer and its references come
+    from the kept library alone; removed chunks and mixed items are rejected and none of the
+    removed text reaches the model (issue #463)."""
+    assert network_db.migrate() == [
+        "0001_network",
+        "0002_network_index",
+        "0003_network_default_upload",
+        "0004_network_source_pending",
+        "0005_network_source_joined_via",
+        "0006_network_source_approval",
+    ]
+    http_model, _marker = model
+    with prepared_world(tmp_path, monkeypatch) as world:
+        setup = build_network(world, network_db, fake_lightrag)
+        notes_a = document_of(world, setup, "a", "shared-notes.md")
+        notes_b = document_of(world, setup, "b", "shared-notes.md")
+        assert (
+            setup["service"].remove_library(setup["network"]["id"], world.libraries["b"]["id"])["removed"]
+            is True
+        )
+        chunk_a = chunk_entry(inserted(fake_lightrag, notes_a["file_source"]), reference_id="1")
+        chunk_b = chunk_entry(inserted(fake_lightrag, notes_b["file_source"]), reference_id="2")
+        both = f"{notes_a['file_source']}<SEP>{notes_b['file_source']}"
+        fake_lightrag.script(
+            {
+                "chunks": [chunk_a, chunk_b],
+                "references": [
+                    {"reference_id": "1", "file_path": notes_a["file_source"]},
+                    {"reference_id": "2", "file_path": notes_b["file_source"]},
+                ],
+                "entities": [
+                    {
+                        "entity_name": "mixed-entity",
+                        "description": "mixed across removal",
+                        "source_id": f"{chunk_a['chunk_id']}<SEP>{chunk_b['chunk_id']}",
+                        "file_path": both,
+                    }
+                ],
+                "relationships": [],
+            }
+        )
+        model_server.say_answer("answered", "velunara7 的合成盘点结果是 12 箱。[E1]")
+        query = NetworkQueryService(
+            network_db.runtime_dsn, world.client.app.state.libraries, setup["lightrag"], model=http_model
+        )
+        result = query.ask(setup["network"]["id"], "velunara7 的合成盘点结果是什么？", today=TODAY)
+        assert result["grounding_status"] == "grounded", result
+        assert {entry["library_id"] for entry in result["references"]} == {world.libraries["a"]["id"]}
+        check_reference(world, result["references"][0])
+        reasons = {(item["section"], item["reason"]) for item in result["rejected"]}
+        assert (
+            "chunks",
+            "library-not-selected",
+        ) in reasons and ("entities", "library-not-selected") in reasons
+        prompt = model_prompt(model_server)
+        assert "12 箱" in prompt
+        assert "brimselk4" not in prompt and "19 桶" not in prompt and "mixed across removal" not in prompt
+
+
+def test_ask_discards_answers_overtaken_by_removal(
+    tmp_path, monkeypatch, network_db, fake_lightrag, model_server, model
+):
+    """A removal that lands while the retrieval or the model call runs still takes effect:
+    material removed during retrieval is rejected, and an answer citing material no longer
+    selected is discarded instead of being delivered (issue #463)."""
+    assert network_db.migrate() == [
+        "0001_network",
+        "0002_network_index",
+        "0003_network_default_upload",
+        "0004_network_source_pending",
+        "0005_network_source_joined_via",
+        "0006_network_source_approval",
+    ]
+    http_model, _marker = model
+    with prepared_world(tmp_path, monkeypatch) as world:
+        setup = build_network(world, network_db, fake_lightrag)
+        network_id = setup["network"]["id"]
+        service = setup["service"]
+        notes_a = document_of(world, setup, "a", "shared-notes.md")
+        notes_b = document_of(world, setup, "b", "shared-notes.md")
+        chunk_a = chunk_entry(inserted(fake_lightrag, notes_a["file_source"]), reference_id="1")
+        chunk_b = chunk_entry(inserted(fake_lightrag, notes_b["file_source"]), reference_id="2")
+        fake_lightrag.on_query = lambda: (
+            service.remove_library(network_id, world.libraries["b"]["id"])["removed"] is True
+        )
+        fake_lightrag.script(
+            {
+                "chunks": [chunk_a, chunk_b],
+                "references": [
+                    {"reference_id": "1", "file_path": notes_a["file_source"]},
+                    {"reference_id": "2", "file_path": notes_b["file_source"]},
+                ],
+                "entities": [],
+                "relationships": [],
+            }
+        )
+        model_server.on_request = lambda: (
+            service.remove_library(network_id, world.libraries["a"]["id"])["removed"] is True
+        )
+        model_server.say_answer("answered", "velunara7 的合成盘点结果是 12 箱。[E1]")
+        query = NetworkQueryService(
+            network_db.runtime_dsn, world.client.app.state.libraries, setup["lightrag"], model=http_model
+        )
+        result = query.ask(network_id, "velunara7 的合成盘点结果是什么？", today=TODAY)
+        assert result["grounding_status"] == "insufficient_evidence", result
+        assert result["answer"] == INSUFFICIENT_ANSWER
+        assert result["references"] == [] and result["evidence"] == []
+        assert "library-not-selected" in {item["reason"] for item in result["rejected"]}
+        assert service.list_libraries(network_id) == []
 
 
 def test_sep_joined_documents_need_every_segment_trusted_and_return_all_sources(
