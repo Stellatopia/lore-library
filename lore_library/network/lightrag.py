@@ -267,6 +267,64 @@ class LightRAGClient:
             time.sleep(self.poll_interval)
         raise LightRAGError("LightRAG deletion timed out")
 
+    def graph_data(self, *, label="*", max_depth=3, max_nodes=1000):
+        """Call ``GET /graphs`` and return the validated nodes, edges and truncation flag.
+
+        LightRAG v1.5.8's public graph endpoint answers a ``GraphData`` object (``nodes`` with
+        ``id``/``labels``/``properties`` and ``edges`` with ``source``/``target``/``properties``).
+        """
+        if not isinstance(label, str) or not label:
+            raise LightRAGError("LightRAG graph label is required")
+        if isinstance(max_depth, bool) or not isinstance(max_depth, int) or not 1 <= max_depth <= 3:
+            raise LightRAGError("LightRAG graph max_depth must be an integer from 1 to 3")
+        if isinstance(max_nodes, bool) or not isinstance(max_nodes, int) or not 1 <= max_nodes <= 1000:
+            raise LightRAGError("LightRAG graph max_nodes must be an integer from 1 to 1000")
+        query = urllib.parse.urlencode({"label": label, "max_depth": max_depth, "max_nodes": max_nodes})
+        response = self._request("GET", f"/graphs?{query}")
+        if not isinstance(response, dict):
+            raise LightRAGError("LightRAG returned an invalid graph response")
+        nodes = response.get("nodes")
+        edges = response.get("edges")
+        if not isinstance(nodes, list) or not isinstance(edges, list):
+            raise LightRAGError("LightRAG graph response holds no nodes or edges")
+        clean_nodes = []
+        for node in nodes:
+            if not isinstance(node, dict) or not isinstance(node.get("id"), str) or not node["id"]:
+                raise LightRAGError("LightRAG graph holds a node without an id")
+            labels = node.get("labels")
+            properties = node.get("properties")
+            clean_nodes.append(
+                {
+                    "id": node["id"],
+                    "labels": [item for item in labels if isinstance(item, str)]
+                    if isinstance(labels, list)
+                    else [],
+                    "properties": properties if isinstance(properties, dict) else {},
+                }
+            )
+        clean_edges = []
+        for edge in edges:
+            if (
+                not isinstance(edge, dict)
+                or not isinstance(edge.get("source"), str)
+                or not isinstance(edge.get("target"), str)
+            ):
+                raise LightRAGError("LightRAG graph holds an edge without source and target")
+            properties = edge.get("properties")
+            clean_edges.append(
+                {
+                    "source": edge["source"],
+                    "target": edge["target"],
+                    "properties": properties if isinstance(properties, dict) else {},
+                }
+            )
+        truncated = response.get("is_truncated")
+        return {
+            "nodes": clean_nodes,
+            "edges": clean_edges,
+            "truncated": truncated if isinstance(truncated, bool) else False,
+        }
+
     def query_data(self, query, *, mode="mix", top_k=None):
         """Call ``POST /query/data`` and return the validated response."""
         if not isinstance(query, str) or not query.strip():

@@ -5,11 +5,12 @@ from a library, the registry or a request is escaped.
 """
 
 import difflib
-from urllib.parse import urlencode
+from urllib.parse import quote, urlencode
 
 from lore_library import frontmatter
 from lore_library.frontmatter import FrontmatterError
 from lore_library.library_disk import RAW_TYPES
+from lore_library.network.graph import NEIGHBOR_PAGE, NODE_PAGE
 from lore_library.page import render
 from lore_library.source_view import SourceFileError, make_raw_source
 
@@ -45,6 +46,10 @@ def document(title, content, *, status_text=None):
         "<body>\n"
         '<header class="top">'
         '<a class="home" href="/page/libraries">LoreLibrary</a>'
+        '<nav class="sections">'
+        '<a href="/page/libraries">个人库</a> '
+        '<a href="/page/networks">知识网</a>'
+        "</nav>"
         "</header>\n"
         f"{banner}"
         f'<main class="page">\n{content}\n</main>\n'
@@ -81,7 +86,7 @@ def unsupported_page(path):
     return document(path, unsupported_body(path))
 
 
-def libraries_page(items, warnings=(), archived=(), archived_warnings=()):
+def libraries_page(items, warnings=(), archived=(), archived_warnings=(), preselected_network=None):
     """The list of libraries: name, description, source count and article count; the libraries
     archived, each with its restore form; the form of a new library and the link to the page that
     adopts a directory of llm-wiki (LL-204)."""
@@ -117,9 +122,17 @@ def libraries_page(items, warnings=(), archived=(), archived_warnings=()):
         warning_html = (
             '<ul class="warnings">' + "".join(f"<li>{escape(warning)}</li>" for warning in warnings) + "</ul>"
         )
+    selected = ""
+    if preselected_network is not None:
+        href = f"/page/networks/{escape(preselected_network['id'])}"
+        selected = (
+            '<p class="network-preselected">已为检索预选知识网：'
+            f"{_link(preselected_network['name'], href)}"
+            "（搜索从首页发起，使用这个知识网）</p>\n"
+        )
     return document(
         "知识库",
-        f"<h1>知识库</h1>\n{listing}\n{warning_html}\n"
+        f"<h1>知识库</h1>\n{selected}{listing}\n{warning_html}\n"
         f"{archived_section(archived, archived_warnings)}\n{create_form}",
     )
 
@@ -1389,3 +1402,356 @@ def adopt_confirm_page(name):
         "</section>"
     )
     return document(f"接管 {name}", content)
+
+
+# -- knowledge networks (issue #359) -------------------------------------------------------
+
+
+def _network_source_links(sources, labels):
+    """The links of the provenance of a graph node or relation, back to the original library."""
+    links = []
+    for source in sources:
+        library_id = source["library_id"]
+        label = labels.get(library_id, library_id)
+        if source["kind"] == "relations":
+            href = f"/page/libraries/{escape(library_id)}/relations"
+            text = f"{label} · 关系"
+        else:
+            href = view_url(library_id, source["path"])
+            filename = source["path"].rsplit("/", 1)[-1]
+            text = f"{label} · {filename}"
+        links.append(_link(text, href))
+    return "；".join(links) if links else "没有出处"
+
+
+def _graph_href(network_id, *, nodes=None, node=None, neighbors=None):
+    query = {}
+    if nodes is not None:
+        query["nodes"] = str(nodes)
+    if node is not None:
+        query["node"] = node
+    if neighbors is not None:
+        query["neighbors"] = str(neighbors)
+    suffix = f"?{urlencode(query)}" if query else ""
+    return f"/page/networks/{escape(network_id)}/graph{suffix}"
+
+
+def _node_anchor(node_id):
+    return "node-" + quote(node_id, safe="")
+
+
+def networks_page(networks):
+    """The knowledge networks: one row each, and the form that makes a new one."""
+    rows = []
+    for network in networks:
+        href = f"/page/networks/{escape(network['id'])}"
+        rows.append(
+            f'<li class="network"><h2>{_link(network["name"], href)}</h2>'
+            f'<p class="network-id">{escape(network["id"])}</p></li>'
+        )
+    listing = (
+        '<p class="empty">还没有知识网。</p>'
+        if not rows
+        else '<ul class="networks">\n' + "\n".join(rows) + "\n</ul>"
+    )
+    create_form = (
+        '<section class="create-network">\n<h2>新建知识网</h2>\n'
+        '<form method="post" action="/page/networks" class="form" data-waiting="#network-waiting">\n'
+        '<label>名字 <input type="text" name="name" required></label>\n'
+        '<button type="submit">新建知识网</button>\n'
+        '<span id="network-waiting" class="waiting"></span>\n'
+        "</form>\n"
+        '<p class="form-note">知识网从个人库里选库；第一次选入时，库中已有来源直接纳入，'
+        "之后新增的来源要先批准。</p>\n"
+        "</section>"
+    )
+    return document(
+        "知识网",
+        f"<h1>知识网</h1>\n{listing}\n{create_form}",
+    )
+
+
+def _network_index_summary(status, index_error=None):
+    if index_error is not None:
+        return f'<p class="error index-error">LightRAG 未配置：{escape(index_error)}</p>'
+    build = status.get("latest_build")
+    if build is None:
+        return '<p class="index-state empty">还没有重建过索引。</p>'
+    if build["status"] == "succeeded" and status.get("state") == "ready":
+        state = '<p class="index-state ready">索引已就绪</p>'
+    elif build["status"] == "failed":
+        state = '<p class="index-state failed">上次重建失败</p>'
+    else:
+        state = f'<p class="index-state running">索引状态：{escape(build["status"])}</p>'
+    lines = [
+        state,
+        f'<p class="index-generation">第 {escape(build["generation"])} 版</p>',
+        '<p class="index-documents">文档：成功 '
+        f"{escape(build['documents_succeeded'])}/{escape(build['documents_total'])}，"
+        f"失败 {escape(build['documents_failed'])}</p>",
+    ]
+    if build.get("finished_at"):
+        lines.append(f'<p class="index-finished">上次完成：{escape(build["finished_at"])}</p>')
+    if build.get("error"):
+        lines.append(f'<p class="error index-error">失败原因：{escape(build["error"])}</p>')
+    skipped = build.get("skipped") or []
+    if skipped:
+        reasons = "、".join(
+            f"{escape(str(item.get('kind') or ''))} {escape(str(item.get('path') or ''))}（"
+            f"{escape(str(item.get('reason') or ''))}）"
+            for item in skipped
+            if isinstance(item, dict)
+        )
+        lines.append(f'<p class="index-skipped">跳过的内容：{reasons}</p>')
+    return "\n".join(lines)
+
+
+def network_page(
+    network,
+    labels,
+    selected,
+    choices,
+    pending,
+    status,
+    *,
+    index_error=None,
+):
+    """The management page of one knowledge network: its libraries, pending sources, the index
+    state and the form that goes to the home page to search this network."""
+    network_id = network["id"]
+    base = f"/page/networks/{escape(network_id)}"
+    search = (
+        '<section class="network-search">\n<h2>检索</h2>\n'
+        '<form method="get" action="/" class="form">\n'
+        f'<input type="hidden" name="network" value="{escape(network_id)}">\n'
+        '<label>检索词 <input type="text" name="query" required></label>\n'
+        '<button type="submit">去首页检索</button>\n'
+        "</form>\n"
+        '<p class="form-note">只在这里放一个入口；检索在首页进行，并预选这个知识网。</p>\n'
+        "</section>"
+    )
+    library_rows = []
+    for library in selected:
+        library_rows.append(
+            '<li class="network-library">'
+            f'<span class="library-title">{escape(library["label"])}</span> '
+            f'<span class="badge approved">已批准 {escape(library["approved"])} 篇</span> '
+            f'<span class="badge pending">待审 {escape(library["pending"])} 篇</span>'
+            "</li>"
+        )
+    libraries_listing = (
+        '<p class="empty">还没有选库。</p>'
+        if not library_rows
+        else '<ul class="network-libraries">\n' + "\n".join(library_rows) + "\n</ul>"
+    )
+    if choices:
+        options = "\n".join(
+            f'<option value="{escape(choice["id"])}">'
+            f"{escape(choice['title'])}（{escape(choice['name'])}）</option>"
+            for choice in choices
+        )
+        add_library = (
+            f'<form method="post" action="{base}/libraries" class="form">\n'
+            f'<label>个人库 <select name="library_id">\n{options}\n</select></label>\n'
+            '<button type="submit">加入知识网</button>\n'
+            "</form>"
+        )
+    else:
+        add_library = (
+            '<p class="empty">没有可以加入的个人库。</p>'
+            f'<p class="back-row">{_link("去个人库列表", "/page/libraries")}</p>'
+        )
+    refresh = (
+        f'<form method="post" action="{base}/refresh" class="form">\n'
+        '<button type="submit">刷新待审来源</button>\n'
+        "</form>"
+        if selected
+        else ""
+    )
+    pending_rows = []
+    for mapping in pending:
+        pending_rows.append(
+            '<li class="pending-source">'
+            f"<h3>{escape(mapping.get('title') or mapping['path'])}</h3>"
+            f'<p class="pending-path">{escape(mapping["path"])}</p>'
+            '<p class="pending-library">'
+            f"{escape(labels.get(mapping['library_id'], mapping['library_id']))}</p>"
+            f'<p class="pending-summary">{escape(mapping.get("summary") or "（没有摘要）")}</p>'
+            f'<p class="pending-version">来源版本 {escape(mapping["version"])}</p>'
+            f'<form method="post" action="{base}/approve" class="form">\n'
+            f'<input type="hidden" name="library_id" value="{escape(mapping["library_id"])}">\n'
+            f'<input type="hidden" name="source_id" value="{escape(mapping["source_id"])}">\n'
+            f'<input type="hidden" name="version" value="{escape(mapping["version"])}">\n'
+            '<button type="submit">批准</button>\n'
+            "</form>"
+            "</li>"
+        )
+    pending_section = (
+        f'<section class="network-pending">\n<h2>待审来源（{len(pending)}）</h2>\n'
+        + (
+            '<p class="empty">没有待审来源。</p>'
+            if not pending_rows
+            else '<ul class="pending-list">\n' + "\n".join(pending_rows) + "\n</ul>"
+        )
+        + "\n</section>"
+    )
+    rebuild = ""
+    if index_error is None:
+        rebuild = (
+            f'<form method="post" action="{base}/rebuild" class="form" '
+            'data-waiting="#network-rebuild-waiting">\n'
+            '<button type="submit">重建 / 更新索引</button>\n'
+            '<span id="network-rebuild-waiting" class="waiting"></span>\n'
+            "</form>"
+        )
+    content = (
+        f"<h1>知识网：{escape(network['name'])}</h1>\n"
+        f'<p class="network-id">编号：{escape(network_id)}</p>\n'
+        f'<p class="back-row">{_link("回到知识网列表", "/page/networks")}　'
+        f"{_link('查看图谱', f'{base}/graph')}</p>\n"
+        f"{search}\n"
+        '<section class="network-libraries-section">\n<h2>关联库</h2>\n'
+        f"{libraries_listing}\n{add_library}\n{refresh}\n</section>\n"
+        f"{pending_section}\n"
+        '<section class="network-index">\n<h2>索引更新</h2>\n'
+        f"{_network_index_summary(status, index_error)}\n{rebuild}\n</section>"
+    )
+    return document(f"知识网：{network['name']}", content)
+
+
+def network_graph_page(
+    data,
+    *,
+    node_limit=NODE_PAGE,
+    expanded=None,
+    neighbor_limit=NEIGHBOR_PAGE,
+):
+    """The graph of one knowledge network: the index state, then the nodes and their adjacent
+    relations, limited at first and expanded by links."""
+    network = data["network"]
+    network_id = network["id"]
+    base = f"/page/networks/{escape(network_id)}"
+    labels = data.get("labels") or {}
+    parts = [
+        '<section class="network-graph">',
+        f"<h1>知识网图谱：{escape(network['name'])}</h1>",
+        f'<p class="back-row">{_link("回到知识网管理页", base)}　'
+        f"{_link('回到知识网列表', '/page/networks')}</p>",
+        '<section class="network-index">\n<h2>索引状态</h2>',
+        _network_index_summary(data["status"], data.get("index_error")),
+        "</section>",
+    ]
+    state = data["state"]
+    if state == "empty":
+        why = data.get("why")
+        if why == "not-built":
+            parts.append('<p class="graph-state empty">还没有重建过索引，图谱里还没有内容。</p>')
+        else:
+            parts.append('<p class="graph-state empty">索引已就绪，但还没有可显示的节点。</p>')
+    elif state == "failed":
+        why = data.get("why")
+        build = data["status"].get("latest_build") or {}
+        if why == "build":
+            error = build.get("error") or "没有记录原因"
+            parts.append(f'<p class="graph-state failed">上次重建失败：{escape(error)}</p>')
+        else:
+            detail = data.get("detail") or ""
+            parts.append(
+                f'<p class="graph-state failed">索引可能已就绪，但读取图谱失败：{escape(detail)}</p>'
+            )
+    else:
+        graph = data["graph"]
+        nodes = graph["nodes"]
+        names = graph["names"]
+        adjacency = graph["adjacency"]
+        shown = nodes[:node_limit]
+        displayed = {node["id"] for node in shown}
+        if graph.get("truncated"):
+            parts.append('<p class="graph-note">LightRAG 返回的图被截断，这里只显示其中一部分。</p>')
+        parts.append('<p class="graph-state ready">图谱已就绪</p>')
+        cards = []
+        for node in shown:
+            node_id = node["id"]
+            anchor = _node_anchor(node_id)
+            incident = adjacency.get(node_id, [])
+            is_expanded = expanded == node_id
+            limit = neighbor_limit if is_expanded else NEIGHBOR_PAGE
+            visible_edges = incident[:limit]
+            edge_rows = []
+            for edge in visible_edges:
+                neighbor_id = edge["target"] if edge["source"] == node_id else edge["source"]
+                neighbor_name = names.get(neighbor_id, neighbor_id)
+                if neighbor_id in displayed:
+                    neighbor = _link(neighbor_name, "#" + _node_anchor(neighbor_id))
+                else:
+                    neighbor = f'<span class="node-name">{escape(neighbor_name)}</span>'
+                relation = edge["description"] or edge["keywords"] or "（没有说明）"
+                edge_rows.append(
+                    '<li class="graph-edge">'
+                    f'<span class="edge-neighbor">{neighbor}</span>'
+                    f'<span class="edge-relation">{escape(relation)}</span>'
+                    '<span class="edge-sources">出处：'
+                    f"{_network_source_links(edge['sources'], labels)}</span>"
+                    "</li>"
+                )
+            labels_html = "".join(
+                f'<span class="badge label">{escape(label)}</span>' for label in node["labels"]
+            )
+            description = (
+                f'<p class="graph-description">{escape(node["description"])}</p>'
+                if node["description"]
+                else ""
+            )
+            if len(incident) > limit:
+                next_limit = min(len(incident), limit + NEIGHBOR_PAGE)
+                expand = _link(
+                    f"展开更多相邻节点（还剩 {len(incident) - limit} 个）",
+                    _graph_href(
+                        network_id,
+                        nodes=node_limit,
+                        node=node_id,
+                        neighbors=next_limit,
+                    ),
+                    css="graph-expand",
+                )
+            elif is_expanded and len(incident) > NEIGHBOR_PAGE:
+                expand = _link(
+                    "收起相邻节点",
+                    _graph_href(network_id, nodes=node_limit),
+                    css="graph-collapse",
+                )
+            else:
+                expand = ""
+            cards.append(
+                f'<article class="graph-node" id="{escape(anchor)}">\n'
+                f"<h3>{escape(node['name'])}</h3>\n"
+                f'<p class="graph-labels">{labels_html}</p>\n'
+                f"{description}\n"
+                f'<p class="graph-sources">出处：{_network_source_links(node["sources"], labels)}</p>\n'
+                f"<h4>相邻节点与关系（{len(incident)}）</h4>\n"
+                + (
+                    '<p class="empty">没有相邻节点。</p>'
+                    if not edge_rows
+                    else '<ul class="graph-neighbors">\n' + "\n".join(edge_rows) + "\n</ul>"
+                )
+                + (f'\n<p class="graph-expand-row">{expand}</p>' if expand else "")
+                + "\n</article>"
+            )
+        parts.append('<div class="graph-nodes">\n' + "\n".join(cards) + "\n</div>")
+        if len(nodes) > node_limit:
+            parts.append(
+                '<p class="graph-more">'
+                + _link(
+                    f"显示更多节点（还剩 {len(nodes) - node_limit} 个）",
+                    _graph_href(
+                        network_id,
+                        nodes=min(len(nodes), node_limit + NODE_PAGE),
+                        node=expanded,
+                        neighbors=neighbor_limit if expanded else None,
+                    ),
+                    css="graph-more-nodes",
+                )
+                + "</p>"
+            )
+    parts.append("</section>")
+    return document(f"知识网图谱：{network['name']}", "\n".join(parts))
