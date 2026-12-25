@@ -386,6 +386,7 @@
   "tests/files/test_pages_search.py",
   "tests/files/test_pages_sources.py",
   "tests/files/test_pages_versions.py",
+  "tests/files/test_startup.py",
 ]
 
 # -- browser scenario -------------------------------------------------------------
