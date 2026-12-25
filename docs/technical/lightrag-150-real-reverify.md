@@ -62,8 +62,9 @@ docker exec lore-kn-pg16 psql -U postgres -h 127.0.0.1 -p 5432 -Atc \
 - `/private/tmp/lore-kn-150r/run_reverify.py`：依次跑轮 A–E；前四轮完成后在轮 D 汇总处因本地核对脚本
   取 `r["path"]` 不存在而 `KeyError`（核对脚本自身缺陷，非产品问题），D 的库/角色已清理、证据 JSON 已写盘。
 - `/private/tmp/lore-kn-150r/resume_roundE.py`：从 D 的证据重建汇总（未重跑 A–D），清空 LightRAG 残留后跑轮 E。
-  轮 E 前两次因 GLM 账户速率限制（HTTP 429，`code 1302`）失败并已回滚清空（见 4.5），等待后改短为 45 行
-  长文档重试成功。
+  轮 E 共 3 次失败重试：两次 GLM 账户速率限制（HTTP 429，`code 1302`）失败并回滚清空，另一次是
+  脚本复跑前未清理 `roundE` 临时库目录导致建库阶段 409 `duplicate-library-name`（未进入重建/GLM，未涉及回滚）；
+  随后清理临时目录、把长文档改短为 45 行重试成功（详见 4.5）。409 属脚本/清理瑕疵，不是 GLM 或产品缺陷。
 
 每轮都由两座合成库（`NetworkService.create_network` + `select_library` 得到 approved 映射）、隔离
 files 根与临时 PG 库开始；调用 `NetworkIndexService.rebuild`/`query`，经 `LightRAGClient`（`key_command=("cat", KEY_FILE)`，
@@ -72,7 +73,7 @@ files 根与临时 PG 库开始；调用 `NetworkIndexService.rebuild`/`query`�
 `include_references: true`、`include_chunk_content: true`、`stream: false`）。轮间用 `DELETE /documents/delete_document`
 清空并确认 `all == 0`。
 
-## 4. 四轮真实结果与耗时
+## 4. 五轮真实结果与耗时
 
 ### 4.1 轮 A：原样例（两库 `common-glossary.md` 逐字节相同）两次重建
 
@@ -152,16 +153,24 @@ gen1 文档 id（`doc-a6fdbc…`、`doc-12b7e8…`、`doc-08e311…`、`doc-cd16
 
 ### 4.5 轮 E：长文档多分块下的合成头部形态
 
-测试前两次尝试（80 行长文档，约 3 个分块）在 GLM 抽取阶段遇到账户速率限制失败并完整回滚：
-`processing_failed: C[1/3]: doc-…-chunk-002: RateLimitError: Error code: 429 - {'error': {'code': '1302',
-'message': '您的账户已达到速率限制，请您控制请求频率'}}`，状态 `failed`、LightRAG 回滚为空；等待后把长文档改为 45 行
-（2239 字符）重试成功。
+轮 E 共 3 次失败重试后成功，按时间顺序如实记录：
+
+1. `resume.log`（80 行长文档，约 3 个分块）：55.81 s 后失败，`processing_failed: C[1/3]:
+   doc-…-chunk-002: RateLimitError: Error code: 429 - {'error': {'code': '1302', 'message':
+   '您的账户已达到速率限制，请您控制请求频率'}}`，状态 `failed`、LightRAG 回滚为空。
+2. `resume2.log`：脚本复跑前未清理 `/private/tmp/lore-kn-150r/roundE/` 下的旧 files 库根，建库阶段即
+   `AssertionError: 409 duplicate-library-name`（`library-exists: a library named synthetic-a is registered already`），
+   未进入重建/GLM、未涉及回滚清空；属脚本/清理瑕疵，不是 GLM 或产品缺陷。
+3. `resume3.log`（同一 80 行长文档，等待后重试）：11.28 s 后再次 429，`processing_failed: C[1/3]:
+   doc-…-chunk-001: RateLimitError: Error code: 429 - {'error': {'code': '1302', 'message':
+   '您的账户已达到速率限制，请您控制请求频率'}}`，状态 `failed`、LightRAG 回滚为空。
+4. `resume4.log`：删除 `roundE` 临时目录、把长文档改短为 45 行（2239 字符）后重试成功（215.41 s）。
 
 | 项 | 真实值 |
 |---|---|
 | 耗时 / 状态 | 215.41 s，`succeeded`，2/2（长文档 + 1 份短文档 `b-only.md`） |
 | 查询 | `longmark07 的数量是多少？`、`长记录里写了什么？` 均 `mapped`；Q1 142 items（3 chunks + 2 references + 52 entities + 85 relationships，4.90 s），Q2 43 entities/80 relationships（13.87 s） |
-| 原始 chunk 数 | 长文档 2 个 chunk（`doc-5c316e…-chunk-000` 1830 字符、`…-chunk-001` 622 字符）+ 短文档 1 个 chunk（80 字符） |
+| 原始 chunk 数 | 长文档 2 个 chunk（`doc-5c316e…-chunk-000` 1830 字符、`…-chunk-001` 622 字符）+ 短文档 1 个 chunk（80 字符；这是含合成头部行的 LightRAG chunk 长度，正文 `短记录 longtail99。\n` 仅 16 字符） |
 | 头部形态 | `chunk-000` 以 `[lorelibrary-index] stellatopia-item-fbdc7862c63916ff3a11b023-g1\n` 开头（`has_header: true`）；`chunk-001` 没有头部行，直接从正文中段（`33 单位，…第34段记录…`）开始；短文档 `chunk-000` 以 `[lorelibrary-index] stellatopia-item-df8fad447ae53a236d5a74ab-g1\n` 开头 |
 | 去头部核对 | 6 个查询 chunk item 中 4 个含头部（两份 `chunk-000` 各出现于两次查询）；去掉头部后全部 6 个都是对应原文的连续子串（`stripped_is_body_substring: true`）；短文档整篇 2/2 与原文去末尾换行后相等；长文档分块因按 token 边界切分，`stripped_equal` 为 0（不是整篇），且均不以头部行开头以外的形态重复头部 |
 | 跨文档条目 | Q2 有 1 条实体横跨长文档 `chunk-000` 与短文档 `chunk-000`（原始 `file_path` 为 `<SEP>` 连接），解析为两个来源成功 |
@@ -177,14 +186,15 @@ gen1 文档 id（`doc-a6fdbc…`、`doc-12b7e8…`、`doc-08e311…`、`doc-cd16
    `[lorelibrary-index] stellatopia-item-…-gN` 头部，`file_path` 回显仍为扁平 `file_source` 原值。
 2. **不改源连续重建已解决**：轮 A/B gen2 均成功，并在成功处理完新代后删除旧代；旧文档 id 从 paginated
    消失、旧 track `track_status` 为空、仅剩当前代，无重复。
-3. **跨文档 `<SEP>` 实体/关系不再导致 `index-untrusted`**：轮 A/B/C 共出现 3 + 6 + 6 + 6 条跨文档条目，
-   以及轮 E 的 1 条，全部映射成功。查询结果项的契约改为列表字段：`file_paths: [file_source, …]` 与
+3. **跨文档 `<SEP>` 实体/关系不再导致 `index-untrusted`**：A-gen2/B-gen2/C-gen1/C-gen2 分别出现
+   3 + 6 + 6 + 6 条跨文档条目，以及轮 E 的 1 条，全部映射成功。查询结果项的契约改为列表字段：`file_paths: [file_source, …]` 与
    `documents: [{generation, item_key, kind, library_id, source_id, path, content_sha256, file_source}, …]`；
    单文档条目列表长度为 1，跨文档条目按 `<SEP>` 拆分顺序返回，与原始 `file_path` 拆分结果一致。
 4. **片段末尾换行**：LightRAG 仍会去掉 chunk 文本末尾换行（单 chunk 全篇核对严格逐字节 0/N，去末尾换行
    N/N）；这是 #357 已记录的 LightRAG 行为，不是本次修复范围。
-5. **失败与重试**：轮 E 前两次的 429 是模型提供方速率限制，重建按设计失败回滚并暂停查询；本轮未改代码，
-   等待后换 2 分块文档成功。其余所有轮次无失败、无重试、无跳过的重建错误。
+5. **失败与重试**：轮 E 两次 429 是模型提供方速率限制，重建按设计失败回滚并暂停查询；另一次 409 是脚本
+   复跑前未清临时库目录的瑕疵（未进入重建/GLM）。本轮未改代码，清理临时目录并换 2 分块文档后成功；其余
+   所有轮次无重建失败、无重试、无跳过。
 6. **耗时**：各代耗时 133–307 s 不等（4 份文档约 183–307 s，2 份文档约 56–215 s），主要来自真实 GLM 抽取；
    因头部随 `file_source` 变化，同内容跨代不命中 LLM 抽取缓存，gen2 与 gen1 耗时接近。
 
@@ -192,7 +202,9 @@ gen1 文档 id（`doc-a6fdbc…`、`doc-12b7e8…`、`doc-08e311…`、`doc-cd16
 
 - Wiki 文章编译与 Wiki/关系过滤仍未实测（仅上传原始来源；关系只观察到 `expire` 生成的 2 条
   `source-supersedes` 行被 `unapproved_source` 丢弃）。
-- 未做故障注入（插入失败、处理超时、删除失败、失败后下一次重建重试清理）。
+- 未做故障注入（插入失败、处理超时、删除失败、失败后下一次重建的清理重试）；但轮 E 两次非故意注入的
+  429 实际验证了失败时不暴露半成品且查询被暂停（`index-paused`），只是未测试失败后下一次重建对残留清理的
+  重试，与 #150 第二条验收对齐。
 - 未验证 `top_k` 及其他查询模式（仅 `mix`）；未验证 `file_path` 以 JSON 列表而非 `<SEP>` 字符串返回时的路径。
 - 未测来源正文自身首行就是 `[lorelibrary-index] …` 时与合成头部的交互（`strip_index_header` 只按精确头部前缀去除）。
 - 未评估头部行进入 LLM 抽取对实体/关系语义的长期影响；多分块只验证到 2 个分块。
