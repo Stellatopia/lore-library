@@ -1416,8 +1416,9 @@ def test_old_vote_does_not_count_toward_a_different_live_version(files, network_
     assert service.approve_with_result(a, *source)["activated_network_ids"] == sorted([a, b])
 
 
+@pytest.mark.parametrize("approve_before_join", [False, True], ids=["join-then-vote", "vote-then-join"])
 def test_migration_preserves_historical_sources_and_a_prior_manual_vote(
-    files, network_db, tmp_path, monkeypatch
+    files, network_db, tmp_path, monkeypatch, approve_before_join
 ):
     legacy = tmp_path / "through-0005"
     legacy.mkdir()
@@ -1428,12 +1429,23 @@ def test_migration_preserves_historical_sources_and_a_prior_manual_vote(
     library = created_library(files, "legacy-shared")["id"]
     historical = uploaded(files, library, "old.md", b"ordinary historical text")
     a, b = [service.create_network(name)["id"] for name in ("old-a", "old-b")]
-    for network in (a, b):
-        service.select_library(network, library)
+    service.select_library(a, library)
     service.register_default_upload_library(a, library)
     # The pre-0006 registrar wrote per-network snapshots, without an approval-round table.
     with monkeypatch.context() as legacy_registration:
         legacy_registration.setattr(NetworkService, "_track_approval", staticmethod(lambda *args: None))
+        mixed = direct_upload(files, service, a, "mixed.md", b"one manual and one initial grant")["source"]
+        if not approve_before_join:
+            service.select_library(b, library)
+        # A 0005 confirmation of the same snapshot changed only its status, not recorded_at.
+        with network_db.admin_connect() as conn:
+            conn.execute(
+                "UPDATE public.network_source SET status = 'approved' "
+                "WHERE network_id = %s AND source_id = %s",
+                (a, mixed["id"]),
+            )
+        if approve_before_join:
+            service.select_library(b, library)
         later = uploaded(files, library, "later.md", b"pending at upgrade")
         complete = direct_upload(files, service, a, "shared.md", b"approved before upgrade")["source"]
     with network_db.admin_connect() as conn:
@@ -1454,7 +1466,21 @@ def test_migration_preserves_historical_sources_and_a_prior_manual_vote(
             a: "direct-upload",
             b: "library",
         }
+    initial_a = service.locate(a, library, source_id=mixed["id"])
+    initial_b = service.locate(b, library, source_id=mixed["id"])
+    assert (initial_a["status"], initial_a["joined_via"]) == ("approved", "direct-upload")
+    assert (initial_b["status"], initial_b["joined_via"]) == ("approved", "library")
     assert network_db.migrate() == ["0006_network_source_approval"]
+    ambiguous = (library, mixed["id"], mixed["version"])
+    assert service.source_approval(*ambiguous) == {"effective": False, "network_ids": []}
+    assert service.locate(a, library, source_id=mixed["id"]) == initial_a
+    assert service.list_pending(a) == []
+    assert {row["source_id"] for row in service.list_pending(b)} == {mixed["id"], later["id"]}
+    assert service.locate(b, library, source_id=mixed["id"]) == dict(initial_b, status="pending")
+    assert service.approve_with_result(a, *ambiguous)["activated_network_ids"] == []
+    assert service.approve_with_result(b, *ambiguous)["activated_network_ids"] == sorted([a, b])
+    assert service.source_approval(*ambiguous) == {"effective": True, "network_ids": sorted([a, b])}
+    assert service.approve_with_result(b, *ambiguous)["activated_network_ids"] == []
     old = (library, historical["id"], historical["version"])
     pending = (library, later["id"], later["version"])
     assert service.source_approval(*old) == {"effective": True, "network_ids": sorted([a, b])}

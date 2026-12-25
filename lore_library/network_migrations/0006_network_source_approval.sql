@@ -46,3 +46,10 @@ HAVING count(*) = m.required AND (bool_and(s.explicit_vote) OR bool_and(NOT s.ex
 INSERT INTO public.network_source_activation (library_id, source_id, version)
 SELECT DISTINCT library_id, source_id, version FROM public.network_source
 ON CONFLICT DO NOTHING;
+
+-- The old approve operation kept recorded_at unchanged. For an unreleased version
+-- the initial grant cannot prove a vote. Expose it in the existing pending list.
+UPDATE public.network_source s SET status = 'pending'
+  FROM public.network_source_activation a
+ WHERE (s.library_id, s.source_id, s.version) = (a.library_id, a.source_id, a.version)
+   AND a.snapshot IS NULL AND s.status = 'approved' AND NOT s.explicit_vote;
