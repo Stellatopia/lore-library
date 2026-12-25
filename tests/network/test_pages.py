@@ -11,7 +11,7 @@ import html as html_lib
 import re
 import secrets
 from contextlib import contextmanager
-from urllib.parse import quote
+from urllib.parse import quote, urlencode
 from uuid import uuid4
 
 import psycopg
@@ -1821,5 +1821,183 @@ def test_network_upload_refuses_unavailable_bound_library_without_creating_anoth
             assert [item["id"] for item in all_libraries] == [library["id"]]
             assert service.default_upload_library(network["id"])["library_id"] == library["id"]
             assert service.list_mappings(network["id"]) == []
+    finally:
+        fake.close()
+
+
+# -- acceptance: how each source joined and where its original lives (issue #460) -------
+
+
+def source_items(page, kind):
+    """The list items of one source status kind (``pending`` or ``approved``)."""
+    return re.findall(rf'<li class="{kind}-source">(.*?)</li>', page, re.S)
+
+
+def source_href(item):
+    """The unescaped address of the title link of one source item."""
+    match = re.search(r'<h3><a[^>]* href="([^"]*)"', item)
+    assert match, item
+    return html_lib.unescape(match.group(1))
+
+
+def test_network_page_distinguishes_direct_upload_and_library_sources(tmp_path, network_db):
+    assert network_db.migrate() == [
+        "0001_network",
+        "0002_network_index",
+        "0003_network_default_upload",
+        "0004_network_source_pending",
+        "0005_network_source_joined_via",
+        "0006_network_source_approval",
+    ]
+    fake = FakeLightRAG().start()
+    root, runtime = tmp_path / "libraries", tmp_path / "runtime"
+    try:
+        with files_service(root, runtime) as client:
+            service, _index = attach_network(client, network_db, fake)
+            net_a = service.create_network("origin-a")
+            net_b = service.create_network("origin-b")
+            library = create_library(client, "existing", "已有库")
+            old = upload(client, library["id"], "same.md", "# Old\n\nfrom-library-token.  \n")
+            service.select_library(net_a["id"], library["id"])
+            base_a = f"/page/networks/{net_a['id']}"
+
+            # A direct upload with the same filename goes to A's own default upload library.
+            uploaded = upload_through_page(
+                client, net_a["id"], "same.md", b"# New\n\ndirect-token.\n"
+            )
+            assert uploaded.status_code == 303, uploaded.text
+            pending_a = service.list_pending(net_a["id"])
+            assert len(pending_a) == 1
+            direct = pending_a[0]
+            upload_library = direct["library_id"]
+            assert upload_library != library["id"]
+            assert direct["joined_via"] == "direct-upload"
+            assert service.default_upload_library(net_a["id"])["library_id"] == upload_library
+            from_library = service.locate(net_a["id"], library["id"], source_id=old["id"])
+            assert from_library["joined_via"] == "library"
+            assert from_library["path"] == direct["path"]
+            assert from_library["version"] >= 1 and direct["version"] >= 1
+
+            page = client.get(base_a)
+            assert page.status_code == 200, page.text
+            pending_rows = source_items(page.text, "pending-source")
+            approved_rows = source_items(page.text, "approved-source")
+            assert len(pending_rows) == 1 and len(approved_rows) == 1
+            direct_row, library_row = pending_rows[0], approved_rows[0]
+            assert "本网直接上传" in direct_row and "从已有库加入" not in direct_row
+            assert "从已有库加入" in library_row and "本网直接上传" not in library_row
+            assert f'href="/page/libraries/{upload_library}"' in direct_row
+            assert f"来源版本 {direct['version']}" in direct_row
+            assert "same.md" in direct_row
+            assert f'href="/page/libraries/{library["id"]}"' in library_row
+            assert f"来源版本 {from_library['version']}" in library_row
+            assert "same.md" in library_row
+            assert f"path={quote(direct['path'], safe='')}" in source_href(direct_row)
+            assert f"path={quote(from_library['path'], safe='')}" in source_href(library_row)
+
+            # Each title opens the source in the library that actually holds the original.
+            direct_page = client.get(source_href(direct_row))
+            assert direct_page.status_code == 200, direct_page.text
+            assert "direct-token." in direct_page.text
+            assert "from-library-token." not in direct_page.text
+            library_page = client.get(source_href(library_row))
+            assert library_page.status_code == 200, library_page.text
+            assert "from-library-token." in library_page.text
+            assert "direct-token." not in library_page.text
+            # The upload library is marked as A's default on the page.
+            assert '<span class="badge default-upload">默认上传库</span>' in page.text
+            assert (
+                '<p class="default-upload-library">本网络的默认上传库：'
+                f'<a href="/page/libraries/{upload_library}">'
+            ) in page.text
+
+            # Approve through the pending row; both sources stay distinguishable.
+            action, approve_form = form_with(page.text, "/approve", direct["source_id"])
+            approved = post(
+                client,
+                action,
+                data={
+                    "library_id": hidden(approve_form, "library_id"),
+                    "source_id": hidden(approve_form, "source_id"),
+                    "version": hidden(approve_form, "version"),
+                },
+                follow_redirects=False,
+            )
+            assert approved.status_code == 303, approved.text
+            page = client.get(base_a)
+            assert source_items(page.text, "pending-source") == []
+            approved_rows = source_items(page.text, "approved-source")
+            assert len(approved_rows) == 2
+            direct_rows = [row for row in approved_rows if "本网直接上传" in row]
+            library_rows = [row for row in approved_rows if "从已有库加入" in row]
+            assert len(direct_rows) == 1 and len(library_rows) == 1
+            assert f"path={quote(direct['path'], safe='')}" in source_href(direct_rows[0])
+            assert source_href(direct_rows[0]) != source_href(library_rows[0])
+
+            # Refresh and a library title change keep the origin, both rows and their targets.
+            refresh_action, _refresh = form_of(page.text, f"{base_a}/refresh")
+            assert (
+                post(client, refresh_action, follow_redirects=False).status_code == 303
+            )
+            detail = client.get(f"{COLLECTION}/{library['id']}").json()
+            renamed = client.patch(
+                f"{COLLECTION}/{library['id']}",
+                json={"title": '改名库<script>alert("x")</script>'},
+                headers={"If-Match": f'"{detail["revision"]}"'},
+            )
+            assert renamed.status_code == 200, renamed.text
+            page = client.get(base_a)
+            assert page.status_code == 200, page.text
+            assert "<script>alert" not in page.text
+            assert "&lt;script&gt;alert" in page.text
+            assert "改名库" in page.text
+            approved_rows = source_items(page.text, "approved-source")
+            assert len(approved_rows) == 2
+            direct_rows = [row for row in approved_rows if "本网直接上传" in row]
+            library_rows = [row for row in approved_rows if "从已有库加入" in row]
+            assert len(direct_rows) == 1 and len(library_rows) == 1
+            assert "改名库" in library_rows[0] and "&lt;script&gt;" in library_rows[0]
+            assert f'href="/page/libraries/{upload_library}"' in direct_rows[0]
+            assert "direct-token." in client.get(source_href(direct_rows[0])).text
+            assert "from-library-token." in client.get(source_href(library_rows[0])).text
+
+            # B selects A's upload library: its source joined from an existing library, and the
+            # library is neither marked B's default nor B's direct upload.
+            service.select_library(net_b["id"], upload_library)
+            base_b = f"/page/networks/{net_b['id']}"
+            page_b = client.get(base_b)
+            assert page_b.status_code == 200, page_b.text
+            assert service.default_upload_library(net_b["id"]) is None
+            shared_b = service.locate(net_b["id"], upload_library, source_id=direct["source_id"])
+            assert shared_b["joined_via"] == "library"
+            b_approved = source_items(page_b.text, "approved-source")
+            assert len(b_approved) == 1
+            b_row = b_approved[0]
+            assert "从已有库加入" in b_row and "本网直接上传" not in b_row
+            assert f'href="/page/libraries/{upload_library}"' in b_row
+            assert f"来源版本 {shared_b['version']}" in b_row
+            assert "direct-token." in client.get(source_href(b_row)).text
+            assert '<span class="badge default-upload">默认上传库</span>' not in page_b.text
+            assert "本网络还没有默认上传库" in page_b.text
+
+            # B's own upload creates B's own default library; A's upload library stays shared.
+            own = upload_through_page(client, net_b["id"], "own.md", b"# Own\n\nb-own-token.\n")
+            assert own.status_code == 303, own.text
+            b_default = service.default_upload_library(net_b["id"])
+            assert b_default is not None and b_default["library_id"] != upload_library
+            assert service.default_upload_library(net_a["id"])["library_id"] == upload_library
+            page_b = client.get(base_b)
+            b_pending = source_items(page_b.text, "pending-source")
+            assert len(b_pending) == 1 and "本网直接上传" in b_pending[0]
+            assert f'href="/page/libraries/{b_default["library_id"]}"' in b_pending[0]
+            b_approved = source_items(page_b.text, "approved-source")
+            assert len(b_approved) == 1 and "从已有库加入" in b_approved[0]
+            assert f'href="/page/libraries/{upload_library}"' in b_approved[0]
+
+            # A's own sources and default library remain unchanged after B's uploads.
+            page_a = client.get(base_a)
+            assert len(source_items(page_a.text, "approved-source")) == 2
+            assert f'href="/page/libraries/{upload_library}"' in page_a.text
+            assert service.default_upload_library(net_a["id"])["library_id"] == upload_library
     finally:
         fake.close()

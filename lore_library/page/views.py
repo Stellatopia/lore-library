@@ -1534,6 +1534,40 @@ def adopt_confirm_page(name):
 # -- knowledge networks (issue #359) -------------------------------------------------------
 
 
+JOINED_VIA_TEXT = {"direct-upload": "本网直接上传", "library": "从已有库加入"}
+
+
+def _network_source_details(mapping, labels, prefix):
+    """How one source joined this network, which library holds its original, its file and version."""
+    library_id = mapping["library_id"]
+    library_label = labels.get(library_id, library_id)
+    path = mapping["path"]
+    title = mapping.get("title") or path
+    filename = mapping.get("filename") or path.rsplit("/", 1)[-1]
+    via = mapping.get("joined_via")
+    via_css = via if via in JOINED_VIA_TEXT else "unknown"
+    via_text = JOINED_VIA_TEXT.get(via, via or "未知")
+    view_href = view_url(library_id, path)
+    locate = _link("查看原文", view_href, css="source-locate")
+    if isinstance(filename, str) and filename.lower().endswith(".pdf"):
+        original_href = (
+            f"/page/libraries/{escape(library_id)}/sources/"
+            f"{escape(mapping['source_id'])}/original"
+        )
+        locate += "　" + _link("下载原件", original_href, css="download")
+    return (
+        f"<h3>{_link(title, view_href)}</h3>\n"
+        f'<p class="{prefix}-path source-path">{escape(path)}</p>\n'
+        f'<p class="{prefix}-file source-file">文件：{escape(filename)}</p>\n'
+        f'<p class="{prefix}-library source-library">实际库：'
+        f'{_link(library_label, f"/page/libraries/{escape(library_id)}")}</p>\n'
+        f'<p class="{prefix}-origin source-origin joined-via-{via_css}">'
+        f"加入方式：{escape(via_text)}</p>\n"
+        f'<p class="{prefix}-version source-version">来源版本 {escape(mapping["version"])}</p>\n'
+        f'<p class="{prefix}-locate source-locate">原文定位：{locate}</p>'
+    )
+
+
 def _network_source_links(sources, labels):
     """The links of the provenance of a graph node or relation, back to the original library."""
     links = []
@@ -1682,6 +1716,7 @@ def network_page(
     pending,
     status,
     *,
+    approved=(),
     index_error=None,
     upload_feedback=None,
 ):
@@ -1701,11 +1736,17 @@ def network_page(
     )
     library_rows = []
     for library in selected:
+        default_badge = (
+            ' <span class="badge default-upload">默认上传库</span>'
+            if library.get("is_default")
+            else ""
+        )
         library_rows.append(
             '<li class="network-library">'
             f'<span class="library-title">{escape(library["label"])}</span> '
             f'<span class="badge approved">已批准 {escape(library["approved"])} 篇</span> '
             f'<span class="badge pending">待审 {escape(library["pending"])} 篇</span>'
+            f"{default_badge}"
             "</li>"
         )
     libraries_listing = (
@@ -1713,6 +1754,15 @@ def network_page(
         if not library_rows
         else '<ul class="network-libraries">\n' + "\n".join(library_rows) + "\n</ul>"
     )
+    default_library = next((library for library in selected if library.get("is_default")), None)
+    if default_library is None:
+        default_line = '<p class="default-upload-library empty">本网络还没有默认上传库。</p>'
+    else:
+        href = f"/page/libraries/{escape(default_library['library_id'])}"
+        default_line = (
+            '<p class="default-upload-library">本网络的默认上传库：'
+            f'{_link(default_library["label"], href)}</p>'
+        )
     if choices:
         options = "\n".join(
             f'<option value="{escape(choice["id"])}">'
@@ -1741,12 +1791,8 @@ def network_page(
     for mapping in pending:
         pending_rows.append(
             '<li class="pending-source">'
-            f"<h3>{escape(mapping.get('title') or mapping['path'])}</h3>"
-            f'<p class="pending-path">{escape(mapping["path"])}</p>'
-            '<p class="pending-library">'
-            f"{escape(labels.get(mapping['library_id'], mapping['library_id']))}</p>"
-            f'<p class="pending-summary">{escape(mapping.get("summary") or "（没有摘要）")}</p>'
-            f'<p class="pending-version">来源版本 {escape(mapping["version"])}</p>'
+            f"{_network_source_details(mapping, labels, 'pending')}\n"
+            f'<p class="pending-summary">{escape(mapping.get("summary") or "（没有摘要）")}</p>\n'
             f'<form method="post" action="{base}/approve" class="form">\n'
             f'<input type="hidden" name="library_id" value="{escape(mapping["library_id"])}">\n'
             f'<input type="hidden" name="source_id" value="{escape(mapping["source_id"])}">\n'
@@ -1761,6 +1807,21 @@ def network_page(
             '<p class="empty">没有待审来源。</p>'
             if not pending_rows
             else '<ul class="pending-list">\n' + "\n".join(pending_rows) + "\n</ul>"
+        )
+        + "\n</section>"
+    )
+    approved_rows = [
+        '<li class="approved-source">'
+        f"{_network_source_details(mapping, labels, 'approved')}"
+        "</li>"
+        for mapping in approved
+    ]
+    approved_section = (
+        f'<section class="network-approved">\n<h2>已批准来源（{len(approved_rows)}）</h2>\n'
+        + (
+            '<p class="empty">没有已批准来源。</p>'
+            if not approved_rows
+            else '<ul class="approved-list">\n' + "\n".join(approved_rows) + "\n</ul>"
         )
         + "\n</section>"
     )
@@ -1780,9 +1841,10 @@ def network_page(
         f"{_link('查看图谱', f'{base}/graph')}</p>\n"
         f"{search}\n"
         '<section class="network-libraries-section">\n<h2>关联库</h2>\n'
-        f"{libraries_listing}\n{add_library}\n{refresh}\n</section>\n"
+        f"{libraries_listing}\n{default_line}\n{add_library}\n{refresh}\n</section>\n"
         f"{_network_upload_section(base, upload_feedback)}\n"
         f"{pending_section}\n"
+        f"{approved_section}\n"
         '<section class="network-index">\n<h2>索引更新</h2>\n'
         f"{_network_index_summary(status, index_error)}\n{rebuild}\n</section>"
     )
