@@ -27,6 +27,8 @@ PROBLEMS = {
     "storage-failure": (503, "Storage failure"),
     "invalid-source-state": (409, "Invalid source state"),
     "remove-blocked": (409, "Remove blocked"),
+    "library-referenced": (409, "Library still referenced by a knowledge network"),
+    "default-upload-library": (409, "Default upload library of a knowledge network"),
     "revision-not-found": (404, "Revision not found"),
     "path-not-found": (404, "Path not found"),
 }
