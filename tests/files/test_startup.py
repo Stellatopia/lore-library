@@ -28,6 +28,7 @@ from files.files_tools import (
     service_environment,
     through_link,
 )
+from lore_library.config import DEFAULT_NETWORK_MAX_HOPS, NETWORK_MAX_HOPS_VARIABLE
 from lore_library.files_api import OpenLibraries, StartupRefused, served_contract
 from lore_library.library_hub import LibraryHub
 
@@ -177,6 +178,11 @@ UNSTARTABLE = [
     ("symbolic-link", through_link, {}),
     ("hub-misconfigured", not_a_root, {}),
     ("LORE_LIBRARY_RUNTIME_DIR is required", empty, {"LORE_LIBRARY_RUNTIME_DIR": None}),
+    (
+        "LORE_LIBRARY_NETWORK_MAX_HOPS is one whole number from 0 to 3",
+        empty,
+        {"LORE_LIBRARY_NETWORK_MAX_HOPS": "-1"},
+    ),
 ]
 
 
@@ -188,6 +194,64 @@ def test_the_process_refuses_to_start_and_says_why(tmp_path, reason, make_root, 
     before = snapshot(root)
     assert_refused(run_service(configured(tmp_path, root=root, **changes)), reason)
     assert snapshot(root) == before  # a refused start adds nothing to the library root
+
+
+@pytest.mark.parametrize(
+    ("given", "expected"),
+    [(None, DEFAULT_NETWORK_MAX_HOPS), ("0", 0), ("1", 1), ("3", 3)],
+    ids=["default", "zero", "custom-one", "custom-three"],
+)
+def test_the_network_max_hops_setting_is_fixed_at_startup(monkeypatch, tmp_path, given, expected):
+    if given is None:
+        monkeypatch.delenv(NETWORK_MAX_HOPS_VARIABLE, raising=False)
+    else:
+        monkeypatch.setenv(NETWORK_MAX_HOPS_VARIABLE, given)
+    with service(monkeypatch, tmp_path) as client:
+        assert client.app.state.settings.network_max_hops == expected
+
+
+def test_changing_the_network_max_hops_environment_after_startup_does_not_change_the_instance(
+    monkeypatch, tmp_path
+):
+    monkeypatch.setenv(NETWORK_MAX_HOPS_VARIABLE, "1")
+    with service(monkeypatch, tmp_path) as client:
+        assert client.app.state.settings.network_max_hops == 1
+        monkeypatch.setenv(NETWORK_MAX_HOPS_VARIABLE, "0")
+        assert client.app.state.settings.network_max_hops == 1
+
+
+@pytest.mark.parametrize(
+    "given",
+    ["", " ", " 1", "1 ", "two", "-1", "1.0", "0x2", "4", "١"],
+    ids=[
+        "empty",
+        "space",
+        "leading-space",
+        "trailing-space",
+        "word",
+        "negative",
+        "float",
+        "hex",
+        "over",
+        "non-ascii",
+    ],
+)
+def test_an_invalid_network_max_hops_setting_refuses_the_start(monkeypatch, tmp_path, given):
+    monkeypatch.setenv(NETWORK_MAX_HOPS_VARIABLE, given)
+    with pytest.raises(StartupRefused, match=NETWORK_MAX_HOPS_VARIABLE):
+        with service(monkeypatch, tmp_path):
+            pytest.fail("the service started")
+
+
+def test_a_personal_library_starts_without_lightrag_and_uses_the_default_network_hops(monkeypatch, tmp_path):
+    for name in (
+        "LORE_LIBRARY_LIGHTRAG_URL",
+        "LORE_LIBRARY_LIGHTRAG_KEY_COMMAND",
+    ):
+        monkeypatch.delenv(name, raising=False)
+    with service(monkeypatch, tmp_path) as client:
+        assert client.get("/openapi.json").status_code == 200
+        assert client.app.state.settings.network_max_hops == DEFAULT_NETWORK_MAX_HOPS
 
 
 def test_the_process_refuses_to_start_while_another_holds_the_lock_of_its_root(tmp_path):

@@ -114,6 +114,7 @@ def started(
     libraries,
     max_upload_bytes=None,
     page_context_pages=None,
+    network_max_hops=None,
     model=None,
     hooks=None,
     qmd=None,
@@ -133,8 +134,8 @@ def started(
     (``app.state.hooks``; ``None`` is two empty implementations). All of it is closed when the
     service stops.
 
-    ``root``, ``runtime_dir`` and ``max_upload_bytes`` replace what the environment says, for a
-    test.
+    ``root``, ``runtime_dir``, ``max_upload_bytes``, ``page_context_pages`` and
+    ``network_max_hops`` replace what the environment says, for a test.
     """
     try:
         settings = Settings.from_env(
@@ -143,6 +144,7 @@ def started(
             runtime_dir=runtime_dir,
             max_upload_bytes=max_upload_bytes,
             page_context_pages=page_context_pages,
+            network_max_hops=network_max_hops,
         )
     except ValueError as error:
         refuse(str(error))
