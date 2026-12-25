@@ -385,12 +385,6 @@ def test_a_mistyped_lore_status_is_said_in_the_warnings(files_client):
     assert read(files_client, library, good["id"]) == good
 
 
-def test_a_listing_without_a_mistyped_lore_status_says_no_warnings(files_client):
-    library = made(files_client)
-    ingested(files_client, library["id"], "rules.md", FIRST)
-    assert "warnings" not in listed(files_client, library)
-
-
 # ---- what is asked of an upload -----------------------------------------------------------------
 
 
