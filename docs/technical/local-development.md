@@ -138,7 +138,10 @@ with `tools/local_acceptance.py`; see [Local full acceptance](#local-full-accept
 `tools/test-selection.toml` maps source paths to test files, lists the paths that explicitly
 select every non-model test, declares documentation-only changes and their doc checks, holds
 the fixed smoke set for upload -> compile -> relations -> search -> ask, and binds the
-`[acceptance]` required tests for the full acceptance entry.
+`[acceptance]` required tests for the full acceptance entry. `[callers].narrow` lists private
+implementation modules whose ordinary edits keep their direct mapping and explicit related
+regressions but do not expand to the mapped tests of every direct importer; deleting or renaming
+them still expands the old importers.
 
 Select and run the tests of a commit range (the right side is `HEAD` or the given commit):
 
@@ -170,9 +173,12 @@ reason is printed. Real-model tests are never selected.
 Exit codes: `0` a valid selection was produced (with `--run`, tests or doc checks passed),
 `1` the selected tests or doc checks failed, `2` usage/map/git error, `3` some changed file has
 no corresponding test in the map (the files are listed), `4` no changes in the range or nothing
-was selected. Codes `3` and `4` are never a pass. `--only-under PREFIX` keeps only selected
-tests below that prefix (used by the files-storage job); an empty filtered subset is skipped.
-`--list-file FILE` writes the selected tests one per line for CI.
+was selected. Codes `3` and `4` are never a pass. `--only-under PREFIX` and
+`--exclude-under PREFIX` partition the same selection into two disjoint groups: the
+files-storage job runs only `tests/files`, the other job runs the remaining selected tests. An
+empty group is reported as not run (`未执行`) and is never counted as a test pass; a failed
+selection (codes `2`–`4`) still fails both groups. `--list-file FILE` writes the selected tests
+one per line for CI.
 
 ## Local full acceptance
 
