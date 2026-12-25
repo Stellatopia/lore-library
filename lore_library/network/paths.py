@@ -1,4 +1,4 @@
-"""One explicit step out of a confirmed concept (issue #421).
+"""Explicit relation steps and bounded shortest paths out of confirmed concepts (issues #421, #422).
 
 A read-only lookup over the relations the caller has already verified. Each relation is shaped like
 a ``concept-relation`` row of ``lore/relations.jsonl`` with the resolved identities the upstream
@@ -9,9 +9,10 @@ at least one evidence entry carrying ``source_id``, ``path`` and an original lin
 ``start_line``-``end_line``; endpoint provenance, another relation's evidence, or a same-named
 concept with a different identifier never fills an edge in.
 
-Directions are preserved as the original relation wrote them. This module reads no library, builds
-no index, merges no entities across libraries, recurses nowhere, and calls no HTTP endpoint, model
-or page.
+``one_hop`` reads one explicit step; ``shortest_paths`` walks those same steps layer by layer under
+a hop ceiling, an expansion budget and a result budget. Directions are preserved as the original
+relation wrote them. This module reads no library, builds no index, merges no entities across
+libraries, recurses nowhere, and calls no HTTP endpoint, model or page.
 """
 
 from collections.abc import Iterable, Mapping
@@ -70,6 +71,137 @@ def one_hop(start_id, relations):
         else:
             existing["evidence"] = _join_evidence(existing["evidence"], step["evidence"])
     return list(steps.values())
+
+
+def shortest_paths(start_ids, relations, *, max_hops, expansion_budget, result_budget):
+    """Shortest explicit paths from the hit starts under hop and work budgets (issue #422).
+
+    ``start_ids`` are the resolved identifiers of the hit concepts in preference order; duplicates
+    are folded. ``relations`` are the resolved relation mappings ``one_hop`` accepts. ``max_hops``
+    is the validated non-negative hop ceiling (its service upper bound is checked by the caller).
+    ``expansion_budget`` bounds the outgoing candidate relations actually checked while expanding
+    nodes; ``result_budget`` bounds the returned path entries. A negative or non-integer budget or
+    hop ceiling, or an invalid start list, raises ``ValueError``.
+
+    Paths are found layer by layer from all starts together, so a target reached by any start in
+    the fewest hops is kept once. Ties keep the first discovery in stable order: starts in input
+    order, then relations in input order. A 0-hop entry is the start itself with an empty path and
+    expands nothing. Each path edge keeps the direction, relation fields, qualifiers and merged
+    deduplicated evidence of ``one_hop``. Cycles, repeated edges and repeated starts terminate.
+
+    The result is ``{"paths", "checked_candidates", "truncated", "truncated_by"}``: ``paths``
+    entries are ``{"start_id", "target_id", "hops", "path"}`` where ``path`` is the ordered edge
+    sequence from ``start_id`` to ``target_id``; ``checked_candidates`` is the number of outgoing
+    candidate relations actually examined. If either budget stops the search before it finishes,
+    ``truncated`` is true and ``truncated_by`` names the first exhausted budget
+    (``"expansion_budget"`` or ``"result_budget"``); otherwise they are false and ``None``.
+    """
+    starts = _start_ids(start_ids)
+    _limit(max_hops, "max_hops")
+    _limit(expansion_budget, "expansion_budget")
+    _limit(result_budget, "result_budget")
+    result = {"paths": [], "checked_candidates": 0, "truncated": False, "truncated_by": None}
+    paths = result["paths"]
+    seen = set()
+    frontier = []
+    for start_id in starts:
+        if len(paths) >= result_budget:
+            _cut(result, "result_budget")
+            return result
+        seen.add(start_id)
+        paths.append({"start_id": start_id, "target_id": start_id, "hops": 0, "path": []})
+        frontier.append((start_id, start_id, []))
+    if max_hops == 0 or not frontier:
+        return result
+    grouped = _by_subject(relations) if _is_iterable(relations) else {}
+    depth = 0
+    while frontier and depth < max_hops:
+        next_frontier = []
+        for node_id, start_id, parent_path in frontier:
+            remaining = expansion_budget - result["checked_candidates"]
+            steps, checked, cut = _outgoing(node_id, grouped.get(node_id, ()), remaining)
+            result["checked_candidates"] += checked
+            if cut:
+                _cut(result, "expansion_budget")
+            for step in steps:
+                target_id = step["object_id"]
+                if target_id in seen:
+                    continue
+                if len(paths) >= result_budget:
+                    _cut(result, "result_budget")
+                    return result
+                seen.add(target_id)
+                path = parent_path + [step]
+                paths.append({"start_id": start_id, "target_id": target_id, "hops": depth + 1, "path": path})
+                if depth + 1 < max_hops and not cut:
+                    next_frontier.append((target_id, start_id, path))
+            if cut:
+                return result
+        frontier = next_frontier
+        depth += 1
+    return result
+
+
+def _start_ids(start_ids):
+    """The distinct, non-empty start identifiers in input order, or ``ValueError``."""
+    if not _is_iterable(start_ids):
+        raise ValueError("start_ids must be an iterable of non-empty identifiers")
+    starts, seen = [], set()
+    for start_id in start_ids:
+        if not _text(start_id):
+            raise ValueError("start_ids must contain non-empty identifiers")
+        if start_id not in seen:
+            seen.add(start_id)
+            starts.append(start_id)
+    return starts
+
+
+def _limit(value, name):
+    if not isinstance(value, int) or isinstance(value, bool) or value < 0:
+        raise ValueError(f"{name} must be a non-negative whole number")
+
+
+def _cut(result, cause):
+    if not result["truncated"]:
+        result["truncated"] = True
+        result["truncated_by"] = cause
+
+
+def _is_iterable(value):
+    return isinstance(value, Iterable) and not isinstance(value, (str, bytes, bytearray, Mapping))
+
+
+def _by_subject(relations):
+    """Raw candidate relations grouped by their literal subject identifier, in input order."""
+    grouped = {}
+    for relation in relations:
+        if not isinstance(relation, Mapping):
+            continue
+        subject_id = relation.get("subject_id")
+        if _text(subject_id):
+            grouped.setdefault(subject_id, []).append(relation)
+    return grouped
+
+
+def _outgoing(node_id, relations, remaining):
+    """The node's outgoing steps and how many candidate relations were checked in the budget."""
+    steps = {}
+    checked = 0
+    for relation in relations:
+        if checked >= remaining:
+            return list(steps.values()), checked, True
+        checked += 1
+        found = one_hop(node_id, [relation])
+        if not found:
+            continue
+        step = found[0]
+        key = _edge_key(step)
+        existing = steps.get(key)
+        if existing is None:
+            steps[key] = step
+        else:
+            existing["evidence"] = _join_evidence(existing["evidence"], step["evidence"])
+    return list(steps.values()), checked, False
 
 
 def _step(relation, start_id):

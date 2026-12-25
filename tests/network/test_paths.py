@@ -1,12 +1,17 @@
-"""One explicit step out of a confirmed concept (issue #421).
+"""Explicit steps and bounded shortest paths (issues #421, #422).
 
 Pure synthetic inputs only: no library, database, index, HTTP endpoint or model is opened or
-called. Every assertion goes through the public ``one_hop`` entry of ``lore_library.network.paths``.
+called. Every assertion goes through the public ``one_hop`` or ``shortest_paths`` entry of
+``lore_library.network.paths``.
 """
 
 from __future__ import annotations
 
-from lore_library.network.paths import one_hop
+import pytest
+
+from lore_library.network.paths import one_hop, shortest_paths
+
+A, B, C, D = "lib:甲", "lib:乙", "lib:丙", "lib:丁"
 
 
 def evidence(source_id="sha-a", path="raw/articles/notes.md", start_line=3, end_line=4, **extra):
@@ -278,3 +283,202 @@ def test_direction_is_not_reversed():
     assert steps[0]["object_id"] == "lib:丙"
     assert steps[0]["verb"] == "feeds"
     assert one_hop("lib:丙", relations) == []
+
+
+def edge(subject_id, object_id, **extra):
+    return relation(
+        subject_id=subject_id,
+        object_id=object_id,
+        subject=subject_id,
+        object=object_id,
+        **extra,
+    )
+
+
+def test_shortest_paths_cover_zero_to_three_hops_without_skipping_a_step():
+    relations = [edge(A, B), edge(B, C), edge(C, D)]
+
+    for max_hops, targets in [(0, [A]), (1, [A, B]), (2, [A, B, C]), (3, [A, B, C, D])]:
+        result = shortest_paths([A], relations, max_hops=max_hops, expansion_budget=100, result_budget=100)
+
+        assert [item["target_id"] for item in result["paths"]] == targets
+        assert [item["hops"] for item in result["paths"]] == list(range(len(targets)))
+        assert result["checked_candidates"] == max_hops
+        assert result["truncated"] is False
+        assert result["truncated_by"] is None
+
+    full = shortest_paths([A], relations, max_hops=3, expansion_budget=100, result_budget=100)
+    path = full["paths"][-1]["path"]
+    assert [item["subject_id"] for item in path] == [A, B, C]
+    assert [item["object_id"] for item in path] == [B, C, D]
+    assert all(item["evidence"] for item in path)
+
+
+def test_a_shortcut_sets_the_shorter_hop_count_and_never_invents_a_direct_edge():
+    relations = [edge(A, B), edge(B, C), edge(C, D), edge(B, D, verb="feeds")]
+
+    result = shortest_paths([A], relations, max_hops=3, expansion_budget=100, result_budget=100)
+    by_target = {item["target_id"]: item for item in result["paths"]}
+
+    assert by_target[D]["hops"] == 2
+    assert [item["subject_id"] for item in by_target[D]["path"]] == [A, B]
+    assert [item["object_id"] for item in by_target[D]["path"]] == [B, D]
+    assert by_target[D]["path"][-1]["verb"] == "feeds"
+    assert by_target[C]["hops"] == 2
+    assert all(
+        (item["subject_id"], item["object_id"]) != (A, D) for path in result["paths"] for item in path["path"]
+    )
+    assert result["checked_candidates"] == 4
+
+
+def test_multiple_starts_take_the_nearest_and_keep_input_order_on_ties():
+    first, second = "lib:起一", "lib:起二"
+    tie, near, relay = "lib:并", "lib:近", "lib:中"
+    relations = [
+        edge(first, relay),
+        edge(relay, near),
+        edge(second, near),
+        edge(first, tie),
+        edge(second, tie),
+        edge(second, near),
+    ]
+
+    result = shortest_paths(
+        [first, second, first], relations, max_hops=2, expansion_budget=100, result_budget=100
+    )
+
+    assert [(item["target_id"], item["start_id"], item["hops"]) for item in result["paths"]] == [
+        (first, first, 0),
+        (second, second, 0),
+        (relay, first, 1),
+        (tie, first, 1),
+        (near, second, 1),
+    ]
+    assert result["checked_candidates"] == 6
+    assert result["truncated"] is False
+
+
+def test_cycles_duplicate_edges_and_repeated_starts_terminate():
+    duplicate_one = edge(A, B, evidence_list=[evidence(path="raw/one.md", source_id="sha-1")])
+    duplicate_two = edge(A, B, evidence_list=[evidence(path="raw/two.md", source_id="sha-2")])
+    relations = [duplicate_one, duplicate_two, edge(B, A), edge(B, C), edge(C, B), edge(C, C)]
+
+    result = shortest_paths([A, A], relations, max_hops=10, expansion_budget=100, result_budget=100)
+
+    assert [(item["target_id"], item["hops"]) for item in result["paths"]] == [
+        (A, 0),
+        (B, 1),
+        (C, 2),
+    ]
+    assert [entry["source_id"] for entry in result["paths"][1]["path"][0]["evidence"]] == [
+        "sha-1",
+        "sha-2",
+    ]
+    assert result["checked_candidates"] == 6
+    assert result["truncated"] is False
+    assert result["truncated_by"] is None
+
+
+def test_zero_hops_does_not_expand_or_read_relations():
+    class UnreadableRelations:
+        def __iter__(self):
+            raise AssertionError("a 0-hop search must not read relations")
+
+    result = shortest_paths([A], UnreadableRelations(), max_hops=0, expansion_budget=0, result_budget=1)
+
+    assert result == {
+        "paths": [{"start_id": A, "target_id": A, "hops": 0, "path": []}],
+        "checked_candidates": 0,
+        "truncated": False,
+        "truncated_by": None,
+    }
+
+
+def test_high_branching_stops_at_the_expansion_budget_without_enumerating_all_edges():
+    root = "lib:根"
+    relations = [edge(root, f"lib:叶{n}") for n in range(60)]
+    relations.append(edge("lib:叶0", "lib:孙"))
+
+    result = shortest_paths([root], relations, max_hops=2, expansion_budget=7, result_budget=1000)
+
+    assert result["checked_candidates"] == 7
+    assert result["truncated"] is True
+    assert result["truncated_by"] == "expansion_budget"
+    assert len(result["paths"]) == 8
+    assert [item["target_id"] for item in result["paths"]] == [root] + [f"lib:叶{n}" for n in range(7)]
+    assert "lib:孙" not in [item["target_id"] for item in result["paths"]]
+
+    enough = shortest_paths([root], relations[:7], max_hops=1, expansion_budget=7, result_budget=1000)
+    assert enough["checked_candidates"] == 7
+    assert len(enough["paths"]) == 8
+    assert enough["truncated"] is False
+    assert enough["truncated_by"] is None
+
+
+def test_result_budget_caps_returned_paths_and_marks_result_truncation():
+    relations = [edge(A, B), edge(A, C), edge(A, D)]
+
+    capped = shortest_paths([A], relations, max_hops=1, expansion_budget=100, result_budget=2)
+
+    assert [item["target_id"] for item in capped["paths"]] == [A, B]
+    assert capped["checked_candidates"] <= 100
+    assert capped["truncated"] is True
+    assert capped["truncated_by"] == "result_budget"
+
+    exact = shortest_paths([A], relations, max_hops=1, expansion_budget=100, result_budget=4)
+    assert [item["target_id"] for item in exact["paths"]] == [A, B, C, D]
+    assert exact["truncated"] is False
+    assert exact["truncated_by"] is None
+
+    starts_capped = shortest_paths([A, B], [], max_hops=1, expansion_budget=100, result_budget=1)
+    assert [item["target_id"] for item in starts_capped["paths"]] == [A]
+    assert starts_capped["truncated"] is True
+    assert starts_capped["truncated_by"] == "result_budget"
+    assert starts_capped["checked_candidates"] == 0
+
+
+def test_refused_edges_are_checked_but_not_returned():
+    relations = [relation(evidence_list=[])]
+
+    result = shortest_paths([A], relations, max_hops=2, expansion_budget=10, result_budget=10)
+
+    assert [item["target_id"] for item in result["paths"]] == [A]
+    assert result["checked_candidates"] == 1
+    assert result["truncated"] is False
+
+
+@pytest.mark.parametrize("limit", [-1, 1.5, True, "2", None])
+def test_negative_or_non_integer_limits_are_rejected(limit):
+    with pytest.raises(ValueError):
+        shortest_paths([A], [], max_hops=limit, expansion_budget=5, result_budget=5)
+    with pytest.raises(ValueError):
+        shortest_paths([A], [], max_hops=3, expansion_budget=limit, result_budget=5)
+    with pytest.raises(ValueError):
+        shortest_paths([A], [], max_hops=3, expansion_budget=5, result_budget=limit)
+
+
+@pytest.mark.parametrize("start_ids", ["lib:甲", ["", A], [1], None, {"a": "b"}])
+def test_invalid_start_ids_are_rejected(start_ids):
+    with pytest.raises(ValueError):
+        shortest_paths(start_ids, [], max_hops=1, expansion_budget=1, result_budget=1)
+
+
+def test_empty_starts_and_unrelated_or_malformed_relations_have_clear_results():
+    assert shortest_paths([], [edge(A, B)], max_hops=3, expansion_budget=10, result_budget=10) == {
+        "paths": [],
+        "checked_candidates": 0,
+        "truncated": False,
+        "truncated_by": None,
+    }
+    no_relations = shortest_paths([A], [], max_hops=3, expansion_budget=10, result_budget=10)
+    assert no_relations == {
+        "paths": [{"start_id": A, "target_id": A, "hops": 0, "path": []}],
+        "checked_candidates": 0,
+        "truncated": False,
+        "truncated_by": None,
+    }
+    assert (
+        shortest_paths([A], "not-relations", max_hops=3, expansion_budget=10, result_budget=10)
+        == no_relations
+    )
+    assert shortest_paths([A], [None, "x"], max_hops=3, expansion_budget=10, result_budget=10) == no_relations
