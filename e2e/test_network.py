@@ -274,8 +274,12 @@ def test_home_dialog_selects_libraries_by_at_or_name_and_asks_the_user_when_uncl
             assert page.locator(".error-kind").inner_text() == "错误种类：scope-mixed"
             assert page.locator("section.home-answer").count() == 0
             _ask_home(page, target, f"#net-one #net-two {QUESTION}")
-            page.wait_for_selector("section.error", timeout=_ms())
-            assert page.locator(".error-kind").inner_text() == "错误种类：scope-too-many-networks"
+            page.wait_for_selector("section.scope-chooser", timeout=_ms())
+            chooser_text = page.locator("section.scope-chooser").inner_text()
+            assert "没有找到知识网" in chooser_text
+            assert "#net-one" in chooser_text and "#net-two" in chooser_text
+            assert page.locator("section.home-answer").count() == 0
+            assert page.locator(".run-id").count() == 0
     except BaseException as error:
         if isinstance(error, (KeyboardInterrupt, SystemExit)):
             raise
@@ -338,7 +342,7 @@ def test_home_dialog_asks_one_knowledge_network_on_a_configured_service(target, 
     if rebuild.count() == 0:
         pytest.skip("知识网管理页没有重建入口（LightRAG 不可用），网络检索场景未到达")
     with page.expect_navigation(timeout=target.compile_timeout_s * 1000):
-        rebuild.click()
+        rebuild.click(no_wait_after=True)
     page.wait_for_selector("text=索引已就绪", timeout=_ms())
     assert page.url == f"{target.base_url}/page/networks/{network_id}"
 
@@ -378,3 +382,23 @@ def test_home_dialog_asks_one_knowledge_network_on_a_configured_service(target, 
     _check_layout(page)
     check_answer_facts(page.locator(".chat-answer .answer").inner_text(), label="知识网自然语言答案")
     assert page.locator("ul.references li.reference").count() >= 1
+
+    # Two existing networks are refused; an unknown network name is not treated as a scope.
+    second_name = f"other net {token}"
+    page.goto(f"{target.base_url}/page/networks", wait_until="load")
+    page.get_by_label("名字").fill(second_name)
+    page.get_by_role("button", name="新建知识网", exact=True).click()
+    page.wait_for_url(re.compile(r"/page/networks/[0-9a-fA-F-]{36}$"), timeout=_ms())
+    assert second_name in page.locator("main").inner_text()
+    _ask_home(page, target, f'#"{network_name}" #"{second_name}" {QUESTION}')
+    page.wait_for_selector("section.error", timeout=_ms())
+    assert page.locator(".error-kind").inner_text() == "错误种类：scope-too-many-networks"
+    assert page.locator("section.home-answer").count() == 0
+    assert page.locator(".run-id").count() == 0
+    unknown = f"no-such-{token}"
+    _ask_home(page, target, f"#{unknown} {QUESTION}")
+    page.wait_for_selector("section.scope-chooser", timeout=_ms())
+    chooser_text = page.locator("section.scope-chooser").inner_text()
+    assert "没有找到知识网" in chooser_text and f"#{unknown}" in chooser_text
+    assert page.locator("section.home-answer").count() == 0
+    assert page.locator(".run-id").count() == 0
