@@ -41,7 +41,7 @@ from lore_library.files_api import (
     update_library_at,
     upload_byte_limit,
 )
-from lore_library.files_ask import ask_route
+from lore_library.files_ask import ask_libraries_route, ask_route
 from lore_library.files_compile import (
     CompileScope,
     compile_library,
@@ -70,8 +70,9 @@ from lore_library.library_git import LibraryError
 from lore_library.network import graph as network_graph
 from lore_library.network.lightrag import LightRAGError
 from lore_library.network.page_runtime import NetworkRuntime
+from lore_library.network.query import NetworkQueryService
 from lore_library.network.service import NetworkError
-from lore_library.page import render, views
+from lore_library.page import home_scope, render, views
 from lore_library.problems import Problem
 from lore_library.source_view import SourceFileError, make_raw_source
 
@@ -533,12 +534,48 @@ def libraries_page_data(hub, open_libraries):
     return items, warnings, archived, archived_warnings
 
 
-@pages.get("/page/libraries")
-async def libraries(request: Request):
+def home_scope_records(hub, runtime):
+    """The active libraries and the knowledge networks the home dialog can select."""
+    try:
+        records, _warnings = hub.libraries("active")
+    except LibraryError:
+        records = []
+    libraries = [
+        {"id": record["id"], "name": record["name"], "title": record.get("title") or record["name"]}
+        for record in records
+    ]
+    networks = []
+    if runtime is not None:
+        try:
+            networks = [
+                {"id": network["id"], "name": network["name"]} for network in runtime.service.list_networks()
+            ]
+        except NetworkError:
+            networks = []
+    return libraries, networks
+
+
+async def render_home(request: Request, *, message=None, exchange=None, chooser=None, **extra):
     state = request.app.state
     items, warnings, archived, archived_warnings = await run_in_threadpool(
         libraries_page_data, state.hub, state.libraries
     )
+    return html(
+        views.libraries_page(
+            items,
+            warnings,
+            archived=archived,
+            archived_warnings=archived_warnings,
+            message=message,
+            exchange=exchange,
+            chooser=chooser,
+            **extra,
+        )
+    )
+
+
+@pages.get("/page/libraries")
+async def libraries(request: Request):
     network = None
     network_id = request.query_params.get("network")
     if network_id:
@@ -548,16 +585,108 @@ async def libraries(request: Request):
                 network = await run_in_threadpool(runtime.service.get_network, network_id)
             except NetworkError:
                 network = None
-    return html(
-        views.libraries_page(
-            items,
-            warnings,
-            archived=archived,
-            archived_warnings=archived_warnings,
-            preselected_network=network,
-            pending_query=request.query_params.get("query") or "",
-        )
+    return await render_home(
+        request,
+        preselected_network=network,
+        pending_query=request.query_params.get("query") or "",
     )
+
+
+def _home_question(raw):
+    question = (raw or "").strip()
+    if not 1 <= len(question) <= 2000 or "\0" in question:
+        raise Problem("invalid-input", detail="问题需要 1 到 2000 个字符")
+    try:
+        question.encode("utf-8")
+    except UnicodeError:
+        raise Problem("invalid-input", detail="问题不是有效的文字") from None
+    return question
+
+
+def _scope_refusal(error):
+    return html(views.error_page(422, error.kind, error.detail), 422)
+
+
+def _scope_violation(body, allowed):
+    """The first reference or article outside the selected scope, or ``None``."""
+    for key in ("references", "articles", "evidence"):
+        for entry in body.get(key) or []:
+            if isinstance(entry, dict) and entry.get("library_id") not in allowed:
+                return entry.get("library_id")
+    return None
+
+
+@pages.post("/page/ask")
+async def home_ask_page(request: Request):
+    """The home dialog (issue #360): resolve @library, #network or a natural-language name, ask
+    that scope and render the exchange. An unclear scope only offers choices; nothing is searched
+    until the scope is one or two libraries or one network."""
+    form = await form_text(request)
+    state = request.app.state
+    runtime = await run_in_threadpool(network_runtime, request)
+    libraries, networks = await run_in_threadpool(home_scope_records, state.hub, runtime)
+    if "scope" in form:
+        question = _home_question(form.get("question") or "")
+        try:
+            selected = home_scope.resolve_choice(form.get("scope") or "", libraries, networks)
+        except home_scope.ScopeError as error:
+            return _scope_refusal(error)
+        message = ""
+    else:
+        message = form.get("message") or ""
+        if not message.strip():
+            raise Problem("invalid-input", detail="请输入问题")
+        try:
+            outcome = home_scope.parse_message(message, libraries, networks)
+        except home_scope.ScopeError as error:
+            return _scope_refusal(error)
+        question = _home_question(outcome.question)
+        if outcome.selected is None:
+            chooser = {
+                "message": outcome.message,
+                "candidates": outcome.candidates,
+                "question": question,
+            }
+            return await render_home(request, message=message, chooser=chooser)
+        selected = outcome.selected
+    if selected.kind == "libraries":
+        values = {"question": question, "library_ids": list(selected.ids)}
+        body = await ask_libraries_route(request, values)
+        allowed = set(selected.ids)
+        titles = {item["id"]: item["title"] or item["name"] for item in libraries}
+        scope_label = "个人库 " + "、".join(selected.labels)
+    else:
+        network_id = selected.ids[0]
+        if runtime is None:
+            return network_unavailable()
+        if runtime.index is None:
+            return html(
+                views.error_page(
+                    503,
+                    "lightrag-unconfigured",
+                    runtime.lightrag_error or "LightRAG 未配置",
+                ),
+                503,
+            )
+        selected_records = await run_in_threadpool(runtime.service.list_libraries, network_id)
+        allowed = {item["library_id"] for item in selected_records}
+        query = NetworkQueryService(
+            runtime.service.conninfo,
+            state.libraries,
+            runtime.index.lightrag,
+            model=state.model,
+        )
+        body = await run_in_threadpool(query.ask, network_id, question)
+        titles = await run_in_threadpool(library_labels, state.hub, allowed)
+        scope_label = "知识网 " + selected.labels[0]
+    leaked = _scope_violation(body, allowed)
+    if leaked is not None:
+        return html(
+            views.error_page(502, "cross-scope-result", f"回答包含所选范围之外的库：{leaked}"),
+            502,
+        )
+    exchange = {"scope_label": scope_label, "question": question, "body": body, "titles": titles}
+    return await render_home(request, message="", exchange=exchange)
 
 
 @pages.get("/page/libraries/adopt")

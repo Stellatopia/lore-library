@@ -387,6 +387,8 @@
   "tests/files/test_pages_sources.py",
   "tests/files/test_pages_versions.py",
   "tests/files/test_startup.py",
+  "tests/network/test_home.py",
+  "tests/network/test_pages.py",
 ]
 
 # -- browser scenario -------------------------------------------------------------
@@ -510,11 +512,7 @@
   "tests/network/test_rebuild.py",
   "tests/network/test_query.py",
   "tests/network/test_pages.py",
-  "tests/network/test_lightrag_probe.py",
-]
-
-"lore_library/network.py" = [
-  "tests/network/test_membership.py",
+  "tests/network/test_home.py",
   "tests/network/test_lightrag_probe.py",
 ]
 
