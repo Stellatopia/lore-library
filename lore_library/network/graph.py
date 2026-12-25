@@ -121,7 +121,6 @@ def assemble_graph(documents, mappings, payload):
         ]
 
     nodes = []
-    node_sources = {}
     for raw in payload["nodes"]:
         properties = raw["properties"]
         sources = provenance(properties)
@@ -140,7 +139,6 @@ def assemble_graph(documents, mappings, payload):
             "sources": _sources(sources),
         }
         nodes.append(node)
-        node_sources[raw["id"]] = node["sources"]
     nodes.sort(key=lambda node: (node["name"].lower(), node["id"]))
     names = {node["id"]: node["name"] for node in nodes}
 
@@ -151,21 +149,8 @@ def assemble_graph(documents, mappings, payload):
             continue
         properties = raw["properties"]
         documents = provenance(properties)
-        if documents:
-            sources = _sources(documents)
-        else:
-            sources = []
-            seen = set()
-            for candidate in node_sources[source] + node_sources[target]:
-                key = (
-                    candidate["library_id"],
-                    candidate["kind"],
-                    candidate["path"],
-                    candidate["source_id"],
-                )
-                if key not in seen:
-                    seen.add(key)
-                    sources.append(candidate)
+        if not documents:
+            continue
         edges.append(
             {
                 "source": source,
@@ -173,7 +158,7 @@ def assemble_graph(documents, mappings, payload):
                 "description": _display_text(properties.get("description")),
                 "keywords": _display_text(properties.get("keywords")),
                 "weight": properties.get("weight"),
-                "sources": sources,
+                "sources": _sources(documents),
             }
         )
 
