@@ -1,0 +1,595 @@
+"""Knowledge network membership and PostgreSQL source mapping (issue #149).
+
+Real PostgreSQL (a temporary database and least-privilege login per test, made over the test
+migration authority) and real ``files`` storage in temporary directories. Two synthetic libraries
+carry same-named files, a byte-identical glossary and a hand-written Wiki article with a relation.
+No model, LightRAG or production data is used.
+"""
+
+from __future__ import annotations
+
+import secrets
+from contextlib import contextmanager
+from datetime import date
+from urllib.parse import quote
+from uuid import uuid4
+
+import psycopg
+import pytest
+from fastapi.testclient import TestClient
+from network import sample_data
+from psycopg import sql
+from psycopg.conninfo import conninfo_to_dict, make_conninfo
+
+from lore_library import files_api, frontmatter, migrate, network_migrate
+from lore_library.app import create_app
+from lore_library.config import FILES, connect_database
+from lore_library.files_relations import relations_bytes
+from lore_library.library_disk import raw_file
+from lore_library.library_git import LibraryError
+from lore_library.network.service import NetworkError, NetworkService
+from lore_library.repository import Repository
+
+COLLECTION = "/v1/libraries"
+OCTET = {"Content-Type": "application/octet-stream"}
+SAMPLE_DATE = date(2026, 12, 24)
+WIKI_PATH = "wiki/topics/shared-topic.md"
+WIKI_TITLE = "同名条目的合成汇编"
+
+
+# -- temporary PostgreSQL ---------------------------------------------------------------
+
+
+class TemporaryDatabase:
+    """A fresh database with its own least-privilege runtime login, removed after the test."""
+
+    def __init__(self, admin, admin_dsn, runtime_dsn, name, role):
+        self.admin = admin
+        self.admin_dsn = admin_dsn
+        self.runtime_dsn = runtime_dsn
+        self.name = name
+        self.role = role
+
+    def migrate(self):
+        return network_migrate.apply(self.admin_dsn)
+
+    def admin_connect(self):
+        return psycopg.connect(self.admin_dsn, autocommit=True)
+
+
+@pytest.fixture
+def network_db(admin, admin_url):
+    port = int(conninfo_to_dict(admin_url).get("port", 5432))
+    name = f"lore_network_{uuid4().hex}"
+    role = f"network_{uuid4().hex}"
+    password = secrets.token_urlsafe(32)
+    created_database = created_role = False
+    try:
+        admin.execute(
+            sql.SQL(
+                "CREATE ROLE {} LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION NOBYPASSRLS "
+                "CONNECTION LIMIT 5 PASSWORD {}"
+            ).format(sql.Identifier(role), sql.Literal(password))
+        )
+        created_role = True
+        admin.execute(
+            sql.SQL(
+                "CREATE DATABASE {} OWNER postgres ENCODING 'UTF8' TEMPLATE template0 "
+                "LC_COLLATE 'C.UTF-8' LC_CTYPE 'C.UTF-8'"
+            ).format(sql.Identifier(name))
+        )
+        created_database = True
+        admin_dsn = make_conninfo(admin_url, dbname=name)
+        with psycopg.connect(admin_dsn, autocommit=True) as conn:
+            conn.execute(sql.SQL("REVOKE ALL ON DATABASE {} FROM PUBLIC").format(sql.Identifier(name)))
+            conn.execute(
+                sql.SQL("GRANT CONNECT ON DATABASE {} TO {}").format(
+                    sql.Identifier(name), sql.Identifier(role)
+                )
+            )
+            conn.execute("REVOKE ALL ON SCHEMA public FROM PUBLIC")
+            conn.execute(sql.SQL("GRANT USAGE ON SCHEMA public TO {}").format(sql.Identifier(role)))
+            conn.execute(
+                sql.SQL(
+                    "ALTER DEFAULT PRIVILEGES IN SCHEMA public GRANT SELECT, INSERT, UPDATE, DELETE "
+                    "ON TABLES TO {}"
+                ).format(sql.Identifier(role))
+            )
+            conn.execute(sql.SQL("ALTER ROLE {} SET search_path = public").format(sql.Identifier(role)))
+        runtime_dsn = f"postgresql://{role}:{quote(password)}@127.0.0.1:{port}/{name}"
+        yield TemporaryDatabase(admin, admin_dsn, runtime_dsn, name, role)
+    finally:
+        if created_database:
+            admin.execute(
+                "SELECT pg_terminate_backend(pid) FROM pg_stat_activity "
+                "WHERE datname = %s AND pid <> pg_backend_pid()",
+                (name,),
+            )
+            admin.execute(sql.SQL("DROP DATABASE IF EXISTS {}").format(sql.Identifier(name)))
+        if created_role:
+            admin.execute(sql.SQL("DROP ROLE IF EXISTS {}").format(sql.Identifier(role)))
+        remaining = (
+            admin.execute("SELECT 1 FROM pg_database WHERE datname = %s", (name,)).fetchone()
+            or admin.execute("SELECT 1 FROM pg_roles WHERE rolname = %s", (role,)).fetchone()
+        )
+        assert remaining is None, "temporary database or role was not removed"
+
+
+# -- synthetic files-storage world -------------------------------------------------------
+
+
+def created_library(client, name, title=None, description=None):
+    body = {"name": name}
+    if title is not None:
+        body["title"] = title
+    if description is not None:
+        body["description"] = description
+    response = client.post(COLLECTION, json=body)
+    assert response.status_code == 201, response.text
+    return response.json()
+
+
+def uploaded(client, library_id, filename, data, **parameters):
+    response = client.post(
+        f"{COLLECTION}/{library_id}/sources",
+        params={"filename": filename, **parameters},
+        content=data,
+        headers=OCTET,
+    )
+    assert response.status_code == 201, response.text
+    return response.json()
+
+
+def add_wiki_and_relation(client, library_id, source, key):
+    """A hand-written Wiki article with one concept-relation, as in the #357 offline fixture."""
+    library = client.app.state.libraries.get(library_id)
+    meta = sample_data.LIBRARIES[key]
+    first, second = meta["unique_words"]
+    raw_path = source["path"]
+    quote_line = sample_data.SAMPLE_FILES[key]["shared-notes.md"].splitlines()[2]
+    fields = {
+        "title": WIKI_TITLE,
+        "category": "topic",
+        "sources": [raw_path],
+        "summary": "合成样例：同名专题在两座库里各自引用自己的来源。",
+        "tags": ["synthetic-149"],
+        "updated": SAMPLE_DATE.isoformat(),
+        "lore_relations": [
+            {
+                "subject": first,
+                "subject_type": "synthetic-token",
+                "verb": "appears-in",
+                "object": "shared-notes",
+                "object_type": "document",
+                "evidence": "k1",
+            }
+        ],
+    }
+    body = (
+        f"# {WIKI_TITLE}\n\n"
+        f"{first} 与 {second} 只在{meta['title']}的这份汇编里引用。[^k1]\n\n"
+        "## Sources\n\n"
+        f"- [同名记录](../../{raw_path})\n"
+    )
+    definition = f'[^k1]: "{quote_line}" — [同名记录](../../{raw_path}#L3)'
+    text = f"---\n{frontmatter.dump(fields)}\n---\n\n{body}\n{definition}\n"
+    changes = {WIKI_PATH: text.encode("utf-8")}
+    changes["lore/relations.jsonl"] = relations_bytes(library, changes)
+    assert changes["lore/relations.jsonl"] is not None
+    library.apply(changes, "compile", "fixture: shared-topic")
+
+
+@contextmanager
+def files_service(root, runtime):
+    root.mkdir(exist_ok=True)
+    with TestClient(create_app(storage=FILES, library_root=root, runtime_dir=runtime)) as client:
+        yield client
+
+
+class World:
+    """Two synthetic libraries (a, b) plus one unselected library, on one files-storage root."""
+
+    def __init__(self, root, runtime):
+        self.root = root
+        self.runtime = runtime
+        self.client = None
+        self.libraries = {}
+        self.sources = {}
+        self.other_library = None
+        self.other_source = None
+
+    def open(self):
+        self.client = TestClient(create_app(storage=FILES, library_root=self.root, runtime_dir=self.runtime))
+        self.client.__enter__()
+
+    def close(self):
+        if self.client is not None:
+            self.client.__exit__(None, None, None)
+            self.client = None
+
+    def restart(self):
+        self.close()
+        self.open()
+
+    def service(self, database):
+        return NetworkService(database.runtime_dsn, self.client.app.state.libraries)
+
+
+@pytest.fixture
+def world(tmp_path, monkeypatch):
+    monkeypatch.setattr(files_api, "today", lambda: SAMPLE_DATE)
+    root = tmp_path / "libraries"
+    root.mkdir()
+    made = World(root, tmp_path / "runtime")
+    made.open()
+    try:
+        for key in sample_data.LIBRARY_ORDER:
+            meta = sample_data.LIBRARIES[key]
+            library = created_library(made.client, meta["name"], meta["title"], meta["description"])
+            made.libraries[key] = library
+            made.sources[key] = {}
+            for filename in sorted(sample_data.SAMPLE_FILES[key]):
+                data = sample_data.sample_path(key, filename).read_bytes()
+                made.sources[key][filename] = uploaded(made.client, library["id"], filename, data)
+        for key in sample_data.LIBRARY_ORDER:
+            add_wiki_and_relation(
+                made.client, made.libraries[key]["id"], made.sources[key]["shared-notes.md"], key
+            )
+        other = created_library(made.client, "unselected", "未选库", "不进入任何知识网")
+        made.other_library = other
+        made.other_source = uploaded(
+            made.client,
+            other["id"],
+            "shared-notes.md",
+            sample_data.sample_path("a", "shared-notes.md").read_bytes(),
+        )
+        yield made
+    finally:
+        made.close()
+
+
+def revision_of(client, library_id):
+    response = client.get(f"{COLLECTION}/{library_id}")
+    assert response.status_code == 200, response.text
+    return response.json()["revision"]
+
+
+# -- acceptance: select two libraries and map existing sources once ----------------------
+
+
+def test_selecting_two_libraries_maps_existing_sources_once_and_scopes_same_names(world, network_db):
+    assert network_db.migrate() == ["0001_network"]
+    service = world.service(network_db)
+    network = service.create_network("synthetic-net")
+    assert service.create_network("  synthetic-net  ") == network
+    revisions = {
+        key: revision_of(world.client, world.libraries[key]["id"]) for key in sample_data.LIBRARY_ORDER
+    }
+
+    first_a = service.select_library(network["id"], world.libraries["a"]["id"])
+    assert first_a["first"] is True
+    assert {mapping["status"] for mapping in first_a["added"]} == {"approved"}
+    assert len(first_a["added"]) == 2
+    again_a = service.select_library(network["id"], world.libraries["a"]["id"])
+    assert again_a["first"] is False and again_a["added"] == []
+    assert again_a["selected_at"] == first_a["selected_at"]
+
+    first_b = service.select_library(network["id"], world.libraries["b"]["id"])
+    assert first_b["first"] is True
+    assert len(first_b["added"]) == 2
+    assert {mapping["status"] for mapping in first_b["added"]} == {"approved"}
+    assert service.select_library(network["id"], world.libraries["b"]["id"])["added"] == []
+
+    selected = service.list_libraries(network["id"])
+    assert [row["library_id"] for row in selected] == [
+        world.libraries["a"]["id"],
+        world.libraries["b"]["id"],
+    ]
+    mappings = service.list_mappings(network["id"])
+    assert len(mappings) == 4
+    assert len({(m["network_id"], m["library_id"], m["source_id"]) for m in mappings}) == 4
+    assert {m["status"] for m in mappings} == {"approved"}
+
+    for key in sample_data.LIBRARY_ORDER:
+        library = world.libraries[key]
+        notes = world.sources[key]["shared-notes.md"]
+        record = next(
+            one
+            for one in world.client.app.state.libraries.get(library["id"]).sources()
+            if one["path"] == notes["path"]
+        )
+        by_path = service.locate(network["id"], library["id"], path=notes["path"])
+        by_source = service.locate(network["id"], library["id"], source_id=notes["id"])
+        assert by_path == by_source
+        assert by_path["library_id"] == library["id"]
+        assert by_path["source_id"] == notes["id"]
+        assert by_path["path"] == notes["path"]
+        assert by_path["version"] == notes["version"]
+        assert by_path["version"] != revisions[key]  # the Wiki commit moved the library, not the source
+        assert by_path["content_sha256"] == notes["sha256"]
+        assert by_path["title"] == record["title"] == "shared-notes"
+        assert by_path["filename"] == "shared-notes.md"
+        assert by_path["line_count"] == record["line_count"]
+        assert by_path["line_offset"] == record["line_offset"]
+        assert by_path["summary"] == sample_data.SAMPLE_FILES[key]["shared-notes.md"].splitlines()[2]
+        assert by_path["status"] == "approved"
+
+    notes_a = world.sources["a"]["shared-notes.md"]
+    notes_b = world.sources["b"]["shared-notes.md"]
+    assert notes_a["path"] == notes_b["path"] and notes_a["id"] != notes_b["id"]
+    assert (
+        service.locate(network["id"], world.libraries["a"]["id"], path=notes_a["path"])["source_id"]
+        == (notes_a["id"])
+    )
+    assert (
+        service.locate(network["id"], world.libraries["b"]["id"], path=notes_b["path"])["source_id"]
+        == (notes_b["id"])
+    )
+    assert service.locate(network["id"], world.libraries["a"]["id"], source_id=notes_b["id"]) is None
+    assert (
+        service.locate(
+            network["id"],
+            world.libraries["a"]["id"],
+            path=notes_a["path"],
+            source_id=notes_b["id"],
+        )
+        is None
+    )
+
+    glossary_a = world.sources["a"]["common-glossary.md"]
+    glossary_b = world.sources["b"]["common-glossary.md"]
+    assert glossary_a["path"] == glossary_b["path"]
+    assert glossary_a["id"] == glossary_b["id"]
+    mapping_a = service.locate(network["id"], world.libraries["a"]["id"], path=glossary_a["path"])
+    mapping_b = service.locate(network["id"], world.libraries["b"]["id"], path=glossary_b["path"])
+    assert mapping_a["library_id"] == world.libraries["a"]["id"]
+    assert mapping_b["library_id"] == world.libraries["b"]["id"]
+    assert mapping_a["source_id"] == mapping_b["source_id"] == glossary_a["id"]
+    assert mapping_a["path"] == mapping_b["path"]
+    assert mapping_a["summary"] == mapping_b["summary"] == sample_data.GLOSSARY.splitlines()[2]
+
+    # The unselected library, holding the very same bytes and path, is not visible in the network.
+    other_id = world.other_library["id"]
+    assert other_id not in {row["library_id"] for row in selected}
+    assert all(mapping["library_id"] != other_id for mapping in mappings)
+    assert service.list_mappings(network["id"], library_id=other_id) == []
+    assert service.locate(network["id"], other_id, path=world.other_source["path"]) is None
+    assert service.locate(network["id"], other_id, source_id=world.other_source["id"]) is None
+    with pytest.raises(NetworkError) as refused:
+        service.refresh(network["id"], other_id)
+    assert refused.value.reason == "library-not-selected"
+
+    # Selecting and mapping only read the libraries: their commits, Wiki and relations are unchanged.
+    for key in sample_data.LIBRARY_ORDER:
+        library = world.libraries[key]
+        assert revision_of(world.client, library["id"]) == revisions[key]
+        relations = world.client.get(f"{COLLECTION}/{library['id']}/relations").json()["relations"]
+        assert relations
+        article = world.client.get(f"{COLLECTION}/{library['id']}/wiki/shared-topic.md")
+        assert article.status_code == 200, article.text
+
+
+# -- acceptance: restart and pending sources ---------------------------------------------
+
+
+def test_mapping_survives_restart_and_new_sources_stay_pending(world, network_db):
+    assert network_db.migrate() == ["0001_network"]
+    service = world.service(network_db)
+    network = service.create_network("restart-net")
+    for key in sample_data.LIBRARY_ORDER:
+        assert service.select_library(network["id"], world.libraries[key]["id"])["first"] is True
+    before = service.list_mappings(network["id"])
+    assert len(before) == 4
+    assert {mapping["status"] for mapping in before} == {"approved"}
+
+    library_a_id = world.libraries["a"]["id"]
+    new_source = uploaded(
+        world.client,
+        library_a_id,
+        "new-notes.md",
+        "# 新资料\n\n新上传的词 zephyr42 出现。\n".encode(),
+    )
+    library_a = world.client.app.state.libraries.get(library_a_id)
+    hand_path, hand_content = raw_file(
+        "hand-added.md",
+        "# 手写新增\n\n直接放进目录的词 quartz77。\n".encode(),
+        ingested=SAMPLE_DATE,
+        taken=library_a.raw_names("articles"),
+    )
+    library_a.sync()
+    library_a.apply({hand_path: hand_content}, "ingest", "hand-added.md")
+    hand_source_id = next(one["source_id"] for one in library_a.sources() if one["path"] == hand_path)
+
+    added = service.refresh(network["id"])
+    assert len(added) == 2
+    assert {mapping["status"] for mapping in added} == {"pending"}
+    new_mapping = next(mapping for mapping in added if mapping["source_id"] == new_source["id"])
+    hand_mapping = next(mapping for mapping in added if mapping["source_id"] == hand_source_id)
+    assert new_mapping["summary"] == "新上传的词 zephyr42 出现。"
+    assert hand_mapping["summary"] == "直接放进目录的词 quartz77。"
+    assert hand_mapping["path"] == hand_path
+    assert new_mapping["library_id"] == hand_mapping["library_id"] == library_a_id
+
+    assert service.refresh(network["id"]) == []
+    selected_again = service.select_library(network["id"], library_a_id)
+    assert selected_again["first"] is False and selected_again["added"] == []
+    mappings = service.list_mappings(network["id"])
+    assert len(mappings) == 6
+    pending = service.list_mappings(network["id"], status="pending")
+    pending_ids = {mapping["source_id"] for mapping in pending}
+    assert pending_ids == {new_source["id"], hand_source_id}
+    assert all(mapping["status"] == "pending" for mapping in pending)
+
+    # Reopen the files service on the same root and a new network connection: mapping and statuses
+    # are read from PostgreSQL, pending stays pending, and every mapping traces back to its source.
+    world.restart()
+    restarted = world.service(network_db)
+    assert restarted.list_mappings(network["id"]) == mappings
+    assert restarted.refresh(network["id"]) == []
+    after = restarted.list_mappings(network["id"])
+    assert after == mappings
+    assert {m["source_id"]: m["status"] for m in after if m["source_id"] in pending_ids} == {
+        new_source["id"]: "pending",
+        hand_source_id: "pending",
+    }
+
+    for mapping in after:
+        target = world.client.app.state.libraries.get(mapping["library_id"])
+        record = target.record(mapping["source_id"])
+        assert record["path"] == mapping["path"]
+        assert record["content_sha256"] == mapping["content_sha256"]
+        assert record["line_count"] == mapping["line_count"]
+        assert record["line_offset"] == mapping["line_offset"]
+        assert record["frontmatter"]["summary"] == mapping["summary"]
+        assert target.source_versions().get(mapping["path"], target.revision()) == mapping["version"]
+        assert target.source(mapping["source_id"])
+
+    notes = world.sources["a"]["shared-notes.md"]
+    notes_mapping = restarted.locate(network["id"], library_a_id, source_id=notes["id"])
+    assert notes_mapping == next(mapping for mapping in before if mapping["source_id"] == notes["id"])
+    reopened = world.client.app.state.libraries.get(library_a_id)
+    assert reopened.lines(notes_mapping["source_id"], 3, 3) == ["velunara7 的合成盘点结果是 12 箱。"]
+    assert restarted.locate(network["id"], library_a_id, path=notes["path"])["source_id"] == notes["id"]
+    other_notes = world.sources["b"]["shared-notes.md"]
+    assert (
+        restarted.locate(network["id"], world.libraries["b"]["id"], path=notes["path"])["source_id"]
+        == other_notes["id"]
+    )
+
+
+# -- boundary and refusal cases ----------------------------------------------------------
+
+
+def test_invalid_and_archived_libraries_are_refused_and_expired_sources_are_excluded(world, network_db):
+    assert network_db.migrate() == ["0001_network"]
+    service = world.service(network_db)
+    network = service.create_network("boundary-net")
+
+    mixed = created_library(world.client, "mixed", "混合库", "现行与过期来源")
+    current = uploaded(world.client, mixed["id"], "current.md", "# 现行\n\n现行内容 alpha1。\n".encode())
+    expired = uploaded(
+        world.client,
+        mixed["id"],
+        "old.md",
+        "# 过期\n\n过期内容 beta2。\n".encode(),
+        status="expired",
+    )
+    added = service.select_library(network["id"], mixed["id"])["added"]
+    assert [mapping["source_id"] for mapping in added] == [current["id"]]
+    assert service.locate(network["id"], mixed["id"], source_id=expired["id"]) is None
+    assert service.list_mappings(network["id"], status="approved")[0]["source_id"] == current["id"]
+
+    expired_later = uploaded(
+        world.client,
+        mixed["id"],
+        "old-later.md",
+        "# 后来又过期\n\n过期内容 gamma3。\n".encode(),
+        status="expired",
+    )
+    assert service.refresh(network["id"]) == []
+    assert service.locate(network["id"], mixed["id"], source_id=expired_later["id"]) is None
+
+    archived = created_library(world.client, "to-archive", "将归档", "不进入网络")
+    uploaded(world.client, archived["id"], "arch.md", b"# Archive\n\nnever selected.\n")
+    revision = revision_of(world.client, archived["id"])
+    response = world.client.post(
+        f"{COLLECTION}/{archived['id']}/archive", headers={"If-Match": f'"{revision}"'}
+    )
+    assert response.status_code == 200, response.text
+    with pytest.raises(LibraryError) as refused:
+        service.select_library(network["id"], archived["id"])
+    assert refused.value.reason == "library-archived"
+    with pytest.raises(LibraryError) as missing:
+        service.select_library(network["id"], str(uuid4()))
+    assert missing.value.reason == "library-not-found"
+    with pytest.raises(NetworkError) as unknown:
+        service.select_library(str(uuid4()), mixed["id"])
+    assert unknown.value.reason == "network-not-found"
+    assert [row["library_id"] for row in service.list_libraries(network["id"])] == [mixed["id"]]
+
+    for bad in ("", "   ", "a" * 121, 123, "bad\0name"):
+        with pytest.raises(NetworkError) as invalid:
+            service.create_network(bad)
+        assert invalid.value.reason == "invalid-input"
+    with pytest.raises(NetworkError) as bad_status:
+        service.list_mappings(network["id"], status="unknown")
+    assert bad_status.value.reason == "invalid-input"
+    with pytest.raises(NetworkError) as no_key:
+        service.locate(network["id"], mixed["id"])
+    assert no_key.value.reason == "invalid-input"
+    with pytest.raises(NetworkError) as bad_network:
+        service.locate(str(uuid4()), mixed["id"], source_id=current["id"])
+    assert bad_network.value.reason == "network-not-found"
+
+
+# -- isolated migration ------------------------------------------------------------------
+
+
+def test_network_migration_is_isolated_from_phase_one_storage_and_startup(network_db, monkeypatch, tmp_path):
+    phase_versions = migrate.apply(network_db.admin_dsn)
+    assert phase_versions
+    assert network_migrate.applied(network_db.admin_dsn) == []
+    assert network_migrate.apply(network_db.admin_dsn) == ["0001_network"]
+    assert migrate.applied(network_db.admin_dsn) == phase_versions
+    assert network_migrate.apply(network_db.admin_dsn) == []
+    assert migrate.apply(network_db.admin_dsn) == []
+
+    with network_db.admin_connect() as conn:
+        phase_rows = [
+            row[0] for row in conn.execute("SELECT version FROM public.schema_migration ORDER BY version")
+        ]
+        network_rows = [
+            row[0]
+            for row in conn.execute("SELECT version FROM public.network_schema_migration ORDER BY version")
+        ]
+        tables = {
+            row[0] for row in conn.execute("SELECT tablename FROM pg_tables WHERE schemaname = 'public'")
+        }
+    assert phase_rows == phase_versions
+    assert network_rows == ["0001_network"]
+    assert {"network", "network_library", "network_source"} <= tables
+    assert {"library", "raw_source", "wiki_article"} <= tables
+
+    Repository(lambda: connect_database(network_db.runtime_dsn)).check_ready()
+    with psycopg.connect(network_db.runtime_dsn, autocommit=True) as runtime:
+        with pytest.raises(psycopg.errors.InsufficientPrivilege):
+            runtime.execute("DELETE FROM public.network_schema_migration")
+        assert runtime.execute("SELECT count(*) FROM public.network_source").fetchone() == (0,)
+
+    root = tmp_path / "offline-libraries"
+    root.mkdir()
+    with monkeypatch.context() as patched:
+        patched.setattr(
+            psycopg,
+            "connect",
+            lambda *arguments, **options: pytest.fail("files storage reached the database"),
+        )
+        with files_service(root, tmp_path / "offline-runtime") as client:
+            offline = created_library(client, "offline", "离线库", "不连数据库")
+            uploaded(client, offline["id"], "note.md", b"# Note\n\nno database here.\n")
+            listed = client.get(f"{COLLECTION}/{offline['id']}/sources")
+            assert listed.status_code == 200, listed.text
+            assert [item["filename"] for item in listed.json()["items"]] == ["note.md"]
+
+
+def test_failed_network_migration_leaves_no_partial_network_schema(network_db, tmp_path):
+    migrations = tmp_path / "network_migrations"
+    migrations.mkdir()
+    (migrations / "0001_ok.sql").write_text("CREATE TABLE public.network_probe (id int);\n")
+    (migrations / "0002_broken.sql").write_text(
+        "CREATE TABLE public.network_partial (id int);\nINSERT INTO public.missing VALUES (1);\n"
+    )
+    with pytest.raises(psycopg.Error):
+        network_migrate.apply(network_db.admin_dsn, migrations_dir=migrations)
+    with network_db.admin_connect() as conn:
+        tables = {
+            row[0] for row in conn.execute("SELECT tablename FROM pg_tables WHERE schemaname = 'public'")
+        }
+    assert "network_probe" in tables and "network_partial" not in tables
+    assert network_migrate.applied(network_db.admin_dsn, migrations_dir=migrations) == ["0001_ok"]
+    (migrations / "0002_broken.sql").write_text("CREATE TABLE public.network_partial (id int);\n")
+    assert network_migrate.apply(network_db.admin_dsn, migrations_dir=migrations) == ["0002_broken"]
+    assert network_migrate.applied(network_db.admin_dsn, migrations_dir=migrations) == [
+        "0001_ok",
+        "0002_broken",
+    ]
