@@ -198,7 +198,7 @@ def original_files(client, library):
 
 
 def test_later_upload_stays_pending_until_consented_and_is_approved_once(files, network_db):
-    assert network_db.migrate() == ["0001_network", "0002_network_index"]
+    assert network_db.migrate() == ["0001_network", "0002_network_index", "0003_network_source_pending"]
     service = service_for(files, network_db)
     network = service.create_network("admission-net")
     library = created_library(files, "personal", "个人库")
@@ -296,7 +296,7 @@ def test_later_upload_stays_pending_until_consented_and_is_approved_once(files, 
 
 
 def test_approval_refuses_stale_version_and_admits_only_confirmed_version(files, network_db):
-    assert network_db.migrate() == ["0001_network", "0002_network_index"]
+    assert network_db.migrate() == ["0001_network", "0002_network_index", "0003_network_source_pending"]
     service = service_for(files, network_db)
     network = service.create_network("stale-net")
     library = created_library(files, "stale", "版本变更库")
@@ -364,7 +364,7 @@ def test_approval_refuses_stale_version_and_admits_only_confirmed_version(files,
 
 
 def test_approval_refuses_content_changed_under_the_same_version(files, network_db):
-    assert network_db.migrate() == ["0001_network", "0002_network_index"]
+    assert network_db.migrate() == ["0001_network", "0002_network_index", "0003_network_source_pending"]
     service = service_for(files, network_db)
     network = service.create_network("content-net")
     library = created_library(files, "content", "内容变更库")
@@ -392,7 +392,7 @@ def test_approval_refuses_content_changed_under_the_same_version(files, network_
 
 
 def test_removed_and_expired_sources_are_refused(files, network_db):
-    assert network_db.migrate() == ["0001_network", "0002_network_index"]
+    assert network_db.migrate() == ["0001_network", "0002_network_index", "0003_network_source_pending"]
     service = service_for(files, network_db)
     network = service.create_network("gone-net")
     library = created_library(files, "gone", "移出库")
@@ -424,7 +424,7 @@ def test_removed_and_expired_sources_are_refused(files, network_db):
 
 
 def test_moved_and_unreachable_sources_are_refused(files, network_db):
-    assert network_db.migrate() == ["0001_network", "0002_network_index"]
+    assert network_db.migrate() == ["0001_network", "0002_network_index", "0003_network_source_pending"]
     service = service_for(files, network_db)
     network = service.create_network("moved-net")
     library = created_library(files, "moved", "移库")
@@ -477,7 +477,7 @@ def test_moved_and_unreachable_sources_are_refused(files, network_db):
 
 
 def test_approval_validates_inputs_and_unknown_mappings(files, network_db):
-    assert network_db.migrate() == ["0001_network", "0002_network_index"]
+    assert network_db.migrate() == ["0001_network", "0002_network_index", "0003_network_source_pending"]
     service = service_for(files, network_db)
     network = service.create_network("input-net")
     library = created_library(files, "input", "输入检查库")
@@ -523,7 +523,7 @@ def test_approval_validates_inputs_and_unknown_mappings(files, network_db):
 
 
 def test_upload_registers_pending_once_for_zero_one_and_two_networks(files, network_db):
-    assert network_db.migrate() == ["0001_network", "0002_network_index"]
+    assert network_db.migrate() == ["0001_network", "0002_network_index", "0003_network_source_pending"]
     service = attach_network(files, network_db)
     network_a = service.create_network("upload-net-a")
     network_b = service.create_network("upload-net-b")
@@ -605,7 +605,7 @@ def test_upload_registers_pending_once_for_zero_one_and_two_networks(files, netw
 
 
 def test_missing_network_mapping_is_backfilled_pending_without_reopening_decisions(files, network_db):
-    assert network_db.migrate() == ["0001_network", "0002_network_index"]
+    assert network_db.migrate() == ["0001_network", "0002_network_index", "0003_network_source_pending"]
     service = attach_network(files, network_db)
     network_a = service.create_network("backfill-net-a")
     network_b = service.create_network("backfill-net-b")
@@ -654,7 +654,7 @@ def test_missing_network_mapping_is_backfilled_pending_without_reopening_decisio
 
 
 def test_failed_registration_rolls_back_and_retry_fills_all_networks(files, network_db):
-    assert network_db.migrate() == ["0001_network", "0002_network_index"]
+    assert network_db.migrate() == ["0001_network", "0002_network_index", "0003_network_source_pending"]
     service = attach_network(files, network_db)
     network_a = service.create_network("rollback-net-a")
     network_b = service.create_network("rollback-net-b")
@@ -699,21 +699,29 @@ def test_failed_registration_rolls_back_and_retry_fills_all_networks(files, netw
                 "DROP FUNCTION IF EXISTS public.fail_network_source()"
             )
 
+    # Before the failed registration is completed, a network that first selects the library
+    # must not bulk-approve the unregistered original as a pre-existing formal source.
+    network_c = service.create_network("rollback-net-c")
+    selected_c = service.select_library(network_c["id"], library["id"])
+    assert [mapping["status"] for mapping in selected_c["added"]] == ["pending"]
+    assert service.list_mappings(network_c["id"], status="approved") == []
+    assert [mapping["status"] for mapping in service.list_mappings(network_c["id"])] == ["pending"]
+
     retried = upload_attempt(files, library["id"], "rollback.md", data)
     assert retried.status_code == 200, retried.text
     assert revision_of(files, library["id"]) == after_failure
     assert len(original_files(files, library)) == 1
-    for network in (network_a, network_b):
+    for network in (network_a, network_b, network_c):
         pending = service.list_pending(network["id"])
         assert len(pending) == 1
         assert pending[0]["source_id"] == retried.json()["id"]
         assert pending[0]["status"] == "pending"
-    assert service.list_mappings(network_a["id"], status="approved") == []
-    assert service.list_mappings(network_b["id"], status="approved") == []
+    for network in (network_a, network_b, network_c):
+        assert service.list_mappings(network["id"], status="approved") == []
 
 
 def test_identical_content_in_different_libraries_is_approved_separately(files, network_db):
-    assert network_db.migrate() == ["0001_network", "0002_network_index"]
+    assert network_db.migrate() == ["0001_network", "0002_network_index", "0003_network_source_pending"]
     service = attach_network(files, network_db)
     network = service.create_network("separate-net")
     first_library = created_library(files, "first-copy", "第一库")
@@ -753,3 +761,23 @@ def test_identical_content_in_different_libraries_is_approved_separately(files, 
     )
     assert second_approved["status"] == "approved"
     assert service.list_pending(network["id"]) == []
+
+
+def test_first_selection_still_approves_existing_sources_after_successful_upload(files, network_db):
+    assert network_db.migrate() == ["0001_network", "0002_network_index", "0003_network_source_pending"]
+    service = attach_network(files, network_db)
+    network_a = service.create_network("normal-net-a")
+    network_b = service.create_network("normal-net-b")
+    library = created_library(files, "normal", "正常库")
+    first = uploaded(files, library["id"], "first.md", b"# First\n\nnorm-token one.\n")
+    service.select_library(network_a["id"], library["id"])
+    later = uploaded(files, library["id"], "later.md", b"# Later\n\nnorm-token two.\n")
+    assert [m["source_id"] for m in service.list_pending(network_a["id"])] == [later["id"]]
+
+    # A successful registration removed its marker, so first selection keeps the historical rule:
+    # both sources already in the library enter the new network as approved.
+    selected = service.select_library(network_b["id"], library["id"])
+    assert selected["first"] is True
+    assert {m["source_id"] for m in selected["added"]} == {first["id"], later["id"]}
+    assert {m["status"] for m in selected["added"]} == {"approved"}
+    assert service.list_pending(network_b["id"]) == []
