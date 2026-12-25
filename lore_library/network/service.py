@@ -31,11 +31,12 @@ from lore_library.config import connect_database
 
 MAPPING_COLUMNS = (
     "network_id::text, library_id, source_id, path, version, content_sha256, "
-    "title, filename, line_count, line_offset, summary, status, recorded_at"
+    "title, filename, line_count, line_offset, summary, status, recorded_at, joined_via"
 )
 MAPPING_SELECT = (
     "s.network_id::text, s.library_id, s.source_id, s.path, s.version, s.content_sha256, "
-    "s.title, s.filename, s.line_count, s.line_offset, s.summary, s.status, s.recorded_at"
+    "s.title, s.filename, s.line_count, s.line_offset, s.summary, s.status, s.recorded_at, "
+    "s.joined_via"
 )
 STATUSES = ("approved", "pending")
 SNAPSHOT_FIELDS = (
@@ -120,6 +121,7 @@ def _mapping(row):
         "summary": row[10],
         "status": row[11],
         "recorded_at": _instant(row[12]),
+        "joined_via": row[13],
     }
 
 
@@ -307,17 +309,20 @@ class NetworkService:
                 (library_id, source_id),
             )
 
-    def register_source(self, library_id, source_id):
+    def register_source(self, library_id, source_id, *, direct_network_id=None):
         """Record the current source ``source_id`` of ``library_id`` as ``pending`` in every
         network selecting the library.
 
         Uploads call this after committing a new source and again for the same bytes, so a failed
         registration can be completed by repeating the upload or calling this method directly.
         A source that is not current records nothing. Existing mappings, approved or pending, are
-        left untouched: the call never changes a decision and never duplicates a row.
+        left untouched: the call never changes a decision and never duplicates a row. A mapping
+        for ``direct_network_id`` records that this network uploaded the source directly; every
+        other mapping records that the source came from the library.
         """
         library_id = _library_id(library_id)
         source_id = _source_id(source_id)
+        direct = _network_uuid(direct_network_id) if direct_network_id is not None else None
         library = self.libraries.get(library_id)
         with library.locked():
             record = library.record(source_id)
@@ -335,7 +340,10 @@ class NetworkService:
                 (library_id,),
             ).fetchall()
             for (network_id,) in networks:
-                added.extend(self._record_sources(conn, network_id, library_id, [source], "pending"))
+                joined_via = "direct-upload" if network_id == direct else "library"
+                added.extend(
+                    self._record_sources(conn, network_id, library_id, [source], "pending", joined_via)
+                )
             conn.execute(
                 "DELETE FROM public.network_source_pending WHERE library_id = %s AND source_id = %s",
                 (library_id, source_id),
@@ -444,14 +452,14 @@ class NetworkService:
         )
 
     @staticmethod
-    def _record_sources(conn, network_id, library_id, sources, status):
+    def _record_sources(conn, network_id, library_id, sources, status, joined_via="library"):
         added = []
         for source in sources:
             row = conn.execute(
                 "INSERT INTO public.network_source ("
                 "network_id, library_id, source_id, path, version, content_sha256, title, filename, "
-                "line_count, line_offset, summary, status) "
-                "VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s) "
+                "line_count, line_offset, summary, status, joined_via) "
+                "VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s) "
                 "ON CONFLICT DO NOTHING "
                 f"RETURNING {MAPPING_COLUMNS}",
                 (
@@ -467,6 +475,7 @@ class NetworkService:
                     source["line_offset"],
                     source["summary"],
                     status,
+                    joined_via,
                 ),
             ).fetchone()
             if row is not None:

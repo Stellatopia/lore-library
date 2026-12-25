@@ -26,6 +26,7 @@ from lore_library.config import FILES
 from lore_library.library_git import LibraryError
 from lore_library.network.page_runtime import NetworkRuntime
 from lore_library.network.service import NetworkError, NetworkService
+from lore_library.problems import Problem
 from lore_library.sources import count_lines
 
 COLLECTION = "/v1/libraries"
@@ -203,6 +204,7 @@ def test_later_upload_stays_pending_until_consented_and_is_approved_once(files, 
         "0002_network_index",
         "0003_network_default_upload",
         "0004_network_source_pending",
+        "0005_network_source_joined_via",
     ]
     service = service_for(files, network_db)
     network = service.create_network("admission-net")
@@ -306,6 +308,7 @@ def test_approval_refuses_stale_version_and_admits_only_confirmed_version(files,
         "0002_network_index",
         "0003_network_default_upload",
         "0004_network_source_pending",
+        "0005_network_source_joined_via",
     ]
     service = service_for(files, network_db)
     network = service.create_network("stale-net")
@@ -379,6 +382,7 @@ def test_approval_refuses_content_changed_under_the_same_version(files, network_
         "0002_network_index",
         "0003_network_default_upload",
         "0004_network_source_pending",
+        "0005_network_source_joined_via",
     ]
     service = service_for(files, network_db)
     network = service.create_network("content-net")
@@ -412,6 +416,7 @@ def test_removed_and_expired_sources_are_refused(files, network_db):
         "0002_network_index",
         "0003_network_default_upload",
         "0004_network_source_pending",
+        "0005_network_source_joined_via",
     ]
     service = service_for(files, network_db)
     network = service.create_network("gone-net")
@@ -449,6 +454,7 @@ def test_moved_and_unreachable_sources_are_refused(files, network_db):
         "0002_network_index",
         "0003_network_default_upload",
         "0004_network_source_pending",
+        "0005_network_source_joined_via",
     ]
     service = service_for(files, network_db)
     network = service.create_network("moved-net")
@@ -507,6 +513,7 @@ def test_approval_validates_inputs_and_unknown_mappings(files, network_db):
         "0002_network_index",
         "0003_network_default_upload",
         "0004_network_source_pending",
+        "0005_network_source_joined_via",
     ]
     service = service_for(files, network_db)
     network = service.create_network("input-net")
@@ -558,6 +565,7 @@ def test_upload_registers_pending_once_for_zero_one_and_two_networks(files, netw
         "0002_network_index",
         "0003_network_default_upload",
         "0004_network_source_pending",
+        "0005_network_source_joined_via",
     ]
     service = attach_network(files, network_db)
     network_a = service.create_network("upload-net-a")
@@ -645,6 +653,7 @@ def test_missing_network_mapping_is_backfilled_pending_without_reopening_decisio
         "0002_network_index",
         "0003_network_default_upload",
         "0004_network_source_pending",
+        "0005_network_source_joined_via",
     ]
     service = attach_network(files, network_db)
     network_a = service.create_network("backfill-net-a")
@@ -699,6 +708,7 @@ def test_failed_registration_rolls_back_and_retry_fills_all_networks(files, netw
         "0002_network_index",
         "0003_network_default_upload",
         "0004_network_source_pending",
+        "0005_network_source_joined_via",
     ]
     service = attach_network(files, network_db)
     network_a = service.create_network("rollback-net-a")
@@ -771,6 +781,7 @@ def test_identical_content_in_different_libraries_is_approved_separately(files, 
         "0002_network_index",
         "0003_network_default_upload",
         "0004_network_source_pending",
+        "0005_network_source_joined_via",
     ]
     service = attach_network(files, network_db)
     network = service.create_network("separate-net")
@@ -819,6 +830,7 @@ def test_first_selection_still_approves_existing_sources_after_successful_upload
         "0002_network_index",
         "0003_network_default_upload",
         "0004_network_source_pending",
+        "0005_network_source_joined_via",
     ]
     service = attach_network(files, network_db)
     network_a = service.create_network("normal-net-a")
@@ -836,3 +848,380 @@ def test_first_selection_still_approves_existing_sources_after_successful_upload
     assert {m["source_id"] for m in selected["added"]} == {first["id"], later["id"]}
     assert {m["status"] for m in selected["added"]} == {"approved"}
     assert service.list_pending(network_b["id"]) == []
+
+
+# -- acceptance: direct upload writes to the network's default library and stays pending ----
+
+
+def direct_upload(files, service, network_id, filename, data, **lore):
+    return files_api.direct_upload(
+        service,
+        network_id,
+        filename,
+        None,
+        data,
+        lore,
+        max_upload_bytes=files.app.state.settings.max_upload_bytes,
+    )
+
+
+def test_direct_upload_writes_default_library_and_keeps_first_and_later_pending(files, network_db):
+    assert network_db.migrate() == [
+        "0001_network",
+        "0002_network_index",
+        "0003_network_default_upload",
+        "0004_network_source_pending",
+        "0005_network_source_joined_via",
+    ]
+    service = attach_network(files, network_db)
+    network = service.create_network("direct-net")
+    assert service.default_upload_library(network["id"]) is None
+
+    first = direct_upload(files, service, network["id"], "first.md", b"# First\n\ndirect-token one.\n")
+    assert first["created"] is True
+    assert first["library_created"] is True
+    library_id = first["library_id"]
+    assert service.default_upload_library(network["id"])["library_id"] == library_id
+    listed = files.get(COLLECTION).json()["items"]
+    assert library_id in {item["id"] for item in listed}  # an ordinary personal library
+    pending = service.list_pending(network["id"])
+    assert [mapping["source_id"] for mapping in pending] == [first["source"]["id"]]
+    assert pending[0]["status"] == "pending"
+    assert pending[0]["joined_via"] == "direct-upload"
+    assert pending[0]["library_id"] == library_id
+    assert pending[0]["version"] == first["source"]["version"]
+    assert first["mapping"] == pending[0]
+    assert [m["source_id"] for m in first["added"]] == [first["source"]["id"]]
+    assert (
+        files.get(SOURCE_ITEM.format(library_id=library_id, source_id=first["source"]["id"])).status_code
+        == 200
+    )
+
+    second = direct_upload(files, service, network["id"], "second.md", b"# Second\n\ndirect-token two.\n")
+    assert second["created"] is True
+    assert second["library_created"] is False
+    assert second["library_id"] == library_id
+    pending = service.list_pending(network["id"])
+    assert {mapping["source_id"] for mapping in pending} == {
+        first["source"]["id"],
+        second["source"]["id"],
+    }
+    assert {mapping["status"] for mapping in pending} == {"pending"}
+    assert {mapping["joined_via"] for mapping in pending} == {"direct-upload"}
+    assert service.list_mappings(network["id"], status="approved") == []
+    assert len(original_files(files, {"path": files.get(f"{COLLECTION}/{library_id}").json()["path"]})) == 2
+
+
+def test_direct_upload_same_name_in_existing_library_is_distinct_by_library_and_source(files, network_db):
+    assert network_db.migrate() == [
+        "0001_network",
+        "0002_network_index",
+        "0003_network_default_upload",
+        "0004_network_source_pending",
+        "0005_network_source_joined_via",
+    ]
+    service = attach_network(files, network_db)
+    network = service.create_network("same-name-net")
+    existing = created_library(files, "existing", "已有库")
+    old = uploaded(files, existing["id"], "note.md", b"# Note\n\nold-token alpha.\n")
+    service.select_library(network["id"], existing["id"])
+    assert service.list_pending(network["id"]) == []
+
+    direct = direct_upload(files, service, network["id"], "note.md", b"# Note\n\nnew-token beta.\n")
+    assert direct["library_id"] != existing["id"]
+    assert direct["source"]["id"] != old["id"]
+    pending = service.list_pending(network["id"])
+    assert len(pending) == 1
+    assert pending[0]["source_id"] == direct["source"]["id"]
+    assert pending[0]["library_id"] == direct["library_id"]
+    old_approved = service.locate(network["id"], existing["id"], source_id=old["id"])
+    assert old_approved["status"] == "approved"
+    assert service.locate(network["id"], direct["library_id"], source_id=direct["source"]["id"]) == pending[0]
+    assert service.locate(network["id"], existing["id"], source_id=direct["source"]["id"]) is None
+    assert service.locate(network["id"], direct["library_id"], source_id=old["id"]) is None
+    assert len(original_files(files, existing)) == 1
+    approved = service.approve(
+        network["id"],
+        direct["library_id"],
+        pending[0]["source_id"],
+        pending[0]["version"],
+    )
+    assert approved["status"] == "approved"
+    assert service.locate(network["id"], existing["id"], source_id=old["id"]) == old_approved
+
+
+def test_direct_upload_duplicate_keeps_pending_and_approved_versions(files, network_db):
+    assert network_db.migrate() == [
+        "0001_network",
+        "0002_network_index",
+        "0003_network_default_upload",
+        "0004_network_source_pending",
+        "0005_network_source_joined_via",
+    ]
+    service = attach_network(files, network_db)
+    network = service.create_network("duplicate-direct-net")
+    data = b"# Repeat\n\nduplicate-token gamma.\n"
+    first = direct_upload(files, service, network["id"], "repeat.md", data)
+    library_id = first["library_id"]
+    revision = revision_of(files, library_id)
+    pending = service.list_pending(network["id"])
+
+    repeated = direct_upload(files, service, network["id"], "repeat.md", data)
+    assert repeated["created"] is False
+    assert repeated["library_id"] == library_id
+    assert repeated["source"]["id"] == first["source"]["id"]
+    assert repeated["source"]["version"] == first["source"]["version"]
+    assert repeated["added"] == []
+    assert revision_of(files, library_id) == revision
+    assert len(original_files(files, {"path": files.get(f"{COLLECTION}/{library_id}").json()["path"]})) == 1
+    assert service.list_pending(network["id"]) == pending
+    assert service.list_mappings(network["id"], status="approved") == []
+
+    approved = service.approve(network["id"], library_id, pending[0]["source_id"], pending[0]["version"])
+    assert approved["status"] == "approved"
+    again = direct_upload(files, service, network["id"], "repeat.md", data)
+    assert again["created"] is False
+    assert revision_of(files, library_id) == revision
+    assert service.list_mappings(network["id"], status="approved") == [approved]
+    assert service.list_mappings(network["id"], status="pending") == []
+    assert service.locate(network["id"], library_id, source_id=first["source"]["id"]) == approved
+
+
+def test_direct_upload_two_networks_stay_pending_and_approval_is_per_network(files, network_db):
+    assert network_db.migrate() == [
+        "0001_network",
+        "0002_network_index",
+        "0003_network_default_upload",
+        "0004_network_source_pending",
+        "0005_network_source_joined_via",
+    ]
+    service = attach_network(files, network_db)
+    network_a = service.create_network("shared-direct-a")
+    network_b = service.create_network("shared-direct-b")
+    shared = created_library(files, "shared", "共同库")
+    service.select_library(network_a["id"], shared["id"])
+    service.select_library(network_b["id"], shared["id"])
+    service.register_default_upload_library(network_a["id"], shared["id"])
+
+    result = direct_upload(files, service, network_a["id"], "both.md", b"# Both\n\ntwo-net-token delta.\n")
+    assert result["library_id"] == shared["id"]
+    assert result["library_created"] is False
+    pending_a = service.list_pending(network_a["id"])
+    pending_b = service.list_pending(network_b["id"])
+    assert len(pending_a) == len(pending_b) == 1
+    assert pending_a[0]["source_id"] == pending_b[0]["source_id"] == result["source"]["id"]
+    assert pending_a[0]["library_id"] == pending_b[0]["library_id"] == shared["id"]
+    assert pending_a[0]["joined_via"] == "direct-upload"
+    assert pending_b[0]["joined_via"] == "library"  # B did not upload this source itself
+    assert len(original_files(files, shared)) == 1
+
+    approved_a = service.approve(
+        network_a["id"], shared["id"], pending_a[0]["source_id"], pending_a[0]["version"]
+    )
+    assert approved_a["status"] == "approved"
+    assert approved_a["joined_via"] == "direct-upload"
+    assert service.list_pending(network_b["id"]) == pending_b
+    assert service.list_pending(network_a["id"]) == []
+    assert (
+        service.approve(network_b["id"], shared["id"], pending_b[0]["source_id"], pending_b[0]["version"])[
+            "status"
+        ]
+        == "approved"
+    )
+    assert len(original_files(files, shared)) == 1
+
+
+def test_personal_page_upload_in_shared_library_does_not_claim_direct_upload(files, network_db):
+    assert network_db.migrate() == [
+        "0001_network",
+        "0002_network_index",
+        "0003_network_default_upload",
+        "0004_network_source_pending",
+        "0005_network_source_joined_via",
+    ]
+    service = attach_network(files, network_db)
+    network_a = service.create_network("personal-page-a")
+    network_b = service.create_network("personal-page-b")
+    shared = created_library(files, "personal-shared", "共享普通库")
+    service.select_library(network_a["id"], shared["id"])
+    service.select_library(network_b["id"], shared["id"])
+    service.register_default_upload_library(network_a["id"], shared["id"])
+
+    uploaded(files, shared["id"], "page.md", b"# Page\n\npage-token epsilon.\n")
+    for network in (network_a, network_b):
+        pending = service.list_pending(network["id"])
+        assert len(pending) == 1
+        assert pending[0]["joined_via"] == "library"
+        assert pending[0]["status"] == "pending"
+
+    # A later direct upload of the same bytes keeps the existing mapping and its method.
+    repeated = direct_upload(files, service, network_a["id"], "page.md", b"# Page\n\npage-token epsilon.\n")
+    assert repeated["created"] is False
+    assert repeated["added"] == []
+    for network in (network_a, network_b):
+        assert [mapping["joined_via"] for mapping in service.list_pending(network["id"])] == ["library"]
+
+
+def test_direct_upload_registration_failure_reports_state_and_retry_recovers(files, network_db):
+    assert network_db.migrate() == [
+        "0001_network",
+        "0002_network_index",
+        "0003_network_default_upload",
+        "0004_network_source_pending",
+        "0005_network_source_joined_via",
+    ]
+    service = attach_network(files, network_db)
+    network_a = service.create_network("fail-direct-a")
+    network_b = service.create_network("fail-direct-b")
+    shared = created_library(files, "fail-shared", "失败重试库")
+    service.select_library(network_a["id"], shared["id"])
+    service.select_library(network_b["id"], shared["id"])
+    service.register_default_upload_library(network_a["id"], shared["id"])
+
+    with network_db.admin_connect() as conn:
+        conn.execute(
+            """
+            CREATE FUNCTION public.fail_direct_registration() RETURNS trigger
+            LANGUAGE plpgsql AS $$
+            BEGIN
+                IF NEW.network_id = TG_ARGV[0]::uuid THEN
+                    RAISE EXCEPTION 'injected direct registration failure';
+                END IF;
+                RETURN NEW;
+            END
+            $$
+            """
+        )
+        conn.execute(
+            sql.SQL(
+                "CREATE TRIGGER fail_direct_registration BEFORE INSERT ON public.network_source "
+                "FOR EACH ROW EXECUTE FUNCTION public.fail_direct_registration({})"
+            ).format(sql.Literal(network_b["id"]))
+        )
+    data = b"# Retry\n\nretry-token zeta.\n"
+    try:
+        with pytest.raises(NetworkError) as failed:
+            direct_upload(files, service, network_a["id"], "retry.md", data)
+    finally:
+        with network_db.admin_connect() as conn:
+            conn.execute(
+                "DROP TRIGGER IF EXISTS fail_direct_registration ON public.network_source; "
+                "DROP FUNCTION IF EXISTS public.fail_direct_registration()"
+            )
+    assert failed.value.reason == "source-registration-failed"
+    digest = hashlib.sha256(data).hexdigest()
+    assert shared["id"] in failed.value.detail
+    assert digest in failed.value.detail
+    saved = files.get(SOURCE_ITEM.format(library_id=shared["id"], source_id=digest)).json()
+    assert f"版本 {saved['version']}" in failed.value.detail
+    # The original was written once, no pending mapping or approved mapping exists, and the
+    # unfinished registration marker remains.
+    assert len(original_files(files, shared)) == 1
+    assert len(files.app.state.libraries.get(shared["id"]).sources()) == 1
+    revision = revision_of(files, shared["id"])
+    assert service.list_mappings(network_a["id"]) == []
+    assert service.list_mappings(network_b["id"]) == []
+    with network_db.admin_connect() as conn:
+        assert conn.execute("SELECT library_id, source_id FROM public.network_source_pending").fetchall() == [
+            (shared["id"], digest)
+        ]
+
+    retried = direct_upload(files, service, network_a["id"], "retry.md", data)
+    assert retried["created"] is False
+    assert retried["library_id"] == shared["id"]
+    assert retried["source"]["id"] == digest
+    assert retried["source"]["version"] == saved["version"]
+    assert revision_of(files, shared["id"]) == revision
+    assert len(original_files(files, shared)) == 1
+    pending_a = service.list_pending(network_a["id"])
+    pending_b = service.list_pending(network_b["id"])
+    assert [m["source_id"] for m in pending_a] == [digest]
+    assert [m["source_id"] for m in pending_b] == [digest]
+    assert pending_a[0]["joined_via"] == "direct-upload"
+    assert pending_b[0]["joined_via"] == "library"
+    assert service.list_mappings(network_a["id"], status="approved") == []
+    assert service.list_mappings(network_b["id"], status="approved") == []
+    with network_db.admin_connect() as conn:
+        assert conn.execute("SELECT count(*) FROM public.network_source_pending").fetchone() == (0,)
+
+
+def test_direct_upload_bad_html_or_pdf_content_creates_no_library(files, network_db):
+    assert network_db.migrate() == [
+        "0001_network",
+        "0002_network_index",
+        "0003_network_default_upload",
+        "0004_network_source_pending",
+        "0005_network_source_joined_via",
+    ]
+    service = attach_network(files, network_db)
+    network = service.create_network("bad-content-direct-net")
+    before = files.get(COLLECTION).json()["items"]
+    root_before = sorted(str(path) for path in files.app.state.hub.path.iterdir())
+
+    for filename, data in (
+        ("bad.html", b"this is not HTML\n"),
+        ("bad.pdf", b"%PDF-1.4\n"),
+    ):
+        with pytest.raises(Problem) as refused:
+            direct_upload(files, service, network["id"], filename, data)
+        assert (refused.value.status, refused.value.kind) == (415, "unsupported-media-type")
+        assert files.get(COLLECTION).json()["items"] == before
+        assert service.default_upload_library(network["id"]) is None
+        assert service.list_mappings(network["id"]) == []
+        assert sorted(str(path) for path in files.app.state.hub.path.iterdir()) == root_before
+
+    with pytest.raises(Problem) as oversized:
+        files_api.direct_upload(
+            service,
+            network["id"],
+            "big.pdf",
+            None,
+            b"%PDF-1.4\n",
+            {},
+            max_upload_bytes=8,
+        )
+    assert (oversized.value.status, oversized.value.kind) == (413, "source-too-large")
+    assert files.get(COLLECTION).json()["items"] == before
+    assert service.default_upload_library(network["id"]) is None
+    assert sorted(str(path) for path in files.app.state.hub.path.iterdir()) == root_before
+
+    # The same network still creates its one ordinary library on its first valid upload.
+    valid = direct_upload(files, service, network["id"], "good.html", b"<p>good content</p>\n")
+    assert valid["created"] is True
+    assert valid["library_created"] is True
+    assert len(files.get(COLLECTION).json()["items"]) == len(before) + 1
+    assert [mapping["source_id"] for mapping in service.list_pending(network["id"])] == [
+        valid["source"]["id"]
+    ]
+
+
+def test_direct_upload_precheck_refuses_invalid_or_unknown_before_creating_library(files, network_db):
+    assert network_db.migrate() == [
+        "0001_network",
+        "0002_network_index",
+        "0003_network_default_upload",
+        "0004_network_source_pending",
+        "0005_network_source_joined_via",
+    ]
+    service = attach_network(files, network_db)
+    network = service.create_network("precheck-direct-net")
+    before = files.get(COLLECTION).json()["items"]
+    with pytest.raises(Exception) as unsupported:
+        direct_upload(files, service, network["id"], "notes.txt", b"plain text\n")
+    assert getattr(unsupported.value, "kind", None) == "unsupported-media-type"
+    with pytest.raises(Exception) as invalid:
+        direct_upload(
+            files,
+            service,
+            network["id"],
+            "bad.md",
+            b"# Bad\n\ninvalid-token eta.\n",
+            valid_until="2026-12-23",
+        )
+    assert getattr(invalid.value, "kind", None) == "invalid-input"
+    with pytest.raises(NetworkError) as unknown:
+        direct_upload(files, service, str(uuid4()), "ok.md", b"# Ok\n\nunknown-token theta.\n")
+    assert unknown.value.reason == "network-not-found"
+    assert files.get(COLLECTION).json()["items"] == before
+    assert service.default_upload_library(network["id"]) is None
+    assert service.list_mappings(network["id"]) == []
