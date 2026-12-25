@@ -29,6 +29,7 @@ from lore_library.network.lightrag import LightRAGClient
 from lore_library.network.page_runtime import NetworkRuntime
 from lore_library.network.rebuild import NetworkIndexService, file_source
 from lore_library.network.service import NetworkService
+from lore_library.sources import MAX_BYTES
 
 COLLECTION = "/v1/libraries"
 OCTET = {"Content-Type": "application/octet-stream"}
@@ -1619,5 +1620,197 @@ def test_graph_page_real_response_hides_mixed_untrusted_segments_and_keeps_valid
             assert "trusted-edge-marker" in chunk
             by_id = node_card(graph.text, "entity-by-id")
             assert "trusted-only-id-node" in by_id and "note-a.md" in by_id
+    finally:
+        fake.close()
+
+
+# -- acceptance: direct upload on the network management page (issue #459) ---------------
+
+
+def upload_through_page(client, network_id, filename, data, media="text/markdown", *, headers=None, **fields):
+    return post(
+        client,
+        f"/page/networks/{network_id}/upload",
+        files={"file": (filename, data, media)},
+        data=fields or None,
+        headers=headers or {},
+        follow_redirects=False,
+    )
+
+
+def test_network_page_uploads_directly_shows_pending_and_approves(tmp_path, network_db):
+    assert network_db.migrate() == [
+        "0001_network",
+        "0002_network_index",
+        "0003_network_default_upload",
+        "0004_network_source_pending",
+        "0005_network_source_joined_via",
+    ]
+    fake = FakeLightRAG().start()
+    root, runtime = tmp_path / "libraries", tmp_path / "runtime"
+    try:
+        with files_service(root, runtime) as client:
+            service, _index = attach_network(client, network_db, fake)
+            network = service.create_network("direct-upload-net")
+            other = create_library(client, "bystander", "旁观库")
+            upload(client, other["id"], "keep.md", "# Keep\n\nbystander-token stays here.\n")
+            other_before = client.get(f"/v1/libraries/{other['id']}/sources").json()
+
+            # Opening the management page shows the form and creates no library.
+            page = client.get(f"/page/networks/{network['id']}")
+            assert page.status_code == 200, page.text
+            assert "上传来源" in page.text
+            action, upload_form = form_of(page.text, f"/page/networks/{network['id']}/upload")
+            assert 'enctype="multipart/form-data"' in page.text
+            assert 'name="library_id"' not in upload_form
+            assert [item["id"] for item in client.get(COLLECTION).json()["items"]] == [other["id"]]
+            assert service.default_upload_library(network["id"]) is None
+
+            # A client-supplied library id is ignored: the network's upload library is used.
+            first = upload_through_page(
+                client,
+                network["id"],
+                "first.md",
+                "# First\n\ndirect-page-token one.\n",
+                library_id=other["id"],
+            )
+            assert first.status_code == 303, first.text
+            location = first.headers["location"]
+            assert location.startswith(f"/page/networks/{network['id']}?")
+            page = client.get(location)
+            assert page.status_code == 200, page.text
+            assert "上传成功：" in page.text and "当前尚不可检索" in page.text
+            assert 'class="notice network-upload-feedback"' in page.text
+            assert "已可检索" not in page.text
+            pending = service.list_pending(network["id"])
+            assert len(pending) == 1 and pending[0]["status"] == "pending"
+            assert pending[0]["joined_via"] == "direct-upload"
+            library_id = pending[0]["library_id"]
+            assert library_id != other["id"]
+            assert service.default_upload_library(network["id"])["library_id"] == library_id
+            assert f'href="/page/libraries/{library_id}"' in page.text
+            approve_action, approve_form = form_with(page.text, "/approve", pending[0]["source_id"])
+            assert hidden(approve_form, "version") == str(pending[0]["version"])
+            assert client.get(f"/v1/libraries/{other['id']}/sources").json() == other_before
+
+            # A new client opens the same network page without the upload notice.
+            fresh = client.get(f"/page/networks/{network['id']}")
+            assert "network-upload-feedback" not in fresh.text
+            assert approve_action == f"/page/networks/{network['id']}/approve"
+
+            approved = post(
+                client,
+                approve_action,
+                data={
+                    "library_id": hidden(approve_form, "library_id"),
+                    "source_id": hidden(approve_form, "source_id"),
+                    "version": hidden(approve_form, "version"),
+                },
+                follow_redirects=False,
+            )
+            assert approved.status_code == 303, approved.text
+            assert service.list_pending(network["id"]) == []
+
+            # Uploading the approved bytes again reports the real approved state, writes nothing.
+            sources_before = client.get(f"/v1/libraries/{library_id}/sources").json()
+            repeated = upload_through_page(
+                client, network["id"], "first.md", b"# First\n\ndirect-page-token one.\n"
+            )
+            assert repeated.status_code == 303, repeated.text
+            page = client.get(repeated.headers["location"])
+            assert page.status_code == 200, page.text
+            assert "未重复写入" in page.text and "且本知识网已批准" in page.text
+            assert "上传成功：" not in page.text
+            assert service.list_pending(network["id"]) == []
+            assert client.get(f"/v1/libraries/{library_id}/sources").json() == sources_before
+            libraries = client.get(COLLECTION).json()["items"]
+            assert sorted(item["id"] for item in libraries) == sorted([other["id"], library_id])
+    finally:
+        fake.close()
+
+
+def test_network_upload_refuses_bad_input_cancel_unknown_network_and_cross_origin(tmp_path, network_db):
+    assert network_db.migrate() == [
+        "0001_network",
+        "0002_network_index",
+        "0003_network_default_upload",
+        "0004_network_source_pending",
+        "0005_network_source_joined_via",
+    ]
+    fake = FakeLightRAG().start()
+    root, runtime = tmp_path / "libraries", tmp_path / "runtime"
+    try:
+        with files_service(root, runtime) as client:
+            service, _index = attach_network(client, network_db, fake)
+            network = service.create_network("refusal-net")
+
+            cross = upload_through_page(
+                client,
+                network["id"],
+                "cross.md",
+                b"# Cross\n",
+                headers={"Sec-Fetch-Site": "cross-site"},
+            )
+            assert cross.status_code == 403 and "cross-origin-request" in cross.text
+
+            unknown = upload_through_page(client, str(uuid4()), "unknown.md", b"# Unknown\n")
+            assert unknown.status_code == 404 and "network-not-found" in unknown.text
+
+            cancel = post(client, f"/page/networks/{network['id']}/upload", data={"type": ""})
+            assert cancel.status_code == 422 and "invalid-input" in cancel.text
+
+            no_name = upload_through_page(client, network["id"], "", b"# Empty name\n")
+            assert no_name.status_code == 422 and "invalid-input" in no_name.text
+
+            bad_kind = upload_through_page(client, network["id"], "kind.md", b"# Kind\n", type="elsewhere")
+            assert bad_kind.status_code == 422 and "invalid-input" in bad_kind.text
+
+            bad_pdf = upload_through_page(
+                client, network["id"], "bad.pdf", b"not a pdf", media="application/pdf"
+            )
+            assert bad_pdf.status_code == 415 and "unsupported-media-type" in bad_pdf.text
+
+            too_big = upload_through_page(client, network["id"], "big.md", b"a" * (MAX_BYTES + 1))
+            assert too_big.status_code == 413 and "source-too-large" in too_big.text
+
+            assert client.get(COLLECTION).json()["items"] == []
+            assert service.default_upload_library(network["id"]) is None
+            assert service.list_mappings(network["id"]) == []
+
+    finally:
+        fake.close()
+
+
+def test_network_upload_refuses_unavailable_bound_library_without_creating_another(tmp_path, network_db):
+    assert network_db.migrate() == [
+        "0001_network",
+        "0002_network_index",
+        "0003_network_default_upload",
+        "0004_network_source_pending",
+        "0005_network_source_joined_via",
+    ]
+    fake = FakeLightRAG().start()
+    root, runtime = tmp_path / "libraries", tmp_path / "runtime"
+    try:
+        with files_service(root, runtime) as client:
+            service, _index = attach_network(client, network_db, fake)
+            network = service.create_network("archived-bound-net")
+            library = create_library(client, "bound", "绑定库")
+            service.select_library(network["id"], library["id"])
+            service.register_default_upload_library(network["id"], library["id"])
+            etag = client.get(f"{COLLECTION}/{library['id']}").headers["ETag"]
+            archived = client.post(f"{COLLECTION}/{library['id']}/archive", headers={"If-Match": etag})
+            assert archived.status_code == 200, archived.text
+
+            refused = upload_through_page(
+                client, network["id"], "archived.md", b"# Archived\n\narchived-token lost.\n"
+            )
+            assert refused.status_code == 409, refused.text
+            assert "library-archived" in refused.text
+            assert "storage-failure" not in refused.text
+            all_libraries = client.get(COLLECTION, params={"status": "all"}).json()["items"]
+            assert [item["id"] for item in all_libraries] == [library["id"]]
+            assert service.default_upload_library(network["id"])["library_id"] == library["id"]
+            assert service.list_mappings(network["id"]) == []
     finally:
         fake.close()
