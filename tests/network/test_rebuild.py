@@ -34,7 +34,7 @@ from lore_library.app import create_app
 from lore_library.config import FILES
 from lore_library.files_relations import relations_bytes
 from lore_library.network.lightrag import LightRAGClient, LightRAGError
-from lore_library.network.rebuild import NetworkIndexService
+from lore_library.network.rebuild import NetworkIndexService, index_header, strip_index_header
 from lore_library.network.service import NetworkError, NetworkService
 
 COLLECTION = "/v1/libraries"
@@ -137,7 +137,10 @@ class FakeLightRAG:
         self.tracks = {}
         self.inserted = []
         self.deleted = []
+        self.rejections = []
         self.seen_keys = set()
+        self.cross_document_entity = True
+        self.rogue_cross_entity = None
         self.fail_insert = set()
         self.fail_insert_if_text_contains = None
         self.fail_processing_if_text_contains = None
@@ -299,11 +302,30 @@ class FakeLightRAG:
             )
             return
         doc["polls"] += 1
-        if self.fail_processing_if_text_contains and self.fail_processing_if_text_contains in doc["text"]:
+        if not doc.get("duplicate_error") and not doc.get("processed"):
+            duplicate = next(
+                (
+                    other
+                    for other in self.docs.values()
+                    if other["id"] != doc["id"] and other["text"] == doc["text"] and other.get("processed")
+                ),
+                None,
+            )
+            if duplicate is not None:
+                doc["duplicate_error"] = (
+                    "Identical content already exists under another filename. "
+                    f"Original doc_id: {duplicate['id']}, Status: DocStatus.PROCESSED"
+                )
+                self.rejections.append((doc["file_source"], duplicate["id"]))
+        if doc.get("duplicate_error"):
+            status = "failed"
+            error = doc["duplicate_error"]
+        elif self.fail_processing_if_text_contains and self.fail_processing_if_text_contains in doc["text"]:
             status = "failed"
             error = "synthetic processing failure"
         elif doc["polls"] > self.process_after:
             status = "processed"
+            doc["processed"] = True
             error = None
         else:
             status = "processing"
@@ -372,8 +394,9 @@ class FakeLightRAG:
         query = payload.get("query", "")
         tokens = re.findall(r"[A-Za-z0-9]{4,}", query)
         matched = [doc for doc in self.docs.values() if any(token in doc["text"] for token in tokens)]
+        ordered = sorted(matched, key=lambda one: one["file_source"])
         chunks, references, entities, relationships = [], [], [], []
-        for index, doc in enumerate(sorted(matched, key=lambda one: one["file_source"]), 1):
+        for index, doc in enumerate(ordered, 1):
             chunk_id = f"{doc['id']}-chunk-000"
             content = doc["text"][:-1] if doc["text"].endswith("\n") else doc["text"]
             chunks.append(
@@ -401,6 +424,48 @@ class FakeLightRAG:
                     "description": f"relation {doc['file_source']}",
                     "source_id": chunk_id,
                     "file_path": doc["file_source"],
+                }
+            )
+        if self.cross_document_entity and len(ordered) >= 2:
+            sources = [doc["file_source"] for doc in ordered]
+            chunk_ids = [f"{doc['id']}-chunk-000" for doc in ordered]
+            sep_sources = list(sources)
+            if self.rogue_cross_entity:
+                sep_sources.append(self.rogue_cross_entity)
+            entities.append(
+                {
+                    "entity_name": "shared-sep",
+                    "entity_type": "synthetic",
+                    "description": "entity shared through <SEP> paths",
+                    "source_id": "<SEP>".join(chunk_ids),
+                    "file_path": "<SEP>".join(sep_sources),
+                }
+            )
+            entities.append(
+                {
+                    "entity_name": "shared-list",
+                    "entity_type": "synthetic",
+                    "description": "entity shared through a list of paths",
+                    "source_id": list(chunk_ids),
+                    "file_path": list(sources),
+                }
+            )
+            entities.append(
+                {
+                    "entity_name": "shared-via-source",
+                    "entity_type": "synthetic",
+                    "description": "entity mapped through <SEP> source ids",
+                    "source_id": "<SEP>".join(chunk_ids),
+                }
+            )
+            relationships.append(
+                {
+                    "src_id": "shared-sep",
+                    "tgt_id": "synthetic",
+                    "description": "relation shared through <SEP> paths",
+                    "weight": 1.0,
+                    "source_id": "<SEP>".join(chunk_ids),
+                    "file_path": "<SEP>".join(sep_sources),
                 }
             )
         self._send(
@@ -707,6 +772,10 @@ def test_rebuild_indexes_approved_content_skips_unapproved_and_does_not_duplicat
         assert all(FILE_SOURCE.fullmatch(entry["file_source"]) for entry in fake_lightrag.inserted)
         assert all(entry["file_source"].endswith("-g1") for entry in fake_lightrag.inserted)
         assert len({entry["file_source"] for entry in fake_lightrag.inserted}) == 8
+        assert all(
+            entry["text"].startswith(index_header(entry["file_source"])) for entry in fake_lightrag.inserted
+        )
+        assert fake_lightrag.rejections == []
         fed = "\n".join(entry["text"] for entry in fake_lightrag.inserted)
         assert "zephyr42" not in fed and "unselected77" not in fed
         assert pending["path"] not in fed
@@ -721,44 +790,94 @@ def test_rebuild_indexes_approved_content_skips_unapproved_and_does_not_duplicat
         assert all(document["deleted_at"] is None for document in status["documents"])
         assert TEST_KEY not in json.dumps(status)
 
+        # The byte-identical glossary of both libraries is accepted because its header differs.
+        glossary_docs = [
+            document
+            for document in status["documents"]
+            if document["kind"] == "raw" and document["path"].endswith("common-glossary.md")
+        ]
+        assert len(glossary_docs) == 2
+        assert len({document["content_sha256"] for document in glossary_docs}) == 1
+        glossary_fed = {
+            document["file_source"]: next(
+                entry["text"]
+                for entry in fake_lightrag.inserted
+                if entry["file_source"] == document["file_source"]
+            )
+            for document in glossary_docs
+        }
+        assert len(set(glossary_fed.values())) == 2
+        assert {strip_index_header(text, name) for name, text in glossary_fed.items()} == {
+            sample_data.GLOSSARY
+        }
+
         # Query returns only this network's approved content, mapped back to its source.
         result = index.query(network["id"], "velunara7 的合成盘点结果是什么？")
         assert result["status"] == "mapped"
         assert result["generation"] == 1
         chunks = [item for item in result["items"] if item["section"] == "chunks"]
         assert len(chunks) == 3
-        assert len({chunk["file_path"] for chunk in chunks}) == 3
-        assert all(chunk["file_path"].endswith("-g1") for chunk in chunks)
-        assert {item["document"]["kind"] for item in chunks} == {"raw", "wiki", "relations"}
-        assert all(item["document"]["library_id"] == world.libraries["a"]["id"] for item in result["items"])
+        assert all(len(chunk["file_paths"]) == 1 for chunk in chunks)
+        assert len({chunk["file_paths"][0] for chunk in chunks}) == 3
+        assert all(chunk["file_paths"][0].endswith("-g1") for chunk in chunks)
+        assert {item["documents"][0]["kind"] for item in chunks} == {"raw", "wiki", "relations"}
+        assert all(
+            document["library_id"] == world.libraries["a"]["id"]
+            for item in result["items"]
+            for document in item["documents"]
+        )
         returned = "\n".join(item["text"] for item in result["items"])
         assert "brimselk4" not in returned and "orvath9" not in returned
         assert "zephyr42" not in returned and "unselected77" not in returned
 
+        # A cross-document entity or relationship maps to every named source in this build.
+        chunk_sources = {chunk["file_paths"][0] for chunk in chunks}
+        multi = [item for item in result["items"] if len(item["file_paths"]) >= 2]
+        assert len(multi) >= 4
+        for item in multi:
+            assert set(item["file_paths"]) == chunk_sources
+            assert {document["file_source"] for document in item["documents"]} == chunk_sources
+        descriptions = {item["text"] for item in multi}
+        assert "entity shared through <SEP> paths" in descriptions
+        assert "entity shared through a list of paths" in descriptions
+        assert "entity mapped through <SEP> source ids" in descriptions
+        assert "relation shared through <SEP> paths" in descriptions
+
         notes_a = world.sources["a"]["shared-notes.md"]
-        raw_chunk = next(chunk for chunk in chunks if chunk["document"]["kind"] == "raw")
-        assert raw_chunk["document"]["source_id"] == notes_a["id"]
-        assert raw_chunk["document"]["path"] == notes_a["path"]
+        raw_chunk = next(chunk for chunk in chunks if chunk["documents"][0]["kind"] == "raw")
+        raw_source_name = raw_chunk["file_paths"][0]
+        assert raw_chunk["documents"][0]["source_id"] == notes_a["id"]
+        assert raw_chunk["documents"][0]["path"] == notes_a["path"]
         original = world.client.get(
             f"{COLLECTION}/{world.libraries['a']['id']}/sources/{notes_a['id']}/content"
         )
         assert original.status_code == 200
-        # LightRAG v1.5.8 drops the final newline of a chunk; the rest matches the source byte for byte.
-        assert raw_chunk["text"].rstrip("\n") == original.content.decode("utf-8").rstrip("\n")
-        wiki_chunk = next(chunk for chunk in chunks if chunk["document"]["kind"] == "wiki")
-        assert wiki_chunk["document"]["path"] == WIKI_PATH
+        source_text = original.content.decode("utf-8")
+        # Readback drops the synthetic header and allows LightRAG dropping the final newline.
+        assert raw_chunk["text"].startswith(index_header(raw_source_name))
+        stripped = strip_index_header(raw_chunk["text"], raw_source_name)
+        assert stripped != raw_chunk["text"]
+        assert stripped.rstrip("\n") == source_text.rstrip("\n")
+        wiki_chunk = next(chunk for chunk in chunks if chunk["documents"][0]["kind"] == "wiki")
+        wiki_source_name = wiki_chunk["file_paths"][0]
+        assert wiki_chunk["documents"][0]["path"] == WIKI_PATH
         article = world.client.get(f"{COLLECTION}/{world.libraries['a']['id']}/wiki/shared-topic.md").json()
-        assert wiki_chunk["text"].rstrip("\n") in article["text"].rstrip("\n")
+        stripped_wiki = strip_index_header(wiki_chunk["text"], wiki_source_name)
+        assert stripped_wiki != wiki_chunk["text"]
+        assert stripped_wiki.rstrip("\n") in article["text"].rstrip("\n")
 
         relations_doc = next(
             document
             for document in status["documents"]
             if document["kind"] == "relations" and document["library_id"] == world.libraries["a"]["id"]
         )
-        relations_fed = next(
-            entry["text"]
-            for entry in fake_lightrag.inserted
-            if entry["file_source"] == relations_doc["file_source"]
+        relations_fed = strip_index_header(
+            next(
+                entry["text"]
+                for entry in fake_lightrag.inserted
+                if entry["file_source"] == relations_doc["file_source"]
+            ),
+            relations_doc["file_source"],
         )
         approved_mapping = service.locate(network["id"], world.libraries["a"]["id"], source_id=notes_a["id"])
         assert approved_mapping["status"] == "approved"
@@ -770,7 +889,8 @@ def test_rebuild_indexes_approved_content_skips_unapproved_and_does_not_duplicat
         assert index.query(network["id"], "unselected77")["status"] == "empty"
 
         # A second rebuild replaces the first generation: every old document is deleted and no
-        # duplicate remains in LightRAG or in query results.
+        # duplicate remains in LightRAG or in query results. Generation-bound headers keep the
+        # unchanged content distinct for LightRAG's by-content deduplication.
         first_docs = {entry["doc_id"] for entry in fake_lightrag.inserted}
         first_sources = {entry["file_source"] for entry in fake_lightrag.inserted}
         second = index.rebuild(network["id"])
@@ -778,8 +898,14 @@ def test_rebuild_indexes_approved_content_skips_unapproved_and_does_not_duplicat
         assert second["generation"] == 2
         assert second["documents_total"] == 8 and second["documents_succeeded"] == 8
         assert len(fake_lightrag.inserted) == 16
+        assert fake_lightrag.rejections == []
         new_inserted = fake_lightrag.inserted[8:]
         assert all(entry["file_source"].endswith("-g2") for entry in new_inserted)
+        for first, again in zip(fake_lightrag.inserted[:8], new_inserted, strict=True):
+            assert first["file_source"] != again["file_source"]
+            assert strip_index_header(first["text"], first["file_source"]) == strip_index_header(
+                again["text"], again["file_source"]
+            )
         assert set(fake_lightrag.deleted) == first_docs
         assert len(fake_lightrag.docs) == 8
         assert set(fake_lightrag.docs) == {entry["doc_id"] for entry in new_inserted}
@@ -790,17 +916,73 @@ def test_rebuild_indexes_approved_content_skips_unapproved_and_does_not_duplicat
         assert result2["generation"] == 2
         chunks2 = [item for item in result2["items"] if item["section"] == "chunks"]
         assert len(chunks2) == 3
-        assert len({chunk["file_path"] for chunk in chunks2}) == 3
-        assert all(chunk["file_path"].endswith("-g2") for chunk in chunks2)
-        assert all(item["document"]["generation"] == 2 for item in result2["items"])
+        assert len({chunk["file_paths"][0] for chunk in chunks2}) == 3
+        assert all(chunk["file_paths"][0].endswith("-g2") for chunk in chunks2)
+        assert all(document["generation"] == 2 for item in result2["items"] for document in item["documents"])
+        assert len([item for item in result2["items"] if len(item["file_paths"]) >= 2]) >= 4
 
-        # A document outside the current build is never exposed.
+        # A document outside the current build is never exposed, whether it appears as a chunk or
+        # inside a cross-document entity's <SEP> path list.
         rogue = fake_lightrag.add_rogue("rogue-document.md", "velunara7 rogue")
         with pytest.raises(NetworkError) as untrusted:
             index.query(network["id"], "velunara7")
         assert untrusted.value.reason == "index-untrusted"
         fake_lightrag.remove_doc(rogue)
         assert index.query(network["id"], "velunara7")["status"] == "mapped"
+        fake_lightrag.rogue_cross_entity = "stellatopia-item-unknown-g2"
+        with pytest.raises(NetworkError) as crossed_unknown:
+            index.query(network["id"], "velunara7")
+        assert crossed_unknown.value.reason == "index-untrusted"
+        fake_lightrag.rogue_cross_entity = None
+        assert index.query(network["id"], "velunara7")["status"] == "mapped"
+
+
+def test_identical_content_across_libraries_and_generations_is_marked_unique(
+    tmp_path, monkeypatch, network_db, fake_lightrag
+):
+    assert network_db.migrate() == ["0001_network", "0002_network_index"]
+    with prepared_world(tmp_path, monkeypatch) as world:
+        _service, network, index, _pending, _marker = prepare_network(world, network_db, fake_lightrag)
+        first = index.rebuild(network["id"])
+        assert first["status"] == "succeeded", first
+        assert first["documents_succeeded"] == 8
+        assert fake_lightrag.rejections == []
+
+        status = index.status(network["id"])
+        glossary = [
+            document
+            for document in status["documents"]
+            if document["kind"] == "raw" and document["path"].endswith("common-glossary.md")
+        ]
+        assert len(glossary) == 2
+        assert len({document["content_sha256"] for document in glossary}) == 1
+        fed = {entry["file_source"]: entry["text"] for entry in fake_lightrag.inserted}
+        texts = [fed[document["file_source"]] for document in glossary]
+        assert texts[0] != texts[1]
+        assert all(
+            text.startswith(index_header(document["file_source"]))
+            for text, document in zip(texts, glossary, strict=True)
+        )
+        assert {
+            strip_index_header(text, document["file_source"])
+            for text, document in zip(texts, glossary, strict=True)
+        } == {sample_data.GLOSSARY}
+
+        second = index.rebuild(network["id"])
+        assert second["status"] == "succeeded", second
+        assert second["generation"] == 2
+        assert fake_lightrag.rejections == []
+        assert len(fake_lightrag.docs) == 8
+        assert all(document["file_source"].endswith("-g2") for document in fake_lightrag.docs.values())
+        after = {document["item_key"]: document for document in index.status(network["id"])["documents"]}
+        gen2 = {entry["file_source"]: entry["text"] for entry in fake_lightrag.inserted[8:]}
+        for document in glossary:
+            newer = after[document["item_key"]]
+            assert newer["file_source"] != document["file_source"]
+            assert fed[document["file_source"]] != gen2[newer["file_source"]]
+            assert strip_index_header(fed[document["file_source"]], document["file_source"]) == (
+                strip_index_header(gen2[newer["file_source"]], newer["file_source"])
+            )
 
 
 # -- acceptance: mid-build failure, paused queries and personal library independence -----
@@ -1071,7 +1253,11 @@ def test_unverified_approved_sources_are_skipped_with_derived_content(
         assert index.query(network["id"], "velunara7")["status"] == "empty"
         result = index.query(network["id"], "brimselk4")
         assert result["status"] == "mapped"
-        assert all(item["document"]["library_id"] == world.libraries["b"]["id"] for item in result["items"])
+        assert all(
+            document["library_id"] == world.libraries["b"]["id"]
+            for item in result["items"]
+            for document in item["documents"]
+        )
 
 
 def test_query_without_build_and_insert_failure_are_reported_and_paused(
@@ -1160,6 +1346,15 @@ def test_lightrag_client_errors_timeout_and_configuration(fake_lightrag, tmp_pat
     with pytest.raises(LightRAGError) as conflict:
         client.insert_text("duplicate", "flat-name-one")
     assert conflict.value.status == 409
+
+    # LightRAG v1.5.8 rejects identical bytes under another filename while it still holds them.
+    same_track = client.insert_text("same content\n", "flat-name-same-a")
+    assert client.wait_processed(same_track)["status"] == "processed"
+    other_track = client.insert_text("same content\n", "flat-name-same-b")
+    rejected = client.wait_processed(other_track)
+    assert rejected["status"] == "failed"
+    assert "Identical content already exists under another filename" in rejected["error"]
+    assert len(fake_lightrag.rejections) == 1
 
     fake_lightrag.fail_insert.add("flat-name-two")
     with pytest.raises(LightRAGError) as failed:
