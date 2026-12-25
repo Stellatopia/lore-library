@@ -845,6 +845,7 @@ def test_ask_during_cleanup_answers_from_kept_library_only(
         "0003_network_default_upload",
         "0004_network_source_pending",
         "0005_network_source_joined_via",
+        "0006_network_source_approval",
     ]
     http_model, _marker = model
     with prepared_world(tmp_path, monkeypatch) as world:

@@ -1484,6 +1484,7 @@ def test_query_during_cleanup_keeps_kept_items_and_rejects_removed_and_mixed_one
         "0003_network_default_upload",
         "0004_network_source_pending",
         "0005_network_source_joined_via",
+        "0006_network_source_approval",
     ]
     with prepared_world(tmp_path, monkeypatch) as world:
         service, network, index, _pending, _marker = prepare_network(world, network_db, fake_lightrag)
