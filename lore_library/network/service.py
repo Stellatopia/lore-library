@@ -15,10 +15,15 @@ refused, and repeating the same approval changes nothing. Mapping identity is ``
 library_id, source_id)`` with one path per ``(network_id, library_id)``, so same-named or
 byte-identical files of two libraries are located independently by network and library. Queries
 always join the selected libraries, so an unselected library is not visible in a network.
+
+A selected library may also be marked as the network's single default upload library by the
+system upload flow; a network without one reads ``None``.
 """
 
 from datetime import UTC
 from uuid import UUID, uuid4
+
+import psycopg
 
 from lore_library.config import connect_database
 
@@ -435,17 +440,74 @@ class NetworkService:
 
     # -- reading the membership and mapping -----------------------------------------------
 
+    def register_default_upload_library(self, network_id, library_id):
+        """Mark the selected ``library_id`` as the network's default upload library.
+
+        The system upload flow records this; no membership is added and no source is read or
+        mapped. Recording the current default again changes nothing. A network with another
+        default refuses with ``default-library-conflict``; a concurrent competing registration
+        leaves exactly one default.
+        """
+        network = _network_uuid(network_id)
+        library_id = _library_id(library_id)
+        with connect_database(self.conninfo) as conn, conn.transaction():
+            self._require_network(conn, network)
+            if not self._is_selected(conn, network, library_id):
+                raise NetworkError("library-not-selected", library_id)
+            try:
+                with conn.transaction():
+                    row = conn.execute(
+                        "UPDATE public.network_library SET is_default = true "
+                        "WHERE network_id = %s AND library_id = %s AND NOT is_default "
+                        "RETURNING network_id::text, library_id, selected_at",
+                        (network, library_id),
+                    ).fetchone()
+            except psycopg.errors.UniqueViolation:
+                row = None
+            if row is None:
+                row = conn.execute(
+                    "SELECT network_id::text, library_id, selected_at FROM public.network_library "
+                    "WHERE network_id = %s AND library_id = %s AND is_default",
+                    (network, library_id),
+                ).fetchone()
+                if row is None:
+                    raise NetworkError("default-library-conflict", library_id)
+        return {"network_id": row[0], "library_id": row[1], "selected_at": _instant(row[2])}
+
+    def default_upload_library(self, network_id):
+        """The network's default upload library by its stable id, or ``None`` when it has none."""
+        network = _network_uuid(network_id)
+        with connect_database(self.conninfo) as conn:
+            self._require_network(conn, network)
+            row = conn.execute(
+                "SELECT network_id::text, library_id, selected_at FROM public.network_library "
+                "WHERE network_id = %s AND is_default",
+                (network,),
+            ).fetchone()
+        if row is None:
+            return None
+        return {"network_id": row[0], "library_id": row[1], "selected_at": _instant(row[2])}
+
     def list_libraries(self, network_id):
         """The libraries selected in the network, ordered by selection time and then library."""
         network = _network_uuid(network_id)
         with connect_database(self.conninfo) as conn:
             self._require_network(conn, network)
             rows = conn.execute(
-                "SELECT network_id::text, library_id, selected_at FROM public.network_library "
+                "SELECT network_id::text, library_id, selected_at, is_default "
+                "FROM public.network_library "
                 "WHERE network_id = %s ORDER BY selected_at, library_id",
                 (network,),
             ).fetchall()
-        return [{"network_id": row[0], "library_id": row[1], "selected_at": _instant(row[2])} for row in rows]
+        return [
+            {
+                "network_id": row[0],
+                "library_id": row[1],
+                "selected_at": _instant(row[2]),
+                "is_default": row[3],
+            }
+            for row in rows
+        ]
 
     def list_mappings(self, network_id, *, library_id=None, status=None):
         """The source mappings of selected libraries, optionally narrowed to one library or status."""

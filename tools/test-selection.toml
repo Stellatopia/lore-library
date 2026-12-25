@@ -522,6 +522,11 @@
 
 "lore_library/network_migrations/" = [
   "tests/network/test_membership.py",
+  "tests/network/test_admission.py",
+  "tests/network/test_rebuild.py",
+  "tests/network/test_query.py",
+  "tests/network/test_pages.py",
+  "tests/network/test_home.py",
 ]
 
 "e2e/test_network.py" = [
