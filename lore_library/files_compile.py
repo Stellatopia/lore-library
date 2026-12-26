@@ -130,6 +130,9 @@ class CompileRuntime:
     model: Callable[[], Model]
     hooks: CompileHooks
     runtime_dir: Path
+    # Whether a live source version may enter the compile (issue #557): ``(library_id, source_id,
+    # version) -> bool``. None means no admission is configured and every source takes part.
+    admission: Callable[[str, str, str], bool] | None = None
 
 
 # -- the report ---------------------------------------------------------------------------------
@@ -238,6 +241,26 @@ def _stale_of(article, records):
         for path in article.sources_section
         if path in records and records[path]["status"] in ("expired", "superseded")
     }
+
+
+def _blocked_sources(library, records, admission):
+    """The paths whose live source the admission does not let a compile use (#557): a source still
+    waiting for approval, changed after its approval, or unregistered. The compile reads it like a
+    file that is not there, while the management reads keep seeing it."""
+    if admission is None:
+        return set()
+    library_id = _wiki_id_of(library)
+    versions = None
+    blocked = set()
+    for path, record in records.items():
+        if record["status"] != "current":
+            continue
+        if versions is None:
+            versions = library.source_versions()
+        version = versions.get(path, library.revision())
+        if not admission(library_id, record["source_id"], version):
+            blocked.add(path)
+    return blocked
 
 
 def _survey(library, scope, warnings):
@@ -793,7 +816,18 @@ def _check_article(library, text, article_dir, shown):
     return article, errors
 
 
-def _assemble(library, planned, given, existing_text, readable, records, shown, categories_of, vocabulary):
+def _assemble(
+    library,
+    planned,
+    given,
+    existing_text,
+    readable,
+    records,
+    shown,
+    categories_of,
+    vocabulary,
+    blocked=(),
+):
     """The file of one article made of what the model gave, checked as a whole.
 
     ``((text, article), errors)``; the first is ``None`` when the check refused the article, and
@@ -811,6 +845,15 @@ def _assemble(library, planned, given, existing_text, readable, records, shown, 
     body_keys = footnote_keys(body)
     used_keys = set(body_keys) | _relation_evidence_keys(given)
     citations, errors, dropped = _citations_of(given.get("citations"), used_keys)
+    for citation in citations:  # #557: a held-back source is no basis, however well it quotes
+        if citation.path in blocked:
+            errors.append(
+                {
+                    "key": citation.key,
+                    "code": "source-not-effective",
+                    "detail": f"{citation.path} 还没有生效，不能作为依据：删掉这条引用和用到它的正文与关系",
+                }
+            )
     for item in dropped:
         _assemble.notes.append(
             {"code": "citation-dropped", "key": item["key"], "detail": item["detail"], "slug": slug}
@@ -1061,6 +1104,7 @@ def generate(
     scope: CompileScope,
     run: Run | None = None,
     env: Mapping[str, str] | None = None,
+    admission: Callable[[str, str, str], bool] | None = None,
 ) -> CompileReport:
     """The compile of the Wiki of ``library``, the whole path at once, the report the answer.
 
@@ -1098,7 +1142,7 @@ def generate(
         return response.text
 
     try:
-        _compile(library, hooks, scope, report, call, env)
+        _compile(library, hooks, scope, report, call, env, admission)
     except ModelError as error:
         report.update(
             status="failed", published=False, failure_reason=error.code, failure_detail=error.detail
@@ -1152,7 +1196,7 @@ def compile_library(library: DiskLibrary, scope: CompileScope, runtime: CompileR
         with try_acquire("model"):
             model = runtime.model()
             run = new_run(runtime.runtime_dir, "compile", _wiki_id_of(library))
-            return generate(library, model, runtime.hooks, scope, run)
+            return generate(library, model, runtime.hooks, scope, run, admission=runtime.admission)
     except ModelError as error:  # the model was never configured: the report says so all the same
         wiki_id = _wiki_id_of(library)
         report = empty_report(wiki_id, scope)
@@ -1162,7 +1206,7 @@ def compile_library(library: DiskLibrary, scope: CompileScope, runtime: CompileR
         return report
 
 
-def _compile(library, hooks, scope, report, call, env):
+def _compile(library, hooks, scope, report, call, env, admission=None):
     """Steps 0 to 4. ``report`` is filled in as far as each step gets."""
     _assemble.notes = []
     limit = input_chars_limit(env)
@@ -1170,6 +1214,20 @@ def _compile(library, hooks, scope, report, call, env):
     schema = _schema_state(library, report)
     warnings = []
     uncovered, flagged, stale, readable, records, article_paths = _survey(library, scope, warnings)
+    # The sources the admission holds back (#557) leave the compile's world: not candidates, not
+    # shown to the model, and no basis for a citation or a relation. Articles citing one are
+    # stale, so the rewrite drops the citation.
+    blocked = _blocked_sources(library, records, admission)
+    if blocked:
+        records = {path: record for path, record in records.items() if path not in blocked}
+        uncovered = [path for path in uncovered if path not in blocked]
+        for slug, held in readable.items():
+            header = held["fields"].get("sources")
+            cited = set(held["article"].sources_section)
+            if isinstance(header, list):
+                cited.update(header)
+            if cited & blocked:
+                stale.add(slug)
     report["survey"] = {"uncovered": len(uncovered), "flagged": len(flagged), "stale": len(stale - flagged)}
     # The digest of every file of ``raw/`` and ``wiki/`` as the survey saw it: what the release
     # compares against, so that a hand edit made while the model runs is seen even though the
@@ -1221,7 +1279,17 @@ def _compile(library, hooks, scope, report, call, env):
     vocabulary = vocabulary_of(schema)
     for item in plan["articles"]:
         result = _write_article(
-            library, item, readable, records, shown, categories_of, call, config, schema, vocabulary
+            library,
+            item,
+            readable,
+            records,
+            shown,
+            categories_of,
+            call,
+            config,
+            schema,
+            vocabulary,
+            blocked,
         )
         if result["ok"]:
             accepted.append(result)
@@ -1249,7 +1317,17 @@ def _compile(library, hooks, scope, report, call, env):
     report["not_accepted"] = not_accepted
     # -- step 4: publish -----------------------------------------------------------------------
     _publish(
-        library, hooks, report, accepted, not_accepted, drops, readable, records, categories_of, baseline
+        library,
+        hooks,
+        report,
+        accepted,
+        not_accepted,
+        drops,
+        readable,
+        records,
+        categories_of,
+        baseline,
+        admission,
     )
 
 
@@ -1317,7 +1395,17 @@ def _repair_detail(library, given, errors):
 
 
 def _write_article(
-    library, planned, readable, records, shown, categories_of, call, config, schema, vocabulary
+    library,
+    planned,
+    readable,
+    records,
+    shown,
+    categories_of,
+    call,
+    config,
+    schema,
+    vocabulary,
+    blocked=(),
 ):
     """One article, written and checked, at most two calls. ``ok`` says whether it passed; the
     text it produced and what the model said of the others is kept for the release."""
@@ -1357,7 +1445,16 @@ def _write_article(
     attempts, notes = (2 if asked_again else 1), list(_assemble.notes)
     while attempts <= WRITE_ATTEMPTS:
         assembled, errors = _assemble(
-            library, planned, given, existing, readable, records, shown, categories_of, vocabulary
+            library,
+            planned,
+            given,
+            existing,
+            readable,
+            records,
+            shown,
+            categories_of,
+            vocabulary,
+            blocked,
         )
         notes.extend(_assemble.notes)
         if assembled is not None:
@@ -1415,6 +1512,28 @@ def _refused(planned, attempts, errors, notes):
 # -- the release --------------------------------------------------------------------------------
 
 
+def _without_blocked_rows(data: bytes, blocked: Collection[str]) -> bytes:
+    """``relations.jsonl`` without the rows that name a held-back source (#557). The rebuild reads
+    the whole library, not only what this compile touched, so a row can still name a source the
+    compile may not publish: the supersede row of a pending raw file, or the citation of an
+    untouched article. A relation whose evidence is gone is not rebuilt from a partial basis."""
+    if not blocked:
+        return data
+    kept = []
+    for line in data.decode("utf-8").splitlines():
+        try:
+            row = json.loads(line)
+        except ValueError:
+            kept.append(line)
+            continue
+        named = {row.get("path")}
+        named.update(entry.get("path") for entry in row.get("evidence", []) if isinstance(entry, dict))
+        if named & set(blocked):
+            continue
+        kept.append(line)
+    return ("\n".join(kept) + "\n").encode("utf-8") if kept else b""
+
+
 def _digest_of(library, path):
     try:
         return hashlib.sha256(library.read_bytes(path)).hexdigest()
@@ -1432,7 +1551,17 @@ def _path_of(result, readable):
 
 
 def _publish(
-    library, hooks, report, accepted, not_accepted, drops, readable, records, categories_of, baseline
+    library,
+    hooks,
+    report,
+    accepted,
+    not_accepted,
+    drops,
+    readable,
+    records,
+    categories_of,
+    baseline,
+    admission=None,
 ):
     """One commit with everything that passed, one ``apply``. What changed while the compile ran
     is not touched: it is said in ``skipped``, and the rest is published all the same. ``baseline``
@@ -1446,15 +1575,19 @@ def _publish(
 
     written = {result["slug"]: result for result in accepted}
 
-    def skipped_here(slug, path):
-        entry = {"slug": slug, "code": "changed-during-compile", "path": path}
+    def skipped_here(slug, path, code="changed-during-compile"):
+        entry = {"slug": slug, "code": code, "path": path}
         if entry not in report["skipped"]:
             report["skipped"].append(entry)
+
+    # A source the admission held back at the survey may have lost its approval while the model
+    # ran, or the approval itself may have been undone (#557): such a citation is not published.
+    blocked_now = _blocked_sources(library, records, admission)
 
     # -- what moved during the compile is left out ---------------------------------------------
     kept = []
     for result in accepted:
-        conflict = None
+        conflict, code = None, "changed-during-compile"
         if result["action"] == "update":
             held = readable.get(result["slug"])
             if held and moved(held["path"]):
@@ -1468,8 +1601,13 @@ def _publish(
                 if moved(citation.path):
                     conflict = citation.path
                     break
+        if conflict is None:
+            for citation in result["article"].citations:
+                if citation.path in blocked_now:
+                    conflict, code = citation.path, "source-not-effective"
+                    break
         if conflict is not None:
-            skipped_here(result["slug"], conflict)
+            skipped_here(result["slug"], conflict, code)
             written.pop(result["slug"], None)
         else:
             kept.append(result)
@@ -1542,6 +1680,7 @@ def _publish(
                 }
             )
     if relations is not None:
+        relations = _without_blocked_rows(relations, blocked_now)
         changes["lore/relations.jsonl"] = relations
 
     sources = {citation.path for result in kept for citation in result["article"].citations}
@@ -1721,12 +1860,34 @@ async def _scope_of(request: Request) -> CompileScope:
 
 
 def compile_runtime(app: FastAPI) -> CompileRuntime:
-    """The compile dependencies of the service: its model, its hooks and its runtime directory."""
+    """The compile dependencies of the service: its model, its hooks, its runtime directory and
+    the admission of the knowledge network (#557), when one is configured."""
     return CompileRuntime(
         model=lambda: _model_of(app),
         hooks=app.state.hooks,
         runtime_dir=app.state.runtime_dir,
+        admission=_admission_of(app),
     )
+
+
+def _admission_of(app: FastAPI):
+    """Whether each live source version may enter a compile: the ``source_approval`` of the
+    network service the app was given, else the one of the environment's network database, else
+    None — without a network every source takes part, as before."""
+    runtime = getattr(app.state, "network", None)
+    service = getattr(runtime, "service", None)
+    if service is None:
+        conninfo = os.environ.get("LORE_LIBRARY_NETWORK_DATABASE_URL", "").strip()
+        if not conninfo:
+            return None
+        from lore_library.network.service import NetworkService
+
+        service = NetworkService(conninfo, app.state.libraries)
+
+    def admission(library_id, source_id, version):
+        return service.source_approval(library_id, source_id, version)["effective"]
+
+    return admission
 
 
 def _model_of(app: FastAPI) -> Model:

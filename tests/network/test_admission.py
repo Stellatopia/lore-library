@@ -8,6 +8,7 @@ is used.
 from __future__ import annotations
 
 import hashlib
+import json
 import secrets
 import shutil
 import threading
@@ -1560,3 +1561,139 @@ def test_direct_upload_activates_both_origins_only_on_final_vote(files, network_
     assert service.source_approval(*source) == {"effective": True, "network_ids": sorted([a, b])}
     assert service.approve_with_result(b, *source)["activated_network_ids"] == []
     assert service.approve_with_result(a, *source)["activated_network_ids"] == []
+
+
+# -- the compile of the Wiki takes only effective sources (issue #557) ------------------------
+
+
+class CompileScript:
+    """A model of the compile test: one written answer per ``label``, every prompt kept."""
+
+    def __init__(self, replies):
+        from lore_library.knowledge.llm import ModelResponse
+
+        self._response = ModelResponse
+        self.replies = dict(replies)
+        self.prompts = {}
+
+    def complete(self, request):
+        self.prompts[request.label] = request.prompt
+        return self._response(
+            text=self.replies[request.label],
+            usage={"input_tokens": 1, "output_tokens": 1, "reasoning_tokens": 0, "cached_tokens": None},
+            record={"label": request.label, "outcome": "ok"},
+        )
+
+
+def compile_plan(paths):
+    return json.dumps(
+        {
+            "articles": [
+                {
+                    "slug": "first-note",
+                    "action": "create",
+                    "title": "第一条",
+                    "category": "reference",
+                    "sources": list(paths),
+                    "reason": "新来源没有文章覆盖",
+                }
+            ],
+            "drop": [],
+            "not_covered": [],
+        },
+        ensure_ascii=False,
+    )
+
+
+def compile_write(paths):
+    quotes = {
+        "first.md": (3, "alpha1 appears here."),
+        "later.md": (3, "zephyr42 appears later."),
+    }
+    sentences = {"first.md": "alpha1 是生效的依据。", "later.md": "zephyr42 是新的依据。"}
+    citations, body = [], ""
+    for n, path in enumerate(paths, start=1):
+        name = "later.md" if path.endswith("later.md") else "first.md"
+        start, quote = quotes[name]
+        citations.append(
+            {"key": f"k{n}", "path": path, "start_line": start, "end_line": start, "quote": quote}
+        )
+        body += f"{sentences[name]}[^k{n}]\n\n"
+    return json.dumps(
+        {
+            "title": "第一条",
+            "summary": "生效来源的摘要。",
+            "body": body.rstrip("\n"),
+            "citations": citations,
+            "tags": [],
+            "aliases": [],
+            "confidence": "high",
+            "volatility": "cold",
+            "see_also": [],
+            "source_notes": [],
+            "relations": [],
+        },
+        ensure_ascii=False,
+    )
+
+
+def test_wiki_compile_excludes_pending_sources_until_approved(network_db, tmp_path, monkeypatch):
+    assert network_db.migrate() == [
+        "0001_network",
+        "0002_network_index",
+        "0003_network_default_upload",
+        "0004_network_source_pending",
+        "0005_network_source_joined_via",
+        "0006_network_source_approval",
+        "0007_network_index_cleanup",
+    ]
+    monkeypatch.setattr(files_api, "today", lambda: SAMPLE_DATE)
+    (tmp_path / "libraries").mkdir(exist_ok=True)
+    model = CompileScript({})
+    with TestClient(
+        create_app(
+            storage=FILES, library_root=tmp_path / "libraries", runtime_dir=tmp_path / "runtime", model=model
+        )
+    ) as client:
+        service = NetworkService(network_db.runtime_dsn, client.app.state.libraries)
+        network = service.create_network("compile-net")
+        library = created_library(client, "compile", "编译库")
+        first = uploaded(client, library["id"], "first.md", b"# First\n\nalpha1 appears here.\n")
+        assert service.select_library(network["id"], library["id"])["first"] is True
+        later = uploaded(client, library["id"], "later.md", b"# Later\n\nzephyr42 appears later.\n")
+        assert [m["source_id"] for m in service.refresh(network["id"])] == [later["id"]]
+        client.app.state.network = NetworkRuntime(service, None)  # the compile reads the admission
+
+        # A is approved, B waits: the compile takes A only, and B never reaches the model.
+        model.replies = {
+            "plan": compile_plan([first["path"]]),
+            "write:first-note": compile_write([first["path"]]),
+        }
+        report = client.post(f"/v1/libraries/{library['id']}/wiki/generate", json={}).json()
+        assert report["published"] is True
+        for prompt in model.prompts.values():
+            assert "zephyr42" not in prompt
+        article = client.get(f"/v1/libraries/{library['id']}/wiki/first-note.md")
+        assert article.status_code == 200
+        said = article.json()
+        assert [check["path"] for check in said["checks"]] == [first["path"]]
+        rows = client.get(f"/v1/libraries/{library['id']}/relations").json()["relations"]
+        assert rows and all(row.get("path") != later["path"] for row in rows)
+
+        # Every network approves B: the next compile may take it.
+        service.approve(network["id"], library["id"], later["id"], later["version"])
+        plan = json.loads(compile_plan(list((first["path"], later["path"]))))
+        plan["articles"][0]["action"] = "update"
+        model.replies = {
+            "plan": json.dumps(plan, ensure_ascii=False),
+            "write:first-note": compile_write([first["path"], later["path"]]),
+        }
+        report = client.post(f"/v1/libraries/{library['id']}/wiki/generate", json={}).json()
+        assert report["published"] is True
+        article = client.get(f"/v1/libraries/{library['id']}/wiki/first-note.md").json()
+        assert [check["path"] for check in article["checks"]] == [first["path"], later["path"]]
+        rows = client.get(f"/v1/libraries/{library['id']}/relations").json()["relations"]
+        assert {row["path"] for row in rows if row["kind"] == "article-cites-source"} == {
+            first["path"],
+            later["path"],
+        }
