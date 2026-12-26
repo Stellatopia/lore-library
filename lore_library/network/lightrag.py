@@ -267,7 +267,7 @@ class LightRAGClient:
                 raise LightRAGError("LightRAG document pagination did not advance")
             page += 1
 
-    def wait_processed(self, track_id, *, timeout=None, file_source=None, header=None):
+    def wait_processed(self, track_id, *, timeout=None, file_source=None, header=None, on_verified=None):
         """Wait for the one document of ``track_id``; return its terminal outcome."""
         deadline = time.monotonic() + (self.poll_timeout if timeout is None else timeout)
         while True:
@@ -276,6 +276,9 @@ class LightRAGClient:
                 raise LightRAGError("LightRAG track holds more than one document")
             if documents:
                 document = documents[0]
+                if on_verified is not None:
+                    on_verified()
+                    on_verified = None
                 if document["status"] == TERMINAL_FAILED:
                     return {
                         "status": TERMINAL_FAILED,

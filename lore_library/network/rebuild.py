@@ -336,18 +336,32 @@ class NetworkIndexService:
                 # durable. Release the library lock before any HTTP call so its readers can run.
                 with self._approved_write(conn, network, library_id, source_id, snapshot) as text:
                     self._require_current_build(conn, network, build_id)
+                header = index_header(name)
                 track = doc["track_id"]
-                if not track and not fresh:
-                    track = self.lightrag.find_track(name, index_header(name))
+                if not fresh:
+                    listed = self.lightrag.find_track(name, header)
+                    if listed and track and listed != track:
+                        previous = self.lightrag.track_status(track)
+                        if any(row["file_path"] == name for row in previous):
+                            raise LightRAGError("two LightRAG tracks claim the same filename")
+                    track = listed or track
                 if not track:
                     track = self.lightrag.insert_text(indexed_text(text, name), name)
-                self._check_remote_owner(conn, name, track, named_document_id(name))
-                conn.execute(
-                    "UPDATE public.network_index_document SET track_id = %s "
-                    "WHERE build_id = %s AND item_key = %s",
-                    (track, build_id, key),
-                )
-            result = self.lightrag.wait_processed(track, file_source=name, header=index_header(name))
+
+            def remember_verified_track():
+                # The list (or POST response) alone cannot attest the track. Store it only
+                # after polling returns the matching row, before waiting for processing.
+                with conn.transaction():
+                    self._check_remote_owner(conn, name, track, named_document_id(name))
+                    conn.execute(
+                        "UPDATE public.network_index_document SET track_id = %s "
+                        "WHERE build_id = %s AND item_key = %s AND status = 'pending' AND deleted_at IS NULL",
+                        (track, build_id, key),
+                    )
+
+            result = self.lightrag.wait_processed(
+                track, file_source=name, header=header, on_verified=remember_verified_track
+            )
             if result["status"] != "processed":
                 # Remove only this failed attempt. The durable pending row lets a retry find an
                 # accepted upload even when a submission or deletion response was lost.
@@ -735,27 +749,23 @@ class NetworkIndexService:
 
     def _delete_remote(self, document):
         track_id = document["track_id"]
-        if not track_id and not document["document_id"]:
-            if document["file_source"] == file_source(
-                document["network_id"], document["item_key"], document["generation"]
-            ):
-                return  # Manual build never obtained a track.
-            track_id = self.lightrag.find_track(
-                document["file_source"], index_header(document["file_source"])
-            )
-            if not track_id:
-                return
-        if not track_id:
-            raise LightRAGError("track id is missing")
         name = document["file_source"]
         incremental = name != file_source(
             document["network_id"], document["item_key"], document["generation"]
         )
         expected = {"file_source": name, "header": index_header(name)} if incremental else {}
-        documents = self.lightrag.track_status(track_id, **expected)
+        documents = self.lightrag.track_status(track_id, **expected) if track_id else []
+        if incremental and not documents:
+            # Older pending rows may hold an unverified POST/list track. Re-locate by
+            # filename, then require a matching document on that track before deleting.
+            track_id = self.lightrag.find_track(name, index_header(name))
+            if track_id:
+                documents = self.lightrag.track_status(track_id, **expected)
+                if not documents:
+                    raise LightRAGError("LightRAG lists the document but its track is empty")
         if not documents:
-            if incremental and self.lightrag.find_track(name, index_header(name)):
-                raise LightRAGError("LightRAG still lists the document missing from its track")
+            if not incremental and not track_id and document["document_id"]:
+                raise LightRAGError("track id is missing")
             return
         if len(documents) > 1:
             raise LightRAGError("track holds more than one document")

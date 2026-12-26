@@ -2702,3 +2702,63 @@ def test_incremental_unlink_cannot_delete_another_networks_document(incremental,
     assert index.status(b)["documents"] == [keep]
     query = NetworkQueryService(index.conninfo, index.libraries, index.lightrag)
     assert [d.excerpt["source_id"] for _, d in query.materials(b, "shared")["evidence"]] == [args[2]]
+
+
+@pytest.mark.parametrize("bad_response", ["submit", "list"])
+@pytest.mark.parametrize("recover", ["retry", "rebuild"])
+def test_incremental_bad_track_is_recoverable(
+    incremental, fake_lightrag, monkeypatch, network_db, bad_response, recover
+):
+    files, index, a, b, lib = incremental
+    old = index.index_source(*submit_source(files, index, a, b, lib, "stable"))
+    args = submit_source(files, index, a, b, lib, "latest")
+    index.lightrag.poll_timeout = 0.15
+    send = fake_lightrag._send
+    if bad_response == "list":
+        insert = index.lightrag.insert_text
+        with monkeypatch.context() as mp:
+
+            def lost(text, name):
+                insert(text, name)
+                raise LightRAGError("lost")
+
+            mp.setattr(index.lightrag, "insert_text", lost)
+            with pytest.raises(LightRAGError, match="lost"):
+                index.index_source(*args)
+
+    def wrong_track(request, status, payload):
+        if request.path == "/documents/text" and bad_response == "submit":
+            payload["track_id"] = "insert_wrong"
+        if request.path == "/documents/paginated" and bad_response == "list":
+            payload["documents"][-1]["track_id"] = "insert_wrong"
+        return send(request, status, payload)
+
+    with monkeypatch.context() as mp:
+        mp.setattr(fake_lightrag, "_send", wrong_track)
+        for _ in range(2 if bad_response == "list" else 1):
+            with pytest.raises(LightRAGError):
+                index.index_source(*args)
+    assert len(fake_lightrag.inserted) == 2 and fake_lightrag.deleted == []
+    latest = fake_lightrag.inserted[-1]
+    with network_db.admin_connect() as conn:
+        assert conn.execute(
+            "SELECT track_id, status FROM network_index_document WHERE file_source = %s",
+            (latest["file_source"],),
+        ).fetchone() == (None, "pending")
+        # Reopen a pending row created by the older implementation which saved the wrong track.
+        conn.execute(
+            "UPDATE network_index_document SET track_id = 'insert_wrong' WHERE file_source = %s",
+            (latest["file_source"],),
+        )
+    restart = NetworkIndexService(index.conninfo, index.libraries, index.lightrag)
+    assert [d["source_id"] for d in restart.query(a, "stable")["documents"]] == [old["source_id"]]
+    if recover == "retry":
+        doc = restart.index_source(*args)
+        assert restart.index_source(*args) == doc
+        assert (doc["track_id"], doc["document_id"]) == (latest["track_id"], latest["doc_id"])
+        assert len(fake_lightrag.inserted) == 2 and fake_lightrag.deleted == []
+    else:
+        assert restart.rebuild(a)["status"] == "succeeded"
+        assert sorted(fake_lightrag.deleted) == sorted([old["document_id"], latest["doc_id"]])
+        assert len(fake_lightrag.inserted) == 4
+    assert restart.status(a)["state"] == "ready"
