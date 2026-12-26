@@ -1554,6 +1554,15 @@ def _network_source_details(mapping, labels, prefix):
             f"/page/libraries/{escape(library_id)}/sources/{escape(mapping['source_id'])}/original"
         )
         locate += "　" + _link("下载原件", original_href, css="download")
+    progress_text = ""
+    if progress := mapping.get("vote_progress"):
+        waiting = progress["waiting"]
+        total = progress["total"]
+        pending_names = "、".join(escape(name) for name in waiting)
+        progress_text = f'<p class="vote-progress">已批准 {total - len(waiting)}/{total}'
+        if waiting:
+            progress_text += f" · 待批知识网 {pending_names}"
+        progress_text += "</p>"
     return (
         f"<h3>{_link(title, view_href)}</h3>\n"
         f'<p class="{prefix}-path source-path">{escape(path)}</p>\n'
@@ -1564,6 +1573,7 @@ def _network_source_details(mapping, labels, prefix):
         f"加入方式：{escape(via_text)}</p>\n"
         f'<p class="{prefix}-version source-version">来源版本 {escape(mapping["version"])}</p>\n'
         f'<p class="{prefix}-locate source-locate">原文定位：{locate}</p>'
+        f"{progress_text}"
     )
 
 
@@ -1890,10 +1900,10 @@ def network_page(
     )
     update_labels = {
         "pending_votes": "本网已批准，等待其他知识网批准",
-        "waiting": "已批准，待入索引",
-        "processing": "索引处理中",
-        "indexed": "已入索引",
-        "failed": "索引更新失败",
+        "waiting": "全部已批准，待入索引",
+        "processing": "全部已批准，原文索引处理中",
+        "indexed": "原文已入索引，可查询。关联 Wiki 和关系的更新结果尚未单独记录。",
+        "failed": "全部已批准，原文索引更新失败",
     }
     approved_rows = []
     for mapping in approved:
@@ -1901,6 +1911,8 @@ def network_page(
         state = mapping.get("index_update")
         if state:
             details += f'<p class="source-index-state">{update_labels[state]}</p>'
+            if state == "failed" and (error := mapping.get("index_error")):
+                details += f'<p class="error source-index-error">失败原因：{escape(error)}</p>'
             if state in ("waiting", "processing", "failed") and index_error is None:
                 details += (
                     f'<form method="post" action="{base}/retry-source" class="form">'

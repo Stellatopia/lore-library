@@ -12,6 +12,7 @@ import os
 import posixpath
 import re
 import time
+from collections import Counter
 from contextlib import aclosing
 from pathlib import Path
 from tempfile import SpooledTemporaryFile
@@ -1642,8 +1643,8 @@ def library_labels(hub, library_ids=()):
 def network_page_data(runtime, hub, network_id):
     network = runtime.service.get_network(network_id)
     selected_records = runtime.service.list_libraries(network_id)
-    pending = runtime.service.list_pending(network_id)
     mappings = runtime.service.list_mappings(network_id)
+    progress = runtime.service.pending_vote_progress(network_id)
     empty_status = {
         "network_id": network_id,
         "state": "paused",
@@ -1653,20 +1654,27 @@ def network_page_data(runtime, hub, network_id):
     }
     status = runtime.index.status(network_id) if runtime.index is not None else empty_status
     updates = runtime.update_states(runtime.service.voted_mappings(network_id), status)
-    labels = library_labels(hub, [item["library_id"] for item in selected_records])
-    approved_counts, pending_counts = {}, {}
+    errors = {
+        (doc["library_id"], doc["source_id"], doc["path"], doc["content_sha256"]): doc["error"]
+        for doc in status["documents"]
+        if doc["kind"] == "raw" and not doc["deleted_at"] and doc["error"]
+    }
     for mapping in mappings:
-        # Only pending mappings are still awaiting consent; a rejected one is a final decision.
-        counts = {"approved": approved_counts, "pending": pending_counts}.get(mapping["status"])
-        if counts is None:
-            continue
-        counts[mapping["library_id"]] = counts.get(mapping["library_id"], 0) + 1
+        key = (mapping["library_id"], mapping["source_id"])
+        mapping["vote_progress"] = progress.get((*key, mapping["version"]))
+        mapping["index_update"] = updates.get(key)
+        if mapping["index_update"] == "failed":
+            mapping["index_error"] = errors.get((*key, mapping["path"], mapping["content_sha256"])) or (
+                status["latest_build"] or {}
+            ).get("error")
+    labels = library_labels(hub, [item["library_id"] for item in selected_records])
+    counts = Counter((m["library_id"], m["status"]) for m in mappings)
     selected = [
         {
             "library_id": item["library_id"],
             "label": labels.get(item["library_id"], item["library_id"]),
-            "approved": approved_counts.get(item["library_id"], 0),
-            "pending": pending_counts.get(item["library_id"], 0),
+            "approved": counts[item["library_id"], "approved"],
+            "pending": counts[item["library_id"], "pending"],
             "is_default": item["is_default"],
         }
         for item in selected_records
@@ -1683,12 +1691,8 @@ def network_page_data(runtime, hub, network_id):
         "labels": labels,
         "selected": selected,
         "choices": choices,
-        "pending": pending,
-        "approved": [
-            dict(mapping, index_update=updates.get((mapping["library_id"], mapping["source_id"])))
-            for mapping in mappings
-            if mapping["status"] == "approved"
-        ],
+        "pending": [m for m in mappings if m["status"] == "pending"],
+        "approved": [m for m in mappings if m["status"] == "approved"],
         "status": status,
     }
 

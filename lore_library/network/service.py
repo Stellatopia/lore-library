@@ -1015,6 +1015,29 @@ class NetworkService:
             votes.append(mapping)
         return votes
 
+    def pending_vote_progress(self, network_id):
+        """Count matching manual votes for open rounds against today's library memberships."""
+        matches = " AND ".join(f"v.{field} IS NOT DISTINCT FROM m.{field}" for field in SNAPSHOT_FIELDS)
+        with connect_database(self.conninfo) as conn:
+            rows = conn.execute(
+                "SELECT m.library_id, m.source_id, m.version, count(*), "
+                "array_agg(n.name ORDER BY n.name) FILTER (WHERE v.network_id IS NULL) "
+                "FROM public.network_source m JOIN public.network_source_activation a "
+                "USING (library_id, source_id, version) "
+                "JOIN public.network_library member ON member.library_id = m.library_id "
+                "JOIN public.network n ON n.id = member.network_id "
+                "LEFT JOIN public.network_source v ON v.network_id = member.network_id "
+                "AND v.library_id = m.library_id AND v.source_id = m.source_id "
+                f"AND v.status = 'approved' AND v.explicit_vote AND {matches} "
+                "WHERE m.network_id = %s AND m.status IN ('approved', 'pending') AND a.snapshot IS NULL "
+                "GROUP BY m.library_id, m.source_id, m.version",
+                (_network_uuid(network_id),),
+            ).fetchall()
+        return {
+            (library_id, source_id, version): {"total": total, "waiting": waiting or []}
+            for library_id, source_id, version, total, waiting in rows
+        }
+
     def locate(self, network_id, library_id, *, source_id=None, path=None):
         """One mapping of a selected library by its source identity and/or original path.
 

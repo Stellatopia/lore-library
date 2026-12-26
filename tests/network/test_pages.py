@@ -2433,3 +2433,43 @@ def test_rejected_source_is_not_counted_pending_and_reupload_feedback_names_it(t
             assert "没有待审来源。" in page.text
     finally:
         fake.close()
+
+
+def test_page_counts_current_members_and_only_matching_manual_votes(tmp_path, network_db):
+    network_db.migrate()
+    with files_service(tmp_path / "libraries", tmp_path / "runtime") as client:
+        service = NetworkService(network_db.runtime_dsn, client.app.state.libraries)
+        client.app.state.network = NetworkRuntime(service, None, "LightRAG 未配置")
+        library = create_library(client, "samples")["id"]
+        old = upload(client, library, "sample.md", "First observation.")
+        a, b, c = [service.create_network(name)["id"] for name in ("East", "North", "West")]
+        for member in (a, b):
+            service.select_library(member, library)
+        new = upload(client, library, "sample.md", "Second observation.")
+        vote = {"library_id": library, "source_id": new["id"], "version": new["version"]}
+
+        def row(member, status, source):
+            page = client.get(f"/page/networks/{member}")
+            assert page.status_code == 200
+            return next(item for item in source_items(page.text, status) if source["path"] in item)
+
+        assert "已批准 0/2 · 待批知识网 East、North" in row(a, "pending", new)
+        assert (
+            post(client, f"/page/networks/{a}/approve", data=vote, follow_redirects=False).status_code == 303
+        )
+        for member, status in ((a, "approved"), (b, "pending")):
+            item = row(member, status, new)
+            assert "已批准 1/2 · 待批知识网 North" in item and "/retry-source" not in item
+        assert "vote-progress" not in row(a, "approved", old)
+
+        # Page snapshots of the changed electorate. A first-selection grant or a missing row is not a vote.
+        service.select_library(c, library)
+        assert "已批准 1/3 · 待批知识网 North、West" in row(a, "approved", new)
+        with psycopg.connect(network_db.admin_dsn) as conn:
+            conn.execute(
+                "DELETE FROM network_source WHERE network_id=%s AND library_id=%s AND source_id=%s",
+                (c, library, new["id"]),
+            )
+        assert "已批准 1/3 · 待批知识网 North、West" in row(a, "approved", new)
+        assert service.remove_library(b, library)["removed"]
+        assert "已批准 1/2 · 待批知识网 West" in row(a, "approved", new)
