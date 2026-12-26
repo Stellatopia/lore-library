@@ -147,6 +147,44 @@ def test_page_actions_confirm_same_and_different_and_override_the_model(review):
     assert "待确认 · 人工" in page.text
 
 
+def test_form_from_one_network_cannot_apply_the_same_pair_to_another(review):
+    client, store, net, a, b, c = review
+    store.register(net, verdict(a, c, "pending", None))
+    page = client.get(f"/page/networks/{net}")
+    action, form = action_form(page.text, pair_key(a, c), "/same")
+    other = store.index.network.create_network("同库对照网")["id"]
+    for library_id in (a["library_id"], c["library_id"]):
+        store.index.network.select_library(other, library_id)
+    other_a, other_c = sorted(
+        store.index._prepare_mentions(other, "苹果")[0],
+        key=lambda hit: hit["library_id"] == c["library_id"],
+    )[::2]
+    store.register(other, verdict(other_a, other_c, "pending", None))
+    before_other = store.get(other, other_a, other_c)
+    before_net = store.get(net, a, c)
+    assert before_other["decision"] == before_net["decision"] == "pending"
+    assert before_other["source"] == before_net["source"] == "model"
+    # X 的确认同一表单只改提交地址为 Y：隐藏字段和同源头都不动，也必须拒绝。
+    data = {"pair": hidden(form, "pair"), "state": hidden(form, "state")}
+    cross = post(client, action.replace(net, other), data)
+    assert cross.status_code == 409 and "version-changed" in cross.text
+    assert store.get(other, other_a, other_c) == before_other
+    assert store.get(net, a, c) == before_net
+    # 同一网络里状态相同但规范配对不同的表单也不能互换。
+    store.register(net, verdict(b, c, "pending", None))
+    before_bc = store.get(net, b, c)
+    page = client.get(f"/page/networks/{net}")
+    _, other_form = action_form(page.text, pair_key(b, c), "/same")
+    swapped = post(
+        client,
+        action,
+        {"pair": hidden(other_form, "pair"), "state": hidden(form, "state")},
+    )
+    assert swapped.status_code == 409 and "version-changed" in swapped.text
+    assert store.get(net, b, c) == before_bc
+    assert store.get(net, a, c) == before_net
+
+
 def test_alias_edit_changes_display_only_and_keeps_decision_and_source(review):
     client, store, net, a, b, c = review
     (auto,) = decide_mentions(store.index, net, [(a, b)], fixed())

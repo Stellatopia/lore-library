@@ -38,15 +38,18 @@ def _ref(hit):
     return {k: hit[k] for k in fields}
 
 
-def _state(decision, source, aliases, meanings):
+def _state(network, key, decision, source, aliases, meanings):
     return sha256(
-        json.dumps([decision, source, *aliases, *meanings], ensure_ascii=False).encode()
+        json.dumps([network, key, decision, source, *aliases, *meanings], ensure_ascii=False).encode()
     ).hexdigest()
 
 
 def review_state(result):
-    """The form version of one stored review row, independent of its mentions."""
+    """The form version of one stored review row for its network and canonical pair."""
+    left, right = result["left"]["mention"], result["right"]["mention"]
     return _state(
+        str(network_uuid(left["network_id"])),
+        pair_key(left, right),
         result["decision"],
         result["source"],
         (result["left"]["alias"], result["right"]["alias"]),
@@ -277,7 +280,14 @@ class EntityDecisionStore:
             if row is None:
                 raise NetworkError("invalid-input", "entity pair not found in this network")
             left_ref, right_ref, *stored = row
-            if expected != _state(stored[0], stored[1], (stored[2], stored[3]), (stored[4], stored[5])):
+            if expected != _state(
+                str(network),
+                key,
+                stored[0],
+                stored[1],
+                (stored[2], stored[3]),
+                (stored[4], stored[5]),
+            ):
                 raise NetworkError("version-changed", "entity pair changed; reload the page")
             hits = []
             for ref in (left_ref, right_ref):
@@ -293,7 +303,15 @@ class EntityDecisionStore:
             if (
                 locked is None
                 or locked[:2] != row[:2]
-                or expected != _state(locked[2], locked[3], (locked[4], locked[5]), (locked[6], locked[7]))
+                or expected
+                != _state(
+                    str(network),
+                    key,
+                    locked[2],
+                    locked[3],
+                    (locked[4], locked[5]),
+                    (locked[6], locked[7]),
+                )
             ):
                 raise NetworkError("version-changed", "entity pair changed; reload the page")
             decision, source = locked[2], locked[3]
