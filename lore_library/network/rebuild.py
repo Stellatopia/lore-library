@@ -58,7 +58,7 @@ from psycopg.types.json import Jsonb
 from lore_library.citations import parse_article, verify_article
 from lore_library.config import connect_database
 from lore_library.library_disk import LibraryError
-from lore_library.network.lightrag import LightRAGError, named_document_id
+from lore_library.network.lightrag import LightRAGError, TextInsertRejected, named_document_id
 from lore_library.network.service import (
     SNAPSHOT_FIELDS,
     NetworkError,
@@ -363,11 +363,8 @@ class NetworkIndexService:
                     self._mark_document(build_id, key, track_id=None, incremental_attempt=Jsonb({}))
                     try:
                         track = self.lightrag.insert_text(indexed_text(text, name), name)
-                    except LightRAGError as error:
-                        # v1.5.8 authenticates and validates this POST before scheduling it.
-                        # Only this new attempt is clearable. A lookup or a poll has no such implication.
-                        if error.status in (401, 422):
-                            self._mark_document(build_id, key, incremental_attempt=None, error=str(error))
+                    except TextInsertRejected as error:
+                        self._mark_document(build_id, key, incremental_attempt=None, error=str(error))
                         raise
                     conn.execute(
                         "UPDATE public.network_index_document SET incremental_attempt = %s "

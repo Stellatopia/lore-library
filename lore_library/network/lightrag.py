@@ -18,6 +18,7 @@ import hashlib
 import json
 import math
 import os
+import re
 import shlex
 import time
 import urllib.error
@@ -53,6 +54,66 @@ class LightRAGError(Exception):
     def __init__(self, message, *, status=None):
         self.status = status
         super().__init__(message)
+
+
+class TextInsertRejected(LightRAGError):
+    """The named text POST was refused before LightRAG handed it to its worker."""
+
+
+def _before_text_enqueue(status, body):
+    # v1.5.8 authenticates and validates the input/chunking before scheduling.
+    if status in (401, 422):
+        return True
+    if len(body) > 600:
+        return False
+    try:
+        response = json.loads(body)
+    except ValueError:
+        return False
+    detail = response.get("detail") if isinstance(response, dict) else None
+    if not isinstance(detail, str):
+        return False
+    if status == 400:
+        return detail == "A valid file_source is required for text insertion"
+    if status == 403:
+        return detail in (
+            "Invalid API Key",
+            "API Key required",
+            "API Key required or login authentication required.",
+            "API Key required. Send it as 'Authorization: Bearer <key>' or as the X-API-Key header.",
+        )
+    if status == 409:
+        return detail in (
+            "Document scan is classifying files. Wait for the classification phase "
+            "to finish before submitting new work.",
+            "Pipeline is clearing or deleting documents. Wait for the running job "
+            "to finish before submitting new work.",
+            "A retry of failed documents is draining the pipeline. Wait for it to finish "
+            "before submitting new work.",
+        )
+    if status == 413:
+        return (
+            re.fullmatch(r"Request body too large\. This endpoint accepts at most [0-9]+ bytes\.", detail)
+            is not None
+        )
+    if status == 429:
+        # /documents/text reserves exactly one document. A generic rate limit says
+        # nothing about whether the service has already accepted this named input.
+        cap = re.fullmatch(
+            r"Pipeline is at capacity: ([0-9]+) document\(s\) already active or reserved, "
+            r"1 requested, capacity ([1-9][0-9]*)\. Retry once documents finish processing\.",
+            detail,
+        )
+        return cap is not None and int(cap[1]) >= int(cap[2])
+    if status == 503:
+        return detail == (
+            "Cannot determine how many documents are in flight, so new work cannot be admitted. "
+            "Retry once document storage is healthy."
+        ) or (
+            detail.startswith("Pipeline is fenced pending recovery: ")
+            and detail.endswith(" All mutations are refused until the workspace is recovered or force-reset.")
+        )
+    return False
 
 
 def base_url(value):
@@ -202,8 +263,12 @@ class LightRAGClient:
             with self._opener.open(request, timeout=self.timeout) as response:
                 body = response.read()
         except urllib.error.HTTPError as error:
-            detail = _error_detail(error)
-            raise LightRAGError(
+            body = _error_body(error)
+            detail = " ".join(body.split())[:300] or "no response body"
+            error_type = LightRAGError
+            if method == "POST" and path == "/documents/text" and _before_text_enqueue(error.code, body):
+                error_type = TextInsertRejected
+            raise error_type(
                 f"LightRAG HTTP {error.code} on {method} {path}: {detail}", status=error.code
             ) from None
         except (TimeoutError, urllib.error.URLError, OSError) as error:
@@ -414,12 +479,8 @@ class LightRAGClient:
         return response
 
 
-def _error_detail(error):
+def _error_body(error):
     try:
-        raw = error.read(600)
+        return error.read(601).decode("utf-8", errors="replace")
     except Exception:
-        return "no response body"
-    text = raw.decode("utf-8", errors="replace").strip()
-    if not text:
-        return "no response body"
-    return " ".join(text.split())[:300]
+        return ""

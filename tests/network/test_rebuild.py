@@ -2965,3 +2965,60 @@ def test_failed_incremental_retry_finishes_a_stalled_delete_before_resubmission(
     assert len(fake_lightrag.inserted) == 2
     assert fake_lightrag.deleted == [doc["document_id"]]
     assert fake_lightrag.docs[doc["document_id"]]["track_id"] == doc["track_id"]
+
+
+@pytest.mark.parametrize(
+    "code, detail, retryable",
+    [
+        (400, "A valid file_source is required for text insertion", True),
+        (403, "Invalid API Key", True),
+        (
+            409,
+            "A retry of failed documents is draining the pipeline. Wait for it to finish "
+            "before submitting new work.",
+            True,
+        ),
+        (413, "Request body too large. This endpoint accepts at most 1024 bytes.", True),
+        (
+            429,
+            "Pipeline is at capacity: 3 document(s) already active or reserved, 1 requested, "
+            "capacity 3. Retry once documents finish processing.",
+            True,
+        ),
+        (
+            503,
+            "Cannot determine how many documents are in flight, so new work cannot be admitted. "
+            "Retry once document storage is healthy.",
+            True,
+        ),
+        (
+            503,
+            "Pipeline is fenced pending recovery: administrative recovery. All mutations are "
+            "refused until the workspace is recovered or force-reset.",
+            True,
+        ),
+        (409, "Document storage already contains this file_source", False),
+        (409, "Pipeline is clearing or deleting documents.", False),
+        (429, "Too many requests", False),
+        (
+            429,
+            "Pipeline is at capacity: 1 document(s) already active or reserved, 1 requested, "
+            "capacity 9. Retry once documents finish processing.",
+            False,
+        ),
+        (503, "Service unavailable", False),
+    ],
+)
+def test_named_text_insert_distinguishes_native_refusals(fake_lightrag, monkeypatch, code, detail, retryable):
+    from lore_library.network.lightrag import TextInsertRejected
+
+    def reject(request):
+        fake_lightrag._body(request)
+        fake_lightrag._send(request, code, {"detail": detail})
+
+    monkeypatch.setattr(fake_lightrag, "_insert", reject)
+    client = LightRAGClient(fake_lightrag.url, api_key=TEST_KEY)
+    with pytest.raises(LightRAGError) as failure:
+        client.insert_text("synthetic text", "named-source")
+    assert failure.value.status == code and isinstance(failure.value, TextInsertRejected) is retryable
+    assert not fake_lightrag.inserted
