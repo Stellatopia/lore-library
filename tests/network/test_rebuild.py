@@ -2617,3 +2617,88 @@ def test_incremental_lost_response_cleanup_checks_remote_identity(incremental, f
     doc["text"] = original_text
     assert index.cleanup_removed_library(a, lib)[0]["status"] == "deleted"
     assert not fake_lightrag.docs
+
+
+@pytest.mark.parametrize(
+    "conflict",
+    ["response-track", "row-track", "header", "processed-id", "failed-id", "list-id", "local-owner"],
+)
+def test_incremental_conflicting_identity_keeps_existing_evidence(
+    incremental, fake_lightrag, monkeypatch, network_db, conflict
+):
+    files, index, a, b, lib = incremental
+    old = index.index_source(*submit_source(files, index, a, b, lib, "kept"))
+    args = submit_source(files, index, a, b, lib, "next")
+    # Retain the durable pending row and force recovery through the real pagination endpoint.
+    insert = index.lightrag.insert_text
+    with monkeypatch.context() as fault:
+
+        def lose_response(text, name):
+            insert(text, name)
+            raise LightRAGError("response lost")
+
+        fault.setattr(index.lightrag, "insert_text", lose_response)
+        with pytest.raises(LightRAGError, match="response lost"):
+            index.index_source(*args)
+    target = fake_lightrag.inserted[-1]
+    send = fake_lightrag._send
+    if conflict == "local-owner":
+        # A conflicting live claim may come from an earlier version of the integration.
+        with network_db.admin_connect() as conn:
+            conn.execute(
+                "UPDATE network_index_document SET track_id = %s WHERE file_source = %s",
+                (target["track_id"], old["file_source"]),
+            )
+
+    def contradict(request, status, payload):
+        if conflict == "list-id" and request.path == "/documents/paginated":
+            next(row for row in payload["documents"] if row["file_path"] == target["file_source"])["id"] = (
+                old["document_id"]
+            )
+        if request.path.endswith("/track_status/" + target["track_id"]):
+            row = payload["documents"][0]
+            if conflict == "response-track":
+                payload["track_id"] = old["track_id"]
+            elif conflict == "row-track":
+                row["track_id"] = old["track_id"]
+            elif conflict == "header":
+                row["content_summary"] = "different original"
+            elif conflict in ("processed-id", "failed-id"):
+                row["id"] = old["document_id"]
+                row["status"] = "failed" if conflict == "failed-id" else "processed"
+        return send(request, status, payload)
+
+    monkeypatch.setattr(fake_lightrag, "_send", contradict)
+    with pytest.raises(LightRAGError):
+        index.index_source(*args)
+    assert not fake_lightrag.deleted and old["document_id"] in fake_lightrag.docs
+    assert index.status(a)["latest_build"]["documents_succeeded"] == 1
+    assert [d["source_id"] for d in index.query(a, "kept")["documents"]] == [old["source_id"]]
+
+
+def test_incremental_unlink_cannot_delete_another_networks_document(incremental, fake_lightrag, monkeypatch):
+    files, index, a, b, lib = incremental
+    args = submit_source(files, index, a, b, lib, "shared")
+    other = index.network.locate(b, lib, source_id=args[2])
+    keep = index.index_source(b, lib, args[2], other)
+    with monkeypatch.context() as faults:
+
+        def interrupted(*args, **kwargs):
+            raise LightRAGError("stopped polling")
+
+        faults.setattr(index.lightrag, "wait_processed", interrupted)
+        with pytest.raises(LightRAGError, match="stopped polling"):
+            index.index_source(*args)
+    send = fake_lightrag._send
+
+    def conflicting_id(request, status, payload):
+        if request.path.endswith("/track_status/insert_0002"):
+            payload["documents"][0]["id"] = keep["document_id"]
+        return send(request, status, payload)
+
+    monkeypatch.setattr(fake_lightrag, "_send", conflicting_id)
+    assert index.remove_library(a, lib)["cleanup"][0]["status"] == "failed"
+    assert keep["document_id"] in fake_lightrag.docs and not fake_lightrag.deleted
+    assert index.status(b)["documents"] == [keep]
+    query = NetworkQueryService(index.conninfo, index.libraries, index.lightrag)
+    assert [d.excerpt["source_id"] for _, d in query.materials(b, "shared")["evidence"]] == [args[2]]

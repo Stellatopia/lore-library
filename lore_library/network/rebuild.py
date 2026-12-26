@@ -58,7 +58,7 @@ from psycopg.types.json import Jsonb
 from lore_library.citations import parse_article, verify_article
 from lore_library.config import connect_database
 from lore_library.library_disk import LibraryError
-from lore_library.network.lightrag import LightRAGError
+from lore_library.network.lightrag import LightRAGError, named_document_id
 from lore_library.network.service import (
     SNAPSHOT_FIELDS,
     NetworkError,
@@ -327,6 +327,9 @@ class NetworkIndexService:
                 build_id, doc, fresh = self._reserve_raw(conn, network, key, snapshot)
                 name = doc["file_source"]
                 if doc["status"] == "processed":
+                    if doc["document_id"] != named_document_id(name) or not doc["track_id"]:
+                        raise LightRAGError("recorded document identity does not match the indexed source")
+                    self._check_remote_owner(conn, name, doc["track_id"], doc["document_id"])
                     return doc
             with conn.transaction():
                 # Retain the database locks against simultaneous cleanup until the track is
@@ -338,26 +341,29 @@ class NetworkIndexService:
                     track = self.lightrag.find_track(name, index_header(name))
                 if not track:
                     track = self.lightrag.insert_text(indexed_text(text, name), name)
+                self._check_remote_owner(conn, name, track, named_document_id(name))
                 conn.execute(
                     "UPDATE public.network_index_document SET track_id = %s "
                     "WHERE build_id = %s AND item_key = %s",
                     (track, build_id, key),
                 )
-            result = self.lightrag.wait_processed(track, file_source=name)
+            result = self.lightrag.wait_processed(track, file_source=name, header=index_header(name))
             if result["status"] != "processed":
                 # Remove only this failed attempt. The durable pending row lets a retry find an
                 # accepted upload even when a submission or deletion response was lost.
                 with conn.transaction():
+                    self._check_remote_owner(conn, name, track, result["document_id"])
                     self._require_current_build(conn, network, build_id)
                     conn.execute(
                         "UPDATE public.network_index_document SET track_id = NULL, error = %s "
                         "WHERE build_id = %s AND item_key = %s",
                         (result["error"], build_id, key),
                     )
-                self.lightrag.delete_document(result["document_id"], track_id=track)
+                self._delete_remote(dict(doc, track_id=track, document_id=result["document_id"]))
                 raise LightRAGError(result["error"] or "document processing failed")
             with self._approved_write(conn, network, library_id, source_id, snapshot):
                 self._require_current_build(conn, network, build_id)
+                self._check_remote_owner(conn, name, track, result["document_id"])
                 row = conn.execute(
                     "UPDATE public.network_index_document SET status = 'processed', "
                     "document_id = %s, error = NULL "
@@ -431,6 +437,17 @@ class NetworkIndexService:
         if doc["file_source"] not in (name, file_source(network, key, build[1])):
             raise NetworkError("index-document-changed", source_id)
         return build[0], doc, bool(fresh)
+
+    @staticmethod
+    def _check_remote_owner(conn, name, track_id, document_id):
+        # Across connections, the same remote track cannot be claimed for two local items.
+        conn.execute("SELECT pg_advisory_xact_lock(hashtextextended(%s, 4671))", (track_id,))
+        if conn.execute(
+            "SELECT 1 FROM public.network_index_document WHERE file_source <> %s "
+            "AND (track_id = %s OR document_id = %s) LIMIT 1",
+            (name, track_id, document_id),
+        ).fetchone():
+            raise LightRAGError("LightRAG identity is already recorded for another item")
 
     @staticmethod
     def _require_current_build(conn, network, build_id):
@@ -730,8 +747,15 @@ class NetworkIndexService:
                 return
         if not track_id:
             raise LightRAGError("track id is missing")
-        documents = self.lightrag.track_status(track_id)
+        name = document["file_source"]
+        incremental = name != file_source(
+            document["network_id"], document["item_key"], document["generation"]
+        )
+        expected = {"file_source": name, "header": index_header(name)} if incremental else {}
+        documents = self.lightrag.track_status(track_id, **expected)
         if not documents:
+            if incremental and self.lightrag.find_track(name, index_header(name)):
+                raise LightRAGError("LightRAG still lists the document missing from its track")
             return
         if len(documents) > 1:
             raise LightRAGError("track holds more than one document")
@@ -740,7 +764,9 @@ class NetworkIndexService:
         actual = documents[0]["id"]
         if document["document_id"] is not None and document["document_id"] != actual:
             raise LightRAGError("document id does not match the recorded id")
-        self.lightrag.delete_document(actual, track_id=track_id)
+        with connect_database(self.conninfo) as conn, conn.transaction():
+            self._check_remote_owner(conn, name, track_id, actual)
+            self.lightrag.delete_document(actual, track_id=track_id, **expected)
 
     def _mark_deleted(self, document, cleanup_ms=None):
         with connect_database(self.conninfo) as conn, conn.transaction():

@@ -14,6 +14,7 @@ The optional API key is read from the environment or from a key command and only
   LORE_LIBRARY_LIGHTRAG_POLL_TIMEOUT_S  maximum wait for processing or deletion (default 300)
 """
 
+import hashlib
 import json
 import math
 import os
@@ -90,6 +91,23 @@ def _seconds(raw, default, name):
     if not math.isfinite(value) or value <= 0:
         raise LightRAGError(f"{name} must be a positive number of seconds")
     return value
+
+
+def named_document_id(file_source):
+    """LightRAG v1.5.8 derives IDs for named text uploads from the canonical flat filename."""
+    return "doc-" + hashlib.md5(file_source.encode("utf-8"), usedforsecurity=False).hexdigest()
+
+
+def _verify_named_document(row, file_source, track_id, header):
+    if not isinstance(row, dict) or row.get("file_path") != file_source:
+        raise LightRAGError("remote file_path does not match the recorded file_source")
+    if row.get("track_id") != track_id:
+        raise LightRAGError("LightRAG document belongs to another track")
+    if row.get("id") != named_document_id(file_source):
+        raise LightRAGError("LightRAG document id disagrees with its filename")
+    summary = row.get("content_summary")
+    if not header or not isinstance(summary, str) or not summary.startswith(header):
+        raise LightRAGError("matching LightRAG filename has a different document header")
 
 
 def _normalized_document(document):
@@ -211,12 +229,17 @@ class LightRAGClient:
             raise LightRAGError(f"LightRAG refused the document ({response.get('status')})")
         return track_id
 
-    def track_status(self, track_id):
+    def track_status(self, track_id, *, file_source=None, header=None):
         """The documents LightRAG associates with ``track_id``."""
         path = "/documents/track_status/" + urllib.parse.quote(track_id, safe="")
         response = self._request("GET", path)
         if not isinstance(response, dict) or not isinstance(response.get("documents"), list):
             raise LightRAGError("LightRAG returned an invalid track status response")
+        if file_source is not None:
+            if response.get("track_id") != track_id:
+                raise LightRAGError("LightRAG response belongs to another track")
+            for row in response["documents"]:
+                _verify_named_document(row, file_source, track_id, header)
         return [_normalized_document(document) for document in response["documents"]]
 
     def find_track(self, file_source, expected_header):
@@ -230,12 +253,10 @@ class LightRAGClient:
                 if not isinstance(row, dict):
                     raise LightRAGError("invalid LightRAG document")
                 if row.get("file_path") == file_source:
-                    summary = row.get("content_summary")
-                    if not isinstance(summary, str) or not summary.startswith(expected_header):
-                        raise LightRAGError("matching LightRAG filename has a different document header")
                     track = row.get("track_id")
                     if not isinstance(track, str) or not track:
                         raise LightRAGError("matching LightRAG document has no track")
+                    _verify_named_document(row, file_source, track, expected_header)
                     return track
             pagination = result.get("pagination")
             if not isinstance(pagination, dict) or type(pagination.get("has_next")) is not bool:
@@ -246,17 +267,15 @@ class LightRAGClient:
                 raise LightRAGError("LightRAG document pagination did not advance")
             page += 1
 
-    def wait_processed(self, track_id, *, timeout=None, file_source=None):
+    def wait_processed(self, track_id, *, timeout=None, file_source=None, header=None):
         """Wait for the one document of ``track_id``; return its terminal outcome."""
         deadline = time.monotonic() + (self.poll_timeout if timeout is None else timeout)
         while True:
-            documents = self.track_status(track_id)
+            documents = self.track_status(track_id, file_source=file_source, header=header)
             if len(documents) > 1:
                 raise LightRAGError("LightRAG track holds more than one document")
             if documents:
                 document = documents[0]
-                if file_source is not None and document["file_path"] != file_source:
-                    raise LightRAGError("LightRAG track does not match the submitted filename")
                 if document["status"] == TERMINAL_FAILED:
                     return {
                         "status": TERMINAL_FAILED,
@@ -271,7 +290,7 @@ class LightRAGClient:
                 raise LightRAGError("LightRAG processing timed out")
             time.sleep(self.poll_interval)
 
-    def delete_document(self, document_id, *, track_id):
+    def delete_document(self, document_id, *, track_id, file_source=None, header=None):
         """Delete one document and wait until LightRAG no longer lists it under its track."""
         if not isinstance(document_id, str) or not document_id:
             raise LightRAGError("a LightRAG document id is required for deletion")
@@ -291,7 +310,8 @@ class LightRAGClient:
                 continue
             raise LightRAGError(f"LightRAG refused to delete the document ({status})")
         while time.monotonic() < deadline:
-            if all(document["id"] != document_id for document in self.track_status(track_id)):
+            remaining = self.track_status(track_id, file_source=file_source, header=header)
+            if all(document["id"] != document_id for document in remaining):
                 return
             time.sleep(self.poll_interval)
         raise LightRAGError("LightRAG deletion timed out")
