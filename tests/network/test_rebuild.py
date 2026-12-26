@@ -834,6 +834,7 @@ def test_rejection_keeps_a_source_out_of_reselection_and_later_networks(
         "0007_network_index_cleanup",
         "0008_network_source_rejection",
         "0009_incremental_submission",
+        "0011_reinstated_admission",
     ]
     with prepared_world(tmp_path, monkeypatch) as world:
         service, network, index, pending, _marker = prepare_network(world, network_db, fake_lightrag)
@@ -920,6 +921,7 @@ def test_rebuild_indexes_approved_content_skips_unapproved_and_does_not_duplicat
         "0007_network_index_cleanup",
         "0008_network_source_rejection",
         "0009_incremental_submission",
+        "0011_reinstated_admission",
     ]
     with prepared_world(tmp_path, monkeypatch) as world:
         service, network, index, pending, _marker = prepare_network(world, network_db, fake_lightrag)
@@ -1124,6 +1126,7 @@ def test_locally_approved_source_stays_out_until_every_network_approves(
         "0007_network_index_cleanup",
         "0008_network_source_rejection",
         "0009_incremental_submission",
+        "0011_reinstated_admission",
     ]
     with prepared_world(tmp_path, monkeypatch) as world:
         service = NetworkService(network_db.runtime_dsn, world.client.app.state.libraries)
@@ -1217,6 +1220,7 @@ def test_identical_content_across_libraries_and_generations_is_marked_unique(
         "0007_network_index_cleanup",
         "0008_network_source_rejection",
         "0009_incremental_submission",
+        "0011_reinstated_admission",
     ]
     with prepared_world(tmp_path, monkeypatch) as world:
         _service, network, index, _pending, _marker = prepare_network(world, network_db, fake_lightrag)
@@ -1278,6 +1282,7 @@ def test_mid_build_failure_reports_failed_cleans_partial_and_pauses_queries(
         "0007_network_index_cleanup",
         "0008_network_source_rejection",
         "0009_incremental_submission",
+        "0011_reinstated_admission",
     ]
     with prepared_world(tmp_path, monkeypatch) as world:
         _service, network, index, _pending, _marker = prepare_network(world, network_db, fake_lightrag)
@@ -1344,6 +1349,7 @@ def test_failed_cleanup_keeps_index_paused_and_next_rebuild_removes_leftovers(
         "0007_network_index_cleanup",
         "0008_network_source_rejection",
         "0009_incremental_submission",
+        "0011_reinstated_admission",
     ]
     with prepared_world(tmp_path, monkeypatch) as world:
         _service, network, index, _pending, _marker = prepare_network(world, network_db, fake_lightrag)
@@ -1383,6 +1389,7 @@ def test_source_supersedes_lists_and_see_also_are_filtered(tmp_path, monkeypatch
         "0007_network_index_cleanup",
         "0008_network_source_rejection",
         "0009_incremental_submission",
+        "0011_reinstated_admission",
     ]
     with prepared_world(tmp_path, monkeypatch) as world:
         _service, network, index, pending, _marker = prepare_network(world, network_db, fake_lightrag)
@@ -1515,6 +1522,7 @@ def test_unverified_approved_sources_are_skipped_with_derived_content(
         "0007_network_index_cleanup",
         "0008_network_source_rejection",
         "0009_incremental_submission",
+        "0011_reinstated_admission",
     ]
     with prepared_world(tmp_path, monkeypatch) as world:
         _service, network, index, pending, _marker = prepare_network(world, network_db, fake_lightrag)
@@ -1590,6 +1598,7 @@ def test_query_without_build_and_insert_failure_are_reported_and_paused(
         "0007_network_index_cleanup",
         "0008_network_source_rejection",
         "0009_incremental_submission",
+        "0011_reinstated_admission",
     ]
     with prepared_world(tmp_path, monkeypatch) as world:
         _service, network, index, _pending, _marker = prepare_network(world, network_db, fake_lightrag)
@@ -1642,6 +1651,7 @@ def test_removing_library_excludes_its_documents_and_keeps_cleanup_identity(
         "0007_network_index_cleanup",
         "0008_network_source_rejection",
         "0009_incremental_submission",
+        "0011_reinstated_admission",
     ]
     with prepared_world(tmp_path, monkeypatch) as world:
         service, network, index, _pending, _marker = prepare_network(world, network_db, fake_lightrag)
@@ -1749,6 +1759,7 @@ def test_query_during_cleanup_keeps_kept_items_and_rejects_removed_and_mixed_one
         "0007_network_index_cleanup",
         "0008_network_source_rejection",
         "0009_incremental_submission",
+        "0011_reinstated_admission",
     ]
     with prepared_world(tmp_path, monkeypatch) as world:
         service, network, index, _pending, _marker = prepare_network(world, network_db, fake_lightrag)
@@ -1851,6 +1862,7 @@ def test_query_discards_material_removed_while_the_remote_call_was_in_flight(
         "0007_network_index_cleanup",
         "0008_network_source_rejection",
         "0009_incremental_submission",
+        "0011_reinstated_admission",
     ]
     with prepared_world(tmp_path, monkeypatch) as world:
         service, network, index, _pending, _marker = prepare_network(world, network_db, fake_lightrag)
@@ -1939,6 +1951,7 @@ def test_removing_own_default_upload_library_is_refused_with_index_unchanged(
         "0007_network_index_cleanup",
         "0008_network_source_rejection",
         "0009_incremental_submission",
+        "0011_reinstated_admission",
     ]
     with prepared_world(tmp_path, monkeypatch) as world:
         service, network, index, _pending, _marker = prepare_network(world, network_db, fake_lightrag)
@@ -2017,6 +2030,7 @@ def test_removing_library_is_refused_while_rebuild_is_running(
         "0007_network_index_cleanup",
         "0008_network_source_rejection",
         "0009_incremental_submission",
+        "0011_reinstated_admission",
     ]
     with prepared_world(tmp_path, monkeypatch) as world:
         service, network, index, _pending, _marker = prepare_network(world, network_db, fake_lightrag)
@@ -2073,6 +2087,7 @@ def test_rebuild_collected_before_removal_drops_removed_library(
         "0007_network_index_cleanup",
         "0008_network_source_rejection",
         "0009_incremental_submission",
+        "0011_reinstated_admission",
     ]
     with prepared_world(tmp_path, monkeypatch) as world:
         service, network, index, _pending, _marker = prepare_network(world, network_db, fake_lightrag)
@@ -2139,6 +2154,7 @@ def test_archived_selected_library_refuses_rebuild(tmp_path, monkeypatch, networ
         "0007_network_index_cleanup",
         "0008_network_source_rejection",
         "0009_incremental_submission",
+        "0011_reinstated_admission",
     ]
     with prepared_world(tmp_path, monkeypatch) as world:
         _service, network, index, _pending, _marker = prepare_network(world, network_db, fake_lightrag)
@@ -2174,6 +2190,7 @@ MIGRATIONS = [
     "0007_network_index_cleanup",
     "0008_network_source_rejection",
     "0009_incremental_submission",
+    "0011_reinstated_admission",
 ]
 
 
@@ -3864,6 +3881,147 @@ def test_reselect_uses_a_new_receipt_only_after_confirmed_cleanup(
         ]
 
 
+@pytest.mark.parametrize("basis", ["initial-selection", "manual-votes"])
+@pytest.mark.parametrize("busy", [False, True])
+def test_reinstatement_keeps_only_current_members_admission(
+    incremental, fake_lightrag, network_db, basis, busy
+):
+    files, index, a, b, lib = incremental
+    service = index.network
+    if basis == "initial-selection":
+        lib = created_library(files, "observatory")["id"]
+    raw = uploaded(files, lib, "gauge.md", b"Returning synthetic gauge.", reason="initial season")
+    key = lib, raw["id"], raw["version"]
+    vote = dict(zip(("library_id", "source_id", "version"), key, strict=True))
+    for net in (a, b):
+        if basis == "initial-selection":
+            assert approval_post(files, net, {"library_id": lib}, "libraries").status_code == 303
+        else:
+            assert approval_post(files, net, vote).status_code == 303
+    url = f"{COLLECTION}/{lib}/sources/{raw['id']}"
+    assert service.source_approval(*key)["effective"]
+    if busy:
+        fake_lightrag.busy_delete_responses = 2
+    assert files.post(url + "/expire", json={"reason": "season ended"}).status_code == 200
+    assert len(fake_lightrag.deleted) == (0 if busy else 2)
+    c = service.create_network("joined in winter")["id"]
+    assert approval_post(files, c, {"library_id": lib}, "libraries").status_code == 303
+    assert service.locate(c, lib, source_id=raw["id"]) is None
+    before = list(fake_lightrag.inserted)
+    restored = files.post(url + "/reinstate", json={})
+    assert restored.status_code == 200 and restored.json()["source"]["status"] == "current"
+    assert service.source_approval(*key) == {"effective": False, "network_ids": []}
+    assert fake_lightrag.inserted == before
+    preview = files.get(f"/page/libraries/{lib}/view", params={"path": raw["path"]})
+    assert preview.status_code == 200 and "Returning synthetic gauge." in preview.text
+    assert [m["source_id"] for m in service.list_pending(c)] == [raw["id"]]
+    for net in (a, b):
+        # Re-selecting an existing member during a restored round preserves its verified grant.
+        service.select_library(net, lib)
+        assert service.locate(net, lib, source_id=raw["id"])["status"] == "approved"
+    progress = service.pending_vote_progress(a)[key]
+    assert progress == {"total": 3, "waiting": ["joined in winter"]}
+    assert approval_post(files, c, vote).status_code == 303
+    assert service.source_approval(*key) == {"effective": True, "network_ids": sorted([a, b, c])}
+    if busy:
+        assert len(fake_lightrag.inserted) == len(before) + 1
+    else:
+        assert len(fake_lightrag.inserted) == len(before) + 3
+    assert files.post(url + "/reinstate", json={}).status_code == 409
+    assert approval_post(files, c, vote).status_code == 303
+    if busy:
+        assert len(fake_lightrag.inserted) == len(before) + 1
+    else:
+        assert len(fake_lightrag.inserted) == len(before) + 3
+    with network_db.admin_connect() as conn:
+        manual = dict(
+            conn.execute(
+                "SELECT network_id::text, explicit_vote FROM network_source WHERE source_id=%s", (raw["id"],)
+            )
+        )
+    assert manual == {a: basis == "manual-votes", b: basis == "manual-votes", c: True}
+
+
+@pytest.mark.parametrize("state", ["unchanged", "partial", "refused", "unverified-receipt", "edited-body"])
+def test_reinstate_validates_the_original_before_reusing_admission(
+    incremental, network_db, fake_lightrag, state
+):
+    files, index, a, b, lib = incremental
+    service = index.network
+    other = submit_source(files, index, a, b, lib, "other")
+    preserved = index.index_source(*other)
+    raw = uploaded(files, lib, "return.md", b"Returning station record.")
+    key = lib, raw["id"], raw["version"]
+    url = f"{COLLECTION}/{lib}/sources/{raw['id']}"
+    service.approve(a, *key)
+    if state == "refused":
+        service.reject(b, *key, "incomplete review")
+    elif state != "partial":
+        service.approve(b, *key)
+    assert files.post(url + "/expire", json={}).status_code == 200
+    if state == "unverified-receipt":
+        with network_db.admin_connect() as conn:
+            conn.execute(
+                "UPDATE network_source_activation SET snapshot = '{}' WHERE source_id = %s", (raw["id"],)
+            )
+    if state == "edited-body":
+        library = index.libraries.get(lib)
+        changed = library.read_bytes(raw["path"]).replace(
+            b"Returning station record.", b"Different station record."
+        )
+        library.apply({raw["path"]: changed}, "sync", "sample external change")
+    before = list(fake_lightrag.inserted)
+    result = files.post(url + "/reinstate", json={})
+    if state in ("edited-body", "refused"):
+        assert result.status_code == 409
+        assert index.libraries.get(lib).record(raw["id"])["status"] == "expired"
+    else:
+        assert result.status_code == 200, result.text
+    assert service.source_approval(*key)["effective"] is (state == "unchanged")
+    if state == "unchanged":
+        assert len(fake_lightrag.inserted) == len(before) + 2
+    else:
+        assert fake_lightrag.inserted == before
+    if state == "partial":
+        assert service.locate(a, lib, source_id=raw["id"])["status"] == "approved"
+        assert [r["source_id"] for r in service.list_pending(b)] == [raw["id"]]
+    if state == "unverified-receipt":
+        for net in (a, b):
+            assert [r["source_id"] for r in service.list_pending(net)] == [raw["id"]]
+    docs = index.status(a)["documents"]
+    assert [d["document_id"] for d in docs if d["source_id"] == other[2]] == [preserved["document_id"]]
+
+
+@pytest.mark.parametrize("change", ["same", "position-map", "original"])
+def test_reinstate_checks_extracted_positions_and_the_original(incremental, fake_lightrag, change):
+    files, index, a, b, lib = incremental
+    first = uploaded(files, lib, "same.html", b"<p>Winter gauge</p>\n<p>Spring gauge</p>\n")
+    key = lib, first["id"], first["version"]
+    for net in (a, b):
+        index.network.approve(net, *key)
+    url = f"{COLLECTION}/{lib}/sources/{first['id']}"
+    assert files.post(url + "/expire", json={}).status_code == 200
+    second = uploaded(files, lib, "same.html", b"<p>New observations</p>\n")
+    assert first["id"] != second["id"]
+    library = index.libraries.get(lib)
+    if change == "position-map":
+        path = first["path"].replace("raw/", "lore/sources/").removesuffix(".md") + ".json"
+        positions = json.loads(library.read_bytes(path))
+        positions["source_lines"] = [
+            line + 1 if line is not None else None for line in positions["source_lines"]
+        ]
+        library.apply({path: json.dumps(positions).encode()}, "sync", "shifted source positions")
+    if change == "original":
+        path = f"lore/originals/{first['id']}.html"
+        library.apply({path: b"<p>Different source.</p>"}, "sync", "changed original bytes")
+    response = files.post(url + "/reinstate", json={})
+    assert response.status_code == {"same": 200, "position-map": 409, "original": 500}[change]
+    assert index.network.source_approval(*key)["effective"] is (change == "same")
+    assert len(fake_lightrag.inserted) == (2 if change == "same" else 0)
+    for net in (a, b):
+        assert [m["source_id"] for m in index.network.list_pending(net)] == [second["id"]]
+
+
 @pytest.mark.parametrize("action", ["expire", "remove"])
 def test_invalidated_source_cleans_both_networks_and_preserves_other_relations(
     incremental, fake_lightrag, action
@@ -3954,14 +4112,20 @@ def test_invalidated_source_retries_only_unconfirmed_copy_unless_reinstated(
             }
         )
         assert [e.excerpt["source_id"] for _, e in query.materials(member, "rain")["evidence"]] == [other[2]]
+    assert len(fake_lightrag.inserted) == 4
     if reinstate:
         assert files.post(url + "/reinstate", json={}).status_code == 200
+        # Only the network whose deletion succeeded needs a replacement.
+        (replacement,) = [
+            d for d in index.status(b)["documents"] if not d["deleted_at"] and d["source_id"] == first[2]
+        ]
+        assert fake_lightrag.inserted[-1]["doc_id"] == replacement["document_id"]
     restarted = NetworkIndexService(index.conninfo, index.libraries, index.lightrag)
     assert restarted.cleanup_source(result) == []
     assert restarted.cleanup_source(result) == []
     assert (failed["document_id"] in fake_lightrag.docs) is reinstate
     assert len(fake_lightrag.deleted) == (1 if reinstate else 2)
-    assert len(fake_lightrag.inserted) == 4
+    assert len(fake_lightrag.inserted) == (5 if reinstate else 4)
 
 
 def test_invalidated_source_rechecks_reinstatement_after_track_lookup(
@@ -3975,6 +4139,7 @@ def test_invalidated_source_rechecks_reinstatement_after_track_lookup(
 
     def restore(track_id, **kwargs):
         result = lookup(track_id, **kwargs)
+        monkeypatch.setattr(index.lightrag, "track_status", lookup)
         assert files.post(url + "/reinstate", json={}).status_code == 200
         return result
 
@@ -4020,6 +4185,11 @@ def test_invalidated_source_busy_must_not_delete_reinstated_copy(
                 assert query.graph_verifier(a)(x["file_source"])
         return response
 
+    # The DELETE holds the track lock. Commit reinstatement during busy, then dispatch
+    # its index work once the DELETE has returned and released the lock.
+    releases = []
+    update = index.update_activated
+    monkeypatch.setattr(index, "update_activated", releases.append)
     monkeypatch.setattr(index.lightrag, "_request", reinstate_after_busy)
     if replay:
         warnings = index.cleanup_source(result)
@@ -4031,6 +4201,12 @@ def test_invalidated_source_busy_must_not_delete_reinstated_copy(
     assert set(fake_lightrag.docs) == {x["document_id"], y["document_id"]}
     assert evidence() == {x["source_id"], y["source_id"]}
     assert all(d["deleted_at"] is None for d in index.status(a)["documents"])
+    (release,) = releases
+    update(release)
+    (other,) = index.status(b)["documents"]
+    assert other["source_id"] == x["source_id"]
+    assert index.cleanup_source(result) == [] and deletes == ["busy"]
+    assert set(fake_lightrag.docs) == {x["document_id"], y["document_id"], other["document_id"]}
 
 
 def test_invalidated_source_busy_replay_checks_owner_before_deleting(incremental, fake_lightrag):

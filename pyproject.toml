@@ -54,3 +54,6 @@ known-first-party = ["conftest", "files", "lore_library"]
 # ``tests/files`` keeps no conftest: its fixtures are imported into each test module, and a test
 # takes the fixture as a parameter of the same name.
 "tests/files/*" = ["F811"]
+# ``tests/network/test_concurrent_approval.py`` imports the ``files`` and ``network_db`` fixtures
+# of the sibling modules and takes them as parameters of the same name (issue #480).
+"tests/network/test_concurrent_approval.py" = ["F401", "F811"]

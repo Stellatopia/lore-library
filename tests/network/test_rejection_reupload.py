@@ -134,6 +134,7 @@ MIGRATIONS = [
     "0007_network_index_cleanup",
     "0008_network_source_rejection",
     "0009_incremental_submission",
+    "0011_reinstated_admission",
 ]
 KEEPER_NOTES = "# 保留记录\n\nkeeper9 的合成口径是 3 箱。\n"
 OLD_NOTES = "# 旧记录\n\noldtoken5 的合成口径是 7 桶。\n"
