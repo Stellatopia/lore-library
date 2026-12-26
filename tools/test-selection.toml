@@ -302,6 +302,7 @@
 "lore_library/wiki_candidates.py" = [
   "tests/files/test_wiki_candidates.py",
   "tests/network/test_wiki_votes.py",
+  "tests/network/test_wiki_preview.py",
 ]
 
 "lore_library/files_compile.py" = [
@@ -394,6 +395,7 @@
   "tests/files/test_startup.py",
   "tests/network/test_home.py",
   "tests/network/test_pages.py",
+  "tests/network/test_wiki_preview.py",
 ]
 
 # -- browser scenario -------------------------------------------------------------
@@ -513,6 +515,7 @@
 
 "lore_library/network/" = [
   "tests/network/test_wiki_votes.py",
+  "tests/network/test_wiki_preview.py",
   "tests/network/test_membership.py",
   "tests/network/test_admission.py",
   "tests/network/test_rebuild.py",

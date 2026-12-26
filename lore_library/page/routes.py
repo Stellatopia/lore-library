@@ -80,6 +80,7 @@ from lore_library.network.service import NetworkError
 from lore_library.page import home_scope, render, views
 from lore_library.problems import Problem
 from lore_library.source_view import SourceFileError, make_raw_source
+from lore_library.wiki_candidates import WikiCandidates
 
 CSP = "default-src 'self'"
 LOOPBACK_HOSTS = {"127.0.0.1", "localhost", "[::1]"}
@@ -1121,7 +1122,12 @@ async def compile_page(request: Request, library_id: str):
         cast(CompileScope, scope),
         compile_runtime(request.app),
     )
-    return html(views.compile_result_page(library_id, report))
+    review = None
+    if change_id := report.get("change_id"):
+        service = network_service(request)
+        if service is not None:
+            review = await run_in_threadpool(wiki_review, request, service, library_id, change_id)
+    return html(views.compile_result_page(library_id, report, review=review))
 
 
 @pages.post("/page/libraries/{library_id}/ask")
@@ -1886,12 +1892,77 @@ def network_remove_feedback(runtime, hub, network_id, params):
     }
 
 
+def wiki_review(request, service, library_id, change_id=None, network_id=None):
+    """Bind the saved manifest and vote progress to the same current candidate."""
+    runtime_dir = request.app.state.runtime_dir
+    try:
+        library = request.app.state.libraries.get(library_id)
+    except LibraryError as error:
+        if change_id is None and error.reason in {
+            "library-not-found",
+            "library-archived",
+            "library-unavailable",
+        }:
+            return None
+        raise
+    with library.locked():
+        batch = WikiCandidates(runtime_dir, library).latest()
+        if not batch or (change_id is not None and batch["change_id"] != change_id):
+            return None
+        progress = service.wiki_vote_progress(library_id, batch["change_id"], runtime_dir=runtime_dir)
+        if network_id is not None and network_id not in progress["selected_at"]:
+            return None
+    names = {row["id"]: row["name"] for row in service.list_networks()}
+    return batch, progress, names
+
+
+@pages.get("/page/libraries/{library_id}/wiki-changes/{change_id}")
+@pages.get("/page/networks/{network_id}/libraries/{library_id}/wiki-changes/{change_id}")
+async def wiki_review_page(
+    request: Request,
+    library_id: str,
+    change_id: str,
+    network_id: str | None = None,
+    path: str | None = None,
+    selected_at: str | None = None,
+):
+    service = network_service(request)
+    if service is None:
+        return network_unavailable()
+    if network_id is not None:
+        selected = await run_in_threadpool(service.list_libraries, network_id)
+        if not any(row["library_id"] == library_id for row in selected):
+            raise Problem("wiki-not-found")
+    review = await run_in_threadpool(wiki_review, request, service, library_id, change_id, network_id)
+    if review is None:
+        raise Problem("wiki-not-found")
+    if (
+        network_id is not None
+        and selected_at is not None
+        and selected_at != review[1]["selected_at"][network_id]
+    ):
+        raise NetworkError("version-changed", "stale library selection")
+    item = None
+    if path is not None:
+        item = next((item for item in review[0]["items"] if item["path"] == path), None)
+        if item is None:
+            raise Problem("wiki-not-found")
+    return html(views.wiki_review_page(review, network_id, item))
+
+
 @pages.get("/page/networks/{network_id}")
 async def network_management_page(request: Request, network_id: str):
     runtime = await run_in_threadpool(network_runtime, request)
     if runtime is None:
         return network_unavailable()
     data = await run_in_threadpool(network_page_data, runtime, request.app.state.hub, network_id)
+    reviews = []
+    for selected in data["selected"]:
+        review = await run_in_threadpool(
+            wiki_review, request, runtime.service, selected["library_id"], network_id=data["network"]["id"]
+        )
+        if review:
+            reviews.append(review)
     feedback = await run_in_threadpool(
         network_upload_feedback, runtime, data["labels"], network_id, request.query_params
     )
@@ -1907,6 +1978,7 @@ async def network_management_page(request: Request, network_id: str):
             data["pending"],
             data["status"],
             approved=data["approved"],
+            wiki_reviews=reviews,
             index_error=runtime.lightrag_error if runtime.index is None else None,
             upload_feedback=feedback,
             remove_feedback=remove_feedback,

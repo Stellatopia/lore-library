@@ -121,14 +121,14 @@ class WikiCandidates:
             raise ValueError("Wiki candidate storage must be outside the library")
         self.runtime_dir = runtime_dir
         self.library = library
+        self.key = sha256(library.wiki_id.encode()).hexdigest()
 
     @contextmanager
     def _directory(self):
         with self.library.locked():
             self.runtime_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
             root = os.open(self.runtime_dir, source_store.DIR_FLAGS)
-            key = sha256(self.library.wiki_id.encode()).hexdigest()
-            directory = _chain(root, "wiki-candidates", key, create=True)
+            directory = _chain(root, "wiki-candidates", self.key, create=True)
             try:
                 yield directory
             finally:
@@ -172,6 +172,19 @@ class WikiCandidates:
             )
             _save(directory, CURRENT, batch)
             return batch if items else None
+
+    def latest(self):
+        """Current management batch, including a refusal. Listing an empty library creates no store."""
+        with self.library.locked():
+            try:
+                root = os.open(self.runtime_dir, source_store.DIR_FLAGS)
+            except FileNotFoundError:
+                return None
+            try:
+                batch = self._read(root, f"wiki-candidates/{self.key}/{CURRENT}")
+                return batch if batch and batch["change_id"] else None
+            finally:
+                os.close(root)
 
     def pending(self, change_id=None):
         """Management lookup only. A stale or rejected version never resolves as pending."""
