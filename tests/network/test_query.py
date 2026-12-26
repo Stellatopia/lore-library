@@ -138,6 +138,7 @@ class FakeLightRAG:
         self.docs = {}
         self.tracks = {}
         self.scripted = []
+        self.on_query = None
         self.seen_keys = set()
         self.counter = 0
         self._server = None
@@ -276,6 +277,9 @@ class FakeLightRAG:
         self._send(request, 200, {"status": "deletion_started", "message": "deletion started"})
 
     def _query(self, request):
+        hook, self.on_query = self.on_query, None
+        if hook is not None:
+            hook()
         if self.scripted:
             self._send(request, 200, self.scripted.pop(0))
             return
@@ -347,6 +351,7 @@ class FakeModelServer:
 
     def __init__(self):
         self.script = []
+        self.on_request = None
         self.received = []
         server = self
 
@@ -363,6 +368,9 @@ class FakeModelServer:
                         "body": json.loads(raw.decode("utf-8")) if raw else None,
                     }
                 )
+                hook, server.on_request = server.on_request, None
+                if hook is not None:
+                    hook()
                 if not server.script:
                     payload = {"error": {"message": "no scripted reply"}}
                     status = 500
@@ -615,7 +623,18 @@ def model_prompt(server):
 def test_cross_library_same_named_sources_are_verified_and_answered_with_provenance(
     tmp_path, monkeypatch, network_db, fake_lightrag, model_server, model
 ):
-    assert network_db.migrate() == ["0001_network", "0002_network_index"]
+    assert network_db.migrate() == [
+        "0001_network",
+        "0002_network_index",
+        "0003_network_default_upload",
+        "0004_network_source_pending",
+        "0005_network_source_joined_via",
+        "0006_network_source_approval",
+        "0007_network_index_cleanup",
+        "0008_network_source_rejection",
+        "0009_incremental_submission",
+        "0011_reinstated_admission",
+    ]
     http_model, marker = model
     with prepared_world(tmp_path, monkeypatch) as world:
         setup = build_network(world, network_db, fake_lightrag)
@@ -701,7 +720,18 @@ def test_cross_library_same_named_sources_are_verified_and_answered_with_provena
 def test_invalid_material_is_rejected_and_no_answer_is_fabricated(
     tmp_path, monkeypatch, network_db, fake_lightrag, model_server, model, scenario, expected
 ):
-    assert network_db.migrate() == ["0001_network", "0002_network_index"]
+    assert network_db.migrate() == [
+        "0001_network",
+        "0002_network_index",
+        "0003_network_default_upload",
+        "0004_network_source_pending",
+        "0005_network_source_joined_via",
+        "0006_network_source_approval",
+        "0007_network_index_cleanup",
+        "0008_network_source_rejection",
+        "0009_incremental_submission",
+        "0011_reinstated_admission",
+    ]
     http_model, _marker = model
     with prepared_world(tmp_path, monkeypatch) as world:
         setup = build_network(world, network_db, fake_lightrag)
@@ -773,7 +803,18 @@ def test_invalid_material_is_rejected_and_no_answer_is_fabricated(
 def test_one_valid_material_survives_while_an_unknown_item_is_rejected(
     tmp_path, monkeypatch, network_db, fake_lightrag, model_server, model
 ):
-    assert network_db.migrate() == ["0001_network", "0002_network_index"]
+    assert network_db.migrate() == [
+        "0001_network",
+        "0002_network_index",
+        "0003_network_default_upload",
+        "0004_network_source_pending",
+        "0005_network_source_joined_via",
+        "0006_network_source_approval",
+        "0007_network_index_cleanup",
+        "0008_network_source_rejection",
+        "0009_incremental_submission",
+        "0011_reinstated_admission",
+    ]
     http_model, _marker = model
     with prepared_world(tmp_path, monkeypatch) as world:
         setup = build_network(world, network_db, fake_lightrag)
@@ -812,10 +853,143 @@ def test_one_valid_material_survives_while_an_unknown_item_is_rejected(
 # -- acceptance: <SEP>-joined cross-document entities and relationships ----------------
 
 
+def test_ask_during_cleanup_answers_from_kept_library_only(
+    tmp_path, monkeypatch, network_db, fake_lightrag, model_server, model
+):
+    """While the removed library waits for remote cleanup, the answer and its references come
+    from the kept library alone; removed chunks and mixed items are rejected and none of the
+    removed text reaches the model (issue #463)."""
+    assert network_db.migrate() == [
+        "0001_network",
+        "0002_network_index",
+        "0003_network_default_upload",
+        "0004_network_source_pending",
+        "0005_network_source_joined_via",
+        "0006_network_source_approval",
+        "0007_network_index_cleanup",
+        "0008_network_source_rejection",
+        "0009_incremental_submission",
+        "0011_reinstated_admission",
+    ]
+    http_model, _marker = model
+    with prepared_world(tmp_path, monkeypatch) as world:
+        setup = build_network(world, network_db, fake_lightrag)
+        notes_a = document_of(world, setup, "a", "shared-notes.md")
+        notes_b = document_of(world, setup, "b", "shared-notes.md")
+        assert (
+            setup["service"].remove_library(setup["network"]["id"], world.libraries["b"]["id"])["removed"]
+            is True
+        )
+        chunk_a = chunk_entry(inserted(fake_lightrag, notes_a["file_source"]), reference_id="1")
+        chunk_b = chunk_entry(inserted(fake_lightrag, notes_b["file_source"]), reference_id="2")
+        both = f"{notes_a['file_source']}<SEP>{notes_b['file_source']}"
+        fake_lightrag.script(
+            {
+                "chunks": [chunk_a, chunk_b],
+                "references": [
+                    {"reference_id": "1", "file_path": notes_a["file_source"]},
+                    {"reference_id": "2", "file_path": notes_b["file_source"]},
+                ],
+                "entities": [
+                    {
+                        "entity_name": "mixed-entity",
+                        "description": "mixed across removal",
+                        "source_id": f"{chunk_a['chunk_id']}<SEP>{chunk_b['chunk_id']}",
+                        "file_path": both,
+                    }
+                ],
+                "relationships": [],
+            }
+        )
+        model_server.say_answer("answered", "velunara7 的合成盘点结果是 12 箱。[E1]")
+        query = NetworkQueryService(
+            network_db.runtime_dsn, world.client.app.state.libraries, setup["lightrag"], model=http_model
+        )
+        result = query.ask(setup["network"]["id"], "velunara7 的合成盘点结果是什么？", today=TODAY)
+        assert result["grounding_status"] == "grounded", result
+        assert {entry["library_id"] for entry in result["references"]} == {world.libraries["a"]["id"]}
+        check_reference(world, result["references"][0])
+        reasons = {(item["section"], item["reason"]) for item in result["rejected"]}
+        assert (
+            "chunks",
+            "library-not-selected",
+        ) in reasons and ("entities", "library-not-selected") in reasons
+        prompt = model_prompt(model_server)
+        assert "12 箱" in prompt
+        assert "brimselk4" not in prompt and "19 桶" not in prompt and "mixed across removal" not in prompt
+
+
+def test_ask_discards_answers_overtaken_by_removal(
+    tmp_path, monkeypatch, network_db, fake_lightrag, model_server, model
+):
+    """A removal that lands while the retrieval or the model call runs still takes effect:
+    material removed during retrieval is rejected, and an answer citing material no longer
+    selected is discarded instead of being delivered (issue #463)."""
+    assert network_db.migrate() == [
+        "0001_network",
+        "0002_network_index",
+        "0003_network_default_upload",
+        "0004_network_source_pending",
+        "0005_network_source_joined_via",
+        "0006_network_source_approval",
+        "0007_network_index_cleanup",
+        "0008_network_source_rejection",
+        "0009_incremental_submission",
+        "0011_reinstated_admission",
+    ]
+    http_model, _marker = model
+    with prepared_world(tmp_path, monkeypatch) as world:
+        setup = build_network(world, network_db, fake_lightrag)
+        network_id = setup["network"]["id"]
+        service = setup["service"]
+        notes_a = document_of(world, setup, "a", "shared-notes.md")
+        notes_b = document_of(world, setup, "b", "shared-notes.md")
+        chunk_a = chunk_entry(inserted(fake_lightrag, notes_a["file_source"]), reference_id="1")
+        chunk_b = chunk_entry(inserted(fake_lightrag, notes_b["file_source"]), reference_id="2")
+        fake_lightrag.on_query = lambda: (
+            service.remove_library(network_id, world.libraries["b"]["id"])["removed"] is True
+        )
+        fake_lightrag.script(
+            {
+                "chunks": [chunk_a, chunk_b],
+                "references": [
+                    {"reference_id": "1", "file_path": notes_a["file_source"]},
+                    {"reference_id": "2", "file_path": notes_b["file_source"]},
+                ],
+                "entities": [],
+                "relationships": [],
+            }
+        )
+        model_server.on_request = lambda: (
+            service.remove_library(network_id, world.libraries["a"]["id"])["removed"] is True
+        )
+        model_server.say_answer("answered", "velunara7 的合成盘点结果是 12 箱。[E1]")
+        query = NetworkQueryService(
+            network_db.runtime_dsn, world.client.app.state.libraries, setup["lightrag"], model=http_model
+        )
+        result = query.ask(network_id, "velunara7 的合成盘点结果是什么？", today=TODAY)
+        assert result["grounding_status"] == "insufficient_evidence", result
+        assert result["answer"] == INSUFFICIENT_ANSWER
+        assert result["references"] == [] and result["evidence"] == []
+        assert "library-not-selected" in {item["reason"] for item in result["rejected"]}
+        assert service.list_libraries(network_id) == []
+
+
 def test_sep_joined_documents_need_every_segment_trusted_and_return_all_sources(
     tmp_path, monkeypatch, network_db, fake_lightrag
 ):
-    assert network_db.migrate() == ["0001_network", "0002_network_index"]
+    assert network_db.migrate() == [
+        "0001_network",
+        "0002_network_index",
+        "0003_network_default_upload",
+        "0004_network_source_pending",
+        "0005_network_source_joined_via",
+        "0006_network_source_approval",
+        "0007_network_index_cleanup",
+        "0008_network_source_rejection",
+        "0009_incremental_submission",
+        "0011_reinstated_admission",
+    ]
     with prepared_world(tmp_path, monkeypatch) as world:
         setup = build_network(world, network_db, fake_lightrag)
         notes_a = document_of(world, setup, "a", "shared-notes.md")
@@ -898,7 +1072,18 @@ def test_sep_joined_documents_need_every_segment_trusted_and_return_all_sources(
 def test_wiki_material_is_traced_to_the_verified_original_and_rejected_when_stale(
     tmp_path, monkeypatch, network_db, fake_lightrag, model_server, model
 ):
-    assert network_db.migrate() == ["0001_network", "0002_network_index"]
+    assert network_db.migrate() == [
+        "0001_network",
+        "0002_network_index",
+        "0003_network_default_upload",
+        "0004_network_source_pending",
+        "0005_network_source_joined_via",
+        "0006_network_source_approval",
+        "0007_network_index_cleanup",
+        "0008_network_source_rejection",
+        "0009_incremental_submission",
+        "0011_reinstated_admission",
+    ]
     http_model, _marker = model
     with prepared_world(tmp_path, monkeypatch) as world:
         quote = write_wiki_article(world, "a")
@@ -943,7 +1128,18 @@ def test_wiki_material_is_traced_to_the_verified_original_and_rejected_when_stal
 def test_unknown_citation_marker_is_never_shown_as_an_answer(
     tmp_path, monkeypatch, network_db, fake_lightrag, model_server, model
 ):
-    assert network_db.migrate() == ["0001_network", "0002_network_index"]
+    assert network_db.migrate() == [
+        "0001_network",
+        "0002_network_index",
+        "0003_network_default_upload",
+        "0004_network_source_pending",
+        "0005_network_source_joined_via",
+        "0006_network_source_approval",
+        "0007_network_index_cleanup",
+        "0008_network_source_rejection",
+        "0009_incremental_submission",
+        "0011_reinstated_admission",
+    ]
     http_model, _marker = model
     with prepared_world(tmp_path, monkeypatch) as world:
         setup = build_network(world, network_db, fake_lightrag)
@@ -967,7 +1163,18 @@ def test_unknown_citation_marker_is_never_shown_as_an_answer(
 def test_lightrag_outage_leaves_the_personal_library_and_its_ask_usable(
     tmp_path, monkeypatch, network_db, fake_lightrag, model_server, model
 ):
-    assert network_db.migrate() == ["0001_network", "0002_network_index"]
+    assert network_db.migrate() == [
+        "0001_network",
+        "0002_network_index",
+        "0003_network_default_upload",
+        "0004_network_source_pending",
+        "0005_network_source_joined_via",
+        "0006_network_source_approval",
+        "0007_network_index_cleanup",
+        "0008_network_source_rejection",
+        "0009_incremental_submission",
+        "0011_reinstated_admission",
+    ]
     http_model, _marker = model
     qmd = FakeQmd()
     with prepared_world(tmp_path, monkeypatch, qmd=qmd, model=http_model) as world:
@@ -1015,3 +1222,309 @@ def test_lightrag_outage_leaves_the_personal_library_and_its_ask_usable(
         assert body_json["references"][0]["source_id"] == source["id"]
         assert body_json["references"][0]["library_id"] == library_id
         check_reference(world, body_json["references"][0])
+
+
+# -- the graph verifier reuses the query layer's live checks (issue #533) ----------------
+
+
+def test_graph_verifier_drops_expired_source_with_its_wiki_and_relations(
+    tmp_path, monkeypatch, network_db, fake_lightrag
+):
+    from test_rebuild import add_shared_topic
+
+    assert network_db.migrate() == [
+        "0001_network",
+        "0002_network_index",
+        "0003_network_default_upload",
+        "0004_network_source_pending",
+        "0005_network_source_joined_via",
+        "0006_network_source_approval",
+        "0007_network_index_cleanup",
+        "0008_network_source_rejection",
+        "0009_incremental_submission",
+        "0011_reinstated_admission",
+    ]
+    with prepared_world(tmp_path, monkeypatch) as world:
+        add_shared_topic(world.client, world.libraries["a"]["id"], world.sources["a"]["shared-notes.md"], "a")
+        setup = build_network(world, network_db, fake_lightrag)
+        documents = setup["documents"]
+        assert {"raw", "wiki", "relations"} <= {document["kind"] for document in documents}
+        query = NetworkQueryService(
+            network_db.runtime_dsn, world.client.app.state.libraries, setup["lightrag"]
+        )
+        verify = query.graph_verifier(setup["network"]["id"])
+        assert all(verify(document["file_source"]) for document in documents)
+
+        # Expire raw A: its own document, the wiki citing it and the relation rows recomputed
+        # from the library all stop verifying, while B's documents stay verifiable.
+        source = world.sources["a"]["shared-notes.md"]
+        expired = world.client.post(
+            f"{COLLECTION}/{world.libraries['a']['id']}/sources/{source['id']}/expire", json={}
+        )
+        assert expired.status_code == 200, expired.text
+        verify = query.graph_verifier(setup["network"]["id"])
+        verdicts = {document["file_source"]: verify(document["file_source"]) for document in documents}
+        a_id = world.libraries["a"]["id"]
+        for document in documents:
+            # Only what the expired source proves stops verifying: its own raw document, the
+            # wiki citing it and the relation rows recomputed without it. Library A's other
+            # raw document and every document of library B still verify.
+            stale = document["kind"] in ("wiki", "relations") or document.get("source_id") == source["id"]
+            expected = not (document["library_id"] == a_id and stale)
+            assert verdicts[document["file_source"]] is expected, (
+                document["kind"],
+                verdicts[document["file_source"]],
+                expected,
+            )
+        # The verifier reuses its one build read and one cache across calls.
+        assert verify(documents[0]["file_source"]) is verdicts[documents[0]["file_source"]]
+
+
+def test_stale_build_with_locally_approved_source_stays_out_of_query_and_graph(
+    tmp_path, monkeypatch, network_db, fake_lightrag, model_server, model
+):
+    """A pending source that enters a build while one network is away stays out of answers,
+    references, model input and the graph once the other network selects the library again.
+    Both networks' approval of the same version restores it; a changed body cannot reuse that
+    consent (issues #472 and #474)."""
+    from test_admission import rewritten_source
+    from test_rebuild import (
+        MIXED_PATH,
+        PENDING_NOTES,
+        PENDING_PATH,
+        add_pending_derived_content,
+        add_shared_topic,
+        unlink_before_479,
+    )
+
+    assert network_db.migrate() == [
+        "0001_network",
+        "0002_network_index",
+        "0003_network_default_upload",
+        "0004_network_source_pending",
+        "0005_network_source_joined_via",
+        "0006_network_source_approval",
+        "0007_network_index_cleanup",
+        "0008_network_source_rejection",
+        "0009_incremental_submission",
+        "0011_reinstated_admission",
+    ]
+    http_model, _marker = model
+    with prepared_world(tmp_path, monkeypatch) as world:
+        service = NetworkService(network_db.runtime_dsn, world.client.app.state.libraries)
+        library_id = world.libraries["a"]["id"]
+        first = service.create_network("stale-query-a")
+        second = service.create_network("stale-query-b")
+        for network in (first, second):
+            assert service.select_library(network["id"], library_id)["first"] is True
+        add_shared_topic(world.client, library_id, world.sources["a"]["shared-notes.md"], "a")
+        pending = uploaded(world.client, library_id, "pending-notes.md", PENDING_NOTES.encode())
+        add_pending_derived_content(world.client, library_id, world.sources["a"]["shared-notes.md"], pending)
+        for network in (first, second):
+            added = service.refresh(network["id"])
+            assert [entry["source_id"] for entry in added] == [pending["id"]]
+            assert all(entry["status"] == "pending" for entry in added)
+
+        mapping = service.locate(first["id"], library_id, source_id=pending["id"])
+        assert service.approve(first["id"], library_id, pending["id"], mapping["version"])["status"] == (
+            "approved"
+        )
+        assert service.source_approval(library_id, pending["id"], mapping["version"])["effective"] is False
+
+        # B leaves; A is the only selected network, so the next build takes the locally approved
+        # source and everything derived from it.
+        unlink_before_479(network_db, second["id"], library_id, pending["id"])
+        assert service.source_approval(library_id, pending["id"], mapping["version"])["effective"] is True
+        client = LightRAGClient(
+            fake_lightrag.url, api_key=LIGHTRAG_KEY, timeout=5, poll_timeout=10, poll_interval=0.01
+        )
+        index = NetworkIndexService(network_db.runtime_dsn, world.client.app.state.libraries, client)
+        report = index.rebuild(first["id"])
+        assert report["status"] == "succeeded", report
+        assert report["generation"] == 1
+        build = index.status(first["id"])
+        pending_raw = next(
+            document
+            for document in build["documents"]
+            if document["kind"] == "raw" and document["source_id"] == pending["id"]
+        )
+        pending_wiki = next(
+            document
+            for document in build["documents"]
+            if document["kind"] == "wiki" and document["path"] == PENDING_PATH
+        )
+        mixed_wiki = next(
+            document
+            for document in build["documents"]
+            if document["kind"] == "wiki" and document["path"] == MIXED_PATH
+        )
+        relations = next(
+            document
+            for document in build["documents"]
+            if document["kind"] == "relations" and document["library_id"] == library_id
+        )
+        shared_source = world.sources["a"]["shared-notes.md"]
+        approved_raw = next(
+            document
+            for document in build["documents"]
+            if document["kind"] == "raw" and document["source_id"] == shared_source["id"]
+        )
+        approved_wiki = next(
+            document
+            for document in build["documents"]
+            if document["kind"] == "wiki" and document["path"] == WIKI_PATH
+        )
+
+        # This legacy build has no release receipt. B joins its still-open round with a pending vote.
+        assert service.select_library(second["id"], library_id)["first"] is True
+        reshown = service.locate(second["id"], library_id, source_id=pending["id"])
+        assert reshown["status"] == "pending"
+        assert service.source_approval(library_id, pending["id"], mapping["version"]) == {
+            "effective": False,
+            "network_ids": [],
+        }
+
+        historical = index.query(first["id"], "zephyr42")
+        assert historical["status"] == "empty"
+        assert historical["documents"] == [] and historical["items"] == []
+        healthy = index.query(first["id"], "velunara7")
+        assert healthy["status"] == "mapped"
+        paths = {document["file_source"] for document in healthy["documents"]}
+        assert approved_raw["file_source"] in paths
+        assert paths.isdisjoint(d["file_source"] for d in (pending_raw, pending_wiki, mixed_wiki, relations))
+
+        query = NetworkQueryService(
+            network_db.runtime_dsn, world.client.app.state.libraries, client, model=http_model
+        )
+        verify = query.graph_verifier(first["id"])
+        assert verify(approved_raw["file_source"]) is True
+        assert verify(approved_wiki["file_source"]) is True
+        for document in (pending_raw, pending_wiki, mixed_wiki, relations):
+            assert verify(document["file_source"]) is False, document["path"]
+
+        pending_chunk = chunk_entry(inserted(fake_lightrag, pending_raw["file_source"]), reference_id="1")
+        wiki_chunk = chunk_entry(inserted(fake_lightrag, pending_wiki["file_source"]), reference_id="2")
+        approved_chunk = chunk_entry(inserted(fake_lightrag, approved_raw["file_source"]), reference_id="3")
+        fake_lightrag.script(
+            {
+                "chunks": [pending_chunk, wiki_chunk, approved_chunk],
+                "references": [],
+                "entities": [
+                    {
+                        "entity_name": "mixed-pending-entity",
+                        "description": "mixed-pending-entity-marker spanning pending and approved",
+                        "file_path": f"{pending_raw['file_source']}<SEP>{approved_raw['file_source']}",
+                    }
+                ],
+                "relationships": [],
+            }
+        )
+        model_server.say_answer("answered", "velunara7 的合成盘点结果是 12 箱。[E1]")
+        result = query.ask(first["id"], "velunara7 的合成盘点结果是什么？", today=TODAY)
+        assert result["grounding_status"] == "grounded", result
+        assert result["model_calls"] == 1
+        assert [reference["source_id"] for reference in result["references"]] == [shared_source["id"]]
+        assert all(reference["path"] != pending["path"] for reference in result["references"])
+        check_reference(world, result["references"][0])
+        assert {item["reason"] for item in result["rejected"]} == {"source-not-effective"}
+        assert len(result["rejected"]) == 3
+        prompt = model_prompt(model_server)
+        assert "velunara7 的合成盘点结果是 12 箱。" in prompt
+        for marker in (
+            "zephyr42",
+            PENDING_PATH,
+            PENDING_NOTES.splitlines()[0],
+            pending["id"],
+            pending["path"],
+            "mixed-pending-entity-marker",
+        ):
+            assert marker not in prompt
+
+        # Once both networks explicitly approve this same version, the built content is usable
+        # again, and the rebuilt index, answers, references and graph verification all include it.
+        assert service.approve(second["id"], library_id, pending["id"], mapping["version"])["status"] == (
+            "approved"
+        )
+        assert service.source_approval(library_id, pending["id"], mapping["version"])["effective"] is True
+        restored = index.query(first["id"], "zephyr42")
+        assert {d["file_source"] for d in restored["documents"]} == {
+            d["file_source"] for d in (pending_raw, pending_wiki, mixed_wiki, relations)
+        }
+        # A current unlink preserves this real release; rejoining cannot reopen it.
+        assert service.remove_library(second["id"], library_id)["removed"] is True
+        assert service.select_library(second["id"], library_id)["first"] is True
+        assert service.locate(second["id"], library_id, source_id=pending["id"])["status"] == "approved"
+        assert service.source_approval(library_id, pending["id"], mapping["version"])["effective"] is True
+        report = index.rebuild(first["id"])
+        assert report["status"] == "succeeded", report
+        assert report["generation"] == 2
+        recovered = index.status(first["id"])["documents"]
+        verify = query.graph_verifier(first["id"])
+        assert all(verify(document["file_source"]) for document in recovered)
+        recovered_pending = next(
+            document
+            for document in recovered
+            if document["kind"] == "raw" and document["source_id"] == pending["id"]
+        )
+        recovered_approved = next(
+            document
+            for document in recovered
+            if document["kind"] == "raw" and document["source_id"] == shared_source["id"]
+        )
+        fake_lightrag.script(
+            {
+                "chunks": [
+                    chunk_entry(inserted(fake_lightrag, recovered_pending["file_source"]), reference_id="1"),
+                    chunk_entry(inserted(fake_lightrag, recovered_approved["file_source"]), reference_id="2"),
+                ],
+                "references": [],
+                "entities": [],
+                "relationships": [],
+            }
+        )
+        model_server.say_answer(
+            "answered",
+            "zephyr42 的合成盘点结果是 5 箱，velunara7 的合成盘点结果是 12 箱。[E1][E2]",
+        )
+        recovered_result = query.ask(first["id"], "velunara7 的合成盘点结果是什么？", today=TODAY)
+        assert recovered_result["grounding_status"] == "grounded", recovered_result
+        assert [reference["source_id"] for reference in recovered_result["references"]] == [
+            pending["id"],
+            shared_source["id"],
+        ]
+        assert recovered_result["rejected"] == []
+        recovered_prompt = model_prompt(model_server)
+        assert "zephyr42 的合成盘点结果是 5 箱。" in recovered_prompt
+        assert "velunara7 的合成盘点结果是 12 箱。" in recovered_prompt
+        assert pending["path"] in recovered_prompt
+
+        # A changed body under a historical approval is no longer effective and cannot be shown
+        # from the old build.
+        library = world.client.app.state.libraries.get(library_id)
+        changed_body = "# 待审记录\n\nzephyr42 的合成盘点结果改为 7 箱。\n"
+        library.apply(
+            {pending["path"]: rewritten_source(library, pending["path"], changed_body)},
+            "ingest",
+            "fixture: changed pending body",
+        )
+        assert service.source_approval(library_id, pending["id"], mapping["version"]) == {
+            "effective": False,
+            "network_ids": [],
+        }
+        fake_lightrag.script(
+            {
+                "chunks": [
+                    chunk_entry(inserted(fake_lightrag, recovered_pending["file_source"]), reference_id="1"),
+                    chunk_entry(inserted(fake_lightrag, recovered_approved["file_source"]), reference_id="2"),
+                ],
+                "references": [],
+                "entities": [],
+                "relationships": [],
+            }
+        )
+        model_server.say_answer("answered", "velunara7 的合成盘点结果是 12 箱。[E1]")
+        changed_result = query.ask(first["id"], "velunara7 的合成盘点结果是什么？", today=TODAY)
+        assert changed_result["grounding_status"] == "grounded", changed_result
+        assert [reference["source_id"] for reference in changed_result["references"]] == [shared_source["id"]]
+        assert "content-mismatch" in {item["reason"] for item in changed_result["rejected"]}
+        assert "zephyr42" not in model_prompt(model_server)

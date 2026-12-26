@@ -26,7 +26,7 @@ import os
 import re
 import sys
 import threading
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from datetime import UTC, date, datetime
 from typing import Annotated
 
@@ -44,7 +44,7 @@ from lore_library.library_disk import LORE, RAW, RAW_TYPES, DiskLibrary, raw_fil
 from lore_library.library_git import LibraryError
 from lore_library.library_hub import HUB, STATUSES, TOPICS, LibraryHub
 from lore_library.pdf_extract import PDF_MAGIC, PdfRejected, extract_pdf
-from lore_library.problems import Problem
+from lore_library.problems import PROBLEMS, Problem
 from lore_library.source_view import page_around, read_lines
 from lore_library.sources import FORMATS, MAX_BYTES, check_text, count_lines, validate_name
 
@@ -590,12 +590,35 @@ def archive_library_at(request: Request, library_id: str, seen: int, reason: str
         return unopened(record_of(hub, "archived", library_id), hub.archived_revision(name))
     library = libraries.get(library_id)
     title = title_of(library)  # read while the library is open: it is not opened once it is archived
-    revision, _ = hub.archive(library_id, expected_revision=seen, reason=reason)
-    libraries.forget(library_id)  # the directory was moved: the object is stale
-    # Said from what the root gave and from the entry as it wrote it, not from a new listing: the
-    # step succeeded, and a library beside it that cannot be listed is no reason to say otherwise.
-    name, entry = registered(hub, library_id)
-    return library_response(unopened(record_registered(name, entry, title), revision))
+    # The knowledge networks that select the library are re-checked here, at the one entrance the
+    # JSON route and the page routes share (issue #541): a still-referenced library is refused
+    # with the networks to disassociate it from first, and no membership is dropped in passing.
+    # Without a configured network the archive runs as it always did.
+    from lore_library.network.service import NetworkError  # noqa: PLC0415 - avoids a cycle
+
+    network = network_service(request)
+    guard = network.archive_reference_guard(library_id) if network is not None else nullcontext([])
+    with guard as referencing:
+        if network is not None:
+            default = next((row for row in referencing if row["is_default"]), None)
+            if default is not None:
+                raise NetworkError(
+                    "default-upload-library",
+                    f"库 {library_id} 是知识网“{default['network_name']}”的默认上传库；"
+                    "该网存续期间不能解绑或归档，请保留原库。",
+                )
+            if referencing:
+                names = "、".join(f"“{row['network_name']}”" for row in referencing)
+                raise NetworkError(
+                    "library-referenced",
+                    f"库 {library_id} 仍被知识网引用：{names}。先在这些知识网解除关联，再归档。",
+                )
+        revision, _ = hub.archive(library_id, expected_revision=seen, reason=reason)
+        libraries.forget(library_id)  # the directory was moved: the object is stale
+        # Said from what the root gave and from the entry as it wrote it, not from a new listing: the
+        # step succeeded, and a library beside it that cannot be listed is no reason to say otherwise.
+        name, entry = registered(hub, library_id)
+        return library_response(unopened(record_registered(name, entry, title), revision))
 
 
 @libraries.post(ITEM + "/restore", operation_id="restoreLibrary")
@@ -818,20 +841,40 @@ def check_upload(filename, kind, data, max_upload_bytes):
         check_text(data)
 
 
-def html_changes(filename, data, kind, taken, lore=None):
+def extract_upload(filename, data):
+    """The extracted HTML or PDF content of one upload, or None for a text upload.
+
+    A content the format refuses raises 415 ``unsupported-media-type`` with the reason in
+    ``detail``. The network direct upload calls this before making its first library, so invalid
+    content never creates one; ``html_changes`` and ``pdf_changes`` reuse the result.
+    """
+    try:
+        if suffix_of(filename) == ".pdf":
+            return extract_pdf(data)
+        if suffix_of(filename) == ".html":
+            return extract_html(data)
+    except (HtmlRejected, PdfRejected) as rejected:
+        raise Problem("unsupported-media-type", detail=str(rejected)) from None
+    return None
+
+
+def html_changes(filename, data, kind, taken, lore=None, extracted=None):
     """The three files one HTML upload adds to the library, by path: the original as it was sent,
     below ``lore/originals/``; the raw file, whose body is the text that was extracted; and the
     position map of its lines, below ``lore/sources/``.
 
     An HTML the extraction refuses raises 415, the reason of the refusal in ``detail``; nothing is
     written. ``taken`` are the names the directory below ``raw/`` holds already. ``lore`` is the
-    validity of the upload, what ``raw_file`` writes into its front matter. What comes back is
-    the path of the raw file, the three files, and how many lines the body of the raw file has.
+    validity of the upload, what ``raw_file`` writes into its front matter. ``extracted`` is an
+    already accepted ``extract_html`` result, when the caller checked the content beforehand.
+    What comes back is the path of the raw file, the three files, and how many lines the body of
+    the raw file has.
     """
-    try:
-        extracted = extract_html(data)
-    except HtmlRejected as rejected:
-        raise Problem("unsupported-media-type", detail=str(rejected)) from None
+    if extracted is None:
+        try:
+            extracted = extract_html(data)
+        except HtmlRejected as rejected:
+            raise Problem("unsupported-media-type", detail=str(rejected)) from None
     body = extracted.text.encode("utf-8")
     path, content = raw_file(
         filename,
@@ -862,20 +905,23 @@ def html_changes(filename, data, kind, taken, lore=None):
     return path, changes, count_lines(body)
 
 
-def pdf_changes(filename, data, kind, taken, lore=None):
+def pdf_changes(filename, data, kind, taken, lore=None, extracted=None):
     """The three files one PDF upload adds to the library, by path: the original as it was sent,
     below ``lore/originals/``; the raw file, whose body is the text that was extracted; and the
     position map of its pages, below ``lore/sources/``.
 
     A PDF the extraction refuses raises 415, the reason of the refusal in ``detail``; nothing is
     written. ``taken`` are the names the directory below ``raw/`` holds already. ``lore`` is the
-    validity of the upload, what ``raw_file`` writes into its front matter. What comes back is
-    the path of the raw file, the three files, and how many lines the body of the raw file has.
+    validity of the upload, what ``raw_file`` writes into its front matter. ``extracted`` is an
+    already accepted ``extract_pdf`` result, when the caller checked the content beforehand.
+    What comes back is the path of the raw file, the three files, and how many lines the body of
+    the raw file has.
     """
-    try:
-        extracted = extract_pdf(data)
-    except PdfRejected as rejected:
-        raise Problem("unsupported-media-type", detail=str(rejected)) from None
+    if extracted is None:
+        try:
+            extracted = extract_pdf(data)
+        except PdfRejected as rejected:
+            raise Problem("unsupported-media-type", detail=str(rejected)) from None
     path, content = raw_file(
         filename,
         data,
@@ -1004,6 +1050,32 @@ def said(library, library_id, record):
 sources = APIRouter()
 
 
+def network_service(request):
+    """The knowledge-network service when configured for this app, else None.
+
+    Without one the library keeps the plain personal-library upload behaviour.
+    """
+    runtime = getattr(request.app.state, "network", None)
+    if runtime is not None:
+        return runtime.service
+    conninfo = os.environ.get("LORE_LIBRARY_NETWORK_DATABASE_URL", "").strip()
+    if not conninfo:
+        return None
+    from lore_library.network.service import NetworkService
+
+    return NetworkService(conninfo, request.app.state.libraries)
+
+
+def search_admission(request):
+    """The effectiveness check of the knowledge network for search, or None without one.
+
+    Search takes it to leave out originals whose approval round has not released them yet
+    (#552). A service without a network admits everything, as before the check existed.
+    """
+    network = network_service(request)
+    return None if network is None else network.source_approval
+
+
 @sources.post(SOURCE_COLLECTION, status_code=201, operation_id="createSource")
 def create_source(
     request: Request,
@@ -1027,27 +1099,111 @@ def create_source(
     filename, kind, data, lore = upload
     check_upload(filename, kind, data, request.app.state.settings.max_upload_bytes)
     digest = hashlib.sha256(data).hexdigest()
-    if (record := held_source(library, digest)) is None:
-        lore = check_validity(*(upload[3][name] for name in VALIDITY))
-        taken = library.raw_names(kind)  # every name of the directory, readable or not
-        if suffix_of(filename) == ".pdf":
-            path, changes, lines = pdf_changes(filename, data, kind, taken, lore=lore)
-            summary = f"{path} ({lines} lines)"  # the ingest of a PDF names its raw file and its lines
-        elif suffix_of(filename) == ".html":
-            path, changes, lines = html_changes(filename, data, kind, taken, lore=lore)
-            summary = f"{path} ({lines} lines)"  # the ingest of an HTML names its raw file and its lines
-        else:
-            path, content = raw_file(filename, data, ingested=today(), taken=taken, kind=kind, lore=lore)
-            changes, summary = {path: content}, filename
-        library.sync()
-        library.apply(changes, "ingest", summary)
-        record = held_source(library, digest)  # the commit carries the files: they are there now
-        created, location = True, {"Location": f"{SOURCE_COLLECTION.format(library_id=library_id)}/{digest}"}
-    else:
-        created, location = False, {}
+    network = network_service(request)
+    created, record = write_upload(library, library_id, filename, kind, data, lore, network)
+    if network is not None:
+        network.register_source(library_id, record["source_id"])
+    location = {"Location": f"{SOURCE_COLLECTION.format(library_id=library_id)}/{digest}"} if created else {}
     return JSONResponse(
         said(library, library_id, record), status_code=201 if created else 200, headers=location
     )
+
+
+def write_upload(library, library_id, filename, kind, data, lore, network, *, extracted=None, checked=None):
+    """Save one prechecked upload in ``library``, or reuse the source holding the same bytes.
+
+    A new upload checks its validity, is built and committed in one write; when ``network`` is
+    given, the source is marked unregistered before the commit and the marker is removed by the
+    caller's registration. ``lore`` is the validity the upload was given; ``checked`` is the
+    validity already returned by ``check_validity`` for it, and ``extracted`` the content already
+    accepted by ``extract_upload``. Returns whether this call wrote the original and its source
+    record.
+    """
+    digest = hashlib.sha256(data).hexdigest()
+    record = held_source(library, digest)
+    if record is not None:
+        return False, record
+    lore = checked if checked is not None else check_validity(*(lore[name] for name in VALIDITY))
+    taken = library.raw_names(kind)  # every name of the directory, readable or not
+    if suffix_of(filename) == ".pdf":
+        path, changes, lines = pdf_changes(filename, data, kind, taken, lore=lore, extracted=extracted)
+        summary = f"{path} ({lines} lines)"  # the ingest of a PDF names its raw file and its lines
+    elif suffix_of(filename) == ".html":
+        path, changes, lines = html_changes(filename, data, kind, taken, lore=lore, extracted=extracted)
+        summary = f"{path} ({lines} lines)"  # the ingest of an HTML names its raw file and its lines
+    else:
+        path, content = raw_file(filename, data, ingested=today(), taken=taken, kind=kind, lore=lore)
+        changes, summary = {path: content}, filename
+    library.sync()
+    if network is not None:
+        network.mark_pending_source(library_id, digest)
+    library.apply(changes, "ingest", summary)
+    record = held_source(library, digest)  # the commit carries the files: they are there now
+    return True, record
+
+
+def direct_upload(network, network_id, filename, kind, data, lore=None, *, max_upload_bytes):
+    """Upload one file directly to a knowledge network (issue #458).
+
+    The upload is checked with the same precheck as a personal-library upload before any library
+    is touched. The network's default upload library is resolved through the library root when
+    this is its first valid upload; later uploads reuse the same stable library id. The original
+    is saved once through the personal-library write and reuse of identical bytes. Every
+    network associated with the library receives a pending mapping; the mapping of ``network_id``
+    records a direct upload of this network (``joined_via`` ``direct-upload``), while the other
+    networks record that the source came from the library (``library``). A duplicate submission
+    writes nothing, keeps every existing approval or pending row and never approves a pending
+    source. A failure to record the pending mappings after the original was written raises
+    ``source-registration-failed`` naming the saved library, source and version; repeating the
+    upload completes the registration without saving another original.
+    """
+    import psycopg  # noqa: PLC0415 - only the registration failure needs driver errors
+
+    from lore_library.network.service import NetworkError  # noqa: PLC0415 - avoids a cycle
+
+    check_upload(filename, kind, data, max_upload_bytes)
+    values = {name: (lore or {}).get(name) for name in VALIDITY}
+    digest = hashlib.sha256(data).hexdigest()
+    existing = network.default_upload_library(network_id)
+    known = None
+    if existing is not None:
+        known = held_source(network.libraries.get(existing["library_id"]), digest)
+    checked = extracted = None
+    if known is None:
+        checked = check_validity(*(values[name] for name in VALIDITY))
+        extracted = extract_upload(filename, data)
+    upload_library = network.ensure_default_upload_library(network_id)
+    library_id = upload_library["library_id"]
+    library = network.libraries.get(library_id)
+    created, record = write_upload(
+        library,
+        library_id,
+        filename,
+        kind,
+        data,
+        values,
+        network,
+        extracted=extracted,
+        checked=checked,
+    )
+    view = said(library, library_id, record)
+    try:
+        added = network.register_source(library_id, record["source_id"], direct_network_id=network_id)
+    except (psycopg.Error, LibraryError, NetworkError) as error:
+        raise NetworkError(
+            "source-registration-failed",
+            f"原件已保存到库 {library_id}（来源 {record['source_id']}，路径 {record['path']}，"
+            f"版本 {view['version']}），但本次待审登记未完成；重新提交同一文件可补齐登记，"
+            "不会重复保存原件。",
+        ) from error
+    return {
+        "created": created,
+        "library_id": library_id,
+        "library_created": upload_library["created"],
+        "source": view,
+        "mapping": network.locate(network_id, library_id, source_id=record["source_id"]),
+        "added": added,
+    }
 
 
 def mistyped_sentence(record):
@@ -1287,10 +1443,19 @@ async def resolve_source(
     quote = values.get("quote")
     if quote is not None and not isinstance(quote, str):
         raise invalid()
-    return await run_in_threadpool(resolved, library, library_id, values["source_ref"], context, quote, pages)
+    return await run_in_threadpool(
+        resolved, library, library_id, values["source_ref"], context, quote, pages, search_admission(request)
+    )
 
 
-def resolved(library, library_id, ref, context_lines, quote, context_pages=None):
+def citation_effective(admission, library, library_id, record):
+    if admission is None:
+        return True
+    version = library.source_versions().get(record["path"]) or library.revision()
+    return admission(library_id, record["source_id"], version)["effective"]
+
+
+def resolved(library, library_id, ref, context_lines, quote, context_pages=None, admission=None):
     """The answer of one resolve: ``failed`` with the reason, or the lines, the context asked for
     and the check of the quote."""
     failure = {"status": "failed", "content_hash_verified": False, "library_id": library_id}
@@ -1301,7 +1466,10 @@ def resolved(library, library_id, ref, context_lines, quote, context_pages=None)
     if not whole(start) or not whole(end) or (digest is not None and not isinstance(digest, str)):
         raise invalid()
     try:
-        record, data, fields = library.record_and_bytes(ref["source_id"])
+        with library.locked():
+            record, data, fields = library.record_and_bytes(ref["source_id"])
+            if not citation_effective(admission, library, library_id, record):
+                raise LibraryError("source-not-found", ref["source_id"])
     except LibraryError as error:
         if error.reason == "source-not-found":
             return {
@@ -1419,11 +1587,18 @@ async def verify_citation(
     ):
         raise invalid()
     return await run_in_threadpool(
-        verified, library, path, values["start_line"], values["end_line"], values["quote"]
+        verified,
+        library,
+        path,
+        values["start_line"],
+        values["end_line"],
+        values["quote"],
+        library_id=library_id,
+        admission=search_admission(request),
     )
 
 
-def verified(library, path, start, end, quote):
+def verified(library, path, start, end, quote, *, library_id=None, admission=None):
     """The answer of one check: the eight codes of ``citations``, and where the lines are in the
     file for whoever jumps to them. The ``file_line`` numbers are counted for every source that is
     there, a check that failed included: the route knows the file and where its body begins."""
@@ -1443,7 +1618,12 @@ def verified(library, path, start, end, quote):
         "status": None,
     }
     try:
-        source = library.read_source(path)
+        with library.locked():
+            source = library.read_source(path)
+            if admission is not None:
+                record = library.record_from_bytes(path, library.read_bytes(path))
+                if not citation_effective(admission, library, library_id, record):
+                    return answer
     except LibraryError as error:
         if error.reason == "source-not-found":  # the one answer that says no source: 200 all the same
             return answer
@@ -1480,14 +1660,15 @@ def register(app):
     """Hang on ``app`` what is common to the routes of ``files``, then one router per capability.
     The routes of the ``postgres`` storage are not hung here: the knowledge pipeline and ``/runtime``
     join when their Issues do."""
-    from psycopg import Error as DatabaseError
-
-    from lore_library.network.api import database_problem, network_problem, networks_router
+    from lore_library.network.api import networks_router
     from lore_library.network.service import NetworkError
+
+    async def network_problem(request, error):
+        kind = error.reason if error.reason in PROBLEMS else "storage-failure"
+        return Problem(kind, detail=str(error)).response()
 
     app.add_exception_handler(LibraryError, library_problem)
     app.add_exception_handler(NetworkError, network_problem)
-    app.add_exception_handler(DatabaseError, database_problem)
     app.include_router(libraries)
     app.include_router(sources)
     from lore_library.files_ask import ask_router  # the ask hangs here, one line

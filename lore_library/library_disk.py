@@ -1144,6 +1144,36 @@ class DiskLibrary:
             )
         return where, mapping
 
+    def current_before_expiry(self, path):
+        """Last current record of this path, before expiry metadata moved its editor line offset."""
+        for commit in self.git.run("log", "--format=%H", "--", path).splitlines():
+            try:
+                record = self.record_from_bytes(path, self.git.content(commit, path))
+            except LibraryError:
+                return None
+            if record["status"] == "current":
+                return record
+        return None
+
+    def original_matches_ingest(self, record):
+        """Verify the bytes and evidence positions of a source being reinstated into a network."""
+        kind = record["format"]
+        if kind not in ("pdf", "html"):
+            return record["source_id"] == record["content_sha256"]
+        path = record["path"]
+        with self._lock:
+            where, positions = self._position_map(path, record["frontmatter"], kind)
+            added = self.git.run("log", "-1", "--format=%H", "--diff-filter=A", "--", path).strip()
+            if not added or positions is None:
+                return False
+            initial = self.record_from_bytes(path, self.git.content(added, path))
+            return (
+                initial["source_id"] == record["source_id"]
+                and initial["content_sha256"] == record["content_sha256"]
+                and self.git.command(["diff", "--quiet", added, "HEAD", "--", where], check=False).returncode
+                == 0
+            )
+
     def _pages(self, path, fields):
         """The position map of the PDF whose raw file is at ``path``, or None when it has none. The
         original of the PDF is checked against the digest it is named by first."""

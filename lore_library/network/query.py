@@ -3,8 +3,9 @@
 LightRAG finds candidate materials through ``POST /query/data``. This module maps every returned
 ``file_source`` back to a document of the current build (issue #150), resolves that document
 through the approved source mappings of the selected network (issue #149), reads the live
-original from its library and checks identity, version, digest, content and line range. Only
-material that passes these checks is shown to the model. Unapproved, removed, unmapped or
+original from its library and checks identity, version, digest, content, line range and that the
+source version is effective for every current network (#472, #474). Only material that passes
+these checks is shown to the model. Unapproved, ineffective, removed, unmapped or
 version-mismatched material is rejected and named; when no material remains, the answer says so
 and no model is called.
 
@@ -29,7 +30,12 @@ from lore_library.frontmatter import FrontmatterError
 from lore_library.knowledge.llm import HttpModel, ModelError, ModelRequest
 from lore_library.library_disk import LibraryError
 from lore_library.network.lightrag import LightRAGError
-from lore_library.network.rebuild import CHUNK_SEPARATOR, network_uuid, strip_index_header
+from lore_library.network.rebuild import (
+    CHUNK_SEPARATOR,
+    NetworkIndexService,
+    network_uuid,
+    strip_index_header,
+)
 from lore_library.network.service import NetworkError, NetworkService
 from lore_library.source_view import read_lines
 
@@ -259,6 +265,12 @@ class NetworkQueryService:
             body = body_bytes.decode("utf-8")
         except UnicodeDecodeError:
             raise _Rejection("content-mismatch", f"{mapping['path']}: body is not UTF-8") from None
+        # Local approval does not make a source usable while another current network has not
+        # approved this version (issue #474, reusing the admission of #472).
+        if not self.network.source_approval(mapping["library_id"], source_id, mapping["version"])[
+            "effective"
+        ]:
+            raise _Rejection("source-not-effective", f"{mapping['path']}: not effective")
         return record, body, digest
 
     def _verified_document(self, file_source, build, cache):
@@ -358,6 +370,58 @@ class NetworkQueryService:
             article=article,
             citations=citations,
         )
+
+    # -- live verification for the graph pages (issue #533) ----------------------------------
+
+    def graph_verifier(self, network_id):
+        """Whether each build document still verifies against its personal library.
+
+        Returns ``verify(file_source) -> bool`` for ``graph.assemble_graph``: one build read and
+        one verification cache are shared by every call, so one page request re-reads each
+        document once. Raw documents re-check the record, version and digest like the query
+        layer; wiki articles re-check the article digest and citations; a relations document
+        re-checks that the relation rows the library holds now are still the indexed rows.
+        """
+        build = self._build(network_id)
+        cache = {}
+        reindex = NetworkIndexService(self.conninfo, self.libraries, None)
+
+        def verify(file_source):
+            document = build["documents"].get(file_source)
+            if document is None:
+                return False
+            if file_source not in cache:
+                try:
+                    if document["kind"] == "relations":
+                        self._verify_relations_document(document, build, reindex)
+                    else:
+                        self._verified_document(file_source, build, cache)
+                    cache[file_source] = True
+                except (_Rejection, NetworkError):
+                    cache[file_source] = False
+            return cache[file_source]
+
+        return verify
+
+    def _verify_relations_document(self, document, build, reindex):
+        """The relations document still holds exactly the rows the build indexed."""
+        if document["library_id"] not in build["selected"]:
+            raise _Rejection("library-not-selected", document["library_id"])
+        mappings = [
+            mapping
+            for (library_id, _source_id), mapping in build["mappings"].items()
+            if library_id == document["library_id"] and mapping["status"] == "approved"
+        ]
+        items = reindex.library_items(document["library_id"], mappings)
+        for item in items:
+            if item.kind == "relations" and item.path == document["path"]:
+                digest = hashlib.sha256(item.text.encode("utf-8")).hexdigest()
+                if digest == document["content_sha256"]:
+                    return
+                raise _Rejection(
+                    "content-mismatch", f"{document['path']}: relation rows differ from the indexed build"
+                )
+        raise _Rejection("removed", f"{document['path']}: no relation rows remain")
 
     # -- evidence built from verified documents ---------------------------------------------
 
@@ -489,6 +553,10 @@ class NetworkQueryService:
         question = _question(query)
         build = self._build(str(network))
         response = self.lightrag.query_data(question, mode=mode, top_k=top_k)
+        # The membership can change while the remote call is in flight (issue #463): every
+        # candidate is verified against the membership read after the response, so material
+        # removed during the call is rejected instead of reaching the model.
+        build["selected"] = {entry["library_id"] for entry in self.network.list_libraries(str(network))}
         data = response["data"]
         chunk_sources = _chunk_sources(data)
         cache = {}
@@ -721,6 +789,18 @@ class NetworkQueryService:
                 model_calls=calls,
                 usage=files_ask._usage(usages),
             )
+        # The membership can change while the model call is in flight (issue #463): an answer
+        # citing material no longer selected is discarded and no answer is delivered.
+        try:
+            selected = {entry["library_id"] for entry in self.network.list_libraries(str(network_id))}
+        except NetworkError:
+            selected = set()
+        if any(
+            material.library_id not in selected for material in [*e_by_number.values(), *a_by_number.values()]
+        ):
+            payload = {"status": "insufficient_evidence", "answer": "", "missing": None}
+            used_e, used_a, second_no_marker = [], [], False
+            e_by_number, a_by_number = {}, {}
         if payload is None:
             payload = {"status": "insufficient_evidence", "answer": "", "missing": None}
         if used_e:

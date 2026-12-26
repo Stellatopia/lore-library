@@ -6,32 +6,34 @@ configuration is needed to create, list or read a network. Failures keep the pub
 format; the database error text and configuration stay out of responses.
 """
 
-from fastapi import APIRouter, Request
+import psycopg
+from fastapi import APIRouter, Depends, Request
 from fastapi.responses import JSONResponse
 from starlette.concurrency import run_in_threadpool
 
 from lore_library.files_api import json_body
 from lore_library.network.page_runtime import network_runtime
+from lore_library.network.service import NetworkError
 from lore_library.problems import Problem
 
 COLLECTION = "/v1/networks"
 ITEM = COLLECTION + "/{network_id}"
 UNAVAILABLE_DETAIL = "knowledge network storage is not configured"
-KINDS = {"invalid-input": "invalid-input", "network-not-found": "network-not-found"}
-
-networks_router = APIRouter()
 
 
-async def network_problem(request, error):
-    """The public problem for a ``NetworkError`` the three network routes may raise."""
-    kind = KINDS.get(error.reason)
-    if kind is None:
-        return Problem("persistence-unavailable").response()
-    return Problem(kind, detail=str(error)).response()
+async def network_api_errors():
+    """Keep the public network API's failure contract local to its routes."""
+    try:
+        yield
+    except NetworkError as error:
+        if error.reason in {"invalid-input", "network-not-found"}:
+            raise Problem(error.reason, detail=str(error)) from None
+        raise Problem("persistence-unavailable") from None
+    except psycopg.Error:
+        raise Problem("persistence-unavailable") from None
 
 
-async def database_problem(request, error):
-    return Problem("persistence-unavailable").response()
+networks_router = APIRouter(dependencies=[Depends(network_api_errors, scope="function")])
 
 
 def runtime_of(request):

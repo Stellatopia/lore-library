@@ -216,10 +216,13 @@ def test_every_operation_answers_the_fields_its_contract_declares(tmp_path, monk
             def get_network(self, network_id):
                 return dict(self.network)
 
-        client.app.state.network = NetworkRuntime(Networks(), None)
-        network = call("createNetwork", "POST", "/v1/networks", json={"name": "attendance"})
-        call("listNetworks", "GET", "/v1/networks")
-        call("getNetwork", "GET", f"/v1/networks/{network['id']}")
+        with monkeypatch.context() as network_context:
+            network_context.setattr(
+                client.app.state, "network", NetworkRuntime(Networks(), None), raising=False
+            )
+            network = call("createNetwork", "POST", "/v1/networks", json={"name": "attendance"})
+            call("listNetworks", "GET", "/v1/networks")
+            call("getNetwork", "GET", f"/v1/networks/{network['id']}")
         from test_library_hub_adopt import wiki  # noqa: PLC0415 - the llm-wiki layout helper
 
         wiki(client.app.state.hub.path, "adopted")

@@ -11,6 +11,7 @@ import json
 import posixpath
 import re
 import time
+from collections import Counter
 from contextlib import aclosing
 from pathlib import Path
 from tempfile import SpooledTemporaryFile
@@ -23,6 +24,7 @@ from fastapi.responses import HTMLResponse, RedirectResponse, Response
 from fastapi.routing import APIRoute
 from python_multipart.exceptions import FormParserError
 from python_multipart.multipart import MultipartParser, parse_options_header
+from starlette.background import BackgroundTask, BackgroundTasks
 from starlette.concurrency import run_in_threadpool
 from starlette.datastructures import Headers, UploadFile
 
@@ -34,7 +36,9 @@ from lore_library.files_api import (
     archive_library_at,
     create_library,
     create_source,
+    direct_upload,
     mistyped_sentence,
+    network_service,
     original_bytes,
     problem_for,
     restore_library_at,
@@ -129,6 +133,8 @@ NETWORK_STATUS = {
     "network-not-found": 404,
     "mapping-not-found": 404,
     "library-not-selected": 409,
+    "default-upload-library": 409,
+    "library-referenced": 409,
     "version-changed": 409,
     "source-changed": 409,
     "source-moved": 409,
@@ -873,6 +879,16 @@ async def create_library_page(request: Request):
     return RedirectResponse(f"/page/libraries/{record['id']}", status_code=303)
 
 
+def management_rejections(service, library_id, source_ids):
+    if service is None or not source_ids:
+        return {}, ""
+    try:
+        return service.rejections_for_sources(library_id, source_ids), ""
+    except psycopg.Error:
+        # Original files remain available for human review during an approval-store outage.
+        return {}, "暂时无法读取知识网的拒绝记录。"
+
+
 @pages.get("/page/libraries/{library_id}/sources")
 async def sources_page(request: Request, library_id: str):
     """The list of the sources of the library, every readable one of them, as the library itself
@@ -890,7 +906,16 @@ async def sources_page(request: Request, library_id: str):
     left_out = set(mistyped)
     items = [record for record in records if record["path"] not in left_out]
     warnings = unreadable + [mistyped_sentence(record) for record in records if record["path"] in left_out]
-    return html(views.sources_page(library_id, items, warnings, unreadable_count=len(unreadable)))
+    decisions, warning = await run_in_threadpool(
+        management_rejections, network_service(request), library_id, [record["source_id"] for record in items]
+    )
+    if warning:
+        warnings.append(warning)
+    return html(
+        views.sources_page(
+            library_id, items, warnings, unreadable_count=len(unreadable), rejections=decisions
+        )
+    )
 
 
 @pages.get("/page/libraries/{library_id}/sources/{source_id}/original")
@@ -906,6 +931,30 @@ async def original_page(request: Request, library_id: str, source_id: str):
     return secure(response)
 
 
+def upload_lore_fields(form):
+    """The validity fields of an upload form, as given: the same fields the API takes of its
+    query parameters, passed to the precheck once it knows the bytes are new."""
+
+    def given(name):
+        value = form.fields.get(name)
+        return value if isinstance(value, str) and value.strip() else None
+
+    return {
+        "valid_from": given("valid_from"),
+        "valid_until": given("valid_until"),
+        "status": None,
+        "reason": given("reason"),
+    }
+
+
+def upload_kind(form):
+    """The optional directory field of an upload form, refused when it is not one RAW_TYPES names."""
+    kind = form.fields.get("type") or None
+    if kind is not None and (not isinstance(kind, str) or kind not in RAW_TYPES):
+        raise Problem("invalid-input")
+    return kind
+
+
 @pages.post("/page/libraries/{library_id}/sources")
 async def upload_page(request: Request, library_id: str):
     library = request.app.state.libraries.get(library_id)
@@ -918,22 +967,8 @@ async def upload_page(request: Request, library_id: str):
         data = await read_upload(upload, limit)
         if form.over_limit:
             raise Problem("source-too-large")
-        kind = form.fields.get("type") or None
-        if kind is not None and (not isinstance(kind, str) or kind not in RAW_TYPES):
-            raise Problem("invalid-input")
-
-        def given(name):
-            value = form.fields.get(name)
-            return value if isinstance(value, str) and value.strip() else None
-
-        # The same fields the API takes of its query parameters, passed as they were given:
-        # create_source checks them, only once it knows the bytes are new.
-        given_fields = {
-            "valid_from": given("valid_from"),
-            "valid_until": given("valid_until"),
-            "status": None,
-            "reason": given("reason"),
-        }
+        kind = upload_kind(form)
+        given_fields = upload_lore_fields(form)
         response = await run_in_threadpool(
             create_source, request, library_id, (upload.filename, kind, data, given_fields), library
         )
@@ -1143,7 +1178,9 @@ def view_file(
     sidebar = views.sidebar_html(library_id, snapshot.paths, marks_of(snapshot))
     back = safe_back(back)
     if path.startswith("raw/") and path.endswith(".md"):
-        title, content = source_view(snapshot, library, library_id, path, start, end)
+        title, content = source_view(
+            snapshot, library, library_id, path, start, end, network_service(request)
+        )
     elif path.startswith("wiki/") and path.endswith(".md"):
         title, content = wiki_view(snapshot, library_id, path)
     elif path.endswith(".md"):
@@ -1153,7 +1190,7 @@ def view_file(
     return html(views.view_page(title, content, sidebar=sidebar, back=back))
 
 
-def source_view(snapshot, library, library_id, path, start, end):
+def source_view(snapshot, library, library_id, path, start, end, service):
     source = raw_source_of(snapshot, path)
     text = snapshot.text(path)
     head, _ = frontmatter.split(text)
@@ -1172,6 +1209,11 @@ def source_view(snapshot, library, library_id, path, start, end):
         records = []
     mine = next((record for record in records if record["path"] == path), None)
     if mine is not None:
+        decisions, warning = management_rejections(service, library_id, [mine["source_id"]])
+        if warning:
+            page += f'<p class="warning-note">{warning}</p>'
+        if decision := decisions.get(mine["source_id"]):
+            page += views.rejection_notice(decision)
         others = [
             (record["source_id"], record["title"])
             for record in records
@@ -1598,8 +1640,8 @@ def library_labels(hub, library_ids=()):
 def network_page_data(runtime, hub, network_id):
     network = runtime.service.get_network(network_id)
     selected_records = runtime.service.list_libraries(network_id)
-    pending = runtime.service.list_pending(network_id)
     mappings = runtime.service.list_mappings(network_id)
+    progress = runtime.service.pending_vote_progress(network_id)
     empty_status = {
         "network_id": network_id,
         "state": "paused",
@@ -1608,17 +1650,29 @@ def network_page_data(runtime, hub, network_id):
         "documents": [],
     }
     status = runtime.index.status(network_id) if runtime.index is not None else empty_status
-    labels = library_labels(hub, [item["library_id"] for item in selected_records])
-    approved_counts, pending_counts = {}, {}
+    updates = runtime.update_states(runtime.service.voted_mappings(network_id, include_selected=True), status)
+    errors = {
+        (doc["library_id"], doc["source_id"], doc["path"], doc["content_sha256"]): reason
+        for doc in status["documents"]
+        if doc["kind"] == "raw" and not doc["deleted_at"] and (reason := doc["error"] or doc["cleanup_error"])
+    }
     for mapping in mappings:
-        counts = approved_counts if mapping["status"] == "approved" else pending_counts
-        counts[mapping["library_id"]] = counts.get(mapping["library_id"], 0) + 1
+        key = (mapping["library_id"], mapping["source_id"])
+        mapping["vote_progress"] = progress.get((*key, mapping["version"]))
+        mapping["index_update"] = updates.get(key)
+        if mapping["index_update"] == "failed":
+            mapping["index_error"] = errors.get((*key, mapping["path"], mapping["content_sha256"])) or (
+                status["latest_build"] or {}
+            ).get("error")
+    labels = library_labels(hub, [item["library_id"] for item in selected_records])
+    counts = Counter((m["library_id"], m["status"]) for m in mappings)
     selected = [
         {
             "library_id": item["library_id"],
             "label": labels.get(item["library_id"], item["library_id"]),
-            "approved": approved_counts.get(item["library_id"], 0),
-            "pending": pending_counts.get(item["library_id"], 0),
+            "approved": counts[item["library_id"], "approved"],
+            "pending": counts[item["library_id"], "pending"],
+            "is_default": item["is_default"],
         }
         for item in selected_records
     ]
@@ -1634,7 +1688,8 @@ def network_page_data(runtime, hub, network_id):
         "labels": labels,
         "selected": selected,
         "choices": choices,
-        "pending": pending,
+        "pending": [m for m in mappings if m["status"] == "pending"],
+        "approved": [m for m in mappings if m["status"] == "approved"],
         "status": status,
     }
 
@@ -1698,7 +1753,12 @@ def network_graph_data(runtime, hub, network_id):
             "labels": labels,
         }
     mappings = runtime.service.list_mappings(network_id, status="approved")
-    graph = network_graph.assemble_graph(status["documents"], mappings, payload)
+    # Every node and edge is also verified against the personal library as it is now (issue
+    # #533): a deleted or expired source stops showing even while the remote index still
+    # holds its old extraction, and the verification results are shared within this request.
+    query = NetworkQueryService(runtime.service.conninfo, runtime.service.libraries, runtime.index.lightrag)
+    verify = query.graph_verifier(network_id)
+    graph = network_graph.assemble_graph(status["documents"], mappings, payload, verify=verify)
     if not graph["nodes"]:
         return {
             "network": network,
@@ -1747,12 +1807,67 @@ async def create_network_page(request: Request):
     return RedirectResponse(f"/page/networks/{network['id']}", status_code=303)
 
 
+def network_upload_feedback(runtime, labels, network_id, params):
+    """The outcome of an upload this page sent here, read from the mapping it names.
+
+    Only a mapping of this network and one of its selected libraries is shown, so the notice
+    states the real status (pending or approved) even when the same upload is repeated.
+    """
+    library_id = params.get("library")
+    source_id = params.get("uploaded")
+    if not library_id or not source_id:
+        return None
+    try:
+        mapping = runtime.service.locate(network_id, library_id, source_id=source_id)
+    except NetworkError:
+        return None
+    if mapping is None:
+        return None
+    return {
+        "library_id": mapping["library_id"],
+        "label": labels.get(mapping["library_id"], mapping["library_id"]),
+        "status": mapping["status"],
+        "saved": params.get("saved") == "1",
+    }
+
+
+def network_remove_feedback(runtime, hub, network_id, params):
+    """The cleanup state of a library this page removed or tried to remove (issue #465).
+
+    The state is read from the recorded document rows, so a refresh shows the same outcome with
+    its per-item errors and durations. A library the network selects again reports no rows.
+    """
+    library_id = params.get("removed")
+    if not library_id or runtime.index is None:
+        return None
+    try:
+        documents = runtime.index.removed_library_cleanup(network_id, library_id)
+    except NetworkError:
+        documents = []
+    outcome = params.get("outcome")
+    if not documents and outcome != "none":
+        return None
+    labels = library_labels(hub, [library_id])
+    return {
+        "library_id": library_id,
+        "label": labels.get(library_id, library_id),
+        "documents": documents,
+        "outcome": outcome,
+    }
+
+
 @pages.get("/page/networks/{network_id}")
 async def network_management_page(request: Request, network_id: str):
     runtime = await run_in_threadpool(network_runtime, request)
     if runtime is None:
         return network_unavailable()
     data = await run_in_threadpool(network_page_data, runtime, request.app.state.hub, network_id)
+    feedback = await run_in_threadpool(
+        network_upload_feedback, runtime, data["labels"], network_id, request.query_params
+    )
+    remove_feedback = await run_in_threadpool(
+        network_remove_feedback, runtime, request.app.state.hub, network_id, request.query_params
+    )
     return html(
         views.network_page(
             data["network"],
@@ -1761,9 +1876,49 @@ async def network_management_page(request: Request, network_id: str):
             data["choices"],
             data["pending"],
             data["status"],
+            approved=data["approved"],
             index_error=runtime.lightrag_error if runtime.index is None else None,
+            upload_feedback=feedback,
+            remove_feedback=remove_feedback,
         )
     )
+
+
+@pages.post("/page/networks/{network_id}/upload")
+async def network_upload_page(request: Request, network_id: str):
+    runtime = await run_in_threadpool(network_runtime, request)
+    if runtime is None:
+        return network_unavailable()
+    await run_in_threadpool(runtime.service.get_network, network_id)
+    form = await streamed_form(request, request.app.state.settings.max_upload_bytes)
+    try:
+        upload = form.uploads.get("file")
+        if not isinstance(upload, UploadFile) or not upload.filename:
+            raise Problem("invalid-input")
+        limit = upload_byte_limit(upload.filename, request.app.state.settings.max_upload_bytes)
+        data = await read_upload(upload, limit)
+        if form.over_limit:
+            raise Problem("source-too-large")
+        result = await run_in_threadpool(
+            direct_upload,
+            runtime.service,
+            network_id,
+            upload.filename,
+            upload_kind(form),
+            data,
+            upload_lore_fields(form),
+            max_upload_bytes=request.app.state.settings.max_upload_bytes,
+        )
+    finally:
+        await form.close()
+    query = urlencode(
+        {
+            "uploaded": result["source"]["id"],
+            "library": result["library_id"],
+            "saved": "1" if result["created"] else "0",
+        }
+    )
+    return RedirectResponse(f"/page/networks/{network_id}?{query}", status_code=303)
 
 
 @pages.post("/page/networks/{network_id}/libraries")
@@ -1772,8 +1927,14 @@ async def network_select_library_page(request: Request, network_id: str):
     if runtime is None:
         return network_unavailable()
     form = await form_text(request)
-    await run_in_threadpool(runtime.service.select_library, network_id, form.get("library_id") or "")
-    return RedirectResponse(f"/page/networks/{network_id}", status_code=303)
+    selection = await run_in_threadpool(
+        runtime.service.select_library, network_id, form.get("library_id") or ""
+    )
+    approved = [mapping for mapping in selection["added"] if mapping["status"] == "approved"]
+    task = None
+    if selection["first"] and approved and runtime.index is not None:
+        task = BackgroundTask(runtime.index.update_selected, approved)
+    return RedirectResponse(f"/page/networks/{network_id}", status_code=303, background=task)
 
 
 @pages.post("/page/networks/{network_id}/refresh")
@@ -1794,12 +1955,60 @@ async def network_approve_page(request: Request, network_id: str):
     raw_version = (form.get("version") or "").strip()
     if not raw_version.isdigit():
         raise Problem("invalid-input")
-    await run_in_threadpool(
-        runtime.service.approve,
+    result = await run_in_threadpool(
+        runtime.service.approve_with_result,
         network_id,
         form.get("library_id") or "",
         form.get("source_id") or "",
         int(raw_version),
+    )
+    task = BackgroundTask(runtime.update_activated, result) if result["activated_network_ids"] else None
+    return RedirectResponse(f"/page/networks/{network_id}", status_code=303, background=task)
+
+
+@pages.post("/page/networks/{network_id}/retry-source")
+async def network_retry_source_page(request: Request, network_id: str):
+    runtime = await run_in_threadpool(network_runtime, request)
+    if runtime is None:
+        return network_unavailable()
+    if runtime.index is None:
+        return html(
+            views.error_page(503, "lightrag-unconfigured", runtime.lightrag_error or "LightRAG 未配置"), 503
+        )
+    form = await form_text(request)
+    version = (form.get("version") or "").strip()
+    if not version.isdigit():
+        raise Problem("invalid-input")
+    await run_in_threadpool(
+        runtime.retry_update,
+        network_id,
+        form.get("library_id") or "",
+        form.get("source_id") or "",
+        int(version),
+    )
+    return RedirectResponse(f"/page/networks/{network_id}", status_code=303)
+
+
+@pages.post("/page/networks/{network_id}/reject")
+async def network_reject_page(request: Request, network_id: str):
+    """Reject one pending source with a reason (issue #475); the reason is required."""
+    runtime = await run_in_threadpool(network_runtime, request)
+    if runtime is None:
+        return network_unavailable()
+    form = await form_text(request)
+    raw_version = (form.get("version") or "").strip()
+    if not raw_version.isdigit():
+        raise Problem("invalid-input")
+    reason = (form.get("reason") or "").strip()
+    if not reason:
+        raise Problem("invalid-input", detail="请填写拒绝原因。")
+    await run_in_threadpool(
+        runtime.service.reject,
+        network_id,
+        form.get("library_id") or "",
+        form.get("source_id") or "",
+        int(raw_version),
+        reason,
     )
     return RedirectResponse(f"/page/networks/{network_id}", status_code=303)
 
@@ -1820,6 +2029,74 @@ async def network_rebuild_page(request: Request, network_id: str):
         )
     await run_in_threadpool(runtime.index.rebuild, network_id)
     return RedirectResponse(f"/page/networks/{network_id}", status_code=303)
+
+
+def _lightrag_unavailable():
+    return html(
+        views.error_page(
+            503,
+            "lightrag-unconfigured",
+            "LightRAG 未配置，无法清理本网的索引副本",
+        ),
+        503,
+    )
+
+
+@pages.get("/page/networks/{network_id}/libraries/{library_id}/remove")
+async def network_remove_library_confirm_page(request: Request, network_id: str, library_id: str):
+    """The confirmation of removing one ordinary associated library (issue #465)."""
+    runtime = await run_in_threadpool(network_runtime, request)
+    if runtime is None:
+        return network_unavailable()
+    members = await run_in_threadpool(runtime.service.list_libraries, network_id)
+    membership = next((one for one in members if one["library_id"] == library_id), None)
+    if membership is None:
+        return network_problem_response(NetworkError("library-not-selected", library_id))
+    if membership["is_default"]:
+        return network_problem_response(NetworkError("default-upload-library", library_id))
+    labels = await run_in_threadpool(library_labels, request.app.state.hub, [library_id])
+    network = await run_in_threadpool(runtime.service.get_network, network_id)
+    return html(views.network_remove_confirm_page(network, library_id, labels.get(library_id, library_id)))
+
+
+@pages.post("/page/networks/{network_id}/libraries/{library_id}/remove")
+async def network_remove_library_page(request: Request, network_id: str, library_id: str):
+    runtime = await run_in_threadpool(network_runtime, request)
+    if runtime is None:
+        return network_unavailable()
+    if runtime.index is None:
+        return _lightrag_unavailable()
+    updates = BackgroundTasks()
+    try:
+        result = await run_in_threadpool(
+            runtime.index.remove_library,
+            network_id,
+            library_id,
+            on_activated=lambda release: updates.add_task(runtime.update_activated, release),
+        )
+    except NetworkError as error:
+        return network_problem_response(error)
+    outcome = "removed" if result["removed"] else "none"
+    query = urlencode({"removed": library_id, "outcome": outcome})
+    return RedirectResponse(f"/page/networks/{network_id}?{query}", status_code=303, background=updates)
+
+
+@pages.post("/page/networks/{network_id}/cleanup")
+async def network_cleanup_page(request: Request, network_id: str):
+    """Retry the cleanup of a removed library's remaining index documents (issue #465)."""
+    runtime = await run_in_threadpool(network_runtime, request)
+    if runtime is None:
+        return network_unavailable()
+    if runtime.index is None:
+        return _lightrag_unavailable()
+    form = await form_text(request)
+    library_id = form.get("library_id") or ""
+    try:
+        await run_in_threadpool(runtime.index.cleanup_removed_library, network_id, library_id)
+    except NetworkError as error:
+        return network_problem_response(error)
+    query = urlencode({"removed": library_id})
+    return RedirectResponse(f"/page/networks/{network_id}?{query}", status_code=303)
 
 
 @pages.get("/page/networks/{network_id}/graph")
