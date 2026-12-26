@@ -14,16 +14,17 @@ def _key(hit):
     return sha256(json.dumps([hit["network_id"], _ref(hit)], sort_keys=True).encode()).hexdigest()
 
 
-def _collect(index, conn, snapshot, names, *, sources=None, built_at=None):
+def _collect(index, conn, snapshot, names, *, sources=None):
     """Keep raw documents intact. Only verified, located Wiki relations supply graph edges."""
     documents, skipped, hits, relations = [], [], {}, {}
     for library_id, library, mappings in index._selected_libraries(str(snapshot.network)):
         live = []
         for mapping in mappings:
-            if sources is not None and (library_id, mapping["source_id"]) not in sources:
+            source = library_id, mapping["source_id"]
+            if sources is not None and source not in sources:
                 continue
             approved = _approved_source(index, conn, snapshot, mapping)
-            if approved and (built_at is None or approved[1]["recorded_at"] <= built_at):
+            if approved and (sources is None or snapshot.admissions[source] == sources[source]):
                 live.append(approved[1])
         if not live:
             continue
@@ -44,6 +45,14 @@ def _collect(index, conn, snapshot, names, *, sources=None, built_at=None):
                     continue
                 for hit in (left, right):
                     hits[_key(hit)] = hit
+                # A verified article can also depend on originals without a graph mention.
+                article = articles[row["article"]][0]
+                support = {c.path for c in article.citations}
+                support.update(p for p in article.frontmatter.get("sources") or [] if isinstance(p, str))
+                row["article_sources"] = {
+                    paths[p]["source_id"]: snapshot.admissions[library_id, paths[p]["source_id"]]
+                    for p in support
+                }
                 relations[library_id, row["article"], row["position"]] = row
     return documents, skipped, hits, relations.values()
 
@@ -75,13 +84,21 @@ def _decisions(index, network, store, model, hits, pairs, ambiguous):
             yield row
 
 
-def _project(hits, relations, decisions):
+def _project(hits, relations, decisions, admissions, previous=()):
+    # Record pair history separately from traversable links. A missing verdict is not a fresh candidate.
+    decided = {key: set() for key in hits}
+    for a, b in previous:
+        if a in hits and b in hits:
+            decided[a].add(b)
+            decided[b].add(a)
     neighbors = {key: {key} for key in hits}
     aliases = {}
     links = []
     for row in sorted(decisions, key=lambda r: (r["source"] == "user", r["decision"] != "pending")):
         left, right = row["left"], row["right"]
         a, b = _key(left["mention"]), _key(right["mention"])
+        decided[a].add(b)
+        decided[b].add(a)
         aliases[a], aliases[b] = left["alias"], right["alias"]
         if row["decision"] == "same" and row["may_link"] and row["source"] in ("user", "model"):
             neighbors[a].add(b)
@@ -97,7 +114,15 @@ def _project(hits, relations, decisions):
     nodes = {}
     for key, hit in hits.items():
         node = nodes.setdefault(ids[key], {"mentions": [], "links": []})
-        node["mentions"].append({"key": key, "alias": aliases.get(key, hit["name"]), "mention": hit})
+        node["mentions"].append(
+            {
+                "key": key,
+                "alias": aliases.get(key, hit["name"]),
+                "mention": hit,
+                "admission": admissions[hit["library_id"], hit["source_id"]],
+                "decided_with": sorted(decided[key]),
+            }
+        )
     for a, b, source in links:
         if ids[a] == ids[b]:
             nodes[ids[a]]["links"].append({"left": a, "right": b, "source": source})
@@ -128,5 +153,5 @@ def collect_entity_graph(index, network_id, names, store, model, *, pairs=(), am
     with _snapshot(index, network) as (conn, snapshot):
         documents, skipped, hits, relations = _collect(index, conn, snapshot, dict.fromkeys(names))
         decisions = _decisions(index, str(network), store, model, hits, pairs, ambiguous)
-        nodes, edges = _project(hits, relations, decisions)
+        nodes, edges = _project(hits, relations, decisions, snapshot.admissions)
         return documents, skipped, nodes, edges

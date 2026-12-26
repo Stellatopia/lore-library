@@ -5,13 +5,16 @@ from copy import deepcopy
 from datetime import date
 from types import SimpleNamespace
 
+import psycopg
 import pytest
 from network.test_entity_graph import backend as backend
 from network.test_entity_graph import graph as graph
 from network.test_entity_graph import node_for
+from network.test_entity_mentions import PATH
 from network.test_entity_mentions import build as build
 from network.test_membership import network_db as network_db
 
+from lore_library import frontmatter
 from lore_library.files_versions import expire_source_with
 from lore_library.library_disk import raw_file
 from lore_library.network.entity_refresh import read_entity_graph
@@ -121,6 +124,55 @@ def test_invalid_unlink_only_affects_one_network_even_after_reselection(graph, n
     index.model.complete.assert_not_called()
 
 
+def test_invalid_reselection_transaction_started_before_publication(graph, network_db, monkeypatch):
+    index, net, (a, _, c, _) = graph
+    remember(index, net, a, c, "重接前")
+    execute = psycopg.Connection.execute
+
+    def before_insert(conn, query, *args, **kwargs):
+        if isinstance(query, str) and query.startswith("INSERT INTO public.network_library "):
+            assert conn.info.transaction_status == psycopg.pq.TransactionStatus.INTRANS
+            old = index.publish(net, 1)
+            assert node_for(old, a) == node_for(old, c)
+            unlink(network_db, net)
+        return execute(conn, query, *args, **kwargs)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(psycopg.Connection, "execute", before_insert)
+        assert index.network.select_library(net, "west")["first"]
+    old = index.lightrag.graph_data()
+    view = read_entity_graph(index, net, old, index.store, generation=1, pairs=[(c, a)])
+    assert view["decisions"] == [INVALID]
+    assert "重接前" not in json.dumps(view, ensure_ascii=False)
+    assert len(view["edges"]) == 2
+    index.model.complete.assert_not_called()
+
+
+def test_invalid_wiki_checks_background_original_without_a_graph_mention(graph, network_db):
+    index, net, (a, b, _, _) = graph
+    east = index.libraries["east"]
+    background = "本页引用的独立背景资料。"
+    extra, data = raw_file("background.md", background.encode(), ingested=date(2026, 1, 3))
+    east.apply({extra: data}, "upload", "background")
+    (new,) = index.network.refresh(net, "east")
+    index.network.approve(net, "east", new["source_id"], new["version"])
+    text = frontmatter.replace(east.read_bytes(PATH).decode(), {"sources": [a["path"], extra]})
+    text = text.replace("[^k1][^k2]", "[^k1][^k2][^k3]").replace("[^k1]:", f"- [背景](../../{extra})\n[^k1]:")
+    text += f'[^k3]: "{background}" — [背景](../../{extra}#L1)\n'
+    east.apply({PATH: text.encode()}, "compile", "include background")
+    remember(index, net, a, b, "东库区分", "different")
+    old = index.publish(net, 1)
+    assert len(old["edges"]) == 4
+    assert len(read_entity_graph(index, net, old, index.store, generation=1)["edges"]) == 4
+    unlink(network_db, net)
+    assert len(read_entity_graph(index, net, old, index.store, generation=1)["edges"]) == 2
+    request = SimpleNamespace(app=SimpleNamespace(state=SimpleNamespace(hooks=None)))
+    expire_source_with(request, "east", new["source_id"], east)
+    view = read_entity_graph(index, net, old, index.store, generation=1, pairs=[(a, b)])
+    assert not view["edges"] and view["decisions"][0]["decision"] == "different"
+    index.model.complete.assert_not_called()
+
+
 def test_invalid_missing_decision_cannot_fall_back_to_inference_or_stale_alias(graph):
     index, net, (a, b, c, d) = graph
     remember(index, net, a, c, "旧连接")
@@ -145,6 +197,19 @@ def test_invalid_missing_decision_cannot_fall_back_to_inference_or_stale_alias(g
     assert node_for(view, a)["id"] != node_for(view, c)["id"]
     assert "旧连接" not in json.dumps(view, ensure_ascii=False)
     assert len(view["edges"]) == 4
+    index.store.rows.clear()
+    for cached in (old, view):
+        pairs = [(d, b), (b, a), (c, a), (c, d)]
+        reread = read_entity_graph(index, net, cached, index.store, generation=1, pairs=pairs)
+        assert reread["decisions"][:3] == [INVALID] * 3
+        assert reread["decisions"][3] == {"decision": "unjudged", "may_link": False, "may_infer": True}
+        assert all(node_for(reread, hit)["labels"] == ["苹果"] for hit in (a, b, c, d))
+    legacy = deepcopy(old)
+    for node in legacy["nodes"]:
+        for member in node["properties"]["mentions"]:
+            member.pop("decided_with")
+    missing = read_entity_graph(index, net, legacy, index.store, generation=1, pairs=[(d, b)])
+    assert missing["decisions"] == [INVALID] and not missing["nodes"] and not missing["edges"]
     index.model.complete.assert_not_called()
 
 

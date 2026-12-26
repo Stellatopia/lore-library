@@ -4,7 +4,6 @@ from lore_library.network.entity_decision import _verified
 from lore_library.network.entity_decisions_store import _snapshot
 from lore_library.network.entity_graph import _collect, _key, _project
 from lore_library.network.rebuild import network_uuid
-from lore_library.network.service import _instant
 
 
 def _match(hit, hits):
@@ -29,18 +28,16 @@ def _pair(left, right, hits):
 def _current(index, conn, snapshot, graph, generation):
     """An exact occurrence must exist on both sides of the read. Never substitute by name."""
     network = str(snapshot.network)
-    # Re-selecting the same library can recreate the same source ID, bytes and version.
-    # An admission recorded after the supplied graph was built cannot validate that old identity.
     build = conn.execute(
-        "SELECT started_at FROM public.network_index_build "
+        "SELECT 1 FROM public.network_index_build "
         "WHERE network_id=%s AND generation=%s AND status='succeeded'",
         (snapshot.network, generation),
     ).fetchone()
     if not build:
-        return {}, [], set()
+        return {}, [], set(), set()
     members = {}
-    names, sources = {}, set()
-    links = set()
+    names, sources = {}, {}
+    links, decided = set(), set()
     for node in graph["nodes"]:
         props = node["properties"]
         present = set()
@@ -54,30 +51,38 @@ def _current(index, conn, snapshot, graph, generation):
             if not all(isinstance(hit.get(k), str) for k in ("library_id", "source_id")):
                 continue
             key = member.get("key")
-            if not isinstance(key, str):
+            admission = member.get("admission")
+            history = member.get("decided_with")
+            if not isinstance(key, str) or not admission or not isinstance(history, list):
                 continue
+            decided.update(
+                frozenset((key, other)) for other in history if isinstance(other, str) and other != key
+            )
             members[key] = hit
             present.add(key)
             names[name] = None
-            sources.add((hit["library_id"], hit["source_id"]))
+            sources[hit["library_id"], hit["source_id"]] = admission
         for link in props.get("links", []):
             pair = frozenset((link.get("left"), link.get("right")))
             if len(pair) == 2 and pair <= present:
                 links.add(pair)
 
     if not members:
-        return {}, [], set()
+        return {}, [], set(), set()
 
-    _, _, current, relations = _collect(
-        index, conn, snapshot, names, sources=sources, built_at=_instant(build[0])
-    )
-    hits = {key: current[key] for key, hit in members.items() if _match(hit, current) == key}
     # The article revision counts commits to the entire library. A change to another file
     # must not hide an unchanged, independently verified relation.
     previous = {}
     for edge in graph["edges"]:
         old = edge["properties"]
+        subject = old.get("subject", {}).get("mention")
+        if not _match(subject, members):
+            continue
+        for source_id, stamp in old.get("article_sources", {}).items():
+            sources.setdefault((subject["library_id"], source_id), stamp)
         previous.setdefault((old.get("article_sha256"), old.get("position")), []).append(old)
+    _, _, current, relations = _collect(index, conn, snapshot, names, sources=sources)
+    hits = {key: current[key] for key, hit in members.items() if _match(hit, current) == key}
     kept = []
     for row in relations:
         if not _pair(row["subject"]["mention"], row["object"]["mention"], hits):
@@ -85,7 +90,7 @@ def _current(index, conn, snapshot, graph, generation):
         candidates = previous.get((row["article_sha256"], row["position"]), ())
         if any({**old, "article_version": row["article_version"]} == row for old in candidates):
             kept.append(row)
-    return hits, kept, links
+    return hits, kept, links, decided | links
 
 
 def _decisions(store, network, hits, links):
@@ -100,14 +105,14 @@ def _decisions(store, network, hits, links):
     return decisions
 
 
-def _status(pair, decisions, links, live):
+def _status(pair, decisions, decided, live):
     if pair in live:
         state = "same"
     elif pair in decisions:
         state = decisions[pair]["decision"]
         if state not in ("different", "pending"):
             state = "invalid"
-    elif pair is None or pair in links:
+    elif pair is None or pair in decided:
         state = "invalid"
     else:
         state = "unjudged"
@@ -118,9 +123,9 @@ def read_entity_graph(index, network_id, graph, store, *, generation, pairs=()):
     """Supply the result's original generation, including for cached reads. Statuses follow pair order."""
     network = network_uuid(network_id)
     with _snapshot(index, network) as (conn, snapshot):
-        hits, relations, links = _current(index, conn, snapshot, graph, generation)
+        hits, relations, links, decided = _current(index, conn, snapshot, graph, generation)
         decisions = _decisions(store, str(network), hits, links)
-        nodes, edges = _project(hits, relations, decisions.values())
+        nodes, edges = _project(hits, relations, decisions.values(), snapshot.admissions, decided)
         live = {
             frozenset((link["left"], link["right"])) for node in nodes for link in node["properties"]["links"]
         }
@@ -128,5 +133,5 @@ def read_entity_graph(index, network_id, graph, store, *, generation, pairs=()):
             "nodes": nodes,
             "edges": edges,
             "truncated": graph["truncated"],
-            "decisions": [_status(_pair(a, b, hits), decisions, links, live) for a, b in pairs],
+            "decisions": [_status(_pair(a, b, hits), decisions, decided, live) for a, b in pairs],
         }
