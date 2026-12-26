@@ -299,6 +299,10 @@
   "tests/files/test_versions_remove.py"
 ]
 
+"lore_library/wiki_candidates.py" = [
+  "tests/files/test_wiki_candidates.py",
+]
+
 "lore_library/files_compile.py" = [
   "tests/files/test_ask.py",
   "tests/files/test_citations_verify.py",
