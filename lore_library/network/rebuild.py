@@ -1124,6 +1124,9 @@ class NetworkIndexService:
                 self._require_current_build(conn, document["network_id"], UUID(document["build_id"]))
                 if self.libraries.get(document["library_id"]).revision() != revision:
                     raise LightRAGError("library changed during cleanup")
+                # A busy response does not start deletion. Retry via cleanup_source so a
+                # reinstatement or ownership change cannot be missed between DELETEs.
+                expected["retry_busy"] = False
             self.lightrag.delete_document(actual, track_id=track_id, **expected)
 
     def _mark_deleted(self, document, cleanup_ms=None):

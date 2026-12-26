@@ -3985,3 +3985,66 @@ def test_invalidated_source_rechecks_reinstatement_after_track_lookup(
     assert doc["document_id"] in fake_lightrag.docs
     verify = NetworkQueryService(index.conninfo, index.libraries, index.lightrag).graph_verifier(a)
     assert verify(doc["file_source"])
+
+
+@pytest.mark.parametrize("replay", [False, True])
+def test_invalidated_source_busy_must_not_delete_reinstated_copy(
+    incremental, fake_lightrag, monkeypatch, replay
+):
+    files, index, a, b, lib = incremental
+    x = index.index_source(*submit_source(files, index, a, b, lib, "xret"))
+    y = index.index_source(*submit_source(files, index, a, b, lib, "ykept"))
+    query = NetworkQueryService(index.conninfo, index.libraries, index.lightrag)
+    url = f"{COLLECTION}/{lib}/sources/{x['source_id']}"
+
+    def evidence():
+        return {e.excerpt["source_id"] for _, e in query.materials(a, "rainwater")["evidence"]}
+
+    if replay:
+        fake_lightrag.fail_delete = True
+        result = files.post(url + "/expire", json={}).json()
+        assert result["warnings"] and evidence() == {y["source_id"]}
+        fake_lightrag.fail_delete = False
+
+    fake_lightrag.busy_delete_responses = 1
+    request = index.lightrag._request
+    deletes = []
+
+    def reinstate_after_busy(method, path, *args, **kwargs):
+        response = request(method, path, *args, **kwargs)
+        if method == "DELETE":
+            deletes.append(response["status"])
+            if response["status"] == "busy":
+                assert evidence() == {y["source_id"]}
+                assert files.post(url + "/reinstate", json={}).status_code == 200
+                assert query.graph_verifier(a)(x["file_source"])
+        return response
+
+    monkeypatch.setattr(index.lightrag, "_request", reinstate_after_busy)
+    if replay:
+        warnings = index.cleanup_source(result)
+    else:
+        result = files.post(url + "/expire", json={}).json()
+        warnings = result["warnings"]
+    assert deletes == ["busy"]
+    assert warnings and index.cleanup_source(result) == []
+    assert set(fake_lightrag.docs) == {x["document_id"], y["document_id"]}
+    assert evidence() == {x["source_id"], y["source_id"]}
+    assert all(d["deleted_at"] is None for d in index.status(a)["documents"])
+
+
+def test_invalidated_source_busy_replay_checks_owner_before_deleting(incremental, fake_lightrag):
+    files, index, a, b, lib = incremental
+    x = index.index_source(*submit_source(files, index, a, b, lib, "xret"))
+    y = index.index_source(*submit_source(files, index, a, b, lib, "ykept"))
+    fake_lightrag.busy_delete_responses = 1
+    result = files.post(f"{COLLECTION}/{lib}/sources/{x['source_id']}/expire", json={}).json()
+    assert result["warnings"] and not fake_lightrag.deleted
+
+    remote = fake_lightrag.docs[x["document_id"]]
+    remote["file_source"] = y["file_source"]
+    assert index.cleanup_source(result) and not fake_lightrag.deleted
+    remote["file_source"] = x["file_source"]
+    assert index.cleanup_source(result) == []
+    assert fake_lightrag.deleted == [x["document_id"]]
+    assert set(fake_lightrag.docs) == {y["document_id"]}

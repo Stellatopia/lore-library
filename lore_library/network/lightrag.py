@@ -358,7 +358,9 @@ class LightRAGClient:
                 raise LightRAGError("LightRAG processing timed out")
             time.sleep(self.poll_interval)
 
-    def delete_document(self, document_id, *, track_id, file_source=None, header=None, on_started=None):
+    def delete_document(
+        self, document_id, *, track_id, file_source=None, header=None, on_started=None, retry_busy=True
+    ):
         """Delete one document and wait until LightRAG no longer lists it under its track."""
         if not isinstance(document_id, str) or not document_id:
             raise LightRAGError("a LightRAG document id is required for deletion")
@@ -377,7 +379,7 @@ class LightRAGClient:
                         raise LightRAGError("LightRAG acknowledged deletion of a different document")
                     on_started()
                 break
-            if status == "busy" and time.monotonic() < deadline:
+            if status == "busy" and retry_busy and time.monotonic() < deadline:
                 time.sleep(self.poll_interval)
                 continue
             raise LightRAGError(f"LightRAG refused to delete the document ({status})")
