@@ -241,6 +241,9 @@ class NetworkIndexService:
         self.libraries = libraries
         self.lightrag = lightrag
         self.network = NetworkService(conninfo, libraries)
+        # The release publisher reaches the per-network incremental sync through this
+        # back-reference; a NetworkService built alone publishes without syncing.
+        self.network.index = self
 
     # -- status -------------------------------------------------------------------------------
 
@@ -1029,34 +1032,20 @@ class NetworkIndexService:
         recorded for this library against the released set collected under the membership lock,
         submits every added or rewritten article and the relations document through the existing
         per-item incremental flow, and deletes the remote copy of an article the release removed.
-        An article whose recorded digest still matches is never resubmitted, so a retry of a
-        partly failed run only retries what failed, and a removed article is never brought back:
-        the released set no longer contains it. Every item reports its own outcome; a failure
-        leaves the others done and the item retryable. Old versions stay readable until their
-        replacement is processed, and queries only ever see processed documents of the current
-        build, so no expired version is served (issue #539).
+        An article whose recorded digest still matches the released text is never resubmitted, so
+        a retry of a partly failed run only retries what failed, and a removed article is never
+        brought back: the released set no longer contains it. Every item reports its own outcome;
+        a failure leaves the others done and the item retryable. Old versions stay readable until
+        their replacement is processed, and queries only ever see processed documents of the
+        current build, so no expired version is served (issue #539).
         """
         network = network_uuid(network_id)
         library = self.libraries.get(library_id)
         revision = library.revision()
-        status = self.status(network)
-        if status["state"] != "ready":
-            raise NetworkError("index-paused", "a manual rebuild must succeed first")
-        mappings = self.network.list_mappings(str(network), library_id=library_id, status="approved")
-        items, skipped = [], []
-        self._collect_library(library_id, mappings, items, skipped)
-        uncertain = {
-            skipped_path["path"]
-            for skipped_path in skipped
-            if skipped_path["reason"]
-            in ("unreadable_article", "unreadable_source", "invalid_relation_row", "citation_check_failed")
-        }
-        released = {(item.kind, item.path): item for item in items if item.kind != "raw"}
+        status, released, live, uncertain = self._release_view(network, library_id)
         outcomes = []
         seen = set()
-        for doc in status["documents"]:
-            if doc["library_id"] != library_id or doc["kind"] == "raw" or doc["deleted_at"]:
-                continue
+        for doc in live.values():
             key = (doc["kind"], doc["path"])
             seen.add(key)
             item = released.get(key)
@@ -1097,6 +1086,77 @@ class NetworkIndexService:
                     {"kind": item.kind, "path": item.path, "state": "failed", "error": str(error)}
                 )
         return {"network_id": str(network), "items": outcomes}
+
+    def release_states(self, network_id, library_id, batch_items):
+        """Each released item's actual index state on this network, without writing anything.
+
+        The judgement is made against the released texts collected now (issue #544 rework): a
+        document that merely still holds an earlier version is waiting, never unchanged. A
+        removed article is only done once its recorded copy is gone.
+        """
+        network = network_uuid(network_id)
+        _status, released, live, _uncertain = self._release_view(network, library_id)
+
+        def judge(kind, path, action, text):
+            item = released.get((kind, path))
+            doc = live.get((kind, path))
+            if action == "remove":
+                if doc is None or doc["deleted_at"]:
+                    return {"path": path, "action": action, "state": "removed"}
+                if doc["error"] or doc["cleanup_error"]:
+                    return {
+                        "path": path,
+                        "action": action,
+                        "state": "failed",
+                        "error": doc["error"] or doc["cleanup_error"],
+                    }
+                return {"path": path, "action": action, "state": "waiting-removal"}
+            if item is None:
+                return {"path": path, "action": action, "state": "missing"}
+            if (
+                doc is not None
+                and doc["status"] == "processed"
+                and hashlib.sha256(item.text.encode()).hexdigest() == doc["content_sha256"]
+            ):
+                return {"path": path, "action": action, "state": "unchanged"}
+            if doc is not None and (doc["error"] or doc["cleanup_error"]):
+                return {
+                    "path": path,
+                    "action": action,
+                    "state": "failed",
+                    "error": doc["error"] or doc["cleanup_error"],
+                }
+            if doc is not None and doc["status"] == "pending":
+                return {"path": path, "action": action, "state": "pending"}
+            return {"path": path, "action": action, "state": "waiting"}
+
+        states = [judge("wiki", item["path"], item["action"], item.get("text")) for item in batch_items]
+        relations = judge("relations", RELATIONS_FILE, "update", None)
+        if relations["state"] != "missing":
+            states.append(relations)
+        return {"network_id": str(network), "items": states}
+
+    def _release_view(self, network, library_id):
+        """The ready build status, the released derived set and this library's live documents."""
+        status = self.status(network)
+        if status["state"] != "ready":
+            raise NetworkError("index-paused", "a manual rebuild must succeed first")
+        mappings = self.network.list_mappings(str(network), library_id=library_id, status="approved")
+        items, skipped = [], []
+        self._collect_library(library_id, mappings, items, skipped)
+        uncertain = {
+            skipped_path["path"]
+            for skipped_path in skipped
+            if skipped_path["reason"]
+            in ("unreadable_article", "unreadable_source", "invalid_relation_row", "citation_check_failed")
+        }
+        released = {(item.kind, item.path): item for item in items if item.kind != "raw"}
+        live = {
+            (doc["kind"], doc["path"]): doc
+            for doc in status["documents"]
+            if doc["library_id"] == library_id and doc["kind"] != "raw" and not doc["deleted_at"]
+        }
+        return status, released, live, uncertain
 
     @staticmethod
     def _check_cleanup_identity(network, generation, doc, source=None):

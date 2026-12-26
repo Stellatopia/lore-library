@@ -75,7 +75,6 @@ from lore_library.network import graph as network_graph
 from lore_library.network.lightrag import LightRAGError
 from lore_library.network.page_runtime import NETWORK_DATABASE_VARIABLE, network_runtime
 from lore_library.network.query import NetworkQueryService
-from lore_library.network.rebuild import RELATIONS_FILE
 from lore_library.network.service import NetworkError
 from lore_library.page import home_scope, render, views
 from lore_library.problems import Problem
@@ -1888,11 +1887,12 @@ def wiki_review(request, service, library_id, change_id=None, network_id=None):
 
 
 def wiki_release_states(runtime, review, library_id):
-    """The released commit and, per network, each batch item's index document (issue #544).
+    """The released commit and, per network, each batch item's judged index state (issue #544).
 
-    Only non-deleted derived documents of this library count as live: a removed article whose
-    recorded copy still stands reads as waiting for removal, never as served. A network whose
-    index is unavailable is left out; the other networks still report.
+    The judgement asks the index service, so it is made against the released texts of this
+    batch: an article still holding an earlier version is waiting, never unchanged (rework).
+    A network whose index is unavailable or paused reports that instead of item states; the
+    other networks still report.
     """
     batch, progress, _names = review
     published = batch.get("published")
@@ -1902,27 +1902,11 @@ def wiki_release_states(runtime, review, library_id):
     if runtime is not None and runtime.index is not None:
         for member in progress["selected_at"]:
             try:
-                documents = runtime.index.status(member)["documents"]
-            except NetworkError:
+                report = runtime.index.release_states(member, library_id, batch["items"])
+            except NetworkError as error:
+                networks[member] = [{"state": "unavailable", "error": str(error)}]
                 continue
-            live = {
-                (doc["kind"], doc["path"]): doc
-                for doc in documents
-                if doc["library_id"] == library_id and doc["kind"] != "raw" and not doc["deleted_at"]
-            }
-            states = []
-            for item in batch["items"]:
-                doc = live.pop(("wiki", item["path"]), None)
-                if doc is not None and (doc["status"] != "processed" or doc["error"] or doc["cleanup_error"]):
-                    states.append({"path": item["path"], "action": item["action"], "doc": doc})
-                elif doc is None or item["action"] == "remove":
-                    states.append({"path": item["path"], "action": item["action"], "doc": doc})
-                else:
-                    states.append({"path": item["path"], "action": item["action"], "state": "unchanged"})
-            relations = live.pop(("relations", RELATIONS_FILE), None)
-            if relations is not None:
-                states.append({"path": RELATIONS_FILE, "action": "update", "doc": relations})
-            networks[member] = states
+            networks[member] = report["items"]
     return {"published": published, "networks": networks}
 
 

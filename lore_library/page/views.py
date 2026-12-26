@@ -1295,10 +1295,23 @@ def wiki_batch_section(review, network_id=None, release=None):
 
 
 def _wiki_release_states(batch, progress, names, release):
-    """Per network: the released commit and, item by item, the network's index state (issue #544)."""
+    """Per network: the released commit and, item by item, the network's index state (issue #544).
+
+    The item states come from the index service's judgement against the released texts: an
+    entry that still holds an earlier version reads as waiting, never as indexed (rework).
+    """
     if not release:
         return ""
-    states = {"unchanged": "未变化", "synced": "已索引", "failed": "同步失败"}
+    states = {
+        "unchanged": "未变化 · 已索引",
+        "waiting": "待同步",
+        "pending": "同步中",
+        "waiting-removal": "待移除",
+        "removed": "已移除",
+        "failed": "同步失败",
+        "missing": "待同步",
+        "unavailable": "索引不可用",
+    }
     actions = {"create": "新增", "update": "改写", "remove": "移除"}
     parts = []
     for member, items in release["networks"].items():
@@ -1313,26 +1326,14 @@ def _wiki_release_states(batch, progress, names, release):
         if not items:
             parts.append("<li>索引未配置，无法呈现同步状态</li>")
         for entry in items:
+            if entry["state"] == "unavailable":
+                parts.append(f"<li>{escape(entry.get('error') or '索引不可用')}</li>")
+                continue
             label = escape(entry["path"])
-            doc = entry.get("doc")
-            if entry.get("state") == "unchanged":
-                text = states["unchanged"]
-            elif entry["action"] == "remove":
-                reason = None if doc is None else (doc["error"] or doc["cleanup_error"])
-                if reason:
-                    text = states["failed"] + "：" + escape(reason)
-                else:
-                    text = "已移除" if doc is None or doc["deleted_at"] else "待移除"
-            elif doc is None:
-                text = "索引中无此文" if entry["action"] == "remove" else "待同步"
-            elif doc["deleted_at"]:
-                text = "已移除"
-            elif doc["status"] == "processed":
-                text = states["synced"]
-            elif doc["error"] or doc["cleanup_error"]:
-                text = states["failed"] + "：" + escape(doc["error"] or doc["cleanup_error"])
+            if entry["state"] == "failed":
+                text = states["failed"] + "：" + escape(entry.get("error") or "")
             else:
-                text = "同步中"
+                text = states[entry["state"]]
             parts.append(f"<li>{escape(actions[entry['action']])} · {label}：{text}</li>")
         parts.append("</ul>")
         parts.append(
@@ -1345,7 +1346,7 @@ def _wiki_release_states(batch, progress, names, release):
             + "<input type='hidden' name='change_id' value='"
             + escape(batch["change_id"])
             + "'>"
-            + "<button type='submit'>重试同步失败的项</button></form>"
+            + "<button type='submit'>重试未完成的同步</button></form>"
         )
         parts.append("</div>")
     return "".join(parts)
