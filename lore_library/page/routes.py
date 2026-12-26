@@ -8,7 +8,6 @@ shown. Nothing here writes a library file.
 """
 
 import json
-import os
 import posixpath
 import re
 import time
@@ -74,12 +73,13 @@ from lore_library.library_disk import ARTICLE_CATEGORIES, RAW_TYPES, valid_name
 from lore_library.library_git import LibraryError
 from lore_library.network import graph as network_graph
 from lore_library.network.lightrag import LightRAGError
-from lore_library.network.page_runtime import NetworkRuntime
+from lore_library.network.page_runtime import NETWORK_DATABASE_VARIABLE, network_runtime
 from lore_library.network.query import NetworkQueryService
 from lore_library.network.service import NetworkError
 from lore_library.page import home_scope, render, views
 from lore_library.problems import Problem
 from lore_library.source_view import SourceFileError, make_raw_source
+from lore_library.wiki_candidates import WikiCandidates
 
 CSP = "default-src 'self'"
 LOOPBACK_HOSTS = {"127.0.0.1", "localhost", "[::1]"}
@@ -1121,7 +1121,12 @@ async def compile_page(request: Request, library_id: str):
         cast(CompileScope, scope),
         compile_runtime(request.app),
     )
-    return html(views.compile_result_page(library_id, report))
+    review = None
+    if change_id := report.get("change_id"):
+        service = network_service(request)
+        if service is not None:
+            review = await run_in_threadpool(wiki_review, request, service, library_id, change_id)
+    return html(views.compile_result_page(library_id, report, review=review))
 
 
 @pages.post("/page/libraries/{library_id}/ask")
@@ -1612,35 +1617,6 @@ async def revision_view(
 
 # -- knowledge networks (issue #359) ------------------------------------------------------
 
-NETWORK_DATABASE_VARIABLE = "LORE_LIBRARY_NETWORK_DATABASE_URL"
-
-
-def network_runtime(request):
-    """The network services of this app: the one a test put on the state, else the environment's."""
-    state = request.app.state
-    runtime = getattr(state, "network", None)
-    if runtime is not None:
-        return runtime
-    conninfo = os.environ.get(NETWORK_DATABASE_VARIABLE, "").strip()
-    if not conninfo:
-        return None
-    from lore_library.network.lightrag import LightRAGClient
-    from lore_library.network.rebuild import NetworkIndexService
-    from lore_library.network.service import NetworkService
-
-    service = NetworkService(conninfo, state.libraries)
-    index = None
-    error = None
-    try:
-        client = LightRAGClient.from_env()
-    except LightRAGError as failure:
-        error = str(failure)
-    else:
-        index = NetworkIndexService(conninfo, state.libraries, client)
-    runtime = NetworkRuntime(service, index, error)
-    state.network = runtime
-    return runtime
-
 
 def network_unavailable():
     return html(
@@ -1680,11 +1656,11 @@ def network_page_data(runtime, hub, network_id):
         "documents": [],
     }
     status = runtime.index.status(network_id) if runtime.index is not None else empty_status
-    updates = runtime.update_states(runtime.service.voted_mappings(network_id), status)
+    updates = runtime.update_states(runtime.service.voted_mappings(network_id, include_selected=True), status)
     errors = {
-        (doc["library_id"], doc["source_id"], doc["path"], doc["content_sha256"]): doc["error"]
+        (doc["library_id"], doc["source_id"], doc["path"], doc["content_sha256"]): reason
         for doc in status["documents"]
-        if doc["kind"] == "raw" and not doc["deleted_at"] and doc["error"]
+        if doc["kind"] == "raw" and not doc["deleted_at"] and (reason := doc["error"] or doc["cleanup_error"])
     }
     for mapping in mappings:
         key = (mapping["library_id"], mapping["source_id"])
@@ -1886,12 +1862,77 @@ def network_remove_feedback(runtime, hub, network_id, params):
     }
 
 
+def wiki_review(request, service, library_id, change_id=None, network_id=None):
+    """Bind the saved manifest and vote progress to the same current candidate."""
+    runtime_dir = request.app.state.runtime_dir
+    try:
+        library = request.app.state.libraries.get(library_id)
+    except LibraryError as error:
+        if change_id is None and error.reason in {
+            "library-not-found",
+            "library-archived",
+            "library-unavailable",
+        }:
+            return None
+        raise
+    with library.locked():
+        batch = WikiCandidates(runtime_dir, library).latest()
+        if not batch or (change_id is not None and batch["change_id"] != change_id):
+            return None
+        progress = service.wiki_vote_progress(library_id, batch["change_id"], runtime_dir=runtime_dir)
+        if network_id is not None and network_id not in progress["selected_at"]:
+            return None
+    names = {row["id"]: row["name"] for row in service.list_networks()}
+    return batch, progress, names
+
+
+@pages.get("/page/libraries/{library_id}/wiki-changes/{change_id}")
+@pages.get("/page/networks/{network_id}/libraries/{library_id}/wiki-changes/{change_id}")
+async def wiki_review_page(
+    request: Request,
+    library_id: str,
+    change_id: str,
+    network_id: str | None = None,
+    path: str | None = None,
+    selected_at: str | None = None,
+):
+    service = network_service(request)
+    if service is None:
+        return network_unavailable()
+    if network_id is not None:
+        selected = await run_in_threadpool(service.list_libraries, network_id)
+        if not any(row["library_id"] == library_id for row in selected):
+            raise Problem("wiki-not-found")
+    review = await run_in_threadpool(wiki_review, request, service, library_id, change_id, network_id)
+    if review is None:
+        raise Problem("wiki-not-found")
+    if (
+        network_id is not None
+        and selected_at is not None
+        and selected_at != review[1]["selected_at"][network_id]
+    ):
+        raise NetworkError("version-changed", "stale library selection")
+    item = None
+    if path is not None:
+        item = next((item for item in review[0]["items"] if item["path"] == path), None)
+        if item is None:
+            raise Problem("wiki-not-found")
+    return html(views.wiki_review_page(review, network_id, item))
+
+
 @pages.get("/page/networks/{network_id}")
 async def network_management_page(request: Request, network_id: str):
     runtime = await run_in_threadpool(network_runtime, request)
     if runtime is None:
         return network_unavailable()
     data = await run_in_threadpool(network_page_data, runtime, request.app.state.hub, network_id)
+    reviews = []
+    for selected in data["selected"]:
+        review = await run_in_threadpool(
+            wiki_review, request, runtime.service, selected["library_id"], network_id=data["network"]["id"]
+        )
+        if review:
+            reviews.append(review)
     feedback = await run_in_threadpool(
         network_upload_feedback, runtime, data["labels"], network_id, request.query_params
     )
@@ -1907,6 +1948,7 @@ async def network_management_page(request: Request, network_id: str):
             data["pending"],
             data["status"],
             approved=data["approved"],
+            wiki_reviews=reviews,
             index_error=runtime.lightrag_error if runtime.index is None else None,
             upload_feedback=feedback,
             remove_feedback=remove_feedback,
@@ -1957,8 +1999,14 @@ async def network_select_library_page(request: Request, network_id: str):
     if runtime is None:
         return network_unavailable()
     form = await form_text(request)
-    await run_in_threadpool(runtime.service.select_library, network_id, form.get("library_id") or "")
-    return RedirectResponse(f"/page/networks/{network_id}", status_code=303)
+    selection = await run_in_threadpool(
+        runtime.service.select_library, network_id, form.get("library_id") or ""
+    )
+    approved = [mapping for mapping in selection["added"] if mapping["status"] == "approved"]
+    task = None
+    if selection["first"] and approved and runtime.index is not None:
+        task = BackgroundTask(runtime.index.update_selected, approved)
+    return RedirectResponse(f"/page/networks/{network_id}", status_code=303, background=task)
 
 
 @pages.post("/page/networks/{network_id}/refresh")
