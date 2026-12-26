@@ -23,7 +23,7 @@ from starlette.concurrency import run_in_threadpool
 from lore_library import frontmatter
 from lore_library.citations import CitationError, check_citation, parse_article, split_lines
 from lore_library.clock import today
-from lore_library.files_api import invalid
+from lore_library.files_api import invalid, search_admission
 from lore_library.files_compile import _json_object, failed_usage, usage_of
 from lore_library.files_relations import relations_of
 from lore_library.files_search import LIBRARY_IDS_MOST, search_library
@@ -1030,12 +1030,15 @@ def _ask(
     qmd,
     home,
     run,
+    admission,
 ) -> dict:
     """The ask of one question, wrapped: once it has begun, every failure of the stores, of QMD or
     of a file is a 200 with a failed answer and a processing record (LL-188-3)."""
     started = time.monotonic()
     try:
-        return _ask_body(question, pairs, model, articles_limit, evidence_chars, qmd, home, run, started)
+        return _ask_body(
+            question, pairs, model, articles_limit, evidence_chars, qmd, home, run, started, admission
+        )
     except Exception as error:  # noqa: BLE001 - the catch-all is the point
         unavailable = isinstance(error, Problem) and error.kind == "runtime-unavailable"
         code = "runtime-unavailable" if unavailable else "internal-error"
@@ -1071,6 +1074,7 @@ def _ask_body(
     home,
     run,
     started: float,
+    admission,
 ) -> dict:
     retrieval = _empty_retrieval()
     materials = _Materials()
@@ -1083,7 +1087,7 @@ def _ask_body(
         config = library.config()
         name = library.path.name
         title = config.get("title") or name
-        outcome = search_library(library, question, max(articles_limit, 8), qmd, home)
+        outcome = search_library(library, question, max(articles_limit, 8), qmd, home, admission)
         outcomes.append((library, library_id, name, title, outcome))
         _merge_retrieval(retrieval, outcome.retrieval)
         qmd_unavailable = qmd_unavailable or outcome.qmd_unavailable
@@ -1317,6 +1321,7 @@ async def _run_ask(request: Request, question: str, pairs: list[tuple[DiskLibrar
             request.app.state.qmd,
             request.app.state.qmd_home,
             run,
+            search_admission(request),
         )
 
 
