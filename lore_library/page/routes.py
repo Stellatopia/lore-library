@@ -1654,7 +1654,10 @@ def network_page_data(runtime, hub, network_id):
     labels = library_labels(hub, [item["library_id"] for item in selected_records])
     approved_counts, pending_counts = {}, {}
     for mapping in mappings:
-        counts = approved_counts if mapping["status"] == "approved" else pending_counts
+        # Only pending mappings are still awaiting consent; a rejected one is a final decision.
+        counts = {"approved": approved_counts, "pending": pending_counts}.get(mapping["status"])
+        if counts is None:
+            continue
         counts[mapping["library_id"]] = counts.get(mapping["library_id"], 0) + 1
     selected = [
         {

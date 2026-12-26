@@ -2317,6 +2317,7 @@ def test_rejection_survives_the_removal_of_the_rejecting_network(files, network_
     assert [mapping["status"] for mapping in restarted.list_mappings(b)] == ["rejected"]
     # A first selection again cannot reopen the approval: the rejection still stands.
     service.select_library(a, source[0])
+    assert service.locate(a, source[0], source_id=source[1])["status"] == "rejected"
     assert service.source_approval(*source) == {"effective": False, "network_ids": []}
     with pytest.raises(NetworkError) as late:
         service.approve_with_result(a, *source)

@@ -739,8 +739,24 @@ class NetworkService:
 
     @staticmethod
     def _record_sources(conn, network_id, library_id, sources, status, joined_via="library"):
+        # Only the through-0005 upgrade fixture records mappings before 0008 exists; there is
+        # nothing to refuse yet, and no production path runs this code on an older schema.
+        rejections_tracked = conn.execute(
+            "SELECT to_regclass('public.network_source_rejection') IS NOT NULL"
+        ).fetchone()[0]
         added = []
         for source in sources:
+            # A rejected source stays refused: first selection, refresh and registration record
+            # only a rejected mapping and never reopen its approval.
+            recorded = (
+                "rejected"
+                if rejections_tracked
+                and conn.execute(
+                    "SELECT 1 FROM public.network_source_rejection WHERE library_id = %s AND source_id = %s",
+                    (library_id, source["source_id"]),
+                ).fetchone()
+                else status
+            )
             row = conn.execute(
                 "INSERT INTO public.network_source ("
                 "network_id, library_id, source_id, path, version, content_sha256, title, filename, "
@@ -760,12 +776,12 @@ class NetworkService:
                     source["line_count"],
                     source["line_offset"],
                     source["summary"],
-                    status,
+                    recorded,
                     joined_via,
                 ),
             ).fetchone()
             if row is not None:
-                if status == "pending":
+                if recorded == "pending":
                     NetworkService._track_approval(conn, library_id, source)
                 added.append(_mapping(row))
         return added

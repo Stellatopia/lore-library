@@ -2359,3 +2359,64 @@ def test_network_page_distinguishes_direct_upload_and_library_sources(tmp_path, 
             assert service.default_upload_library(net_a["id"])["library_id"] == upload_library
     finally:
         fake.close()
+
+
+# -- a rejected source is not counted pending and its re-upload says so (issue #475) -------
+
+
+def test_rejected_source_is_not_counted_pending_and_reupload_feedback_names_it(tmp_path, network_db):
+    assert network_db.migrate() == [
+        "0001_network",
+        "0002_network_index",
+        "0003_network_default_upload",
+        "0004_network_source_pending",
+        "0005_network_source_joined_via",
+        "0006_network_source_approval",
+        "0007_network_index_cleanup",
+        "0008_network_source_rejection",
+    ]
+    fake = FakeLightRAG().start()
+    root, runtime = tmp_path / "libraries", tmp_path / "runtime"
+    try:
+        with files_service(root, runtime) as client:
+            service, _index = attach_network(client, network_db, fake)
+            network = service.create_network("reject-page-net")
+            first = upload_through_page(client, network["id"], "first.md", b"# First\n\nfirst-token one.\n")
+            assert first.status_code == 303, first.text
+            upload_library = service.default_upload_library(network["id"])["library_id"]
+            pending = service.list_pending(network["id"])
+            assert len(pending) == 1
+            base = f"/page/networks/{network['id']}"
+            page = client.get(base)
+            assert '<span class="badge pending">待审 1 篇</span>' in page.text
+
+            refused = post(
+                client,
+                f"{base}/reject",
+                data={
+                    "library_id": upload_library,
+                    "source_id": pending[0]["source_id"],
+                    "version": str(pending[0]["version"]),
+                    "reason": "页面拒绝的原因",
+                },
+                follow_redirects=False,
+            )
+            assert refused.status_code == 303, refused.text
+            page = client.get(base)
+            assert "待审 0 篇" in page.text and "待审 1 篇" not in page.text
+            assert "没有待审来源。" in page.text
+            assert (
+                service.source_rejection(upload_library, pending[0]["source_id"])["reason"]
+                == "页面拒绝的原因"
+            )
+
+            # Re-uploading the same bytes reports the rejection, not an existing pending item.
+            repeat = upload_through_page(client, network["id"], "again.md", b"# First\n\nfirst-token one.\n")
+            assert repeat.status_code == 303, repeat.text
+            page = client.get(repeat.headers["location"])
+            assert page.status_code == 200, page.text
+            assert "已被知识网拒绝" in page.text
+            assert "待审项已存在" not in page.text
+            assert "没有待审来源。" in page.text
+    finally:
+        fake.close()
