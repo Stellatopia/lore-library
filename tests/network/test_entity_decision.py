@@ -277,3 +277,49 @@ def test_repeated_identical_quote_cannot_bind_a_meaning_to_one_occurrence():
     (result,) = decide_mentions(index, NET, [(b, c)], fixed())
     assert result["decision"] == "pending"
     assert result["left"]["quote"] is None
+
+
+@pytest.mark.parametrize(
+    "bodies,quotes,anchor,expected",
+    [
+        (
+            ("苹果登记编号AB-729。", "档案中苹果编号AB-729。"),
+            ("苹果登记编号AB-729", "苹果编号AB-729"),
+            "编号AB-729",
+            "same",
+        ),
+        (
+            ("苹果登记编号AB-7291。", "档案中苹果编号AB-7299。"),
+            ("苹果登记编号AB-729", "苹果编号AB-729"),
+            "编号AB-729",
+            "pending",
+        ),
+        (
+            ("旧档AB729。苹果编号AB7291", "同页AB729。苹果编号AB7299"),
+            ("苹果编号AB729", "苹果编号AB729"),
+            "AB729",
+            "pending",
+        ),
+        (("XAB729登记苹果。", "YAB729公示苹果。"), ("AB729登记苹果", "AB729公示苹果"), "AB729", "pending"),
+        (
+            ("东区称苹果为一家上市公司", "西区称苹果为一家上市公司"),
+            ("苹果为一家上市公司", "苹果为一家上市公司"),
+            "苹果为一家上市公司",
+            "pending",
+        ),
+    ],
+)
+def test_shared_identifier_is_complete_at_the_cited_position(bodies, quotes, anchor, expected):
+    index, hits = candidates(*bodies)
+
+    def reply(request):
+        data = company(request)
+        for side, quote in zip(data["mentions"].values(), quotes, strict=True):
+            side["quote"] = quote
+        data["pairs"][0]["anchor"] = anchor
+        return data
+
+    (result,) = decide_mentions(index, NET, [hits], fixed(reply))
+    assert result["decision"] == expected
+    assert result["source"] == ("model" if expected == "same" else None)
+    assert result["anchor"] == (anchor if expected == "same" else "")
