@@ -2,7 +2,7 @@
 
 import json
 from contextlib import contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import date
 from hashlib import sha256
 from operator import itemgetter
@@ -67,6 +67,7 @@ class _Snapshot:
     network: UUID
     day: date
     heads: dict[str, str]
+    admissions: dict[tuple[str, str], str] = field(default_factory=dict)
 
 
 @contextmanager
@@ -89,7 +90,7 @@ def _approved_source(index, conn, snapshot, ref):
     """Lock the current source mapping and pin its library revision for the whole operation."""
     library_id = ref["library_id"]
     row = conn.execute(
-        f"SELECT {MAPPING_COLUMNS} FROM public.network_source "
+        f"SELECT {MAPPING_COLUMNS}, xmin::text FROM public.network_source "
         "WHERE network_id=%s AND library_id=%s AND source_id=%s AND status='approved' FOR SHARE",
         (snapshot.network, library_id, ref["source_id"]),
     ).fetchone()
@@ -111,6 +112,9 @@ def _approved_source(index, conn, snapshot, ref):
         len(additions) > 1 and library.history()[-mapping["version"]]["commit"] != additions[0]
     ):
         return None
+    # Identify the locked admission itself. Transaction start time alone cannot order re-selection.
+    stamp = (snapshot.network.hex, library_id, ref["source_id"], mapping["recorded_at"], row[-1])
+    snapshot.admissions[library_id, ref["source_id"]] = sha256(json.dumps(stamp).encode()).hexdigest()
     return library, mapping, revision
 
 

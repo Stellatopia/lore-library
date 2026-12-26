@@ -34,6 +34,17 @@ class Decisions:
                 return {**row, "left": b, "right": a}
         return None
 
+    def affected(self, network, library_id, source_id, version):
+        # A stale cache deliberately does not know that an original has exited.
+        for net, row in self.rows:
+            if net != network:
+                continue
+            for side in ("left", "right"):
+                hit = row[side]["mention"]
+                if (hit["library_id"], hit["source_id"], hit["version"]) == (library_id, source_id, version):
+                    yield row
+                    break
+
     def register(self, network, result):
         row = {**result, "may_link": result["decision"] == "same"}
         self.rows.append((network, row))
