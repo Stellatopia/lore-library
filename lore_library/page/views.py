@@ -697,7 +697,16 @@ def citation_table(rows):
     )
 
 
-def sources_page(library_id, items, warnings=(), unreadable_count=0):
+def rejection_notice(decision):
+    return (
+        '<div class="source-rejection"><strong>已拒绝</strong>'
+        f"<p>拒绝知识网：{escape(decision['network'])}</p>"
+        f"<p>拒绝原因：{escape(decision['reason'])}</p>"
+        "<p>如需提交不同内容，请作为新文件上传。</p></div>"
+    )
+
+
+def sources_page(library_id, items, warnings=(), unreadable_count=0, *, rejections=None):
     """The list of the sources of a library: one row per source, the title linked to its page.
 
     ``items`` are the records of ``library.sources()``. ``warnings`` are the paths the library
@@ -739,9 +748,11 @@ def sources_page(library_id, items, warnings=(), unreadable_count=0):
                     f"/page/libraries/{escape(library_id)}/sources/{escape(record['source_id'])}/original",
                     css="download",
                 )
+            decision = (rejections or {}).get(record.get("source_id"))
+            notice = rejection_notice(decision) if decision else ""
             rows.append(
                 '<tr class="source-row">'
-                f'<td class="source-title">{_link(title, view_url(library_id, path))}</td>'
+                f'<td class="source-title">{_link(title, view_url(library_id, path))}{notice}</td>'
                 f'<td class="source-filename">{escape(filename)}</td>'
                 f'<td class="source-type">{escape(record["type"])}</td>'
                 f'<td class="source-ingested">{escape(record["ingested"])}</td>'
@@ -1877,17 +1888,25 @@ def network_page(
     )
     pending_rows = []
     for mapping in pending:
+        fields = (
+            f'<input type="hidden" name="library_id" value="{escape(mapping["library_id"])}">\n'
+            f'<input type="hidden" name="source_id" value="{escape(mapping["source_id"])}">\n'
+            f'<input type="hidden" name="version" value="{escape(mapping["version"])}">\n'
+        )
         pending_rows.append(
             '<li class="pending-source">'
             f"{_network_source_details(mapping, labels, 'pending')}\n"
             f'<p class="pending-summary">{escape(mapping.get("summary") or "（没有摘要）")}</p>\n'
             f'<form method="post" action="{base}/approve" class="form">\n'
-            f'<input type="hidden" name="library_id" value="{escape(mapping["library_id"])}">\n'
-            f'<input type="hidden" name="source_id" value="{escape(mapping["source_id"])}">\n'
-            f'<input type="hidden" name="version" value="{escape(mapping["version"])}">\n'
+            f"{fields}"
             '<button type="submit">批准</button>\n'
             "</form>"
-            "</li>"
+            '<details class="source-reject"><summary>拒绝此资料</summary>'
+            f'<form method="post" action="{base}/reject" class="form">{fields}'
+            '<label>拒绝原因 <textarea name="reason" maxlength="1000" required></textarea></label>'
+            "<p>拒绝后，此资料在所有关联知识网的审批都会结束。个人库保留原件和原因。</p>"
+            f'<button type="submit">确认拒绝</button>　{_link("取消", base)}'
+            "</form></details></li>"
         )
     pending_section = (
         f'<section class="network-pending">\n<h2>待审来源（{len(pending)}）</h2>\n'

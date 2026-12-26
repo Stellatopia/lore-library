@@ -39,6 +39,7 @@ from lore_library.files_api import (
     create_source,
     direct_upload,
     mistyped_sentence,
+    network_service,
     original_bytes,
     problem_for,
     restore_library_at,
@@ -879,6 +880,16 @@ async def create_library_page(request: Request):
     return RedirectResponse(f"/page/libraries/{record['id']}", status_code=303)
 
 
+def management_rejections(service, library_id, source_ids):
+    if service is None or not source_ids:
+        return {}, ""
+    try:
+        return service.rejections_for_sources(library_id, source_ids), ""
+    except psycopg.Error:
+        # Original files remain available for human review during an approval-store outage.
+        return {}, "暂时无法读取知识网的拒绝记录。"
+
+
 @pages.get("/page/libraries/{library_id}/sources")
 async def sources_page(request: Request, library_id: str):
     """The list of the sources of the library, every readable one of them, as the library itself
@@ -896,7 +907,16 @@ async def sources_page(request: Request, library_id: str):
     left_out = set(mistyped)
     items = [record for record in records if record["path"] not in left_out]
     warnings = unreadable + [mistyped_sentence(record) for record in records if record["path"] in left_out]
-    return html(views.sources_page(library_id, items, warnings, unreadable_count=len(unreadable)))
+    decisions, warning = await run_in_threadpool(
+        management_rejections, network_service(request), library_id, [record["source_id"] for record in items]
+    )
+    if warning:
+        warnings.append(warning)
+    return html(
+        views.sources_page(
+            library_id, items, warnings, unreadable_count=len(unreadable), rejections=decisions
+        )
+    )
 
 
 @pages.get("/page/libraries/{library_id}/sources/{source_id}/original")
@@ -1159,7 +1179,9 @@ def view_file(
     sidebar = views.sidebar_html(library_id, snapshot.paths, marks_of(snapshot))
     back = safe_back(back)
     if path.startswith("raw/") and path.endswith(".md"):
-        title, content = source_view(snapshot, library, library_id, path, start, end)
+        title, content = source_view(
+            snapshot, library, library_id, path, start, end, network_service(request)
+        )
     elif path.startswith("wiki/") and path.endswith(".md"):
         title, content = wiki_view(snapshot, library_id, path)
     elif path.endswith(".md"):
@@ -1169,7 +1191,7 @@ def view_file(
     return html(views.view_page(title, content, sidebar=sidebar, back=back))
 
 
-def source_view(snapshot, library, library_id, path, start, end):
+def source_view(snapshot, library, library_id, path, start, end, service):
     source = raw_source_of(snapshot, path)
     text = snapshot.text(path)
     head, _ = frontmatter.split(text)
@@ -1188,6 +1210,11 @@ def source_view(snapshot, library, library_id, path, start, end):
         records = []
     mine = next((record for record in records if record["path"] == path), None)
     if mine is not None:
+        decisions, warning = management_rejections(service, library_id, [mine["source_id"]])
+        if warning:
+            page += f'<p class="warning-note">{warning}</p>'
+        if decision := decisions.get(mine["source_id"]):
+            page += views.rejection_notice(decision)
         others = [
             (record["source_id"], record["title"])
             for record in records
@@ -1998,7 +2025,7 @@ async def network_reject_page(request: Request, network_id: str):
         raise Problem("invalid-input")
     reason = (form.get("reason") or "").strip()
     if not reason:
-        raise Problem("invalid-input")
+        raise Problem("invalid-input", detail="请填写拒绝原因。")
     await run_in_threadpool(
         runtime.service.reject,
         network_id,

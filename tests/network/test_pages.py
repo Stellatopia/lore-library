@@ -2473,3 +2473,47 @@ def test_page_counts_current_members_and_only_matching_manual_votes(tmp_path, ne
         assert "已批准 1/3 · 待批知识网 North、West" in row(a, "approved", new)
         assert service.remove_library(b, library)["removed"]
         assert "已批准 1/2 · 待批知识网 West" in row(a, "approved", new)
+
+
+def test_rejected_source_shows_saved_reason_on_management_list_and_original(tmp_path, network_db):
+    network_db.migrate()
+    with files_service(tmp_path / "libraries", tmp_path / "runtime") as client:
+        service = NetworkService(network_db.runtime_dsn, client.app.state.libraries)
+        client.app.state.network = NetworkRuntime(service, None, None)
+        library = create_library(client, "field-notes")["id"]
+        a, b = [service.create_network(name)["id"] for name in ("East", "North & West")]
+        for net in (a, b):
+            service.select_library(net, library)
+        source = upload(client, library, "field.md", "Original field notes for human review.")
+        data = {"library_id": library, "source_id": source["id"], "version": source["version"]}
+        url = f"/page/networks/{b}"
+        pending = source_items(client.get(url).text, "pending")[0]
+        assert f'action="{url}/reject"' in pending and "取消" in pending
+        assert (
+            post(client, f"/page/networks/{a}/approve", data=data, follow_redirects=False).status_code == 303
+        )
+        empty = post(client, url + "/reject", data={**data, "reason": "  "})
+        assert empty.status_code == 422 and "请填写拒绝原因" in empty.text
+        assert service.source_rejection(library, source["id"]) is None
+        reason = '请补充 <b>观察条件</b> & "附件"'
+        assert (
+            post(client, url + "/reject", data={**data, "reason": reason}, follow_redirects=False).status_code
+            == 303
+        )
+        stale = post(client, f"/page/networks/{a}/approve", data=data)
+        assert stale.status_code == 409
+        for net in (a, b):
+            page = client.get(f"/page/networks/{net}").text
+            assert f"/networks/{net}/approve" not in page and f"/networks/{net}/retry-source" not in page
+        # A decision belongs to the original even after its rejecting network unlinks the library.
+        assert service.remove_library(b, library)["removed"]
+        pages = [
+            client.get(f"/page/libraries/{library}/sources"),
+            client.get(f"/page/libraries/{library}/view", params={"path": source["path"]}),
+        ]
+        for page in pages:
+            assert page.status_code == 200
+            assert "已拒绝" in page.text and "North &amp; West" in page.text
+            assert "&lt;b&gt;观察条件&lt;/b&gt; &amp;" in page.text and reason not in page.text
+            assert "新文件" in page.text and "/retry-source" not in page.text
+        assert "Original field notes for human review." in pages[1].text
