@@ -8,10 +8,10 @@ from contextlib import contextmanager
 from types import SimpleNamespace
 
 import pytest
-from fake_llm import FakeLlmServer, say
-from files_tools import service
-from llm_harness import env_for, model_for
 
+from files.fake_llm import FakeLlmServer, say
+from files.files_tools import service
+from files.llm_harness import env_for, model_for
 from lore_library import frontmatter
 from lore_library.knowledge.llm import ModelError, ModelResponse
 from lore_library.runtime_locks import LOCKS
