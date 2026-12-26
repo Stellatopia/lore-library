@@ -514,6 +514,7 @@
   "tests/network/test_pages.py",
   "tests/network/test_home.py",
   "tests/network/test_lightrag_probe.py",
+  "tests/network/test_rejection_reupload.py",
   "tests/network/test_upload_library_flow.py",
 ]
 
@@ -528,6 +529,7 @@
   "tests/network/test_query.py",
   "tests/network/test_pages.py",
   "tests/network/test_home.py",
+  "tests/network/test_rejection_reupload.py",
   "tests/network/test_upload_library_flow.py",
 ]
 
