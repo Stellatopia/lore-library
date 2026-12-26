@@ -21,6 +21,7 @@ from test_admission import network_db as network_db
 from test_wiki_votes import proposal as proposal
 
 from files.test_wiki_candidates import DATA, PATHS, RAW, RELATIONS, article, baseline
+from lore_library import wiki_candidates
 from lore_library.files_index import marks_of
 from lore_library.library_disk import LibraryError, raw_file
 from lore_library.network.service import NetworkError
@@ -148,6 +149,57 @@ def test_a_record_failure_after_the_commit_is_repaired_by_the_next_call(proposal
     assert again == published  # nothing is published twice
     assert library.git.head() == published["commit"]
     assert store.preview(change)["published"]["commit"] == published["commit"]
+
+
+def test_a_published_batch_is_frozen_against_a_late_veto(proposal):
+    service, store, a, b, key, change = proposal
+    members = approve(proposal)
+    published = service.publish_wiki(key, change, runtime_dir=store.runtime_dir, selected_at=members)
+    saved = store.preview(change)
+    late = service.create_network("gamma")["id"]
+    service.select_library(late, key)
+    with pytest.raises(NetworkError):
+        service.reject_wiki(late, key, change, "joined too late", runtime_dir=store.runtime_dir)
+    with pytest.raises(NetworkError):
+        service.approve_wiki(late, key, change, runtime_dir=store.runtime_dir)
+    frozen = store.preview(change)
+    assert frozen == saved and frozen["reason"] is None
+    assert frozen["published"]["commit"] == published["commit"]
+    progress = service.wiki_vote_progress(key, change, runtime_dir=store.runtime_dir)
+    assert progress["status"] == "approved" and sorted(progress["approved"]) == sorted([a, b])
+
+
+def test_a_lost_history_copy_is_backfilled_by_the_next_call(proposal, monkeypatch):
+    service, store, a, b, key, change = proposal
+    library = store.library
+    members = approve(proposal)
+    real_save = wiki_candidates._save
+
+    def lose_history(directory, name, data):
+        if name == f"{change}.json":
+            raise OSError("history lost")
+        real_save(directory, name, data)
+
+    monkeypatch.setattr("lore_library.wiki_candidates._save", lose_history)
+    published = service.publish_wiki(key, change, runtime_dir=store.runtime_dir, selected_at=members)
+    assert published["commit"] == library.git.head()
+    monkeypatch.undo()
+    assert store.preview(change)["published"]["commit"] == published["commit"]
+    assert service.publish_wiki(key, change, runtime_dir=store.runtime_dir, selected_at=members) == published
+    second = store.register({PATHS[0]: article("Again")}, baseline(library))["change_id"]
+    assert second != change  # the current record has moved on to another batch
+    assert store.preview(change)["published"]["commit"] == published["commit"]
+
+
+def test_a_compile_commit_quoting_the_release_is_not_claimed(proposal):
+    service, store, a, key, change = (proposal[0], proposal[1], proposal[2], proposal[4], proposal[5])
+    library = store.library
+    service.approve_wiki(a, key, change, runtime_dir=store.runtime_dir)
+    extra, data = raw_file("unrelated.md", b"Unrelated evidence.\n", ingested="2026-01-02")
+    library.apply({extra: data}, "compile", f"wiki release {change}: 引用了发布的一句话")
+    with pytest.raises(NetworkError, match="wiki-votes-pending"):
+        service.publish_wiki(key, change, runtime_dir=store.runtime_dir)
+    assert not library.articles()
 
 
 def test_remove_mutual_released_pair_stays_out_of_the_library(proposal):

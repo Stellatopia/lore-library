@@ -170,6 +170,13 @@ def _repair_release_record(store, library, batch, change_id):
     if not found:
         return None
     commit = found.splitlines()[0]
+    # Only the release itself may be claimed: its operation names the release and the commit
+    # carries every article of the batch. A message that merely quotes the release text, or a
+    # commit that touched only part of the batch, is not evidence and refuses the claim.
+    subject = library.git.run("log", "-1", "--format=%s", commit)
+    touched = set(library.git.run("diff-tree", "--no-commit-id", "--name-only", "-r", commit).split())
+    if not subject.startswith("wiki-release:") or not {item["path"] for item in batch["items"]} <= touched:
+        return None
     history = library.history()
     revision = next(
         (len(history) - position for position, entry in enumerate(history) if entry["commit"] == commit),
@@ -776,6 +783,22 @@ class NetworkService:
                 raise NetworkError("wiki-rejected", change_id)
             if network in approved and reason is not None:
                 raise NetworkError("already-approved", change_id)
+            # A released batch is frozen: no membership that joined later, and no later decision,
+            # reaches the record the publication kept.
+            if batch.get("published"):
+                if network is not None and network not in approved:
+                    raise NetworkError("wiki-published", change_id)
+                return {
+                    "library_id": library_id,
+                    "change_id": change_id,
+                    "status": "approved",
+                    "selected_at": members,
+                    "approved": sorted(batch.get("approvals", {})),
+                    "waiting": [],
+                    "reason": None,
+                    "rejected_by": None,
+                    "ready": False,
+                }
 
             added = False
             if network is not None and network not in approved and not batch["reason"]:
@@ -839,6 +862,13 @@ class NetworkService:
             members = _vote_members(conn, library_id)
             batch = store.current(change_id)
             if batch and batch.get("published"):
+                try:
+                    # A repeat of the call also rewrites a history copy a failure may have lost.
+                    batch = store.record_publication(
+                        change_id, batch["published"]["commit"], batch["published"]["revision"]
+                    )
+                except OSError:
+                    pass  # the records stay as they are; the result is still the commit
                 return _published_result(library_id, change_id, batch)
             repaired = _repair_release_record(store, library, batch, change_id)
             if repaired is not None:

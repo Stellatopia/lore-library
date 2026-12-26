@@ -285,15 +285,17 @@ class WikiCandidates:
         """Keep the released result with the approvals it carried, beside the version it judged.
 
         The batch stops being pending but stays resolvable by its exact change ID, so a retry of
-        the publication or a later audit finds the commit the votes name. Retaining the snapshot
-        under its own file keeps ``preview`` working after the current one is replaced.
+        the publication or a later audit finds the commit the votes name. Both copies are kept:
+        the current record and the snapshot under the change ID. A call on an already published
+        batch rewrites only a lost history copy and touches nothing else.
         """
         with self._directory() as directory:
             batch = self._read(directory)
-            if not batch or batch["change_id"] != change_id or batch.get("published"):
-                raise ValueError("stale or already published Wiki candidate")
-            batch["published"] = dict(commit=commit, revision=revision)
-            _save(directory, CURRENT, batch)
+            if not batch or batch["change_id"] != change_id:
+                raise ValueError("stale Wiki candidate")
+            if not batch.get("published"):
+                batch["published"] = dict(commit=commit, revision=revision)
+                _save(directory, CURRENT, batch)
             _save(directory, f"{UUID(change_id)}.json", batch)
             return batch
 
