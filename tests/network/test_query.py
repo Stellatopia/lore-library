@@ -631,6 +631,8 @@ def test_cross_library_same_named_sources_are_verified_and_answered_with_provena
         "0005_network_source_joined_via",
         "0006_network_source_approval",
         "0007_network_index_cleanup",
+        "0008_network_source_rejection",
+        "0009_incremental_submission",
     ]
     http_model, marker = model
     with prepared_world(tmp_path, monkeypatch) as world:
@@ -725,6 +727,8 @@ def test_invalid_material_is_rejected_and_no_answer_is_fabricated(
         "0005_network_source_joined_via",
         "0006_network_source_approval",
         "0007_network_index_cleanup",
+        "0008_network_source_rejection",
+        "0009_incremental_submission",
     ]
     http_model, _marker = model
     with prepared_world(tmp_path, monkeypatch) as world:
@@ -805,6 +809,8 @@ def test_one_valid_material_survives_while_an_unknown_item_is_rejected(
         "0005_network_source_joined_via",
         "0006_network_source_approval",
         "0007_network_index_cleanup",
+        "0008_network_source_rejection",
+        "0009_incremental_submission",
     ]
     http_model, _marker = model
     with prepared_world(tmp_path, monkeypatch) as world:
@@ -858,6 +864,8 @@ def test_ask_during_cleanup_answers_from_kept_library_only(
         "0005_network_source_joined_via",
         "0006_network_source_approval",
         "0007_network_index_cleanup",
+        "0008_network_source_rejection",
+        "0009_incremental_submission",
     ]
     http_model, _marker = model
     with prepared_world(tmp_path, monkeypatch) as world:
@@ -921,6 +929,8 @@ def test_ask_discards_answers_overtaken_by_removal(
         "0005_network_source_joined_via",
         "0006_network_source_approval",
         "0007_network_index_cleanup",
+        "0008_network_source_rejection",
+        "0009_incremental_submission",
     ]
     http_model, _marker = model
     with prepared_world(tmp_path, monkeypatch) as world:
@@ -971,6 +981,8 @@ def test_sep_joined_documents_need_every_segment_trusted_and_return_all_sources(
         "0005_network_source_joined_via",
         "0006_network_source_approval",
         "0007_network_index_cleanup",
+        "0008_network_source_rejection",
+        "0009_incremental_submission",
     ]
     with prepared_world(tmp_path, monkeypatch) as world:
         setup = build_network(world, network_db, fake_lightrag)
@@ -1062,6 +1074,8 @@ def test_wiki_material_is_traced_to_the_verified_original_and_rejected_when_stal
         "0005_network_source_joined_via",
         "0006_network_source_approval",
         "0007_network_index_cleanup",
+        "0008_network_source_rejection",
+        "0009_incremental_submission",
     ]
     http_model, _marker = model
     with prepared_world(tmp_path, monkeypatch) as world:
@@ -1115,6 +1129,8 @@ def test_unknown_citation_marker_is_never_shown_as_an_answer(
         "0005_network_source_joined_via",
         "0006_network_source_approval",
         "0007_network_index_cleanup",
+        "0008_network_source_rejection",
+        "0009_incremental_submission",
     ]
     http_model, _marker = model
     with prepared_world(tmp_path, monkeypatch) as world:
@@ -1147,6 +1163,8 @@ def test_lightrag_outage_leaves_the_personal_library_and_its_ask_usable(
         "0005_network_source_joined_via",
         "0006_network_source_approval",
         "0007_network_index_cleanup",
+        "0008_network_source_rejection",
+        "0009_incremental_submission",
     ]
     http_model, _marker = model
     qmd = FakeQmd()
@@ -1213,6 +1231,8 @@ def test_graph_verifier_drops_expired_source_with_its_wiki_and_relations(
         "0005_network_source_joined_via",
         "0006_network_source_approval",
         "0007_network_index_cleanup",
+        "0008_network_source_rejection",
+        "0009_incremental_submission",
     ]
     with prepared_world(tmp_path, monkeypatch) as world:
         add_shared_topic(world.client, world.libraries["a"]["id"], world.sources["a"]["shared-notes.md"], "a")
@@ -1264,6 +1284,7 @@ def test_stale_build_with_locally_approved_source_stays_out_of_query_and_graph(
         PENDING_PATH,
         add_pending_derived_content,
         add_shared_topic,
+        unlink_before_479,
     )
 
     assert network_db.migrate() == [
@@ -1274,6 +1295,8 @@ def test_stale_build_with_locally_approved_source_stays_out_of_query_and_graph(
         "0005_network_source_joined_via",
         "0006_network_source_approval",
         "0007_network_index_cleanup",
+        "0008_network_source_rejection",
+        "0009_incremental_submission",
     ]
     http_model, _marker = model
     with prepared_world(tmp_path, monkeypatch) as world:
@@ -1299,7 +1322,7 @@ def test_stale_build_with_locally_approved_source_stays_out_of_query_and_graph(
 
         # B leaves; A is the only selected network, so the next build takes the locally approved
         # source and everything derived from it.
-        assert service.remove_library(second["id"], library_id)["removed"] is True
+        unlink_before_479(network_db, second["id"], library_id, pending["id"])
         assert service.source_approval(library_id, pending["id"], mapping["version"])["effective"] is True
         client = LightRAGClient(
             fake_lightrag.url, api_key=LIGHTRAG_KEY, timeout=5, poll_timeout=10, poll_interval=0.01
@@ -1341,16 +1364,23 @@ def test_stale_build_with_locally_approved_source_stays_out_of_query_and_graph(
             if document["kind"] == "wiki" and document["path"] == WIKI_PATH
         )
 
-        # B selects the library again for the first time. Its automatic approved mapping is not
-        # an explicit vote on the still pending source, so the stale build's source is no longer
-        # effective.
+        # This legacy build has no release receipt. B joins its still-open round with a pending vote.
         assert service.select_library(second["id"], library_id)["first"] is True
         reshown = service.locate(second["id"], library_id, source_id=pending["id"])
-        assert reshown["status"] == "approved"
+        assert reshown["status"] == "pending"
         assert service.source_approval(library_id, pending["id"], mapping["version"]) == {
             "effective": False,
             "network_ids": [],
         }
+
+        historical = index.query(first["id"], "zephyr42")
+        assert historical["status"] == "empty"
+        assert historical["documents"] == [] and historical["items"] == []
+        healthy = index.query(first["id"], "velunara7")
+        assert healthy["status"] == "mapped"
+        paths = {document["file_source"] for document in healthy["documents"]}
+        assert approved_raw["file_source"] in paths
+        assert paths.isdisjoint(d["file_source"] for d in (pending_raw, pending_wiki, mixed_wiki, relations))
 
         query = NetworkQueryService(
             network_db.runtime_dsn, world.client.app.state.libraries, client, model=http_model
@@ -1404,6 +1434,15 @@ def test_stale_build_with_locally_approved_source_stays_out_of_query_and_graph(
         assert service.approve(second["id"], library_id, pending["id"], mapping["version"])["status"] == (
             "approved"
         )
+        assert service.source_approval(library_id, pending["id"], mapping["version"])["effective"] is True
+        restored = index.query(first["id"], "zephyr42")
+        assert {d["file_source"] for d in restored["documents"]} == {
+            d["file_source"] for d in (pending_raw, pending_wiki, mixed_wiki, relations)
+        }
+        # A current unlink preserves this real release; rejoining cannot reopen it.
+        assert service.remove_library(second["id"], library_id)["removed"] is True
+        assert service.select_library(second["id"], library_id)["first"] is True
+        assert service.locate(second["id"], library_id, source_id=pending["id"])["status"] == "approved"
         assert service.source_approval(library_id, pending["id"], mapping["version"])["effective"] is True
         report = index.rebuild(first["id"])
         assert report["status"] == "succeeded", report

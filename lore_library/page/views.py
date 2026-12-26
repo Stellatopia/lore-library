@@ -697,7 +697,16 @@ def citation_table(rows):
     )
 
 
-def sources_page(library_id, items, warnings=(), unreadable_count=0):
+def rejection_notice(decision):
+    return (
+        '<div class="source-rejection"><strong>已拒绝</strong>'
+        f"<p>拒绝知识网：{escape(decision['network'])}</p>"
+        f"<p>拒绝原因：{escape(decision['reason'])}</p>"
+        "<p>如需提交不同内容，请作为新文件上传。</p></div>"
+    )
+
+
+def sources_page(library_id, items, warnings=(), unreadable_count=0, *, rejections=None):
     """The list of the sources of a library: one row per source, the title linked to its page.
 
     ``items`` are the records of ``library.sources()``. ``warnings`` are the paths the library
@@ -739,9 +748,11 @@ def sources_page(library_id, items, warnings=(), unreadable_count=0):
                     f"/page/libraries/{escape(library_id)}/sources/{escape(record['source_id'])}/original",
                     css="download",
                 )
+            decision = (rejections or {}).get(record.get("source_id"))
+            notice = rejection_notice(decision) if decision else ""
             rows.append(
                 '<tr class="source-row">'
-                f'<td class="source-title">{_link(title, view_url(library_id, path))}</td>'
+                f'<td class="source-title">{_link(title, view_url(library_id, path))}{notice}</td>'
                 f'<td class="source-filename">{escape(filename)}</td>'
                 f'<td class="source-type">{escape(record["type"])}</td>'
                 f'<td class="source-ingested">{escape(record["ingested"])}</td>'
@@ -1554,6 +1565,15 @@ def _network_source_details(mapping, labels, prefix):
             f"/page/libraries/{escape(library_id)}/sources/{escape(mapping['source_id'])}/original"
         )
         locate += "　" + _link("下载原件", original_href, css="download")
+    progress_text = ""
+    if progress := mapping.get("vote_progress"):
+        waiting = progress["waiting"]
+        total = progress["total"]
+        pending_names = "、".join(escape(name) for name in waiting)
+        progress_text = f'<p class="vote-progress">已批准 {total - len(waiting)}/{total}'
+        if waiting:
+            progress_text += f" · 待批知识网 {pending_names}"
+        progress_text += "</p>"
     return (
         f"<h3>{_link(title, view_href)}</h3>\n"
         f'<p class="{prefix}-path source-path">{escape(path)}</p>\n'
@@ -1564,6 +1584,7 @@ def _network_source_details(mapping, labels, prefix):
         f"加入方式：{escape(via_text)}</p>\n"
         f'<p class="{prefix}-version source-version">来源版本 {escape(mapping["version"])}</p>\n'
         f'<p class="{prefix}-locate source-locate">原文定位：{locate}</p>'
+        f"{progress_text}"
     )
 
 
@@ -1674,6 +1695,8 @@ def _network_upload_feedback(feedback):
     link = _link(f"打开个人库：{feedback['label']}", f"/page/libraries/{feedback['library_id']}")
     if feedback["status"] == "approved":
         text = f"文件已在库中（未重复写入），且本知识网已批准；本次没有新建待审项。{link}"
+    elif feedback["status"] == "rejected":
+        text = f"文件已在库中（未重复写入），该来源已被知识网拒绝，不再进入待审或索引。{link}"
     elif feedback["saved"]:
         text = (
             "上传成功：文件已保存到上传库并登记为待审，当前尚不可检索；批准后才会计入索引，"
@@ -1865,17 +1888,25 @@ def network_page(
     )
     pending_rows = []
     for mapping in pending:
+        fields = (
+            f'<input type="hidden" name="library_id" value="{escape(mapping["library_id"])}">\n'
+            f'<input type="hidden" name="source_id" value="{escape(mapping["source_id"])}">\n'
+            f'<input type="hidden" name="version" value="{escape(mapping["version"])}">\n'
+        )
         pending_rows.append(
             '<li class="pending-source">'
             f"{_network_source_details(mapping, labels, 'pending')}\n"
             f'<p class="pending-summary">{escape(mapping.get("summary") or "（没有摘要）")}</p>\n'
             f'<form method="post" action="{base}/approve" class="form">\n'
-            f'<input type="hidden" name="library_id" value="{escape(mapping["library_id"])}">\n'
-            f'<input type="hidden" name="source_id" value="{escape(mapping["source_id"])}">\n'
-            f'<input type="hidden" name="version" value="{escape(mapping["version"])}">\n'
+            f"{fields}"
             '<button type="submit">批准</button>\n'
             "</form>"
-            "</li>"
+            '<details class="source-reject"><summary>拒绝此资料</summary>'
+            f'<form method="post" action="{base}/reject" class="form">{fields}'
+            '<label>拒绝原因 <textarea name="reason" maxlength="1000" required></textarea></label>'
+            "<p>拒绝后，此资料在所有关联知识网的审批都会结束。个人库保留原件和原因。</p>"
+            f'<button type="submit">确认拒绝</button>　{_link("取消", base)}'
+            "</form></details></li>"
         )
     pending_section = (
         f'<section class="network-pending">\n<h2>待审来源（{len(pending)}）</h2>\n'
@@ -1886,10 +1917,30 @@ def network_page(
         )
         + "\n</section>"
     )
-    approved_rows = [
-        f'<li class="approved-source">{_network_source_details(mapping, labels, "approved")}</li>'
-        for mapping in approved
-    ]
+    update_labels = {
+        "pending_votes": "本网已批准，等待其他知识网批准",
+        "waiting": "全部已批准，待入索引",
+        "processing": "全部已批准，原文索引处理中",
+        "indexed": "原文已入索引，可查询。关联 Wiki 和关系的更新结果尚未单独记录。",
+        "failed": "全部已批准，原文索引更新失败",
+    }
+    approved_rows = []
+    for mapping in approved:
+        details = _network_source_details(mapping, labels, "approved")
+        state = mapping.get("index_update")
+        if state:
+            details += f'<p class="source-index-state">{update_labels[state]}</p>'
+            if state == "failed" and (error := mapping.get("index_error")):
+                details += f'<p class="error source-index-error">失败原因：{escape(error)}</p>'
+            if state in ("waiting", "processing", "failed") and index_error is None:
+                details += (
+                    f'<form method="post" action="{base}/retry-source" class="form">'
+                    f'<input type="hidden" name="library_id" value="{escape(mapping["library_id"])}">'
+                    f'<input type="hidden" name="source_id" value="{escape(mapping["source_id"])}">'
+                    f'<input type="hidden" name="version" value="{escape(mapping["version"])}">'
+                    '<button type="submit">重试此项索引</button></form>'
+                )
+        approved_rows.append(f'<li class="approved-source">{details}</li>')
     approved_section = (
         f'<section class="network-approved">\n<h2>已批准来源（{len(approved_rows)}）</h2>\n'
         + (

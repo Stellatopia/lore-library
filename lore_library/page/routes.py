@@ -12,6 +12,7 @@ import os
 import posixpath
 import re
 import time
+from collections import Counter
 from contextlib import aclosing
 from pathlib import Path
 from tempfile import SpooledTemporaryFile
@@ -24,6 +25,7 @@ from fastapi.responses import HTMLResponse, RedirectResponse, Response
 from fastapi.routing import APIRoute
 from python_multipart.exceptions import FormParserError
 from python_multipart.multipart import MultipartParser, parse_options_header
+from starlette.background import BackgroundTask, BackgroundTasks
 from starlette.concurrency import run_in_threadpool
 from starlette.datastructures import Headers, UploadFile
 
@@ -37,6 +39,7 @@ from lore_library.files_api import (
     create_source,
     direct_upload,
     mistyped_sentence,
+    network_service,
     original_bytes,
     problem_for,
     restore_library_at,
@@ -877,6 +880,16 @@ async def create_library_page(request: Request):
     return RedirectResponse(f"/page/libraries/{record['id']}", status_code=303)
 
 
+def management_rejections(service, library_id, source_ids):
+    if service is None or not source_ids:
+        return {}, ""
+    try:
+        return service.rejections_for_sources(library_id, source_ids), ""
+    except psycopg.Error:
+        # Original files remain available for human review during an approval-store outage.
+        return {}, "暂时无法读取知识网的拒绝记录。"
+
+
 @pages.get("/page/libraries/{library_id}/sources")
 async def sources_page(request: Request, library_id: str):
     """The list of the sources of the library, every readable one of them, as the library itself
@@ -894,7 +907,16 @@ async def sources_page(request: Request, library_id: str):
     left_out = set(mistyped)
     items = [record for record in records if record["path"] not in left_out]
     warnings = unreadable + [mistyped_sentence(record) for record in records if record["path"] in left_out]
-    return html(views.sources_page(library_id, items, warnings, unreadable_count=len(unreadable)))
+    decisions, warning = await run_in_threadpool(
+        management_rejections, network_service(request), library_id, [record["source_id"] for record in items]
+    )
+    if warning:
+        warnings.append(warning)
+    return html(
+        views.sources_page(
+            library_id, items, warnings, unreadable_count=len(unreadable), rejections=decisions
+        )
+    )
 
 
 @pages.get("/page/libraries/{library_id}/sources/{source_id}/original")
@@ -1157,7 +1179,9 @@ def view_file(
     sidebar = views.sidebar_html(library_id, snapshot.paths, marks_of(snapshot))
     back = safe_back(back)
     if path.startswith("raw/") and path.endswith(".md"):
-        title, content = source_view(snapshot, library, library_id, path, start, end)
+        title, content = source_view(
+            snapshot, library, library_id, path, start, end, network_service(request)
+        )
     elif path.startswith("wiki/") and path.endswith(".md"):
         title, content = wiki_view(snapshot, library_id, path)
     elif path.endswith(".md"):
@@ -1167,7 +1191,7 @@ def view_file(
     return html(views.view_page(title, content, sidebar=sidebar, back=back))
 
 
-def source_view(snapshot, library, library_id, path, start, end):
+def source_view(snapshot, library, library_id, path, start, end, service):
     source = raw_source_of(snapshot, path)
     text = snapshot.text(path)
     head, _ = frontmatter.split(text)
@@ -1186,6 +1210,11 @@ def source_view(snapshot, library, library_id, path, start, end):
         records = []
     mine = next((record for record in records if record["path"] == path), None)
     if mine is not None:
+        decisions, warning = management_rejections(service, library_id, [mine["source_id"]])
+        if warning:
+            page += f'<p class="warning-note">{warning}</p>'
+        if decision := decisions.get(mine["source_id"]):
+            page += views.rejection_notice(decision)
         others = [
             (record["source_id"], record["title"])
             for record in records
@@ -1641,8 +1670,8 @@ def library_labels(hub, library_ids=()):
 def network_page_data(runtime, hub, network_id):
     network = runtime.service.get_network(network_id)
     selected_records = runtime.service.list_libraries(network_id)
-    pending = runtime.service.list_pending(network_id)
     mappings = runtime.service.list_mappings(network_id)
+    progress = runtime.service.pending_vote_progress(network_id)
     empty_status = {
         "network_id": network_id,
         "state": "paused",
@@ -1651,17 +1680,28 @@ def network_page_data(runtime, hub, network_id):
         "documents": [],
     }
     status = runtime.index.status(network_id) if runtime.index is not None else empty_status
-    labels = library_labels(hub, [item["library_id"] for item in selected_records])
-    approved_counts, pending_counts = {}, {}
+    updates = runtime.update_states(runtime.service.voted_mappings(network_id), status)
+    errors = {
+        (doc["library_id"], doc["source_id"], doc["path"], doc["content_sha256"]): doc["error"]
+        for doc in status["documents"]
+        if doc["kind"] == "raw" and not doc["deleted_at"] and doc["error"]
+    }
     for mapping in mappings:
-        counts = approved_counts if mapping["status"] == "approved" else pending_counts
-        counts[mapping["library_id"]] = counts.get(mapping["library_id"], 0) + 1
+        key = (mapping["library_id"], mapping["source_id"])
+        mapping["vote_progress"] = progress.get((*key, mapping["version"]))
+        mapping["index_update"] = updates.get(key)
+        if mapping["index_update"] == "failed":
+            mapping["index_error"] = errors.get((*key, mapping["path"], mapping["content_sha256"])) or (
+                status["latest_build"] or {}
+            ).get("error")
+    labels = library_labels(hub, [item["library_id"] for item in selected_records])
+    counts = Counter((m["library_id"], m["status"]) for m in mappings)
     selected = [
         {
             "library_id": item["library_id"],
             "label": labels.get(item["library_id"], item["library_id"]),
-            "approved": approved_counts.get(item["library_id"], 0),
-            "pending": pending_counts.get(item["library_id"], 0),
+            "approved": counts[item["library_id"], "approved"],
+            "pending": counts[item["library_id"], "pending"],
             "is_default": item["is_default"],
         }
         for item in selected_records
@@ -1678,8 +1718,8 @@ def network_page_data(runtime, hub, network_id):
         "labels": labels,
         "selected": selected,
         "choices": choices,
-        "pending": pending,
-        "approved": [mapping for mapping in mappings if mapping["status"] == "approved"],
+        "pending": [m for m in mappings if m["status"] == "pending"],
+        "approved": [m for m in mappings if m["status"] == "approved"],
         "status": status,
     }
 
@@ -1939,12 +1979,60 @@ async def network_approve_page(request: Request, network_id: str):
     raw_version = (form.get("version") or "").strip()
     if not raw_version.isdigit():
         raise Problem("invalid-input")
-    await run_in_threadpool(
-        runtime.service.approve,
+    result = await run_in_threadpool(
+        runtime.service.approve_with_result,
         network_id,
         form.get("library_id") or "",
         form.get("source_id") or "",
         int(raw_version),
+    )
+    task = BackgroundTask(runtime.update_activated, result) if result["activated_network_ids"] else None
+    return RedirectResponse(f"/page/networks/{network_id}", status_code=303, background=task)
+
+
+@pages.post("/page/networks/{network_id}/retry-source")
+async def network_retry_source_page(request: Request, network_id: str):
+    runtime = await run_in_threadpool(network_runtime, request)
+    if runtime is None:
+        return network_unavailable()
+    if runtime.index is None:
+        return html(
+            views.error_page(503, "lightrag-unconfigured", runtime.lightrag_error or "LightRAG 未配置"), 503
+        )
+    form = await form_text(request)
+    version = (form.get("version") or "").strip()
+    if not version.isdigit():
+        raise Problem("invalid-input")
+    await run_in_threadpool(
+        runtime.retry_update,
+        network_id,
+        form.get("library_id") or "",
+        form.get("source_id") or "",
+        int(version),
+    )
+    return RedirectResponse(f"/page/networks/{network_id}", status_code=303)
+
+
+@pages.post("/page/networks/{network_id}/reject")
+async def network_reject_page(request: Request, network_id: str):
+    """Reject one pending source with a reason (issue #475); the reason is required."""
+    runtime = await run_in_threadpool(network_runtime, request)
+    if runtime is None:
+        return network_unavailable()
+    form = await form_text(request)
+    raw_version = (form.get("version") or "").strip()
+    if not raw_version.isdigit():
+        raise Problem("invalid-input")
+    reason = (form.get("reason") or "").strip()
+    if not reason:
+        raise Problem("invalid-input", detail="请填写拒绝原因。")
+    await run_in_threadpool(
+        runtime.service.reject,
+        network_id,
+        form.get("library_id") or "",
+        form.get("source_id") or "",
+        int(raw_version),
+        reason,
     )
     return RedirectResponse(f"/page/networks/{network_id}", status_code=303)
 
@@ -2002,13 +2090,19 @@ async def network_remove_library_page(request: Request, network_id: str, library
         return network_unavailable()
     if runtime.index is None:
         return _lightrag_unavailable()
+    updates = BackgroundTasks()
     try:
-        result = await run_in_threadpool(runtime.index.remove_library, network_id, library_id)
+        result = await run_in_threadpool(
+            runtime.index.remove_library,
+            network_id,
+            library_id,
+            on_activated=lambda release: updates.add_task(runtime.update_activated, release),
+        )
     except NetworkError as error:
         return network_problem_response(error)
     outcome = "removed" if result["removed"] else "none"
     query = urlencode({"removed": library_id, "outcome": outcome})
-    return RedirectResponse(f"/page/networks/{network_id}?{query}", status_code=303)
+    return RedirectResponse(f"/page/networks/{network_id}?{query}", status_code=303, background=updates)
 
 
 @pages.post("/page/networks/{network_id}/cleanup")

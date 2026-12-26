@@ -14,9 +14,11 @@ The optional API key is read from the environment or from a key command and only
   LORE_LIBRARY_LIGHTRAG_POLL_TIMEOUT_S  maximum wait for processing or deletion (default 300)
 """
 
+import hashlib
 import json
 import math
 import os
+import re
 import shlex
 import time
 import urllib.error
@@ -52,6 +54,66 @@ class LightRAGError(Exception):
     def __init__(self, message, *, status=None):
         self.status = status
         super().__init__(message)
+
+
+class TextInsertRejected(LightRAGError):
+    """The named text POST was refused before LightRAG handed it to its worker."""
+
+
+def _before_text_enqueue(status, body):
+    # v1.5.8 authenticates and validates the input/chunking before scheduling.
+    if status in (401, 422):
+        return True
+    if len(body) > 600:
+        return False
+    try:
+        response = json.loads(body)
+    except ValueError:
+        return False
+    detail = response.get("detail") if isinstance(response, dict) else None
+    if not isinstance(detail, str):
+        return False
+    if status == 400:
+        return detail == "A valid file_source is required for text insertion"
+    if status == 403:
+        return detail in (
+            "Invalid API Key",
+            "API Key required",
+            "API Key required or login authentication required.",
+            "API Key required. Send it as 'Authorization: Bearer <key>' or as the X-API-Key header.",
+        )
+    if status == 409:
+        return detail in (
+            "Document scan is classifying files. Wait for the classification phase "
+            "to finish before submitting new work.",
+            "Pipeline is clearing or deleting documents. Wait for the running job "
+            "to finish before submitting new work.",
+            "A retry of failed documents is draining the pipeline. Wait for it to finish "
+            "before submitting new work.",
+        )
+    if status == 413:
+        return (
+            re.fullmatch(r"Request body too large\. This endpoint accepts at most [0-9]+ bytes\.", detail)
+            is not None
+        )
+    if status == 429:
+        # /documents/text reserves exactly one document. A generic rate limit says
+        # nothing about whether the service has already accepted this named input.
+        cap = re.fullmatch(
+            r"Pipeline is at capacity: ([0-9]+) document\(s\) already active or reserved, "
+            r"1 requested, capacity ([1-9][0-9]*)\. Retry once documents finish processing\.",
+            detail,
+        )
+        return cap is not None and int(cap[1]) >= int(cap[2])
+    if status == 503:
+        return detail == (
+            "Cannot determine how many documents are in flight, so new work cannot be admitted. "
+            "Retry once document storage is healthy."
+        ) or (
+            detail.startswith("Pipeline is fenced pending recovery: ")
+            and detail.endswith(" All mutations are refused until the workspace is recovered or force-reset.")
+        )
+    return False
 
 
 def base_url(value):
@@ -90,6 +152,23 @@ def _seconds(raw, default, name):
     if not math.isfinite(value) or value <= 0:
         raise LightRAGError(f"{name} must be a positive number of seconds")
     return value
+
+
+def named_document_id(file_source):
+    """LightRAG v1.5.8 derives IDs for named text uploads from the canonical flat filename."""
+    return "doc-" + hashlib.md5(file_source.encode("utf-8"), usedforsecurity=False).hexdigest()
+
+
+def _verify_named_document(row, file_source, track_id, header):
+    if not isinstance(row, dict) or row.get("file_path") != file_source:
+        raise LightRAGError("remote file_path does not match the recorded file_source")
+    if row.get("track_id") != track_id:
+        raise LightRAGError("LightRAG document belongs to another track")
+    if row.get("id") != named_document_id(file_source):
+        raise LightRAGError("LightRAG document id disagrees with its filename")
+    summary = row.get("content_summary")
+    if not header or not isinstance(summary, str) or not summary.startswith(header):
+        raise LightRAGError("matching LightRAG filename has a different document header")
 
 
 def _normalized_document(document):
@@ -184,8 +263,12 @@ class LightRAGClient:
             with self._opener.open(request, timeout=self.timeout) as response:
                 body = response.read()
         except urllib.error.HTTPError as error:
-            detail = _error_detail(error)
-            raise LightRAGError(
+            body = _error_body(error)
+            detail = " ".join(body.split())[:300] or "no response body"
+            error_type = LightRAGError
+            if method == "POST" and path == "/documents/text" and _before_text_enqueue(error.code, body):
+                error_type = TextInsertRejected
+            raise error_type(
                 f"LightRAG HTTP {error.code} on {method} {path}: {detail}", status=error.code
             ) from None
         except (TimeoutError, urllib.error.URLError, OSError) as error:
@@ -211,23 +294,56 @@ class LightRAGClient:
             raise LightRAGError(f"LightRAG refused the document ({response.get('status')})")
         return track_id
 
-    def track_status(self, track_id):
+    def track_status(self, track_id, *, file_source=None, header=None):
         """The documents LightRAG associates with ``track_id``."""
         path = "/documents/track_status/" + urllib.parse.quote(track_id, safe="")
         response = self._request("GET", path)
         if not isinstance(response, dict) or not isinstance(response.get("documents"), list):
             raise LightRAGError("LightRAG returned an invalid track status response")
+        if file_source is not None:
+            if response.get("track_id") != track_id:
+                raise LightRAGError("LightRAG response belongs to another track")
+            for row in response["documents"]:
+                _verify_named_document(row, file_source, track_id, header)
         return [_normalized_document(document) for document in response["documents"]]
 
-    def wait_processed(self, track_id, *, timeout=None):
+    def find_track(self, file_source, expected_header):
+        """Recover a lost submission response by its exact, network-unique filename."""
+        page = 1
+        while True:
+            result = self._request("POST", "/documents/paginated", {"page": page, "page_size": 100})
+            if not isinstance(result, dict) or not isinstance(result.get("documents"), list):
+                raise LightRAGError("invalid LightRAG document list")
+            for row in result["documents"]:
+                if not isinstance(row, dict):
+                    raise LightRAGError("invalid LightRAG document")
+                if row.get("file_path") == file_source:
+                    track = row.get("track_id")
+                    if not isinstance(track, str) or not track:
+                        raise LightRAGError("matching LightRAG document has no track")
+                    _verify_named_document(row, file_source, track, expected_header)
+                    return track
+            pagination = result.get("pagination")
+            if not isinstance(pagination, dict) or type(pagination.get("has_next")) is not bool:
+                raise LightRAGError("invalid LightRAG document pagination")
+            if not pagination["has_next"]:
+                return None
+            if pagination.get("page") != page or not result["documents"]:
+                raise LightRAGError("LightRAG document pagination did not advance")
+            page += 1
+
+    def wait_processed(self, track_id, *, timeout=None, file_source=None, header=None, on_verified=None):
         """Wait for the one document of ``track_id``; return its terminal outcome."""
         deadline = time.monotonic() + (self.poll_timeout if timeout is None else timeout)
         while True:
-            documents = self.track_status(track_id)
+            documents = self.track_status(track_id, file_source=file_source, header=header)
             if len(documents) > 1:
                 raise LightRAGError("LightRAG track holds more than one document")
             if documents:
                 document = documents[0]
+                if on_verified is not None:
+                    on_verified()
+                    on_verified = None
                 if document["status"] == TERMINAL_FAILED:
                     return {
                         "status": TERMINAL_FAILED,
@@ -242,7 +358,7 @@ class LightRAGClient:
                 raise LightRAGError("LightRAG processing timed out")
             time.sleep(self.poll_interval)
 
-    def delete_document(self, document_id, *, track_id):
+    def delete_document(self, document_id, *, track_id, file_source=None, header=None, on_started=None):
         """Delete one document and wait until LightRAG no longer lists it under its track."""
         if not isinstance(document_id, str) or not document_id:
             raise LightRAGError("a LightRAG document id is required for deletion")
@@ -256,14 +372,25 @@ class LightRAGClient:
                 raise LightRAGError("LightRAG returned an invalid delete response")
             status = response.get("status")
             if status == "deletion_started":
+                if on_started is not None:
+                    if response.get("doc_id") != document_id:
+                        raise LightRAGError("LightRAG acknowledged deletion of a different document")
+                    on_started()
                 break
             if status == "busy" and time.monotonic() < deadline:
                 time.sleep(self.poll_interval)
                 continue
             raise LightRAGError(f"LightRAG refused to delete the document ({status})")
         while time.monotonic() < deadline:
-            if all(document["id"] != document_id for document in self.track_status(track_id)):
-                return
+            remaining = self.track_status(track_id, file_source=file_source, header=header)
+            if all(document["id"] != document_id for document in remaining):
+                if file_source is None:
+                    return
+                listed = self.find_track(file_source, header)
+                if listed is None:
+                    return
+                if listed != track_id:
+                    raise LightRAGError("LightRAG filename moved to another track during deletion")
             time.sleep(self.poll_interval)
         raise LightRAGError("LightRAG deletion timed out")
 
@@ -352,12 +479,8 @@ class LightRAGClient:
         return response
 
 
-def _error_detail(error):
+def _error_body(error):
     try:
-        raw = error.read(600)
+        return error.read(601).decode("utf-8", errors="replace")
     except Exception:
-        return "no response body"
-    text = raw.decode("utf-8", errors="replace").strip()
-    if not text:
-        return "no response body"
-    return " ".join(text.split())[:300]
+        return ""

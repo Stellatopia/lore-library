@@ -243,6 +243,8 @@ def test_network_page_builds_selects_approves_rebuilds_and_a_new_client_reads_th
         "0005_network_source_joined_via",
         "0006_network_source_approval",
         "0007_network_index_cleanup",
+        "0008_network_source_rejection",
+        "0009_incremental_submission",
     ]
     fake = FakeLightRAG().start()
     root, runtime = tmp_path / "libraries", tmp_path / "runtime"
@@ -417,6 +419,8 @@ def test_graph_page_limits_expands_links_back_and_distinguishes_the_states(tmp_p
         "0005_network_source_joined_via",
         "0006_network_source_approval",
         "0007_network_index_cleanup",
+        "0008_network_source_rejection",
+        "0009_incremental_submission",
     ]
     fake = FakeLightRAG().start()
     root, runtime = tmp_path / "libraries", tmp_path / "runtime"
@@ -692,6 +696,8 @@ def test_network_pages_refuse_bad_input_and_cross_origin_requests(tmp_path, netw
         "0005_network_source_joined_via",
         "0006_network_source_approval",
         "0007_network_index_cleanup",
+        "0008_network_source_rejection",
+        "0009_incremental_submission",
     ]
     fake = FakeLightRAG().start()
     root, runtime = tmp_path / "libraries", tmp_path / "runtime"
@@ -770,6 +776,8 @@ def test_network_page_removes_ordinary_library_protects_default_and_shows_cleanu
         "0005_network_source_joined_via",
         "0006_network_source_approval",
         "0007_network_index_cleanup",
+        "0008_network_source_rejection",
+        "0009_incremental_submission",
     ]
     fake = FakeLightRAG().start()
     root, runtime = tmp_path / "libraries", tmp_path / "runtime"
@@ -939,6 +947,8 @@ def test_graph_page_shows_entity_type_instead_of_a_repeated_node_name_label(tmp_
         "0005_network_source_joined_via",
         "0006_network_source_approval",
         "0007_network_index_cleanup",
+        "0008_network_source_rejection",
+        "0009_incremental_submission",
     ]
     fake = FakeLightRAG().start()
     root, runtime = tmp_path / "libraries", tmp_path / "runtime"
@@ -1001,6 +1011,8 @@ def test_graph_page_joins_sep_text_and_keeps_sep_source_paths(tmp_path, network_
         "0005_network_source_joined_via",
         "0006_network_source_approval",
         "0007_network_index_cleanup",
+        "0008_network_source_rejection",
+        "0009_incremental_submission",
     ]
     fake = FakeLightRAG().start()
     root, runtime = tmp_path / "libraries", tmp_path / "runtime"
@@ -1619,6 +1631,8 @@ def test_graph_page_real_response_hides_mixed_untrusted_segments_and_keeps_valid
         "0005_network_source_joined_via",
         "0006_network_source_approval",
         "0007_network_index_cleanup",
+        "0008_network_source_rejection",
+        "0009_incremental_submission",
     ]
     fake = FakeLightRAG().start()
     root, runtime = tmp_path / "libraries", tmp_path / "runtime"
@@ -1874,6 +1888,8 @@ def test_graph_page_hides_expired_source_content_without_rebuild(tmp_path, netwo
         "0005_network_source_joined_via",
         "0006_network_source_approval",
         "0007_network_index_cleanup",
+        "0008_network_source_rejection",
+        "0009_incremental_submission",
     ]
     fake = FakeLightRAG().start()
     root, runtime = tmp_path / "libraries", tmp_path / "runtime"
@@ -1985,6 +2001,7 @@ def test_graph_page_hides_source_without_every_network_approval_until_both_appro
         WIKI_PATH,
         add_pending_derived_content,
         prepared_world,
+        unlink_before_479,
     )
 
     assert network_db.migrate() == [
@@ -1995,6 +2012,8 @@ def test_graph_page_hides_source_without_every_network_approval_until_both_appro
         "0005_network_source_joined_via",
         "0006_network_source_approval",
         "0007_network_index_cleanup",
+        "0008_network_source_rejection",
+        "0009_incremental_submission",
     ]
     fake = FakeLightRAG().start()
     try:
@@ -2023,7 +2042,7 @@ def test_graph_page_hides_source_without_every_network_approval_until_both_appro
             # With B away, A's next build accepts the locally approved source and its derived
             # content. B's first selection of the library again is not an explicit vote, so the
             # already built documents become stale and must stop verifying.
-            assert service.remove_library(second["id"], library_id)["removed"] is True
+            unlink_before_479(network_db, second["id"], library_id, pending["id"])
             report = index.rebuild(first["id"])
             assert report["status"] == "succeeded", report
             build = index.status(first["id"])
@@ -2059,7 +2078,7 @@ def test_graph_page_hides_source_without_every_network_approval_until_both_appro
                 if document["kind"] == "wiki" and document["path"] == WIKI_PATH
             )
             assert service.select_library(second["id"], library_id)["first"] is True
-            assert service.locate(second["id"], library_id, source_id=pending["id"])["status"] == "approved"
+            assert service.locate(second["id"], library_id, source_id=pending["id"])["status"] == "pending"
             assert (
                 service.source_approval(library_id, pending["id"], mapping["version"])["effective"] is False
             )
@@ -2285,6 +2304,8 @@ def test_network_page_uploads_directly_shows_pending_and_approves(tmp_path, netw
         "0005_network_source_joined_via",
         "0006_network_source_approval",
         "0007_network_index_cleanup",
+        "0008_network_source_rejection",
+        "0009_incremental_submission",
     ]
     fake = FakeLightRAG().start()
     root, runtime = tmp_path / "libraries", tmp_path / "runtime"
@@ -2378,6 +2399,8 @@ def test_network_upload_refuses_bad_input_cancel_unknown_network_and_cross_origi
         "0005_network_source_joined_via",
         "0006_network_source_approval",
         "0007_network_index_cleanup",
+        "0008_network_source_rejection",
+        "0009_incremental_submission",
     ]
     fake = FakeLightRAG().start()
     root, runtime = tmp_path / "libraries", tmp_path / "runtime"
@@ -2432,6 +2455,8 @@ def test_network_upload_refuses_unavailable_bound_library_without_creating_anoth
         "0005_network_source_joined_via",
         "0006_network_source_approval",
         "0007_network_index_cleanup",
+        "0008_network_source_rejection",
+        "0009_incremental_submission",
     ]
     fake = FakeLightRAG().start()
     root, runtime = tmp_path / "libraries", tmp_path / "runtime"
@@ -2489,6 +2514,8 @@ def test_network_page_distinguishes_direct_upload_and_library_sources(tmp_path, 
         "0005_network_source_joined_via",
         "0006_network_source_approval",
         "0007_network_index_cleanup",
+        "0008_network_source_rejection",
+        "0009_incremental_submission",
     ]
     fake = FakeLightRAG().start()
     root, runtime = tmp_path / "libraries", tmp_path / "runtime"
@@ -2638,3 +2665,149 @@ def test_network_page_distinguishes_direct_upload_and_library_sources(tmp_path, 
             assert service.default_upload_library(net_a["id"])["library_id"] == upload_library
     finally:
         fake.close()
+
+
+# -- a rejected source is not counted pending and its re-upload says so (issue #475) -------
+
+
+def test_rejected_source_is_not_counted_pending_and_reupload_feedback_names_it(tmp_path, network_db):
+    assert network_db.migrate() == [
+        "0001_network",
+        "0002_network_index",
+        "0003_network_default_upload",
+        "0004_network_source_pending",
+        "0005_network_source_joined_via",
+        "0006_network_source_approval",
+        "0007_network_index_cleanup",
+        "0008_network_source_rejection",
+        "0009_incremental_submission",
+    ]
+    fake = FakeLightRAG().start()
+    root, runtime = tmp_path / "libraries", tmp_path / "runtime"
+    try:
+        with files_service(root, runtime) as client:
+            service, _index = attach_network(client, network_db, fake)
+            network = service.create_network("reject-page-net")
+            first = upload_through_page(client, network["id"], "first.md", b"# First\n\nfirst-token one.\n")
+            assert first.status_code == 303, first.text
+            upload_library = service.default_upload_library(network["id"])["library_id"]
+            pending = service.list_pending(network["id"])
+            assert len(pending) == 1
+            base = f"/page/networks/{network['id']}"
+            page = client.get(base)
+            assert '<span class="badge pending">待审 1 篇</span>' in page.text
+
+            refused = post(
+                client,
+                f"{base}/reject",
+                data={
+                    "library_id": upload_library,
+                    "source_id": pending[0]["source_id"],
+                    "version": str(pending[0]["version"]),
+                    "reason": "页面拒绝的原因",
+                },
+                follow_redirects=False,
+            )
+            assert refused.status_code == 303, refused.text
+            page = client.get(base)
+            assert "待审 0 篇" in page.text and "待审 1 篇" not in page.text
+            assert "没有待审来源。" in page.text
+            assert (
+                service.source_rejection(upload_library, pending[0]["source_id"])["reason"]
+                == "页面拒绝的原因"
+            )
+
+            # Re-uploading the same bytes reports the rejection, not an existing pending item.
+            repeat = upload_through_page(client, network["id"], "again.md", b"# First\n\nfirst-token one.\n")
+            assert repeat.status_code == 303, repeat.text
+            page = client.get(repeat.headers["location"])
+            assert page.status_code == 200, page.text
+            assert "已被知识网拒绝" in page.text
+            assert "待审项已存在" not in page.text
+            assert "没有待审来源。" in page.text
+    finally:
+        fake.close()
+
+
+def test_page_counts_current_members_and_only_matching_manual_votes(tmp_path, network_db):
+    network_db.migrate()
+    with files_service(tmp_path / "libraries", tmp_path / "runtime") as client:
+        service = NetworkService(network_db.runtime_dsn, client.app.state.libraries)
+        client.app.state.network = NetworkRuntime(service, None, "LightRAG 未配置")
+        library = create_library(client, "samples")["id"]
+        old = upload(client, library, "sample.md", "First observation.")
+        a, b, c = [service.create_network(name)["id"] for name in ("East", "North", "West")]
+        for member in (a, b):
+            service.select_library(member, library)
+        new = upload(client, library, "sample.md", "Second observation.")
+        vote = {"library_id": library, "source_id": new["id"], "version": new["version"]}
+
+        def row(member, status, source):
+            page = client.get(f"/page/networks/{member}")
+            assert page.status_code == 200
+            return next(item for item in source_items(page.text, status) if source["path"] in item)
+
+        assert "已批准 0/2 · 待批知识网 East、North" in row(a, "pending", new)
+        assert (
+            post(client, f"/page/networks/{a}/approve", data=vote, follow_redirects=False).status_code == 303
+        )
+        for member, status in ((a, "approved"), (b, "pending")):
+            item = row(member, status, new)
+            assert "已批准 1/2 · 待批知识网 North" in item and "/retry-source" not in item
+        assert "vote-progress" not in row(a, "approved", old)
+
+        # Page snapshots of the changed electorate. A first-selection grant or a missing row is not a vote.
+        service.select_library(c, library)
+        assert "已批准 1/3 · 待批知识网 North、West" in row(a, "approved", new)
+        with psycopg.connect(network_db.admin_dsn) as conn:
+            conn.execute(
+                "DELETE FROM network_source WHERE network_id=%s AND library_id=%s AND source_id=%s",
+                (c, library, new["id"]),
+            )
+        assert "已批准 1/3 · 待批知识网 North、West" in row(a, "approved", new)
+        assert service.remove_library(b, library)["removed"]
+        assert "已批准 1/2 · 待批知识网 West" in row(a, "approved", new)
+
+
+def test_rejected_source_shows_saved_reason_on_management_list_and_original(tmp_path, network_db):
+    network_db.migrate()
+    with files_service(tmp_path / "libraries", tmp_path / "runtime") as client:
+        service = NetworkService(network_db.runtime_dsn, client.app.state.libraries)
+        client.app.state.network = NetworkRuntime(service, None, None)
+        library = create_library(client, "field-notes")["id"]
+        a, b = [service.create_network(name)["id"] for name in ("East", "North & West")]
+        for net in (a, b):
+            service.select_library(net, library)
+        source = upload(client, library, "field.md", "Original field notes for human review.")
+        data = {"library_id": library, "source_id": source["id"], "version": source["version"]}
+        url = f"/page/networks/{b}"
+        pending = source_items(client.get(url).text, "pending")[0]
+        assert f'action="{url}/reject"' in pending and "取消" in pending
+        assert (
+            post(client, f"/page/networks/{a}/approve", data=data, follow_redirects=False).status_code == 303
+        )
+        empty = post(client, url + "/reject", data={**data, "reason": "  "})
+        assert empty.status_code == 422 and "请填写拒绝原因" in empty.text
+        assert service.source_rejection(library, source["id"]) is None
+        reason = '请补充 <b>观察条件</b> & "附件"'
+        assert (
+            post(client, url + "/reject", data={**data, "reason": reason}, follow_redirects=False).status_code
+            == 303
+        )
+        stale = post(client, f"/page/networks/{a}/approve", data=data)
+        assert stale.status_code == 409
+        for net in (a, b):
+            page = client.get(f"/page/networks/{net}").text
+            assert f"/networks/{net}/approve" not in page and f"/networks/{net}/retry-source" not in page
+        # A decision belongs to the original even after its rejecting network unlinks the library.
+        assert service.remove_library(b, library)["removed"]
+        pages = [
+            client.get(f"/page/libraries/{library}/sources"),
+            client.get(f"/page/libraries/{library}/view", params={"path": source["path"]}),
+        ]
+        for page in pages:
+            assert page.status_code == 200
+            assert "已拒绝" in page.text and "North &amp; West" in page.text
+            assert "&lt;b&gt;观察条件&lt;/b&gt; &amp;" in page.text and reason not in page.text
+            assert "新文件" in page.text and "/retry-source" not in page.text
+        assert "Original field notes for human review." in pages[1].text
