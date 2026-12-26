@@ -516,6 +516,11 @@ def _map_wiki_hit(
             excerpt = _excerpt(wiki_id, record, source, citation, check, [cited_by], revision)
             seen[key] = excerpt
             source_refs.append(excerpt)
+    elif strict:
+        # A hit whose page cannot be read or parsed names no verifiable reference at all; under
+        # the check it stays out whole — title and snippet included — however the old index
+        # replays it (#552). Without the check it keeps the behaviour it had.
+        return None
     return {
         "layer": "wiki",
         "original_rank": hit["original_rank"],

@@ -159,7 +159,7 @@ def rewritten_source(library, path, body):
     head, _ = frontmatter.split(original)
     fields = frontmatter.load(head)
     assert "lore_sha256" in fields
-    data = body.encode("utf-8")
+    data = body.encode()
     fields["lore_body_sha256"] = hashlib.sha256(data).hexdigest()
     fields["lore_line_count"] = count_lines(data)
     summary = next(
@@ -167,7 +167,7 @@ def rewritten_source(library, path, body):
         "untitled",
     )
     fields["summary"] = summary[:200]
-    return ("---\n" + frontmatter.dump(fields) + "\n---\n\n" + body).encode("utf-8")
+    return ("---\n" + frontmatter.dump(fields) + "\n---\n\n" + body).encode()
 
 
 @contextmanager
@@ -370,7 +370,7 @@ def test_approval_refuses_stale_version_and_admits_only_confirmed_version(files,
     admitted = service.approve(network["id"], library["id"], old["source_id"], live_version)
     assert admitted["status"] == "approved"
     assert admitted["version"] == live_version
-    assert admitted["content_sha256"] == hashlib.sha256(new_body.encode("utf-8")).hexdigest()
+    assert admitted["content_sha256"] == hashlib.sha256(new_body.encode()).hexdigest()
     assert admitted["summary"] == "second version token cobalt22."
     assert admitted["path"] == old["path"]
     assert service.list_pending(network["id"]) == []
@@ -1667,7 +1667,7 @@ def test_search_excludes_pending_original_and_releases_it_on_the_last_vote(netwo
 
     article = cited_article([kept["path"], later["path"]], ["alpha1", "zephyr42"])
     library_object = client.app.state.libraries.get(library["id"])
-    library_object.apply({"wiki/references/mixed.md": article.encode("utf-8")}, "compile", "write mixed")
+    library_object.apply({"wiki/references/mixed.md": article.encode()}, "compile", "write mixed")
     wiki_id = str(library_object.config().get("wiki_id"))
     wiki_name, raw_name = f"lib-{wiki_id}", f"raw-{wiki_id}"
     fake.results[(wiki_name, "混编")] = [
@@ -1779,7 +1779,7 @@ def test_wiki_hit_citing_only_a_pending_original_is_dropped_without_failing(netw
     article = cited_article([later["path"]], ["zephyr42"], title="只引待审")
     library_object = client.app.state.libraries.get(library["id"])
     library_object.apply(
-        {"wiki/references/only-pending.md": article.encode("utf-8")}, "compile", "write only-pending"
+        {"wiki/references/only-pending.md": article.encode()}, "compile", "write only-pending"
     )
     wiki_id = str(library_object.config().get("wiki_id"))
     wiki_name, raw_name = f"lib-{wiki_id}", f"raw-{wiki_id}"
@@ -1792,7 +1792,7 @@ def test_wiki_hit_citing_only_a_pending_original_is_dropped_without_failing(netw
     # verified reference stays out whole.
     unverifiable = cited_article([later["path"]], ["这句话不在原文里"], title="引而不验")
     library_object.apply(
-        {"wiki/references/unverified.md": unverifiable.encode("utf-8")}, "compile", "write unverified"
+        {"wiki/references/unverified.md": unverifiable.encode()}, "compile", "write unverified"
     )
     fake.results[(wiki_name, "引而不验")] = [
         qmd_hit(wiki_name, "references/unverified.md", line=7, start=7, count=2, body="引用k1。")
@@ -1857,7 +1857,7 @@ def test_wiki_hit_whose_reference_loses_its_record_keeps_the_library_behaviour(
         kept = uploaded(target, made_library["id"], "kept.md", b"alpha1 appears here.\n")
         article = cited_article([kept["path"]], ["alpha1"], title="失引")
         library_object = target.app.state.libraries.get(made_library["id"])
-        library_object.apply({"wiki/references/lost.md": article.encode("utf-8")}, "compile", "write lost")
+        library_object.apply({"wiki/references/lost.md": article.encode()}, "compile", "write lost")
         name = f"lib-{library_object.config().get('wiki_id')}"
         fake_results[(name, "失引")] = [
             qmd_hit(name, "references/lost.md", line=7, start=7, count=2, body="引用k1。")
@@ -1993,7 +1993,7 @@ def test_wiki_compile_excludes_pending_sources_until_approved(network_db, tmp_pa
         fields = frontmatter.load(head)
         fields["lore_supersedes"] = first["path"]
         holding.apply(
-            {later["path"]: ("---\n" + frontmatter.dump(fields) + "\n---\n\n" + body).encode("utf-8")},
+            {later["path"]: ("---\n" + frontmatter.dump(fields) + "\n---\n\n" + body).encode()},
             "ingest",
             "fixture: the pending source supersedes the effective one",
         )
@@ -2053,3 +2053,83 @@ def test_wiki_compile_excludes_pending_sources_until_approved(network_db, tmp_pa
         }
         relation = next(row for row in rows if row["kind"] == "concept-relation")
         assert {entry["path"] for entry in relation["evidence"]} == {first["path"], later["path"]}
+
+
+def test_unparsable_wiki_pages_stay_out_where_the_check_answers(network_search, tmp_path):
+    """A wiki hit whose page cannot be read, parsed or cited names no verifiable reference; where
+    the knowledge network answers, the whole hit stays out — title and snippet included — even
+    when a stale index replays it. Without a network these hits keep the behaviour they had."""
+    client, service, fake, _open_service = network_search
+    network = service.create_network("broken-pages")["id"]
+    library = created_library(client, "personal", "个人库")
+    uploaded(client, library["id"], "kept.md", b"alpha1 appears here.\n")
+    assert service.select_library(network, library["id"])["first"] is True
+    uploaded(client, library["id"], "later.md", b"zephyr42 appears later.\n")
+    library_object = client.app.state.libraries.get(library["id"])
+    wiki_id = str(library_object.config().get("wiki_id"))
+    wiki_name, _raw_name = f"lib-{wiki_id}", f"raw-{wiki_id}"
+    library_object.apply(
+        {
+            "wiki/references/bad-head.md": (
+                "---\ntitle: 坏头\nsources: [未闭合\n---\n\n正文。[^k1]\n\n"
+                '[^k1]: "x" — [源](<raw/articles/kept.md#L1>)\n'.encode()
+            ),
+            "wiki/references/bad-cite.md": (
+                '---\ntitle: "坏引"\ncategory: "reference"\nsources: ["raw/articles/kept.md"]\n---\n\n'
+                "正文。[^k1]\n\n[^k1]: 这条脚注不是可核验的引文\n"
+            ).encode(),
+        },
+        "compile",
+        "write broken pages",
+    )
+    # references/deleted.md is never written: only the stale index still names it.
+    for _index, (query, filename) in enumerate(
+        [
+            ("坏头", "references/bad-head.md"),
+            ("坏引", "references/bad-cite.md"),
+            ("已删页", "references/deleted.md"),
+        ]
+    ):
+        fake.results[(wiki_name, query)] = [
+            qmd_hit(wiki_name, filename, line=1, start=1, count=1, body="zephyr42 摘录。")
+        ]
+        body = search_for(client, library["id"], query)
+        assert body["hits"] == []
+        assert "zephyr42" not in json.dumps(body)
+
+    # Without a network configured the same pages keep the behaviour they had: the hit is
+    # answered (mapped as missing), the request does not fail.
+    plain_root, plain_runtime = tmp_path / "plain-libraries", tmp_path / "plain-runtime"
+    plain_root.mkdir(exist_ok=True)
+    with TestClient(
+        create_app(storage=FILES, library_root=plain_root, runtime_dir=plain_runtime, qmd=fake)
+    ) as plain:
+        plain_library = created_library(plain, "plain", "普通库")
+        plain_object = plain.app.state.libraries.get(plain_library["id"])
+        plain_object.apply(
+            {
+                "wiki/references/bad-head.md": (
+                    "---\ntitle: 坏头\nsources: [未闭合\n---\n\n正文。[^k1]\n\n"
+                    '[^k1]: "x" — [源](<raw/articles/kept.md#L1>)\n'.encode()
+                ),
+                "wiki/references/bad-cite.md": (
+                    '---\ntitle: "坏引"\ncategory: "reference"\nsources: ["raw/articles/kept.md"]\n---\n\n'
+                    "正文。[^k1]\n\n[^k1]: 这条脚注不是可核验的引文\n"
+                ).encode(),
+            },
+            "compile",
+            "write broken pages",
+        )
+        plain_name = f"lib-{plain_object.config().get('wiki_id')}"
+        for query, filename in [
+            ("坏头", "references/bad-head.md"),
+            ("坏引", "references/bad-cite.md"),
+            ("已删页", "references/deleted.md"),
+        ]:
+            fake.results[(plain_name, query)] = [
+                qmd_hit(plain_name, filename, line=1, start=1, count=1, body="正文。")
+            ]
+            baseline = search_for(plain, plain_library["id"], query)
+            assert len(baseline["hits"]) == 1 and baseline["hits"][0]["layer"] == "wiki"
+            assert baseline["hits"][0]["mapping_status"] == "missing"
+            assert baseline["hits"][0]["source_refs"] == []
