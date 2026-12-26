@@ -17,6 +17,7 @@ from test_rebuild import (
 
 from lore_library.network.lightrag import LightRAGError
 from lore_library.network.page_runtime import NetworkRuntime
+from lore_library.network.query import NetworkQueryService
 
 
 def read(files, net, **locator):
@@ -144,3 +145,60 @@ def test_locator_errors_and_unconfigured_runtime(incremental, monkeypatch):
     del files.app.state.network
     monkeypatch.delenv("LORE_LIBRARY_NETWORK_DATABASE_URL", raising=False)
     assert files.get(path).json()["type"].endswith(":persistence-unavailable")
+
+
+def test_reinstated_source_keeps_its_verified_processed_copy(incremental, fake_lightrag):
+    files, index, a, b, lib = incremental
+    x = submit_source(files, index, a, b, lib, "xret")
+    kept = submit_source(files, index, a, b, lib, "ykept")
+    index.index_source(*x)
+    index.index_source(*kept)
+    locator = {"library_id": lib, "source_id": x[2]}
+    url = f"/v1/libraries/{lib}/sources/{x[2]}"
+
+    # A busy cleanup once leaves the historical cleanup failure on the processed row.
+    fake_lightrag.fail_delete = True
+    result = files.post(url + "/expire", json={}).json()
+    fake_lightrag.fail_delete = False
+    assert result["warnings"]
+    doc = next(d for d in index.status(a)["documents"] if d["source_id"] == x[2])
+    assert doc["cleanup_error"] and doc["deleted_at"] is None and doc["status"] == "processed"
+
+    # The same version is reinstated and the processed copy is verified and reused, so the
+    # material is actually queryable again in this network.
+    assert files.post(url + "/reinstate", json={}).status_code == 200
+    version = files.get(url).json()["version"]
+    query = NetworkQueryService(index.conninfo, index.libraries, index.lightrag)
+    fake_lightrag.script_query(
+        {
+            "chunks": [
+                {
+                    "file_path": d["file_source"],
+                    "content": library_text["text"],
+                    "chunk_id": d["item_key"],
+                }
+                for d in index.status(a)["documents"]
+                if not d["deleted_at"] and (library_text := fake_lightrag.docs.get(d["document_id"]))
+            ]
+        }
+    )
+    assert {e.excerpt["source_id"] for _, e in query.materials(a, "rainwater")["evidence"]} == {
+        x[2],
+        kept[2],
+    }
+
+    # Reinstate dispatches the network-local retry: it verifies and reuses the processed
+    # copy, so the status must report the source as queryable instead of repeating the
+    # historical cleanup failure.
+    again = read(files, a, **locator)
+    assert again["available"] and again["source"]["state"] == "indexed"
+    assert again["source"]["available"] and again["source"]["version"] == version
+
+    # An explicit retry reuses the same verified copy without resubmitting anything.
+    files.app.state.network.retry_update(a, lib, x[2], version)
+    again = read(files, a, **locator)
+    assert again["available"] and again["source"]["state"] == "indexed"
+    assert again["source"]["available"]
+    other = read(files, a, library_id=lib, source_id=kept[2])["source"]
+    assert other["state"] == "indexed" and other["available"]
+    assert all(d["file_source"] != doc["file_source"] for d in fake_lightrag.inserted[2:])

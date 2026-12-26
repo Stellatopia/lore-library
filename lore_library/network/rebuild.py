@@ -388,6 +388,14 @@ class NetworkIndexService:
                     if doc["document_id"] != named_document_id(name) or not doc["track_id"]:
                         raise LightRAGError("recorded document identity does not match the indexed source")
                     self._check_remote_owner(conn, name, doc["track_id"], doc["document_id"])
+                    if doc["cleanup_error"]:
+                        # The owner check just reconfirmed this processed copy, so the recorded
+                        # cleanup failure is historical: the failed deletion never removed it.
+                        conn.execute(
+                            "UPDATE public.network_index_document SET cleanup_error = NULL "
+                            "WHERE build_id = %s AND item_key = %s AND deleted_at IS NULL",
+                            (build_id, key),
+                        )
             if doc["status"] == "processed":
                 if item:
                     self._cleanup_other_versions(conn, doc)
