@@ -971,6 +971,9 @@ class NetworkService:
         try:
             library = self.libraries.get(library_id)
             with library.locked(), connect_database(self.conninfo) as conn:
+                record = library.record(source_id)
+                if not active_source(record, today().isoformat()):
+                    return unavailable
                 live = self._live_source(library, source_id)
                 if live["version"] != version:
                     return unavailable
