@@ -1066,6 +1066,16 @@ def network_service(request):
     return NetworkService(conninfo, request.app.state.libraries)
 
 
+def search_admission(request):
+    """The effectiveness check of the knowledge network for search, or None without one.
+
+    Search takes it to leave out originals whose approval round has not released them yet
+    (#552). A service without a network admits everything, as before the check existed.
+    """
+    network = network_service(request)
+    return None if network is None else network.source_approval
+
+
 @sources.post(SOURCE_COLLECTION, status_code=201, operation_id="createSource")
 def create_source(
     request: Request,

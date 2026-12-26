@@ -8,6 +8,7 @@ is used.
 from __future__ import annotations
 
 import hashlib
+import json
 import secrets
 import shutil
 import threading
@@ -1560,3 +1561,201 @@ def test_direct_upload_activates_both_origins_only_on_final_vote(files, network_
     assert service.source_approval(*source) == {"effective": True, "network_ids": sorted([a, b])}
     assert service.approve_with_result(b, *source)["activated_network_ids"] == []
     assert service.approve_with_result(a, *source)["activated_network_ids"] == []
+
+
+# -- search excludes originals whose approval round has not released them (#552) ---------------
+
+
+class SearchQmd:
+    """QMD of the test: the collection, update and search calls a search makes, answered from a
+    table of results by (collection, query). Same shape as the one in ``tests/files``."""
+
+    def __init__(self):
+        self.registered = {}
+        self.results = {}
+
+    def __call__(self, *args):
+        if args[:2] == ("collection", "show"):
+            if args[2] in self.registered:
+                return 0, f"collection {args[2]}\n  Path: {self.registered[args[2]]}\n"
+            return 1, "no such collection"
+        if args[:2] == ("collection", "add"):
+            self.registered[args[4]] = args[2]
+            return 0, ""
+        if args[:2] == ("collection", "remove"):
+            self.registered.pop(args[2], None)
+            return 0, ""
+        if args[0] == "update":
+            return 0, ""
+        if args[0] == "search":
+            value = self.results.get((args[2], args[8]), [])
+            return 0, json.dumps(value[: int(args[4])])
+        return 0, ""
+
+
+def qmd_hit(collection, filename, *, line=1, start=1, count=1, body="正文", score=0, title="qmd title"):
+    return {
+        "file": f"qmd://{collection}/{filename}",
+        "line": line,
+        "score": score,
+        "title": title,
+        "snippet": f"@@ -{start},{count} @@ (0 before, 0 after)\n{body}",
+    }
+
+
+def cited_article(paths, quoted, *, title="混编"):
+    """One wiki article citing every path of ``paths`` once, in the shape of the compile output."""
+    keys = [f"k{index}" for index in range(1, len(paths) + 1)]
+    body_lines = [f"引用{key}。[^{key}]" for key in keys]
+    footnotes = [
+        f'[^{key}]: "{line}" — [源](<{path}#L1>)' for key, path, line in zip(keys, paths, quoted, strict=True)
+    ]
+    return (
+        "---\n"
+        f'title: "{title}"\n'
+        'category: "reference"\n'
+        f"sources: [{', '.join(f'"{path}"' for path in paths)}]\n"
+        'updated: "2026-12-26"\n'
+        "---\n"
+        "\n"
+        f"# {title}\n"
+        "\n" + "\n\n".join(body_lines) + "\n\n" + "\n".join(footnotes) + "\n"
+    )
+
+
+def search_for(client, library_id, query="标记", **extra):
+    response = client.post(f"/v1/libraries/{library_id}/search", json={"query": query, **extra})
+    assert response.status_code == 200, response.text
+    return response.json()
+
+
+@pytest.fixture
+def network_search(tmp_path, monkeypatch, network_db):
+    """A started files service with a fake QMD and the knowledge network of the test attached."""
+    monkeypatch.setattr(files_api, "today", lambda: SAMPLE_DATE)
+    fake = SearchQmd()
+    network_db.migrate()
+    root, runtime = tmp_path / "libraries", tmp_path / "runtime"
+    root.mkdir(exist_ok=True)
+    opened = []
+
+    def open_service():
+        """One started service over the root: a restart takes a new one and closes the last."""
+        client = TestClient(create_app(storage=FILES, library_root=root, runtime_dir=runtime, qmd=fake))
+        client.__enter__()
+        opened.append(client)
+        return client
+
+    try:
+        client = open_service()
+        yield client, attach_network(client, network_db), fake, open_service
+    finally:
+        for holder in opened:
+            holder.close()
+
+
+def test_search_excludes_pending_original_and_releases_it_on_the_last_vote(network_search, network_db):
+    client, service, fake, open_service = network_search
+    network, second = [service.create_network(name)["id"] for name in ("first", "later-voter")]
+    library = created_library(client, "personal", "个人库")
+    kept = uploaded(client, library["id"], "kept.md", b"alpha1 appears here.\n")
+    # The first selection admits what the library holds now; the later upload stays pending.
+    assert service.select_library(network, library["id"])["first"] is True
+    assert service.select_library(second, library["id"])["first"] is True
+    later = uploaded(client, library["id"], "later.md", b"zephyr42 appears later.\n")
+    assert {mapping["source_id"] for mapping in service.list_pending(network)} == {later["id"]}
+
+    article = cited_article([kept["path"], later["path"]], ["alpha1", "zephyr42"])
+    library_object = client.app.state.libraries.get(library["id"])
+    library_object.apply({"wiki/references/mixed.md": article.encode("utf-8")}, "compile", "write mixed")
+    wiki_id = str(library_object.config().get("wiki_id"))
+    wiki_name, raw_name = f"lib-{wiki_id}", f"raw-{wiki_id}"
+    fake.results[(wiki_name, "混编")] = [
+        qmd_hit(wiki_name, "references/mixed.md", line=8, start=8, count=2, body="引用k1。引用k2。")
+    ]
+    fake.results[(raw_name, "标记")] = [
+        qmd_hit(raw_name, later["path"].removeprefix("raw/"), body="zephyr42 appears later."),
+        qmd_hit(raw_name, kept["path"].removeprefix("raw/"), body="alpha1 appears here.", score=1),
+    ]
+
+    # The stale wiki index still returns the article; its reference to the pending original is
+    # left out, the approved one stays.
+    wiki = search_for(client, library["id"], "混编")
+    assert len(wiki["hits"]) == 1 and wiki["hits"][0]["layer"] == "wiki"
+    assert [ref["path"] for ref in wiki["hits"][0]["source_refs"]] == [kept["path"]]
+    assert all("zephyr42" not in json.dumps(ref) for ref in wiki["hits"][0]["source_refs"])
+
+    # The raw fallback: the pending original is not served, the approved one is.
+    raw = search_for(client, library["id"])
+    assert [hit["document"]["filename"] for hit in raw["hits"]] == [kept["path"]]
+
+    # The personal library still lists the pending source: management preview is unchanged.
+    listed = client.get(SOURCES.format(library_id=library["id"])).json()["items"]
+    assert {item["id"] for item in listed} >= {kept["id"], later["id"]}
+    client.__exit__(None, None, None)  # the restarted services need the library root
+
+    # A restart holds no memory of an old pass: the pending source stays out.
+    fresh = open_service()
+    attach_network(fresh, network_db)
+    assert [hit["document"]["filename"] for hit in search_for(fresh, library["id"])["hits"]] == [kept["path"]]
+
+    fresh.__exit__(None, None, None)
+
+    # One vote is not enough while the second network has not consented. The vote goes through
+    # the restarted service: nothing of the first one is used any more.
+    fresh = open_service()
+    live_service = attach_network(fresh, network_db)
+    live_service.approve(network, library["id"], later["id"], later["version"])
+    assert [hit["document"]["filename"] for hit in search_for(fresh, library["id"])["hits"]] == [kept["path"]]
+    assert service_for(fresh, network_db).source_approval(library["id"], later["id"], later["version"]) == {
+        "effective": False,
+        "network_ids": [],
+    }
+
+    fresh.__exit__(None, None, None)
+
+    # The last vote releases the original; a search finds it, marker and all.
+    fresh = open_service()
+    attach_network(fresh, network_db).approve(second, library["id"], later["id"], later["version"])
+    released = search_for(fresh, library["id"])
+    assert [hit["document"]["filename"] for hit in released["hits"]] == [later["path"], kept["path"]]
+    assert "zephyr42 appears later." in released["hits"][0]["source_refs"][0]["text"]
+    wiki = search_for(fresh, library["id"], "混编")
+    assert [ref["path"] for ref in wiki["hits"][0]["source_refs"]] == [kept["path"], later["path"]]
+
+
+def test_same_named_pending_source_in_another_library_stays_out_of_merged_hits(network_search):
+    client, service, fake, _open_service = network_search
+    network = service.create_network("shared")["id"]
+    first = created_library(client, "one", "一库")
+    other = created_library(client, "two", "二库")
+    same = b"gamma7 appears once.\n"
+    approved = uploaded(client, first["id"], "same.md", same)
+    assert service.select_library(network, first["id"])["first"] is True
+    assert service.select_library(network, other["id"])["first"] is True
+    uploaded(client, other["id"], "same.md", same)
+    assert service.approve(network, first["id"], approved["id"], approved["version"])
+
+    collections = {}
+    for library in (first, other):
+        library_object = client.app.state.libraries.get(library["id"])
+        wiki_id = str(library_object.config().get("wiki_id"))
+        collections[library["id"]] = f"raw-{wiki_id}"
+        fake.results[(f"raw-{wiki_id}", "标记")] = [
+            qmd_hit(
+                f"raw-{wiki_id}",
+                client.app.state.libraries.get(library["id"]).sources()[0]["path"].removeprefix("raw/"),
+                body="gamma7 appears once.",
+            )
+        ]
+
+    alone = search_for(client, other["id"])
+    assert alone["hits"] == []  # the same name in the other library does not release this one
+    fine = search_for(client, first["id"])
+    assert len(fine["hits"]) == 1 and fine["hits"][0]["library_id"] == first["id"]
+
+    merged = client.post("/v1/search", json={"query": "标记", "library_ids": [first["id"], other["id"]]})
+    assert merged.status_code == 200, merged.text
+    hits = merged.json()["hits"]
+    assert [hit["library_id"] for hit in hits] == [first["id"]]
+    assert hits[0]["source_refs"][0]["source_id"] == approved["id"]
