@@ -2118,7 +2118,9 @@ def test_deleting_an_empty_network_removes_it_durable_and_recreate_gets_new_id(w
     assert service.get_network(other["id"])["name"] == "kept-net"
 
 
-def test_deleting_a_network_with_memberships_or_writes_is_refused_before_any_change(world, network_db):
+def test_deleting_a_writing_network_is_refused_before_any_change(world, network_db):
+    """A network whose index is still building or still holds residue refuses the delete
+    before any library is unlinked, and keeps every association."""
     assert network_db.migrate() == [
         "0001_network",
         "0002_network_index",
@@ -2136,17 +2138,210 @@ def test_deleting_a_network_with_memberships_or_writes_is_refused_before_any_cha
     library_id = world.libraries["a"]["id"]
 
     service.select_library(network["id"], library_id)
-    with pytest.raises(NetworkError) as associated:
-        service.delete_network(network["id"])
-    assert associated.value.reason == "network-has-libraries"
-    assert service.get_network(network["id"])["name"] == "guarded-delete-net"
-
-    service.remove_library(network["id"], library_id)
     seed_index_rows(network_db.admin_dsn, network["id"], running=True)
     with pytest.raises(NetworkError) as building:
         service.delete_network(network["id"])
     assert building.value.reason == "build-in-progress"
     assert service.get_network(network["id"])["name"] == "guarded-delete-net"
+    assert [row["library_id"] for row in service.list_libraries(network["id"])] == [library_id]
+
+    with psycopg.connect(network_db.admin_dsn, autocommit=True) as conn:
+        conn.execute(
+            "UPDATE public.network_index_build SET status = 'succeeded', finished_at = now() "
+            "WHERE network_id = %s",
+            (network["id"],),
+        )
+        conn.execute(
+            "UPDATE public.network_index_document SET deleted_at = NULL WHERE network_id = %s",
+            (network["id"],),
+        )
+    with pytest.raises(NetworkError) as residue:
+        service.delete_network(network["id"])
+    assert residue.value.reason == "network-index-residue"
+    assert service.get_network(network["id"])["name"] == "guarded-delete-net"
+    assert [row["library_id"] for row in service.list_libraries(network["id"])] == [library_id]
+
+
+def test_deleting_a_linked_network_unlinks_libraries_and_releases_once(world, network_db):
+    """The acceptance of issue #484: one network over two libraries is deleted in one step.
+
+    The shared library stays in the remaining network: the source that network approved alone
+    becomes effective and is announced to it exactly once, the still pending source stays
+    pending. The library linked only by the deleted network had no other member, so its
+    pending file takes effect in the personal library (#481). The default upload library stays
+    an ordinary personal library, the saved rejection survives, the old approval pages refuse,
+    and repeating the delete cannot trigger anything again."""
+    assert network_db.migrate() == [
+        "0001_network",
+        "0002_network_index",
+        "0003_network_default_upload",
+        "0004_network_source_pending",
+        "0005_network_source_joined_via",
+        "0006_network_source_approval",
+        "0007_network_index_cleanup",
+        "0008_network_source_rejection",
+        "0009_incremental_submission",
+        "0011_reinstated_admission",
+    ]
+    service = attach_network(world, network_db)
+    shared, solo = world.libraries["a"]["id"], world.libraries["b"]["id"]
+    doomed = service.create_network("linked-delete-net")
+    kept = service.create_network("remaining-net")
+    service.select_library(doomed["id"], shared)
+    service.select_library(kept["id"], shared)
+    service.select_library(doomed["id"], solo)
+    service.register_default_upload_library(doomed["id"], solo)
+
+    release_source = uploaded(world.client, shared, "release-note.md", b"# Release\n\nzephyr88 recorded.\n")
+    waiting_source = uploaded(world.client, shared, "wait-note.md", b"# Wait\n\nquixotic73 held.\n")
+    rejected_source = uploaded(world.client, shared, "rejected-note.md", b"# Bad\n\nmoldy11 data.\n")
+    solo_source = uploaded(world.client, solo, "solo-note.md", b"# Solo\n\nlantern56 alone.\n")
+    waiting_version = waiting_source["version"]
+    rejection = service.reject(
+        doomed["id"], shared, rejected_source["id"], rejected_source["version"], "该网不收录此来源"
+    )
+    # The remaining network is the only voter of the release source; the waiting source has no vote.
+    service.approve(kept["id"], shared, release_source["id"], release_source["version"])
+    assert not service.source_approval(shared, release_source["id"], release_source["version"])["effective"]
+
+    releases = []
+    assert service.delete_network(doomed["id"], on_activated=releases.append) == {
+        "network_id": doomed["id"],
+        "deleted": True,
+    }
+
+    # The deleted network is gone; a repeat cannot touch or trigger anything again.
+    with pytest.raises(NetworkError) as missing:
+        service.get_network(doomed["id"])
+    assert missing.value.reason == "network-not-found"
+    with pytest.raises(NetworkError) as repeat:
+        service.delete_network(doomed["id"], on_activated=releases.append)
+    assert repeat.value.reason == "network-not-found"
+    assert len(releases) == 1
+    with pytest.raises(NetworkError) as stale_vote:
+        service.approve(doomed["id"], shared, waiting_source["id"], waiting_version)
+    assert stale_vote.value.reason == "network-not-found"
+    with pytest.raises(NetworkError) as stale_page:
+        service.list_pending(doomed["id"])
+    assert stale_page.value.reason == "network-not-found"
+
+    # The release source: announced once, to the one remaining network, after the commit.
+    announcement = releases[0]
+    assert announcement["activated_network_ids"] == [kept["id"]]
+    assert announcement["mapping"]["library_id"] == shared
+    assert announcement["mapping"]["source_id"] == release_source["id"]
+    assert service.source_approval(shared, release_source["id"], release_source["version"]) == {
+        "effective": True,
+        "network_ids": [kept["id"]],
+    }
+
+    # The remaining network keeps its membership and both decisions; nothing new was indexed twice.
+    assert [row["library_id"] for row in service.list_libraries(kept["id"])] == [shared]
+    kept_status = {mapping["source_id"]: mapping["status"] for mapping in service.list_mappings(kept["id"])}
+    assert kept_status[release_source["id"]] == "approved"
+    assert kept_status[waiting_source["id"]] == "pending"
+    assert kept_status[rejected_source["id"]] == "rejected"
+    with network_db.admin_connect() as conn:
+        snapshots = conn.execute(
+            "SELECT source_id FROM public.network_source_activation "
+            "WHERE library_id = %s AND snapshot IS NOT NULL",
+            (shared,),
+        ).fetchall()
+    assert [row[0] for row in snapshots] == [release_source["id"]]
+
+    # The still pending source keeps waiting; the rejected source never recovers.
+    assert service.source_approval(shared, waiting_source["id"], waiting_version) == {
+        "effective": False,
+        "network_ids": [],
+    }
+    assert service.source_approval(shared, rejected_source["id"], rejected_source["version"]) == {
+        "effective": False,
+        "network_ids": [],
+    }
+    assert service.source_rejection(shared, rejected_source["id"]) == rejection
+
+    # The solo library had no remaining member: its pending file took effect in the personal
+    # library (#481), and the default upload library survives as an ordinary personal library.
+    assert service.source_approval(solo, solo_source["id"], solo_source["version"]) == {
+        "effective": True,
+        "network_ids": [],
+    }
+    assert world.client.get(f"{COLLECTION}/{solo}").status_code == 200
+    assert world.client.get(f"{COLLECTION}/{shared}").status_code == 200
+    listed = {item["id"] for item in world.client.get(COLLECTION, params={"limit": 100}).json()["items"]}
+    assert {shared, solo} <= listed
+
+
+def test_a_failing_library_rolls_the_whole_delete_back(world, network_db):
+    """A failure while the second library is being unlinked leaves the network and every
+    library associated, publishes nothing and runs no release callback."""
+    assert network_db.migrate() == [
+        "0001_network",
+        "0002_network_index",
+        "0003_network_default_upload",
+        "0004_network_source_pending",
+        "0005_network_source_joined_via",
+        "0006_network_source_approval",
+        "0007_network_index_cleanup",
+        "0008_network_source_rejection",
+        "0009_incremental_submission",
+        "0011_reinstated_admission",
+    ]
+    service = attach_network(world, network_db)
+    doomed = service.create_network("rollback-delete-net")
+    kept = service.create_network("bystander-net")
+    shared, solo = sorted(world.libraries[key]["id"] for key in sample_data.LIBRARY_ORDER)
+    service.select_library(doomed["id"], shared)
+    service.select_library(doomed["id"], solo)
+    service.select_library(kept["id"], shared)
+    source = uploaded(world.client, shared, "held-note.md", b"# Held\n\npolaris29 waits.\n")
+    service.approve(kept["id"], shared, source["id"], source["version"])
+    assert service.source_approval(shared, source["id"], source["version"]) == {
+        "effective": False,
+        "network_ids": [],
+    }
+
+    second = sorted([shared, solo])[1]  # the library the delete unlinks last
+    with network_db.admin_connect() as conn:
+        conn.execute("CREATE TABLE refuse_unlink_target (library_id text PRIMARY KEY)")
+        conn.execute("INSERT INTO refuse_unlink_target VALUES (%s)", (second,))
+        conn.execute(
+            """CREATE FUNCTION refuse_second_unlink() RETURNS trigger LANGUAGE plpgsql AS $$
+               BEGIN IF EXISTS (SELECT 1 FROM refuse_unlink_target t
+                                WHERE t.library_id = OLD.library_id) THEN
+                 RAISE EXCEPTION 'cannot unlink the second library'; END IF;
+               RETURN OLD; END $$"""
+        )
+        conn.execute(
+            """CREATE CONSTRAINT TRIGGER refuse_second_unlink AFTER DELETE ON public.network_library
+               DEFERRABLE INITIALLY DEFERRED FOR EACH ROW
+               EXECUTE FUNCTION refuse_second_unlink()"""
+        )
+
+    releases = []
+    with pytest.raises(psycopg.errors.RaiseException, match="cannot unlink the second library"):
+        service.delete_network(doomed["id"], on_activated=releases.append)
+
+    # Nothing moved: the network and both memberships are intact, no vote was released.
+    assert releases == []
+    assert service.get_network(doomed["id"])["name"] == "rollback-delete-net"
+    assert [row["library_id"] for row in service.list_libraries(doomed["id"])] == sorted([shared, solo])
+    assert [row["library_id"] for row in service.list_libraries(kept["id"])] == [shared]
+    held = service.locate(doomed["id"], shared, source_id=source["id"])
+    assert held is not None and held["status"] == "pending"
+    assert service.locate(kept["id"], shared, source_id=source["id"])["status"] == "approved"
+    assert service.source_approval(shared, source["id"], source["version"]) == {
+        "effective": False,
+        "network_ids": [],
+    }
+    with network_db.admin_connect() as conn:
+        assert (
+            conn.execute(
+                "SELECT 1 FROM public.network_source_activation WHERE snapshot IS NOT NULL"
+            ).fetchone()
+            is None
+        )
+    assert service.source_rejection(shared, source["id"]) is None
 
 
 def test_deleting_a_network_with_unclean_index_residue_is_refused_until_cleaned(world, network_db):

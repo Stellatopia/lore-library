@@ -34,8 +34,13 @@ default upload library cannot be removed from it (``default-upload-library``); a
 that merely selects and maps that library may remove its ordinary association.
 
 An empty network can also be deleted by its stable id (issue #483): the service refuses a
-network that still selects a library, still holds uncleaned index documents or has a build
-running, and the deletion is durable across a restart.
+network that still holds uncleaned index documents or has a build running, and the deletion
+is durable across a restart. A network that still selects libraries is deleted the same way
+(issue #484): every selected library is unlinked in the one transaction that also deletes
+the network row, with the same per-library release logic as a removal — a failure of any
+library leaves every membership, mapping and decision unchanged. The default upload library
+is unlinked like any other and stays an ordinary personal library; rejections, other
+networks' decisions and the originals are never touched.
 """
 
 from contextlib import ExitStack, contextmanager
@@ -249,22 +254,51 @@ class NetworkService:
             raise NetworkError("network-not-found", str(network))
         return {"id": row[0], "name": row[1], "created_at": _instant(row[2])}
 
-    def delete_network(self, network_id):
-        """Delete the empty network with this stable id (issue #483).
+    def delete_network(self, network_id, *, on_activated=None):
+        """Delete the network with this stable id, unlinking its selected libraries.
 
-        Empty means no selected library and no uncleaned index residue: every recorded index
-        document of the network was removed from LightRAG (``deleted_at`` set, no
-        ``cleanup_error``). Any still running build refuses with ``build-in-progress`` like a
-        removal, whichever generation it is: an older running build can recover and publish
-        after a newer one succeeded, so the newest build's status alone is never sufficient.
-        The network row is locked ``FOR UPDATE`` first, the same write mutex as a removal or a
-        rebuild publication, so a concurrent selection waits on the row and then finds the
-        network gone. Every refusal happens before any deletion and changes nothing. An unknown
-        id raises ``network-not-found``, so repeating the call or using a stale id after the
+        Empty means no uncleaned index residue: every recorded index document of the network
+        was removed from LightRAG (``deleted_at`` set, no ``cleanup_error``). Any still
+        running build refuses with ``build-in-progress`` like a removal, whichever generation
+        it is: an older running build can recover and publish after a newer one succeeded, so
+        the newest build's status alone is never sufficient. The network row is locked ``FOR
+        UPDATE`` first, the same write mutex as a removal or a rebuild publication, so a
+        concurrent selection waits on the row and then finds the network gone. An unknown id
+        raises ``network-not-found``, so repeating the call or using a stale id after the
         user recreated the same-named network cannot touch the new network or any other one.
+
+        A network that still selects libraries (issue #484) is deleted in the same one
+        transaction: every selected library is unlinked with the same logic as a removal
+        (``_unlink_membership``) — the default upload library included, which then stays an
+        ordinary personal library — before the network row itself is deleted, so a failure of
+        any library leaves every library associated and nothing released (no half-success).
+        Rejection records and every other network's memberships and decisions are untouched.
+        The releases of surviving votes are reported through ``on_activated`` after the
+        transaction commits, so a refused or failed delete never announces an update.
         """
         network = _network_uuid(network_id)
-        with connect_database(self.conninfo) as conn, conn.transaction():
+        with connect_database(self.conninfo) as conn:
+            selected = [
+                row[0]
+                for row in conn.execute(
+                    "SELECT library_id FROM public.network_library WHERE network_id = %s ORDER BY library_id",
+                    (network,),
+                ).fetchall()
+            ]
+        # Take each original's lock before database locks, as a removal does, in a stable
+        # order; a removed library can still be unlinked, but cannot supply a current source.
+        with ExitStack() as source_lock, connect_database(self.conninfo) as conn, conn.transaction():
+            libraries = []
+            for library_id in selected:
+                try:
+                    library = self.libraries.get(library_id)
+                except LibraryError as error:
+                    if error.reason not in ("library-not-found", "library-archived"):
+                        raise
+                    library = None
+                if library is not None:
+                    source_lock.enter_context(library.locked())
+                libraries.append((library_id, library))
             locked = conn.execute(
                 "SELECT 1 FROM public.network WHERE id = %s FOR UPDATE", (network,)
             ).fetchone()
@@ -284,14 +318,15 @@ class NetworkService:
             ).fetchone()
             if residue is not None:
                 raise NetworkError("network-index-residue", str(network))
-            if (
-                conn.execute(
-                    "SELECT 1 FROM public.network_library WHERE network_id = %s LIMIT 1", (network,)
-                ).fetchone()
-                is not None
-            ):
-                raise NetworkError("network-has-libraries", str(network))
+            releases = []
+            for library_id, library in libraries:
+                _lock_library_membership(conn, library_id)
+                _, unlink_releases = self._unlink_membership(conn, network, library_id, library)
+                releases.extend(unlink_releases)
             conn.execute("DELETE FROM public.network WHERE id = %s", (network,))
+        if on_activated is not None:
+            for release in releases:
+                on_activated(release)
         return {"network_id": str(network), "deleted": True}
 
     # -- selecting libraries and mapping sources ------------------------------------------
@@ -425,26 +460,7 @@ class NetworkService:
             ).fetchone()
             if build is not None and build[0] == "running":
                 raise NetworkError("build-in-progress", str(network))
-            removed = conn.execute(
-                "DELETE FROM public.network_source WHERE network_id = %s AND library_id = %s "
-                f"RETURNING {MAPPING_COLUMNS}",
-                (network, library_id),
-            ).fetchall()
-            deletion = conn.execute(
-                "DELETE FROM public.network_library WHERE network_id = %s AND library_id = %s RETURNING 1",
-                (network, library_id),
-            ).fetchone()
-            if deletion is None:
-                raise NetworkError("library-not-removed", library_id)
-            releases = []
-            if library is not None:
-                remaining = conn.execute(
-                    "SELECT 1 FROM public.network_library WHERE library_id = %s LIMIT 1", (library_id,)
-                ).fetchone()
-                if remaining:
-                    releases = self._release_after_removal(conn, library_id, library)
-                else:
-                    self._release_to_personal_library(conn, library_id, library, removed)
+            removed, releases = self._unlink_membership(conn, network, library_id, library)
         if on_activated is not None:
             for release in releases:
                 on_activated(release)
@@ -455,6 +471,34 @@ class NetworkService:
             "mappings_removed": len(removed),
             "was_default": False,
         }
+
+    def _unlink_membership(self, conn, network, library_id, library):
+        """Delete one network's mappings and membership of ``library_id``, then settle the
+        approvals. Shared by a removal and the deletion of the whole network. Remaining
+        networks with surviving votes claim their release in this transaction; the final
+        unlink of the library releases to the personal library instead (issue #481).
+        """
+        removed = conn.execute(
+            "DELETE FROM public.network_source WHERE network_id = %s AND library_id = %s "
+            f"RETURNING {MAPPING_COLUMNS}",
+            (network, library_id),
+        ).fetchall()
+        deletion = conn.execute(
+            "DELETE FROM public.network_library WHERE network_id = %s AND library_id = %s RETURNING 1",
+            (network, library_id),
+        ).fetchone()
+        if deletion is None:
+            raise NetworkError("library-not-removed", library_id)
+        releases = []
+        if library is not None:
+            remaining = conn.execute(
+                "SELECT 1 FROM public.network_library WHERE library_id = %s LIMIT 1", (library_id,)
+            ).fetchone()
+            if remaining:
+                releases = self._release_after_removal(conn, library_id, library)
+            else:
+                self._release_to_personal_library(conn, library_id, library, removed)
+        return removed, releases
 
     def _release_after_removal(self, conn, library_id, library):
         # Only unreleased rounds with surviving manual votes can become effective.
