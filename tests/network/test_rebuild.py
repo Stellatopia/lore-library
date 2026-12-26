@@ -817,7 +817,7 @@ def test_rejection_keeps_a_source_out_of_reselection_and_later_networks(
         "0009_incremental_submission",
     ]
     with prepared_world(tmp_path, monkeypatch) as world:
-        service, network, index, _pending, _marker = prepare_network(world, network_db, fake_lightrag)
+        service, network, index, pending, _marker = prepare_network(world, network_db, fake_lightrag)
         first = index.rebuild(network["id"])
         assert first["status"] == "succeeded", first
         healthy = len(fake_lightrag.inserted)
@@ -853,6 +853,11 @@ def test_rejection_keeps_a_source_out_of_reselection_and_later_networks(
         assert refused["id"] not in {
             entry["source_id"] for entry in service.list_mappings(later, status="approved")
         }
+        # The separate, still-open source joins this network's queue. The rejected one never does.
+        assert [item["source_id"] for item in service.list_pending(later)] == [pending["id"]]
+        assert not service.approve_with_result(
+            later, world.libraries["a"]["id"], pending["id"], pending["version"]
+        )["effective"]
         assert service.list_pending(later) == []
         assert service.source_approval(world.libraries["a"]["id"], refused["id"], refused["version"]) == {
             "effective": False,
