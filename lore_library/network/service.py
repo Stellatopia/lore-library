@@ -570,6 +570,17 @@ class NetworkService:
             )
             return self._saved_rejection(conn, library_id, source_id)
 
+    def rejections_for_sources(self, library_id, source_ids):
+        """Saved decisions for management pages, including decisions by a since-removed network."""
+        with connect_database(self.conninfo) as conn:
+            rows = conn.execute(
+                "SELECT r.source_id, COALESCE(n.name, r.network_id::text), r.reason "
+                "FROM public.network_source_rejection r LEFT JOIN public.network n ON n.id = r.network_id "
+                "WHERE r.library_id = %s AND r.source_id = ANY(%s)",
+                (_library_id(library_id), source_ids),
+            ).fetchall()
+        return {source_id: {"network": name, "reason": reason} for source_id, name, reason in rows}
+
     def source_rejection(self, library_id, source_id):
         """The saved rejection of this source with its reason and rejecting network, or ``None``
         while the source is not rejected. Reads only the rejection record, so it survives the
