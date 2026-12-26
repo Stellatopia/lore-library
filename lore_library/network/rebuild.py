@@ -1096,16 +1096,18 @@ class NetworkIndexService:
 
         The record survives the network's own deletion, so this read does not require the
         network row: a deleted network's still undeleted copies — all generations, failed
-        builds and detached libraries included — stay listed with their attribution and
-        failure basis until a later targeted cleanup removes them remotely. A network that
-        was deleted fully clean lists nothing.
+        builds and detached libraries included — stay listed with their attribution, failure
+        basis, originating build and verbatim ``incremental_attempt`` receipt state until a
+        later targeted cleanup removes them remotely. A recorded receipt is provenance, never
+        a deletion authorization: a copy whose receipt is unverified stays listed. A network
+        that was deleted fully clean lists nothing.
         """
         network = network_uuid(network_id)
         with connect_database(self.conninfo) as conn:
             rows = conn.execute(
                 "SELECT network_id::text, generation, item_key, kind, library_id, source_id, path, "
                 "content_sha256, file_source, track_id, document_id, status, error, cleanup_error, "
-                "recorded_at FROM public.network_index_cleanup "
+                "incremental_attempt, build_id::text, recorded_at FROM public.network_index_cleanup "
                 "WHERE network_id = %s ORDER BY generation, item_key",
                 (network,),
             ).fetchall()
@@ -1125,7 +1127,9 @@ class NetworkIndexService:
                 "status": row[11],
                 "error": row[12],
                 "cleanup_error": row[13],
-                "recorded_at": _instant(row[14]),
+                "incremental_attempt": row[14],
+                "build_id": row[15],
+                "recorded_at": _instant(row[16]),
             }
             for row in rows
         ]

@@ -31,6 +31,7 @@ from lore_library.files_relations import relations_bytes
 from lore_library.library_disk import raw_file
 from lore_library.library_git import LibraryError
 from lore_library.network import service as network_service_module
+from lore_library.network.rebuild import NetworkIndexService
 from lore_library.network.service import NetworkError, NetworkService
 from lore_library.problems import Problem
 from lore_library.repository import Repository
@@ -2513,8 +2514,10 @@ def test_deleting_a_network_with_unclean_copies_records_the_pending_cleanup(worl
             "'stellatopia-item-old-g1', 'failed', 'insert_failed: boom', 'remote timeout')",
             (old_build, doomed["id"], sha),
         )
-        # Generation 2: a succeeded build with one undeleted wiki copy (unknown remote
-        # identity is kept with its error, never guessed) and one fully cleaned raw copy.
+        # Generation 2: a succeeded build. One undeleted wiki copy with an empty attempt
+        # record (unknown remote identity is kept with its error, never guessed), one raw
+        # copy whose saved submission receipt was never verified as a deletion, one relations
+        # copy whose verified DELETE was still in flight, and one fully cleaned raw copy.
         conn.execute(
             "INSERT INTO public.network_index_build (id, network_id, generation, status, finished_at) "
             "VALUES (%s, %s, 2, 'succeeded', now())",
@@ -2522,10 +2525,27 @@ def test_deleting_a_network_with_unclean_copies_records_the_pending_cleanup(worl
         )
         conn.execute(
             "INSERT INTO public.network_index_document (build_id, network_id, generation, item_key, "
-            "kind, library_id, source_id, path, content_sha256, file_source, status, error) "
-            "VALUES (%s, %s, 2, 'wiki:shared-topic', 'wiki', %s, %s, 'wiki/topics/shared-topic.md', %s, "
-            "'stellatopia-item-wiki-g2', 'failed', 'deletion cannot yet be confirmed')",
+            "kind, library_id, source_id, path, content_sha256, file_source, status, error, "
+            "incremental_attempt) VALUES (%s, %s, 2, 'wiki:shared-topic', 'wiki', %s, %s, "
+            "'wiki/topics/shared-topic.md', %s, 'stellatopia-item-wiki-g2', 'failed', "
+            "'deletion cannot yet be confirmed', '{}'::jsonb)",
             (new_build, doomed["id"], shared, source["id"], sha),
+        )
+        conn.execute(
+            "INSERT INTO public.network_index_document (build_id, network_id, generation, item_key, "
+            "kind, library_id, source_id, path, content_sha256, file_source, track_id, document_id, "
+            "status, incremental_attempt) VALUES (%s, %s, 2, 'raw:receipt', 'raw', %s, %s, "
+            "'notes/shared-notes.md', %s, 'stellatopia-item-receipt-g2', 't-receipt', 'd-receipt', "
+            "'processed', %s::jsonb)",
+            (new_build, doomed["id"], shared, source["id"], sha, '{"receipt": "t-receipt"}'),
+        )
+        conn.execute(
+            "INSERT INTO public.network_index_document (build_id, network_id, generation, item_key, "
+            "kind, library_id, source_id, path, content_sha256, file_source, track_id, document_id, "
+            "status, incremental_attempt) VALUES (%s, %s, 2, 'relations:receipt', 'relations', %s, %s, "
+            "'lore/relations.jsonl', %s, 'stellatopia-item-relations-g2', 't-inflight', 'd-inflight', "
+            "'processed', %s::jsonb)",
+            (new_build, doomed["id"], shared, source["id"], sha, '{"deleting": "t-inflight"}'),
         )
         conn.execute(
             "INSERT INTO public.network_index_document (build_id, network_id, generation, item_key, "
@@ -2549,17 +2569,20 @@ def test_deleting_a_network_with_unclean_copies_records_the_pending_cleanup(worl
     def recorded():
         with network_db.admin_connect() as conn:
             return conn.execute(
-                "SELECT generation, item_key, kind, library_id, source_id, path, file_source, "
-                "track_id, document_id, status, error, cleanup_error "
+                "SELECT generation, build_id, item_key, kind, library_id, source_id, path, file_source, "
+                "track_id, document_id, status, error, cleanup_error, incremental_attempt "
                 "FROM public.network_index_cleanup WHERE network_id = %s::uuid "
                 "ORDER BY generation, item_key",
                 (doomed["id"],),
             ).fetchall()
 
-    # The two undeleted copies are registered; the cleaned raw copy is not.
+    # The four undeleted copies are registered verbatim, each with its originating build and
+    # its exact incremental receipt state; the cleaned raw copy is not. A saved or in-flight
+    # receipt is provenance only: neither copy is dropped as already deleted.
     assert recorded() == [
         (
             1,
+            old_build,
             "raw:detached:old",
             "raw",
             "detached-library-9",
@@ -2571,9 +2594,43 @@ def test_deleting_a_network_with_unclean_copies_records_the_pending_cleanup(worl
             "failed",
             "insert_failed: boom",
             "remote timeout",
+            None,
         ),
         (
             2,
+            new_build,
+            "raw:receipt",
+            "raw",
+            shared,
+            source["id"],
+            "notes/shared-notes.md",
+            "stellatopia-item-receipt-g2",
+            "t-receipt",
+            "d-receipt",
+            "processed",
+            None,
+            None,
+            {"receipt": "t-receipt"},
+        ),
+        (
+            2,
+            new_build,
+            "relations:receipt",
+            "relations",
+            shared,
+            source["id"],
+            "lore/relations.jsonl",
+            "stellatopia-item-relations-g2",
+            "t-inflight",
+            "d-inflight",
+            "processed",
+            None,
+            None,
+            {"deleting": "t-inflight"},
+        ),
+        (
+            2,
+            new_build,
             "wiki:shared-topic",
             "wiki",
             shared,
@@ -2585,14 +2642,25 @@ def test_deleting_a_network_with_unclean_copies_records_the_pending_cleanup(worl
             "failed",
             "deletion cannot yet be confirmed",
             None,
+            {},
         ),
     ]
 
-    # The record is durable: a restarted service still reads the cleanup basis.
+    # The record is durable: a restarted service still reads the cleanup basis, including
+    # each copy's build and receipt state, by the deleted network's id alone.
     world.restart()
     restarted = world.service(network_db)
     assert restarted.get_network(kept["id"])["name"] == "cleanup-kept-net"
-    assert len(recorded()) == 2
+    index = NetworkIndexService(network_db.runtime_dsn, restarted.libraries, None)
+    pending = index.pending_cleanup(doomed["id"])
+    assert [(row["item_key"], row["build_id"], row["incremental_attempt"]) for row in pending] == [
+        ("raw:detached:old", str(old_build), None),
+        ("raw:receipt", str(new_build), {"receipt": "t-receipt"}),
+        ("relations:receipt", str(new_build), {"deleting": "t-inflight"}),
+        ("wiki:shared-topic", str(new_build), {}),
+    ]
+    # A receipted copy is still pending: the unverified receipt is not a deletion authorization.
+    assert all(row["status"] != "deleted" for row in pending)
     assert [row["id"] for row in restarted.list_networks()] == [kept["id"]]
     assert [row["library_id"] for row in restarted.list_libraries(kept["id"])] == [shared]
     assert restarted.source_approval(shared, source["id"], source["version"]) == {

@@ -349,18 +349,20 @@ class NetworkService:
                 releases.extend(unlink_releases)
             # Record the pending remote cleanup in the same transaction that deletes the
             # network (issue #485): every not-yet-deleted copy of every generation, failed
-            # builds included, detached libraries included, keeps its attribution and failure
-            # basis here, where it survives the cascade. A fully cleaned copy is not
-            # registered. Under the row lock no build can publish or record new copies.
+            # builds included, detached libraries included, keeps its attribution, failure
+            # basis, originating build and verbatim incremental receipt state here, where it
+            # survives the cascade. A fully cleaned copy is not registered, and a recorded
+            # receipt is provenance only: it never counts as a completed deletion. Under the
+            # row lock no build can publish or record new copies.
             conn.execute(
                 """
                 INSERT INTO public.network_index_cleanup
-                    (network_id, generation, item_key, kind, library_id, source_id, path,
-                     content_sha256, file_source, track_id, document_id, status, error,
-                     cleanup_error, recorded_at)
-                SELECT network_id, generation, item_key, kind, library_id, source_id, path,
-                       content_sha256, file_source, track_id, document_id, status, error,
-                       cleanup_error, recorded_at
+                    (network_id, generation, build_id, item_key, kind, library_id, source_id,
+                     path, content_sha256, file_source, track_id, document_id, status, error,
+                     cleanup_error, incremental_attempt, recorded_at)
+                SELECT network_id, generation, build_id, item_key, kind, library_id, source_id,
+                       path, content_sha256, file_source, track_id, document_id, status, error,
+                       cleanup_error, incremental_attempt, recorded_at
                 FROM public.network_index_document
                 WHERE network_id = %s AND (deleted_at IS NULL OR cleanup_error IS NOT NULL)
                 ON CONFLICT (network_id, generation, item_key) DO NOTHING
