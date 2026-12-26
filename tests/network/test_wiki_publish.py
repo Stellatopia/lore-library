@@ -136,6 +136,20 @@ def test_a_released_removal_takes_the_article_and_its_derived_items_out(proposal
     assert linking in {row["article"] for row in rows if row["kind"] == "article-cites-source"}
 
 
+def test_a_record_failure_after_the_commit_is_repaired_by_the_next_call(proposal):
+    service, store, a, b, key, change = proposal
+    library = store.library
+    members = approve(proposal)
+    with patch.object(WikiCandidates, "record_publication", side_effect=OSError("record lost")):
+        published = service.publish_wiki(key, change, runtime_dir=store.runtime_dir, selected_at=members)
+    assert published["commit"] == library.git.head()  # the release itself stands
+    assert store.preview(change).get("published") is None  # only the record save was lost
+    again = service.publish_wiki(key, change, runtime_dir=store.runtime_dir, selected_at=members)
+    assert again == published  # nothing is published twice
+    assert library.git.head() == published["commit"]
+    assert store.preview(change)["published"]["commit"] == published["commit"]
+
+
 def test_a_pending_or_rejected_batch_leaves_the_released_articles_serving(proposal):
     service, store, a, b, key, change = proposal
     library = store.library

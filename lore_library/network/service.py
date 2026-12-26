@@ -155,6 +155,34 @@ def _wiki_approvals(batch, members):
     return {member for member, since in members.items() if votes.get(member) == since}
 
 
+def _repair_release_record(store, library, batch, change_id):
+    """Complete a publication whose record save failed after its commit stood (issue #538 R2).
+
+    The release commit names the change ID in its summary, so finding that line in the history
+    means the batch is already out and only the record needs saving. Nothing is published again,
+    and a batch without such a commit is left for the ordinary checks.
+    """
+    if not batch or batch.get("published"):
+        return None
+    found = library.git.run(
+        "log", "--max-count=1", "--format=%H", "--fixed-strings", "--grep", f"wiki release {change_id}"
+    ).strip()
+    if not found:
+        return None
+    commit = found.splitlines()[0]
+    history = library.history()
+    revision = next(
+        (len(history) - position for position, entry in enumerate(history) if entry["commit"] == commit),
+        None,
+    )
+    if revision is None:
+        return None
+    try:
+        return store.record_publication(change_id, commit, revision)
+    except (OSError, ValueError):
+        return None
+
+
 def _published_result(library_id, change_id, batch):
     """What a publication reports, the first time and on every repeat."""
     published = batch["published"]
@@ -812,6 +840,9 @@ class NetworkService:
             batch = store.current(change_id)
             if batch and batch.get("published"):
                 return _published_result(library_id, change_id, batch)
+            repaired = _repair_release_record(store, library, batch, change_id)
+            if repaired is not None:
+                return _published_result(library_id, change_id, repaired)
             if selected_at is None:
                 selected_at = members
             if not batch or not members or members != selected_at:
@@ -833,7 +864,11 @@ class NetworkService:
                     # The commit may exist: settle it against the history before any retry.
                     raise NetworkError("commit-outcome-unknown", str(error)) from error
                 raise NetworkError("version-changed", f"the release did not commit: {error}") from error
-            saved = store.record_publication(change_id, commit, revision)
+            try:
+                saved = store.record_publication(change_id, commit, revision)
+            except OSError:
+                # The commit stands on its own; a later call repairs the record from the history.
+                saved = dict(batch, published={"commit": commit, "revision": revision})
             return _published_result(library_id, change_id, saved)
 
     def reject(self, network_id, library_id, source_id, version, reason):
