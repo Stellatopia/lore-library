@@ -569,22 +569,38 @@ class NetworkService:
         """Current votes on a whole compilation, independent of source admission."""
         return self._wiki_vote(library_id, change_id, runtime_dir)
 
-    def approve_wiki(self, network_id, library_id, change_id, *, runtime_dir):
-        return self._wiki_vote(library_id, change_id, runtime_dir, str(_network_uuid(network_id)))
+    def approve_wiki(self, network_id, library_id, change_id, *, runtime_dir, selected_at=None):
+        member = self._wiki_member(network_id, library_id, selected_at)
+        return self._wiki_vote(library_id, change_id, runtime_dir, member)
 
-    def reject_wiki(self, network_id, library_id, change_id, reason, *, runtime_dir):
-        return self._wiki_vote(
-            library_id, change_id, runtime_dir, str(_network_uuid(network_id)), _reason(reason)
-        )
+    def reject_wiki(self, network_id, library_id, change_id, reason, *, runtime_dir, selected_at=None):
+        member = self._wiki_member(network_id, library_id, selected_at)
+        return self._wiki_vote(library_id, change_id, runtime_dir, member, _reason(reason))
 
-    def _wiki_vote(self, library_id, change_id, runtime_dir, network=None, reason=None):
+    def _wiki_member(self, network_id, library_id, selected_at):
+        """Delayed actions pass the selection observed at review. Bind direct calls at entry."""
+        network = str(_network_uuid(network_id))
+        _library_id(library_id)
+        if selected_at is None:
+            for row in self.list_libraries(network):
+                if row["library_id"] == library_id:
+                    return network, row["selected_at"]
+            raise NetworkError("library-not-selected", library_id)
+        return network, selected_at
+
+    def _wiki_vote(self, library_id, change_id, runtime_dir, member=None, reason=None):
         """Only the vote completing the batch returns ready. Publication must recheck it."""
         library = self.libraries.get(_library_id(library_id))
         store = WikiCandidates(runtime_dir, library)
         with library.locked(), connect_database(self.conninfo) as conn, conn.transaction():
             members = _vote_members(conn, library_id)
-            if network is not None and network not in members:
-                raise NetworkError("library-not-selected", library_id)
+            network = None
+            if member is not None:
+                network, selected_at = member
+                if network not in members:
+                    raise NetworkError("library-not-selected", library_id)
+                if selected_at != members[network]:
+                    raise NetworkError("version-changed", "stale library selection")
             batch = store.current(change_id)
             if not batch:
                 raise NetworkError("version-changed", "stale Wiki candidate")
@@ -613,6 +629,7 @@ class NetworkService:
                 "library_id": library_id,
                 "change_id": change_id,
                 "status": status,
+                "selected_at": members,
                 "approved": sorted(approved),
                 "waiting": waiting,
                 "reason": batch["reason"],

@@ -201,8 +201,21 @@ class WikiCandidates:
             batch = self._read(directory)
             if not change_id or not batch or batch["change_id"] != change_id or batch["reason"]:
                 raise ValueError("stale or rejected Wiki candidate")
-            batch.setdefault("approvals", {})[network_id] = selected_at
-            _save(directory, CURRENT, batch)
+            approvals = {**batch.get("approvals", {}), network_id: selected_at}
+            updated = {**batch, "approvals": approvals}
+            try:
+                _save(directory, CURRENT, updated)
+            except OSError:
+                # A failed directory sync can leave the new vote visible after replace.
+                # Confirm that exact write under the lock before returning the one ready result.
+                if self._read(directory) != updated:
+                    raise
+                try:
+                    os.fsync(directory)
+                except OSError:
+                    # Restore the previous votes so a retry can still complete this batch.
+                    _save(directory, CURRENT, batch)
+                    raise
 
     def record_rejection(self, change_id: str, reason: str, *, network_id: str | None = None):
         """Persist the terminal result supplied by the approval owner. Do not tally votes."""

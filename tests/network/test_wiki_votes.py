@@ -1,5 +1,7 @@
 """Whole Wiki batches, real memberships, synthetic files. No publication or index service."""
 
+import os
+import stat
 from concurrent.futures import ThreadPoolExecutor
 from threading import Barrier
 
@@ -164,3 +166,78 @@ def test_failed_final_vote_can_be_retried_without_losing_the_first(proposal, mon
             service.approve_wiki(b, key, change, runtime_dir=runtime)
     assert service.wiki_vote_progress(key, change, runtime_dir=runtime) == first
     assert service.approve_wiki(b, key, change, runtime_dir=runtime)["ready"]
+
+
+@pytest.mark.parametrize("approve", [True, False])
+def test_old_request_cannot_decide_for_a_rejoined_network(proposal, approve):
+    service, store, a, b, key, change = proposal
+    runtime = store.runtime_dir
+    old = service.wiki_vote_progress(key, change, runtime_dir=runtime)["selected_at"][a]
+    if approve:
+        service.approve_wiki(a, key, change, runtime_dir=runtime, selected_at=old)
+    service.remove_library(a, key)
+    new = service.select_library(a, key)["selected_at"]
+    assert old != new
+    waiting = service.approve_wiki(b, key, change, runtime_dir=runtime)
+    with pytest.raises(NetworkError, match="version-changed"):
+        if approve:
+            service.approve_wiki(a, key, change, runtime_dir=runtime, selected_at=old)
+        else:
+            service.reject_wiki(a, key, change, "stale", runtime_dir=runtime, selected_at=old)
+    assert service.wiki_vote_progress(key, change, runtime_dir=runtime) == waiting
+    assert waiting["waiting"] == [a] and not waiting["reason"]
+    assert service.approve_wiki(a, key, change, runtime_dir=runtime, selected_at=new)["ready"]
+
+
+@pytest.mark.parametrize("persistent", [False, True])
+def test_directory_sync_failure_does_not_consume_the_last_ready(proposal, monkeypatch, persistent):
+    service, store, a, b, key, change = proposal
+    runtime = store.runtime_dir
+    first = service.approve_wiki(a, key, change, runtime_dir=runtime)
+    sync = os.fsync
+    failures = 0
+
+    def fail_directory(fd):
+        nonlocal failures
+        if stat.S_ISDIR(os.fstat(fd).st_mode) and (persistent or failures == 0):
+            failures += 1
+            raise OSError("directory sync")
+        sync(fd)
+
+    results = []
+    with monkeypatch.context() as patch:
+        patch.setattr(os, "fsync", fail_directory)
+        if persistent:
+            with pytest.raises(OSError, match="directory sync"):
+                service.approve_wiki(b, key, change, runtime_dir=runtime)
+        else:
+            results.append(service.approve_wiki(b, key, change, runtime_dir=runtime))
+    assert failures
+    if persistent:
+        assert service.wiki_vote_progress(key, change, runtime_dir=runtime) == first
+    results.extend(service.approve_wiki(b, key, change, runtime_dir=runtime) for _ in range(2))
+    assert sum(result["ready"] for result in results) == 1
+    assert all(result["status"] == "approved" for result in results)
+
+
+@pytest.mark.parametrize("action", ["approve", "reject"])
+def test_direct_vote_binds_membership_before_waiting_for_the_library(proposal, monkeypatch, action):
+    service, store, a, b, key, change = proposal
+    runtime = store.runtime_dir
+    service.approve_wiki(b, key, change, runtime_dir=runtime)
+    init = WikiCandidates.__init__
+
+    def rejoin_before_lock(*args, **kwargs):
+        init(*args, **kwargs)
+        assert service.remove_library(a, key)["removed"]
+        assert service.select_library(a, key)["first"]
+
+    with monkeypatch.context() as patch:
+        patch.setattr(WikiCandidates, "__init__", rejoin_before_lock)
+        with pytest.raises(NetworkError, match="version-changed"):
+            if action == "approve":
+                service.approve_wiki(a, key, change, runtime_dir=runtime)
+            else:
+                service.reject_wiki(a, key, change, "stale", runtime_dir=runtime)
+    assert service.wiki_vote_progress(key, change, runtime_dir=runtime)["waiting"] == [a]
+    assert service.approve_wiki(a, key, change, runtime_dir=runtime)["ready"]
