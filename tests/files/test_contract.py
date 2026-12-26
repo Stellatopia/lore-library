@@ -227,6 +227,19 @@ def test_every_operation_answers_the_fields_its_contract_declares(tmp_path, monk
                     "rejection": None,
                 }
 
+            def select_library(self, network_id, library_id):
+                return {"network_id": network_id, "library_id": library_id, "first": True, "added": []}
+
+            def list_libraries(self, network_id):
+                return [
+                    {
+                        "network_id": network_id,
+                        "library_id": library_id,
+                        "selected_at": self.network["created_at"],
+                        "is_default": False,
+                    }
+                ]
+
             def get_network(self, network_id):
                 return dict(self.network)
 
@@ -236,6 +249,9 @@ def test_every_operation_answers_the_fields_its_contract_declares(tmp_path, monk
             )
             network = call("createNetwork", "POST", "/v1/networks", json={"name": "attendance"})
             call("listNetworks", "GET", "/v1/networks")
+            memberships = f"/v1/networks/{network['id']}/libraries"
+            call("selectNetworkLibrary", "POST", memberships, json={"library_id": library_id})
+            call("listNetworkLibraries", "GET", memberships)
             call("getNetwork", "GET", f"/v1/networks/{network['id']}")
             call("listNetworkPending", "GET", f"/v1/networks/{network['id']}/pending")
             call("getSourceAdmission", "GET", f"/v1/libraries/{library_id}/sources/example/admission")
