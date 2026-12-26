@@ -25,6 +25,7 @@ class NetworkRuntime:
         status = self.index.status(network_id)
         if self.update_states(rows, status)[(library_id, source_id)] != "indexed":
             self.index.index_source(network_id, library_id, source_id, rows[0])
+        self.index.index_derived(network_id, library_id, source_id, rows[0])
 
     @staticmethod
     def update_states(votes, status):
