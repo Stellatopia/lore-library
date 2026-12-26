@@ -1248,3 +1248,249 @@ def test_graph_verifier_drops_expired_source_with_its_wiki_and_relations(
             )
         # The verifier reuses its one build read and one cache across calls.
         assert verify(documents[0]["file_source"]) is verdicts[documents[0]["file_source"]]
+
+
+def test_stale_build_with_locally_approved_source_stays_out_of_query_and_graph(
+    tmp_path, monkeypatch, network_db, fake_lightrag, model_server, model
+):
+    """A pending source that enters a build while one network is away stays out of answers,
+    references, model input and the graph once the other network selects the library again.
+    Both networks' approval of the same version restores it; a changed body cannot reuse that
+    consent (issues #472 and #474)."""
+    from test_admission import rewritten_source
+    from test_rebuild import (
+        MIXED_PATH,
+        PENDING_NOTES,
+        PENDING_PATH,
+        add_pending_derived_content,
+        add_shared_topic,
+    )
+
+    assert network_db.migrate() == [
+        "0001_network",
+        "0002_network_index",
+        "0003_network_default_upload",
+        "0004_network_source_pending",
+        "0005_network_source_joined_via",
+        "0006_network_source_approval",
+        "0007_network_index_cleanup",
+    ]
+    http_model, _marker = model
+    with prepared_world(tmp_path, monkeypatch) as world:
+        service = NetworkService(network_db.runtime_dsn, world.client.app.state.libraries)
+        library_id = world.libraries["a"]["id"]
+        first = service.create_network("stale-query-a")
+        second = service.create_network("stale-query-b")
+        for network in (first, second):
+            assert service.select_library(network["id"], library_id)["first"] is True
+        add_shared_topic(
+            world.client, library_id, world.sources["a"]["shared-notes.md"], "a"
+        )
+        pending = uploaded(world.client, library_id, "pending-notes.md", PENDING_NOTES.encode())
+        add_pending_derived_content(
+            world.client, library_id, world.sources["a"]["shared-notes.md"], pending
+        )
+        for network in (first, second):
+            added = service.refresh(network["id"])
+            assert [entry["source_id"] for entry in added] == [pending["id"]]
+            assert all(entry["status"] == "pending" for entry in added)
+
+        mapping = service.locate(first["id"], library_id, source_id=pending["id"])
+        assert service.approve(first["id"], library_id, pending["id"], mapping["version"])["status"] == (
+            "approved"
+        )
+        assert service.source_approval(library_id, pending["id"], mapping["version"])["effective"] is False
+
+        # B leaves; A is the only selected network, so the next build takes the locally approved
+        # source and everything derived from it.
+        assert service.remove_library(second["id"], library_id)["removed"] is True
+        assert service.source_approval(library_id, pending["id"], mapping["version"])["effective"] is True
+        client = LightRAGClient(
+            fake_lightrag.url, api_key=LIGHTRAG_KEY, timeout=5, poll_timeout=10, poll_interval=0.01
+        )
+        index = NetworkIndexService(network_db.runtime_dsn, world.client.app.state.libraries, client)
+        report = index.rebuild(first["id"])
+        assert report["status"] == "succeeded", report
+        assert report["generation"] == 1
+        build = index.status(first["id"])
+        pending_raw = next(
+            document
+            for document in build["documents"]
+            if document["kind"] == "raw" and document["source_id"] == pending["id"]
+        )
+        pending_wiki = next(
+            document
+            for document in build["documents"]
+            if document["kind"] == "wiki" and document["path"] == PENDING_PATH
+        )
+        mixed_wiki = next(
+            document
+            for document in build["documents"]
+            if document["kind"] == "wiki" and document["path"] == MIXED_PATH
+        )
+        relations = next(
+            document
+            for document in build["documents"]
+            if document["kind"] == "relations" and document["library_id"] == library_id
+        )
+        shared_source = world.sources["a"]["shared-notes.md"]
+        approved_raw = next(
+            document
+            for document in build["documents"]
+            if document["kind"] == "raw" and document["source_id"] == shared_source["id"]
+        )
+        approved_wiki = next(
+            document
+            for document in build["documents"]
+            if document["kind"] == "wiki" and document["path"] == WIKI_PATH
+        )
+
+        # B selects the library again for the first time. Its automatic approved mapping is not
+        # an explicit vote on the still pending source, so the stale build's source is no longer
+        # effective.
+        assert service.select_library(second["id"], library_id)["first"] is True
+        reshown = service.locate(second["id"], library_id, source_id=pending["id"])
+        assert reshown["status"] == "approved"
+        assert service.source_approval(library_id, pending["id"], mapping["version"]) == {
+            "effective": False,
+            "network_ids": [],
+        }
+
+        query = NetworkQueryService(
+            network_db.runtime_dsn, world.client.app.state.libraries, client, model=http_model
+        )
+        verify = query.graph_verifier(first["id"])
+        assert verify(approved_raw["file_source"]) is True
+        assert verify(approved_wiki["file_source"]) is True
+        for document in (pending_raw, pending_wiki, mixed_wiki, relations):
+            assert verify(document["file_source"]) is False, document["path"]
+
+        pending_chunk = chunk_entry(inserted(fake_lightrag, pending_raw["file_source"]), reference_id="1")
+        wiki_chunk = chunk_entry(inserted(fake_lightrag, pending_wiki["file_source"]), reference_id="2")
+        approved_chunk = chunk_entry(inserted(fake_lightrag, approved_raw["file_source"]), reference_id="3")
+        fake_lightrag.script(
+            {
+                "chunks": [pending_chunk, wiki_chunk, approved_chunk],
+                "references": [],
+                "entities": [
+                    {
+                        "entity_name": "mixed-pending-entity",
+                        "description": "mixed-pending-entity-marker spanning pending and approved",
+                        "file_path": (
+                            f"{pending_raw['file_source']}<SEP>{approved_raw['file_source']}"
+                        ),
+                    }
+                ],
+                "relationships": [],
+            }
+        )
+        model_server.say_answer("answered", "velunara7 的合成盘点结果是 12 箱。[E1]")
+        result = query.ask(first["id"], "velunara7 的合成盘点结果是什么？", today=TODAY)
+        assert result["grounding_status"] == "grounded", result
+        assert result["model_calls"] == 1
+        assert [reference["source_id"] for reference in result["references"]] == [shared_source["id"]]
+        assert all(reference["path"] != pending["path"] for reference in result["references"])
+        check_reference(world, result["references"][0])
+        assert {item["reason"] for item in result["rejected"]} == {"source-not-effective"}
+        assert len(result["rejected"]) == 3
+        prompt = model_prompt(model_server)
+        assert "velunara7 的合成盘点结果是 12 箱。" in prompt
+        for marker in (
+            "zephyr42",
+            PENDING_PATH,
+            PENDING_NOTES.splitlines()[0],
+            pending["id"],
+            pending["path"],
+            "mixed-pending-entity-marker",
+        ):
+            assert marker not in prompt
+
+        # Once both networks explicitly approve this same version, the built content is usable
+        # again, and the rebuilt index, answers, references and graph verification all include it.
+        assert service.approve(second["id"], library_id, pending["id"], mapping["version"])["status"] == (
+            "approved"
+        )
+        assert service.source_approval(library_id, pending["id"], mapping["version"])["effective"] is True
+        report = index.rebuild(first["id"])
+        assert report["status"] == "succeeded", report
+        assert report["generation"] == 2
+        recovered = index.status(first["id"])["documents"]
+        verify = query.graph_verifier(first["id"])
+        assert all(verify(document["file_source"]) for document in recovered)
+        recovered_pending = next(
+            document
+            for document in recovered
+            if document["kind"] == "raw" and document["source_id"] == pending["id"]
+        )
+        recovered_approved = next(
+            document
+            for document in recovered
+            if document["kind"] == "raw" and document["source_id"] == shared_source["id"]
+        )
+        fake_lightrag.script(
+            {
+                "chunks": [
+                    chunk_entry(
+                        inserted(fake_lightrag, recovered_pending["file_source"]), reference_id="1"
+                    ),
+                    chunk_entry(
+                        inserted(fake_lightrag, recovered_approved["file_source"]), reference_id="2"
+                    ),
+                ],
+                "references": [],
+                "entities": [],
+                "relationships": [],
+            }
+        )
+        model_server.say_answer(
+            "answered",
+            "zephyr42 的合成盘点结果是 5 箱，velunara7 的合成盘点结果是 12 箱。[E1][E2]",
+        )
+        recovered_result = query.ask(first["id"], "velunara7 的合成盘点结果是什么？", today=TODAY)
+        assert recovered_result["grounding_status"] == "grounded", recovered_result
+        assert [reference["source_id"] for reference in recovered_result["references"]] == [
+            pending["id"],
+            shared_source["id"],
+        ]
+        assert recovered_result["rejected"] == []
+        recovered_prompt = model_prompt(model_server)
+        assert "zephyr42 的合成盘点结果是 5 箱。" in recovered_prompt
+        assert "velunara7 的合成盘点结果是 12 箱。" in recovered_prompt
+        assert pending["path"] in recovered_prompt
+
+        # A changed body under a historical approval is no longer effective and cannot be shown
+        # from the old build.
+        library = world.client.app.state.libraries.get(library_id)
+        changed_body = "# 待审记录\n\nzephyr42 的合成盘点结果改为 7 箱。\n"
+        library.apply(
+            {pending["path"]: rewritten_source(library, pending["path"], changed_body)},
+            "ingest",
+            "fixture: changed pending body",
+        )
+        assert service.source_approval(library_id, pending["id"], mapping["version"]) == {
+            "effective": False,
+            "network_ids": [],
+        }
+        fake_lightrag.script(
+            {
+                "chunks": [
+                    chunk_entry(
+                        inserted(fake_lightrag, recovered_pending["file_source"]), reference_id="1"
+                    ),
+                    chunk_entry(
+                        inserted(fake_lightrag, recovered_approved["file_source"]), reference_id="2"
+                    ),
+                ],
+                "references": [],
+                "entities": [],
+                "relationships": [],
+            }
+        )
+        model_server.say_answer("answered", "velunara7 的合成盘点结果是 12 箱。[E1]")
+        changed_result = query.ask(first["id"], "velunara7 的合成盘点结果是什么？", today=TODAY)
+        assert changed_result["grounding_status"] == "grounded", changed_result
+        assert [reference["source_id"] for reference in changed_result["references"]] == [
+            shared_source["id"]
+        ]
+        assert "content-mismatch" in {item["reason"] for item in changed_result["rejected"]}
+        assert "zephyr42" not in model_prompt(model_server)
