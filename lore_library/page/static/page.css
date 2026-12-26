@@ -426,6 +426,7 @@ body {
   margin-right: 0.75rem;
 }
 
+.entity-pair,
 .network,
 .pending-source,
 .graph-node {
@@ -443,6 +444,17 @@ body {
 .edge-sources,
 .form-note {
   color: var(--muted);
+}
+
+.entity-sides {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 20rem), 1fr));
+  gap: 1rem;
+  overflow-wrap: anywhere;
+}
+
+.entity-side p {
+  margin: 0 0 0.4rem;
 }
 
 .graph-nodes {
