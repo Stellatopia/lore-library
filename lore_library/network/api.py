@@ -1,4 +1,4 @@
-"""The general JSON API of knowledge networks (issue #503).
+"""The general JSON API of knowledge networks and source admission.
 
 The routes use the same ``NetworkService`` and the same runtime initialization as the knowledge
 network pages, through ``lore_library.network.page_runtime``: no page cookie and no LightRAG
@@ -26,6 +26,8 @@ async def network_api_errors():
     try:
         yield
     except NetworkError as error:
+        if error.reason == "source-not-current":
+            raise Problem("invalid-source-state") from None
         if error.reason in {"invalid-input", "network-not-found"}:
             raise Problem(error.reason, detail=str(error)) from None
         raise Problem("persistence-unavailable") from None
@@ -61,3 +63,17 @@ async def create_network(request: Request):
 async def get_network(request: Request, network_id: str):
     runtime = runtime_of(request)
     return await run_in_threadpool(runtime.service.get_network, network_id)
+
+
+@networks_router.get(ITEM + "/pending", operation_id="listNetworkPending")
+async def list_network_pending(request: Request, network_id: str):
+    network = runtime_of(request).service
+    return {"items": await run_in_threadpool(network.pending_items, network_id)}
+
+
+@networks_router.get(
+    "/v1/libraries/{library_id}/sources/{source_id}/admission", operation_id="getSourceAdmission"
+)
+async def get_source_admission(request: Request, library_id: str, source_id: str):
+    network = runtime_of(request).service
+    return await run_in_threadpool(network.source_admission, library_id, source_id)

@@ -213,6 +213,20 @@ def test_every_operation_answers_the_fields_its_contract_declares(tmp_path, monk
             def list_networks(self):
                 return [dict(self.network)]
 
+            def pending_items(self, network_id):
+                return []
+
+            def source_admission(self, library_id, source_id):
+                return {
+                    "library_id": library_id,
+                    "source_id": source_id,
+                    "version": 1,
+                    "decision": "not_required",
+                    "networks": [],
+                    "pending_network_ids": [],
+                    "rejection": None,
+                }
+
             def get_network(self, network_id):
                 return dict(self.network)
 
@@ -223,6 +237,8 @@ def test_every_operation_answers_the_fields_its_contract_declares(tmp_path, monk
             network = call("createNetwork", "POST", "/v1/networks", json={"name": "attendance"})
             call("listNetworks", "GET", "/v1/networks")
             call("getNetwork", "GET", f"/v1/networks/{network['id']}")
+            call("listNetworkPending", "GET", f"/v1/networks/{network['id']}/pending")
+            call("getSourceAdmission", "GET", f"/v1/libraries/{library_id}/sources/example/admission")
         from test_library_hub_adopt import wiki  # noqa: PLC0415 - the llm-wiki layout helper
 
         wiki(client.app.state.hub.path, "adopted")

@@ -651,6 +651,77 @@ class NetworkService:
         """The mappings of selected libraries that wait for the user's consent."""
         return self.list_mappings(network_id, library_id=library_id, status="pending")
 
+    def pending_items(self, network_id):
+        """Actionable versions of the network's pending originals, without excerpts."""
+        items = []
+        mappings = self.list_pending(network_id)
+        if not mappings:
+            return items
+        with connect_database(self.conninfo) as conn:
+            for mapping in mappings:
+                library_id = mapping["library_id"]
+                try:
+                    library = self.libraries.get(library_id)
+                except LibraryError as error:
+                    if error.reason in ("library-not-found", "library-archived"):
+                        continue
+                    raise
+                with library.locked():
+                    live = self._current_mapped_source(library, mapping)
+                    if live is None:
+                        continue
+                    state = self._approval_state(conn, library_id, live)
+                    if (
+                        state["unregistered"]
+                        or state["rejected"]
+                        or state["effective"]
+                        or mapping["network_id"] not in state["members"]
+                        or mapping["network_id"] in state["accepted"]
+                    ):
+                        continue
+                    items.append({k: mapping[k] for k in ("library_id", "source_id", "version", "filename")})
+        return items
+
+    def source_admission(self, library_id, source_id):
+        """Current personal-library decision and the required networks for that exact original."""
+        library = self.libraries.get(_library_id(library_id))
+        with library.locked(), connect_database(self.conninfo) as conn:
+            live = self._live_source(library, _source_id(source_id))
+            conn.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY")
+            state = self._approval_state(conn, library_id, live)
+            rejection = self._saved_rejection(conn, library_id, source_id) if state["rejected"] else None
+
+        if rejection:
+            decision = "rejected"
+        elif not state["effective"]:
+            decision = "pending"
+        elif state["members"]:
+            decision = "approved"
+        else:
+            decision = "not_required"
+        networks, waiting = [], []
+        accepted = set(state["accepted"])
+        for member in state["members"]:
+            if rejection:
+                status = "rejected" if member == rejection["network_id"] else "closed"
+            elif state["effective"] or member in accepted:
+                status = "approved"
+            else:
+                status = "pending"
+                waiting.append(member)
+            networks.append({"network_id": member, "status": status})
+        return {
+            "library_id": library_id,
+            "source_id": source_id,
+            "version": live["version"],
+            "decision": decision,
+            "networks": networks,
+            "pending_network_ids": waiting,
+            "rejection": {k: rejection[k] for k in ("network_id", "version", "reason")}
+            if rejection
+            else None,
+        }
+
     def reject(self, network_id, library_id, source_id, version, reason):
         """Reject the source ``source_id`` of a selected library at ``version`` with a reason.
 
@@ -927,6 +998,8 @@ class NetworkService:
         return {
             "effective": effective,
             "network_ids": approved if effective else [],
+            "members": members,
+            "accepted": approved if receipt == live or not tracked else voters,
             "voters": voters,
             "unregistered": unregistered,
             "rejected": rejected,

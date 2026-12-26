@@ -1,0 +1,431 @@
+{
+  "openapi": "3.1.0",
+  "info": {
+    "title": "Knowledge network admission reads",
+    "version": "1.0.0"
+  },
+  "paths": {
+    "/v1/networks/{network_id}/pending": {
+      "parameters": [
+        {
+          "name": "network_id",
+          "in": "path",
+          "required": true,
+          "schema": {
+            "type": "string",
+            "description": "The stable UUID of the knowledge network. Text that is not a UUID is 422 invalid-input; a UUID that names no network is 404 network-not-found."
+          },
+          "example": "95c4f9df-1fbe-49d9-8275-f330287cc956"
+        }
+      ],
+      "get": {
+        "operationId": "listNetworkPending",
+        "summary": "List current pending originals for one network",
+        "responses": {
+          "200": {
+            "description": "List current pending originals for one network",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/NetworkPendingList"
+                },
+                "example": {
+                  "items": [
+                    {
+                      "library_id": "4bff7c04-ac7e-4885-aaee-a8cfab747f98",
+                      "source_id": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                      "version": 2,
+                      "filename": "sample.md"
+                    }
+                  ]
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "No knowledge network has this UUID",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                },
+                "example": {
+                  "type": "urn:lorelibrary:problem:network-not-found",
+                  "title": "Network not found",
+                  "status": 404,
+                  "detail": "network-not-found: 3f2504e0-4f89-41d3-9a0c-0305e82c3301"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "The path id is not a UUID",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                },
+                "example": {
+                  "type": "urn:lorelibrary:problem:invalid-input",
+                  "title": "Invalid input",
+                  "status": 422,
+                  "detail": "invalid-input: network_id is not a UUID"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "Unexpected internal failure",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                },
+                "example": {
+                  "type": "urn:lorelibrary:problem:internal-error",
+                  "title": "Unexpected internal failure",
+                  "status": 500
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "The knowledge network storage is not configured or cannot be reached",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                },
+                "examples": {
+                  "unconfigured": {
+                    "value": {
+                      "type": "urn:lorelibrary:problem:persistence-unavailable",
+                      "title": "Persistence unavailable",
+                      "status": 503,
+                      "detail": "knowledge network storage is not configured"
+                    }
+                  },
+                  "unreachable": {
+                    "value": {
+                      "type": "urn:lorelibrary:problem:persistence-unavailable",
+                      "title": "Persistence unavailable",
+                      "status": 503
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/libraries/{library_id}/sources/{source_id}/admission": {
+      "parameters": [
+        {
+          "name": "library_id",
+          "in": "path",
+          "required": true,
+          "schema": {
+            "type": "string"
+          }
+        },
+        {
+          "name": "source_id",
+          "in": "path",
+          "required": true,
+          "schema": {
+            "type": "string"
+          }
+        }
+      ],
+      "get": {
+        "operationId": "getSourceAdmission",
+        "summary": "Read the current approval decision and member progress for an original",
+        "responses": {
+          "200": {
+            "description": "Read the current approval decision and member progress for an original",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SourceAdmission"
+                },
+                "example": {
+                  "library_id": "4bff7c04-ac7e-4885-aaee-a8cfab747f98",
+                  "source_id": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                  "version": 2,
+                  "decision": "pending",
+                  "networks": [
+                    {
+                      "network_id": "95c4f9df-1fbe-49d9-8275-f330287cc956",
+                      "status": "pending"
+                    }
+                  ],
+                  "pending_network_ids": [
+                    "95c4f9df-1fbe-49d9-8275-f330287cc956"
+                  ],
+                  "rejection": null
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Unknown library or source",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                },
+                "example": {
+                  "type": "urn:lorelibrary:problem:source-not-found",
+                  "title": "Source not found",
+                  "status": 404
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "Archived library or non-current original",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                },
+                "example": {
+                  "type": "urn:lorelibrary:problem:invalid-source-state",
+                  "title": "Invalid source state",
+                  "status": 409
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Invalid input",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                },
+                "example": {
+                  "type": "urn:lorelibrary:problem:invalid-input",
+                  "title": "Invalid input",
+                  "status": 422
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "Unexpected internal failure",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                },
+                "example": {
+                  "type": "urn:lorelibrary:problem:internal-error",
+                  "title": "Unexpected internal failure",
+                  "status": 500
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "The knowledge network storage is not configured or cannot be reached",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                },
+                "examples": {
+                  "unconfigured": {
+                    "value": {
+                      "type": "urn:lorelibrary:problem:persistence-unavailable",
+                      "title": "Persistence unavailable",
+                      "status": 503,
+                      "detail": "knowledge network storage is not configured"
+                    }
+                  },
+                  "unreachable": {
+                    "value": {
+                      "type": "urn:lorelibrary:problem:persistence-unavailable",
+                      "title": "Persistence unavailable",
+                      "status": 503
+                    }
+                  }
+                }
+              }
+            }
+          }
+        },
+        "description": "Current approval snapshot. not_required means the valid source needs no network votes. A rejection closes the other members’ tasks and remains available after the rejecting network leaves. This decision does not describe indexing."
+      }
+    }
+  },
+  "components": {
+    "schemas": {
+      "Problem": {
+        "type": "object",
+        "required": [
+          "type",
+          "title",
+          "status"
+        ],
+        "properties": {
+          "type": {
+            "type": "string",
+            "format": "uri-reference"
+          },
+          "title": {
+            "type": "string"
+          },
+          "status": {
+            "type": "integer",
+            "minimum": 400,
+            "maximum": 599
+          },
+          "detail": {
+            "type": "string",
+            "description": "Why the library modules refused: their reason, what they say of it. A request that is not well formed carries none."
+          },
+          "instance": {
+            "type": "string",
+            "format": "uri-reference"
+          }
+        }
+      },
+      "NetworkPendingList": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "items"
+        ],
+        "properties": {
+          "items": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": [
+                "library_id",
+                "source_id",
+                "version",
+                "filename"
+              ],
+              "properties": {
+                "library_id": {
+                  "type": "string"
+                },
+                "source_id": {
+                  "type": "string"
+                },
+                "version": {
+                  "type": "integer",
+                  "minimum": 1
+                },
+                "filename": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                }
+              }
+            }
+          }
+        }
+      },
+      "SourceAdmission": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "library_id",
+          "source_id",
+          "version",
+          "decision",
+          "networks",
+          "pending_network_ids",
+          "rejection"
+        ],
+        "properties": {
+          "library_id": {
+            "type": "string"
+          },
+          "source_id": {
+            "type": "string"
+          },
+          "version": {
+            "type": "integer",
+            "minimum": 1
+          },
+          "decision": {
+            "enum": [
+              "not_required",
+              "pending",
+              "approved",
+              "rejected"
+            ]
+          },
+          "networks": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": [
+                "network_id",
+                "status"
+              ],
+              "properties": {
+                "network_id": {
+                  "type": "string",
+                  "format": "uuid"
+                },
+                "status": {
+                  "enum": [
+                    "approved",
+                    "pending",
+                    "rejected",
+                    "closed"
+                  ]
+                }
+              }
+            }
+          },
+          "pending_network_ids": {
+            "type": "array",
+            "items": {
+              "type": "string",
+              "format": "uuid"
+            }
+          },
+          "rejection": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "type": "object",
+                "additionalProperties": false,
+                "required": [
+                  "network_id",
+                  "version",
+                  "reason"
+                ],
+                "properties": {
+                  "network_id": {
+                    "type": "string",
+                    "format": "uuid"
+                  },
+                  "version": {
+                    "type": "integer",
+                    "minimum": 1
+                  },
+                  "reason": {
+                    "type": "string"
+                  }
+                }
+              }
+            ]
+          }
+        }
+      }
+    }
+  }
+}
