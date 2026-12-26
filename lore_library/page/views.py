@@ -1888,10 +1888,28 @@ def network_page(
         )
         + "\n</section>"
     )
-    approved_rows = [
-        f'<li class="approved-source">{_network_source_details(mapping, labels, "approved")}</li>'
-        for mapping in approved
-    ]
+    update_labels = {
+        "pending_votes": "本网已批准，等待其他知识网批准",
+        "waiting": "已批准，待入索引",
+        "processing": "索引处理中",
+        "indexed": "已入索引",
+        "failed": "索引更新失败",
+    }
+    approved_rows = []
+    for mapping in approved:
+        details = _network_source_details(mapping, labels, "approved")
+        state = mapping.get("index_update")
+        if state:
+            details += f'<p class="source-index-state">{update_labels[state]}</p>'
+            if state in ("waiting", "processing", "failed") and index_error is None:
+                details += (
+                    f'<form method="post" action="{base}/retry-source" class="form">'
+                    f'<input type="hidden" name="library_id" value="{escape(mapping["library_id"])}">'
+                    f'<input type="hidden" name="source_id" value="{escape(mapping["source_id"])}">'
+                    f'<input type="hidden" name="version" value="{escape(mapping["version"])}">'
+                    '<button type="submit">重试此项索引</button></form>'
+                )
+        approved_rows.append(f'<li class="approved-source">{details}</li>')
     approved_section = (
         f'<section class="network-approved">\n<h2>已批准来源（{len(approved_rows)}）</h2>\n'
         + (

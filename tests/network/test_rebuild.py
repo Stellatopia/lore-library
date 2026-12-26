@@ -3108,3 +3108,149 @@ def test_named_text_insert_distinguishes_native_refusals(fake_lightrag, monkeypa
         client.insert_text("synthetic text", "named-source")
     assert failure.value.status == code and isinstance(failure.value, TextInsertRejected) is retryable
     assert not fake_lightrag.inserted
+
+
+def approval_post(files, network, source, action="approve", **fields):
+    return files.post(
+        f"/page/networks/{network}/{action}",
+        data={**source, **fields},
+        headers={"Sec-Fetch-Site": "same-origin"},
+        follow_redirects=False,
+    )
+
+
+@pytest.mark.parametrize("direct", [False, True], ids=["library-A-first", "upload-B-first"])
+def test_page_final_vote_dispatches_once_per_network(incremental, fake_lightrag, direct, monkeypatch):
+    files, index, a, b, lib = incremental
+    if direct:
+        index.network.register_default_upload_library(a, lib)
+        response = files.post(
+            f"/page/networks/{a}/upload",
+            files={"file": ("rain.md", b"Direct rain observations.", "text/markdown")},
+            headers={"Sec-Fetch-Site": "same-origin"},
+            follow_redirects=False,
+        )
+        assert response.status_code == 303, response.text
+    else:
+        uploaded(files, lib, "rain.md", b"Shared rain observations.")
+        assert approval_post(files, a, {}, "refresh").status_code == 303
+    first, last = (b, a) if direct else (a, b)
+    pending = index.network.list_pending(a)[0]
+    source = {k: pending[k] for k in ("library_id", "source_id", "version")}
+    calls = []
+    index_source = index.index_source
+
+    def counted(network_id, *args):
+        calls.append(network_id)
+        return index_source(network_id, *args)
+
+    monkeypatch.setattr(index, "index_source", counted)
+    assert approval_post(files, first, source).status_code == 303
+    partial = files.get(f"/page/networks/{first}").text
+    assert "本网已批准，等待其他知识网批准" in partial and "/retry-source" not in partial
+    assert calls == [] and not fake_lightrag.inserted
+    barrier = threading.Barrier(2)
+
+    def final_vote():
+        barrier.wait(5)
+        return approval_post(files, last, source).status_code
+
+    with ThreadPoolExecutor(2) as workers:
+        votes = [workers.submit(final_vote) for _ in range(2)]
+        assert [vote.result(15) for vote in votes] == [303, 303]
+    assert approval_post(files, first, source).status_code == 303
+    assert sorted(calls) == sorted([a, b])
+    for net in (a, b):
+        assert index.status(net)["latest_build"]["documents_succeeded"] == 1
+        assert "已入索引" in files.get(f"/page/networks/{net}").text
+        assert approval_post(files, net, source, "retry-source").status_code == 303
+    assert sorted(calls) == sorted([a, b])
+    assert len(fake_lightrag.inserted) == 2 and not fake_lightrag.deleted
+
+
+def test_page_retry_one_network_after_restart(incremental, fake_lightrag, monkeypatch):
+    files, index, a, b, lib = incremental
+    old = submit_source(files, index, a, b, lib, "old")
+    index.index_source(*old)
+    item = uploaded(files, lib, "new.md", b"New rainwater report.")
+    source = {"library_id": lib, "source_id": item["id"], "version": item["version"]}
+    assert approval_post(files, a, source).status_code == 303
+    first, second = sorted([a, b])
+    # The first new submission is accepted. The next poll times out once; the other target succeeds.
+    fake_lightrag.block_track = "insert_0002"
+    track = fake_lightrag._track
+
+    def unavailable_once(request, track_id):
+        if track_id == "insert_0002":
+            monkeypatch.setattr(fake_lightrag, "_track", track)
+            fake_lightrag._send(request, 503, {"detail": "poll interruption"})
+        else:
+            track(request, track_id)
+
+    monkeypatch.setattr(fake_lightrag, "_track", unavailable_once)
+    with ThreadPoolExecutor(1) as worker:
+        vote = worker.submit(approval_post, files, b, source)
+        try:
+            assert fake_lightrag.track_entered.wait(5)
+            assert index.network.source_approval(lib, item["id"], item["version"])["effective"]
+            assert "索引处理中" in files.get(f"/page/networks/{first}").text
+            assert "已批准，待入索引" in files.get(f"/page/networks/{second}").text
+            query = NetworkQueryService(index.conninfo, index.libraries, index.lightrag)
+            materials = query.materials(a, "rainwater")
+            assert [d.excerpt["source_id"] for _, d in materials["evidence"]] == [old[2]]
+        finally:
+            fake_lightrag.release_track.set()
+        assert vote.result(10).status_code == 303
+    restarted = NetworkIndexService(index.conninfo, index.libraries, index.lightrag)
+    files.app.state.network = NetworkRuntime(restarted.network, restarted)
+    assert "索引更新失败" in files.get(f"/page/networks/{first}").text
+    assert "已入索引" in files.get(f"/page/networks/{second}").text
+    votes = [restarted.network.locate(n, lib, source_id=item["id"]) for n in (a, b)]
+    assert all(v["status"] == "approved" for v in votes)
+    attempts = list(fake_lightrag.inserted)
+    assert len(attempts) == 3
+    assert approval_post(files, first, source, "retry-source").status_code == 303
+    assert "已入索引" in files.get(f"/page/networks/{first}").text
+    assert [restarted.network.locate(n, lib, source_id=item["id"]) for n in (a, b)] == votes
+    assert fake_lightrag.inserted == attempts and fake_lightrag.deleted == []
+
+
+@pytest.mark.parametrize("refusal", ["rejected", "rollback"])
+def test_page_failed_final_vote_never_dispatches(incremental, network_db, fake_lightrag, refusal):
+    files, index, a, b, lib = incremental
+    item = uploaded(files, lib, "no.md", b"Unreleased observations.")
+    source = {"library_id": lib, "source_id": item["id"], "version": item["version"]}
+    assert approval_post(files, a, source).status_code == 303
+    if refusal == "rollback":
+        with network_db.admin_connect() as conn:
+            conn.execute("""CREATE FUNCTION deny_release() RETURNS trigger LANGUAGE plpgsql AS $$
+                BEGIN RAISE EXCEPTION 'commit refused'; END $$""")
+            conn.execute("""CREATE CONSTRAINT TRIGGER deny_release AFTER UPDATE ON network_source_activation
+                DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION deny_release()""")
+        assert approval_post(files, b, source).status_code >= 500
+    else:
+        assert approval_post(files, b, source, "reject", reason="wrong version").status_code == 303
+        assert approval_post(files, b, source).status_code >= 400
+    assert not index.network.source_approval(lib, item["id"], item["version"])["effective"]
+    assert not fake_lightrag.inserted
+    for net in (a, b):
+        assert index.status(net)["latest_build"] is None
+        assert approval_post(files, net, source, "retry-source").status_code >= 400
+
+
+def test_page_reopens_unstarted_updates_after_release(incremental, fake_lightrag):
+    files, index, a, b, lib = incremental
+    item = uploaded(files, lib, "waiting.md", b"Unstarted release.")
+    source = {"library_id": lib, "source_id": item["id"], "version": item["version"]}
+    # No remote client at dispatch time. The committed votes still identify the exact work after restart.
+    files.app.state.network = NetworkRuntime(index.network, None, "LightRAG 未配置")
+    for network in (a, b):
+        assert approval_post(files, network, source).status_code == 303
+    assert not fake_lightrag.inserted
+    restarted = NetworkIndexService(index.conninfo, index.libraries, index.lightrag)
+    files.app.state.network = NetworkRuntime(restarted.network, restarted)
+    assert "已批准，待入索引" in files.get(f"/page/networks/{a}").text
+    assert approval_post(files, a, source, "retry-source").status_code == 303
+    assert len(fake_lightrag.inserted) == 1
+    assert "已入索引" in files.get(f"/page/networks/{a}").text
+    assert "已批准，待入索引" in files.get(f"/page/networks/{b}").text
