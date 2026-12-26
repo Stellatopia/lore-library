@@ -69,7 +69,11 @@ from lore_library.frontmatter import FrontmatterError
 from lore_library.library_disk import ARTICLE_CATEGORIES, RAW_TYPES, valid_name
 from lore_library.library_git import LibraryError
 from lore_library.network import graph as network_graph
-from lore_library.network.entity_decisions_store import EntityDecisionStore
+from lore_library.network.entity_decisions_store import (
+    EntityDecisionStore,
+    pair_key,
+    review_state,
+)
 from lore_library.network.lightrag import LightRAGError
 from lore_library.network.page_runtime import NetworkRuntime
 from lore_library.network.query import NetworkQueryService
@@ -1662,6 +1666,15 @@ def network_page_data(runtime, hub, network_id):
     # Source verification needs the local collector only, even when no engine is configured.
     index = runtime.index or NetworkIndexService(runtime.service.conninfo, runtime.service.libraries, None)
     pairs = EntityDecisionStore(index).review(network_id, [item["id"] for item in active])
+    if pairs is not None:
+        pairs = [
+            {
+                **pair,
+                "key": pair_key(pair["left"]["mention"], pair["right"]["mention"]),
+                "state": review_state(pair),
+            }
+            for pair in pairs
+        ]
     selected_ids = {item["library_id"] for item in selected_records}
     choices = [
         {"id": record["id"], "title": record.get("title") or record["name"], "name": record["name"]}
@@ -1825,6 +1838,27 @@ async def network_refresh_page(request: Request, network_id: str):
     if runtime is None:
         return network_unavailable()
     await run_in_threadpool(runtime.service.refresh, network_id)
+    return RedirectResponse(f"/page/networks/{network_id}", status_code=303)
+
+
+@pages.post("/page/networks/{network_id}/entity-pairs/{action}")
+async def network_entity_pair_page(request: Request, network_id: str, action: str):
+    runtime = await run_in_threadpool(network_runtime, request)
+    if runtime is None:
+        return network_unavailable()
+    if action not in ("same", "different", "aliases", "withdraw"):
+        raise Problem("path-not-found")
+    form = await form_text(request)
+    index = runtime.index or NetworkIndexService(runtime.service.conninfo, runtime.service.libraries, None)
+    await run_in_threadpool(
+        EntityDecisionStore(index).act,
+        network_id,
+        form.get("pair") or "",
+        action,
+        expected=form.get("state") or "",
+        left_alias=form.get("left_alias"),
+        right_alias=form.get("right_alias"),
+    )
     return RedirectResponse(f"/page/networks/{network_id}", status_code=303)
 
 

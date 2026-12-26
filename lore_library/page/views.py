@@ -1693,6 +1693,58 @@ def _entity_pairs(pairs, labels, offsets):
     )
 
 
+def _entity_action_hidden(pair):
+    return (
+        f'<input type="hidden" name="pair" value="{escape(pair["key"])}">\n'
+        f'<input type="hidden" name="state" value="{escape(pair["state"])}">\n'
+    )
+
+
+def _entity_actions(pairs, network_id):
+    if not pairs:
+        return ""
+    base = f"/page/networks/{escape(network_id)}/entity-pairs"
+    articles = []
+    for pair in pairs:
+        hidden = _entity_action_hidden(pair)
+        left, right = pair["left"]["alias"], pair["right"]["alias"]
+        buttons = []
+        if not (pair["decision"] == "same" and pair["source"] == "user"):
+            buttons.append(
+                f'<form method="post" action="{base}/same" class="entity-action">\n{hidden}'
+                '<button type="submit">确认同一</button>\n</form>'
+            )
+        if not (pair["decision"] == "different" and pair["source"] == "user"):
+            buttons.append(
+                f'<form method="post" action="{base}/different" class="entity-action">\n{hidden}'
+                '<button type="submit">确认不同</button>\n</form>'
+            )
+        buttons.append(
+            f'<form method="post" action="{base}/aliases" class="entity-action">\n{hidden}'
+            "<label>左侧显示名 "
+            f'<input type="text" name="left_alias" value="{escape(left)}" required></label>\n'
+            "<label>右侧显示名 "
+            f'<input type="text" name="right_alias" value="{escape(right)}" required></label>\n'
+            '<button type="submit">保存显示名</button>\n</form>'
+        )
+        if (pair["decision"], pair["source"]) != ("pending", "user"):
+            buttons.append(
+                f'<form method="post" action="{base}/withdraw" class="entity-action">\n{hidden}'
+                '<button type="submit">撤销决定</button>\n</form>'
+            )
+        articles.append(
+            '<article class="entity-action-row">'
+            f"<h3>{escape(left)} / {escape(right)}</h3>"
+            f"{''.join(buttons)}</article>"
+        )
+    return (
+        '<section class="entity-actions"><h2>实体操作</h2>'
+        '<p class="form-note">确认只作用于当前知识网；保存显示名不改变决定，也不按文字合并实体。</p>'
+        + "".join(articles)
+        + "</section>"
+    )
+
+
 def network_page(
     network,
     labels,
@@ -1803,6 +1855,7 @@ def network_page(
         f"{libraries_listing}\n{add_library}\n{refresh}\n</section>\n"
         f"{pending_section}\n"
         f"{_entity_pairs(pairs, labels, offsets)}\n"
+        f"{_entity_actions(pairs, network_id)}\n"
         '<section class="network-index">\n<h2>索引更新</h2>\n'
         f"{_network_index_summary(status, index_error)}\n{rebuild}\n</section>"
     )
