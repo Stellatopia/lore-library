@@ -12,10 +12,10 @@
 
 ```sh
 uv run pytest -q -n 0 tests/network/test_rebuild.py -k concurrent
-uv run pytest -q -s -n 0 tests/network/probe_rebuild_558.py
+uv run pytest -q -s -n 0 tests/network/test_rebuild_558.py
 ```
 
-第二条是单独运行的取证脚本。在该基线返回 1，两个全票反例保留失败断言，其余七项通过。
+第二条只跑本卡的取证用例。在该基线返回 1，两个全票反例保留失败断言，其余七项通过。
 单独复现第一例可在第二条后加 `-k approve-snapshot`。保存标准输出后提取以 `TRACE558 ` 开头的 JSON 行。
 每行有阶段、两网构建与收据、成员和审批、查询逐项判定、原文引用、HTTP 调用计数及替身文档。
 每条引用均按个人库原文字节复算 SHA-256，并逐行对照引文。只有查询实际采用的来源计入可见集合。
