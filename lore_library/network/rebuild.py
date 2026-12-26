@@ -289,6 +289,15 @@ class NetworkIndexService:
                 "ORDER BY network_id FOR SHARE",
                 (library_id,),
             )
+            if item is not None and snapshot is None:
+                # A removal has no approving vote. Revalidate the complete replacement
+                # under the same membership lock as publication, including all live votes.
+                mappings = self.network.list_mappings(network, library_id=library_id, status="approved")
+                items = self.library_items(library_id, mappings)
+                if item.kind == "raw" or item not in items or any(i.source_id == source_id for i in items):
+                    raise NetworkError("derived-item-changed", item.path)
+                yield item.text
+                return
             current = conn.execute(
                 "SELECT recorded_at FROM public.network_source WHERE network_id = %s AND library_id = %s "
                 "AND source_id = %s",
@@ -498,23 +507,32 @@ class NetworkIndexService:
         ).fetchall()
         for row in rows:
             previous = _document(row)
+            started = time.monotonic()
             try:
-                self._delete_remote(previous)
+                self._check_cleanup_identity(published["network_id"], published["generation"], previous)
+                self._delete_remote(previous, verify_named=True)
             except LightRAGError as error:
-                self._record_cleanup_failure(previous, str(error), None)
+                self._record_cleanup_failure(previous, str(error), round((time.monotonic() - started) * 1000))
                 raise
-            with conn.transaction():
-                removed = conn.execute(
-                    "UPDATE public.network_index_document SET deleted_at = now(), cleanup_error = NULL "
-                    "WHERE build_id = %s AND item_key = %s AND deleted_at IS NULL",
-                    (previous["build_id"], previous["item_key"]),
-                ).rowcount
-                if removed:
-                    conn.execute(
-                        "UPDATE public.network_index_build SET documents_total = documents_total - 1 "
-                        "WHERE id = %s",
-                        (previous["build_id"],),
-                    )
+            self._retire_document(conn, previous, started)
+
+    @staticmethod
+    def _retire_document(conn, doc, started):
+        # A replaced receipt was already withdrawn from the success count at publication.
+        # A source removed outright still counts until the remote deletion is confirmed.
+        with conn.transaction():
+            row = conn.execute(
+                "UPDATE public.network_index_document SET deleted_at = now(), cleanup_error = NULL, "
+                "cleanup_ms = %s WHERE build_id = %s AND item_key = %s AND deleted_at IS NULL "
+                "RETURNING status",
+                (round((time.monotonic() - started) * 1000), doc["build_id"], doc["item_key"]),
+            ).fetchone()
+            if row:
+                conn.execute(
+                    "UPDATE public.network_index_build SET documents_total = documents_total - 1, "
+                    "documents_succeeded = documents_succeeded - %s WHERE id = %s",
+                    (int(row[0] == "processed"), doc["build_id"]),
+                )
 
     @staticmethod
     @contextmanager
@@ -532,7 +550,7 @@ class NetworkIndexService:
 
     @staticmethod
     def _reserve_item(conn, network, key, snapshot, item):
-        library_id, source_id = snapshot["library_id"], snapshot["source_id"]
+        library_id = item.library_id if item else snapshot["library_id"]
         build = conn.execute(
             "SELECT id, generation, status FROM public.network_index_build "
             "WHERE network_id = %s ORDER BY generation DESC LIMIT 1",
@@ -548,8 +566,6 @@ class NetworkIndexService:
             ).fetchone()
         if build[2] != "succeeded":
             raise NetworkError("index-paused", "a manual rebuild must succeed first")
-        digest, path, kind = snapshot["content_sha256"], snapshot["path"], "raw"
-        version = snapshot["version"]
         if item:
             kind, path, source_id = item.kind, item.path, None
             digest, version = hashlib.sha256(item.text.encode()).hexdigest(), "derived"
@@ -563,6 +579,8 @@ class NetworkIndexService:
             ).fetchone()
             key = stored[0] if stored else f"{item.item_key}:{uuid4()}"
         else:
+            digest, path, kind = snapshot["content_sha256"], snapshot["path"], "raw"
+            source_id, version = snapshot["source_id"], snapshot["version"]
             # Keep earlier receipts for ownership checks. A new membership may start a fresh
             # remote identity only after cleanup confirms deletion of every previous raw copy.
             previous = conn.execute(
@@ -810,6 +828,108 @@ class NetworkIndexService:
             except (LightRAGError, NetworkError, LibraryError, psycopg.Error):
                 logging.getLogger(__name__).exception("Incremental update failed for network %s", target)
 
+    def cleanup_source(self, result: dict) -> list[str]:
+        """Retry a committed remove/expire result. Never replay an old list of remote IDs."""
+        library_id = result["library_id"]
+        source_id = result["source"]["id"]
+        library = self.libraries.get(library_id)
+        try:
+            if library.record(source_id)["status"] == "current":
+                return []
+        except LibraryError as error:
+            if error.reason != "source-not-found":
+                raise
+        paths = set(result["affected_articles"]) | set(result["deleted_articles"])
+        # Expiry may find an article already marked for recompilation by a previous expiry.
+        for record in library.articles():
+            sources = record["frontmatter"].get("sources")
+            if isinstance(sources, list) and result["source"]["path"] in sources:
+                paths.add(record["path"])
+        with connect_database(self.conninfo) as conn:
+            targets = conn.execute(
+                "SELECT network_id FROM public.network_library WHERE library_id = %s", (library_id,)
+            ).fetchall()
+        failures = []
+        for (network,) in targets:
+            try:
+                self._clean_source_in_network(network, library, library_id, source_id, paths, failures)
+            except (LibraryError, NetworkError, psycopg.Error) as error:
+                failures.append(f"{network}: 索引清理未完成 ({type(error).__name__})")
+        return failures
+
+    def _clean_source_in_network(self, network, library, library_id, source_id, paths, failures):
+        status = self.status(network)
+        documents = [
+            d
+            for d in status["documents"]
+            if not d["deleted_at"]
+            and d["library_id"] == library_id
+            and (
+                d["source_id"] == source_id
+                or d["kind"] == "relations"
+                or (d["kind"] == "wiki" and d["path"] in paths)
+            )
+        ]
+        if not documents:
+            return
+        if status["state"] != "ready":
+            raise NetworkError("index-paused")
+        mappings = self.network.list_mappings(network, library_id=library_id, status="approved")
+        source = next((m for m in mappings if m["source_id"] == source_id), None)
+        if not source:
+            if any(doc["source_id"] == source_id for doc in documents):
+                raise NetworkError("source-not-mapped")
+            return
+        revision = library.revision()
+        items, skipped = [], []
+        self._collect_library(library_id, mappings, items, skipped)
+        if any(item.source_id == source_id for item in items):
+            return
+        current = {(i.kind, i.path): i for i in items if i.kind != "raw"}
+        uncertain = {
+            s["path"]
+            for s in skipped
+            if s["reason"]
+            in ("unreadable_article", "unreadable_source", "invalid_relation_row", "citation_check_failed")
+        }
+        for doc in documents:
+            item = current.get((doc["kind"], doc["path"]))
+            if item and hashlib.sha256(item.text.encode()).hexdigest() == doc["content_sha256"]:
+                continue
+            started = time.monotonic()
+            try:
+                self._check_cleanup_identity(network, status["generation"], doc, source)
+                if library.revision() != revision:
+                    raise NetworkError("library-changed")
+                if doc["path"] in uncertain or (uncertain and doc["kind"] == "relations"):
+                    raise NetworkError("unverified-library-content")
+                if item:
+                    self._index_item(network, library_id, source_id, None, item)
+                else:
+                    self._delete_remote(doc, verify_named=True, revision=revision)
+                    with connect_database(self.conninfo) as conn:
+                        self._retire_document(conn, doc, started)
+            except (LightRAGError, NetworkError, LibraryError) as error:
+                self._record_cleanup_failure(doc, str(error), round((time.monotonic() - started) * 1000))
+                failures.append(f"{network}: {doc['path']} 索引清理未完成 ({error})")
+
+    @staticmethod
+    def _check_cleanup_identity(network, generation, doc, source=None):
+        kind, key = doc["kind"], doc["item_key"]
+        raw = kind == "raw"
+        base = f"{kind}:{doc['library_id']}:{source['source_id'] if raw else doc['path']}"
+        version = source["version"] if raw else "derived"
+        name = file_source(network, f"{key}:{version}:{doc['content_sha256']}", generation)
+        if (
+            doc["network_id"] != str(network)
+            or doc["generation"] != generation
+            or (raw and (doc["path"] != source["path"] or doc["content_sha256"] != source["content_sha256"]))
+            or (key != base and not key.startswith(base + ":"))
+            or doc["file_source"] not in (file_source(network, key, generation), name)
+            or (doc["status"] == "processed" and (not doc["track_id"] or not doc["document_id"]))
+        ):
+            raise LightRAGError("source cleanup cannot prove document ownership")
+
     def remove_library(self, network_id, library_id, *, on_activated=None):
         """Remove the library from the network, then clean up its index documents there.
 
@@ -951,10 +1071,10 @@ class NetworkIndexService:
                 raise LightRAGError("two LightRAG tracks claim the same filename")
         return listed or saved, listed is not None
 
-    def _delete_remote(self, document):
+    def _delete_remote(self, document, *, verify_named=False, revision=None):
         track_id = document["track_id"]
         name = document["file_source"]
-        incremental = name != file_source(
+        incremental = verify_named or name != file_source(
             document["network_id"], document["item_key"], document["generation"]
         )
         expected = {"file_source": name, "header": index_header(name)} if incremental else {}
@@ -967,6 +1087,8 @@ class NetworkIndexService:
                 ).fetchone()[0]
             saved = track_id or (attempt or {}).get("receipt")
             track_id, listed = self._locate_track(name, saved)
+            if verify_named and saved and track_id != saved:
+                raise LightRAGError("LightRAG ownership changed since publication")
         documents = self.lightrag.track_status(track_id, **expected) if track_id else []
         if not documents:
             if incremental:
@@ -997,6 +1119,14 @@ class NetworkIndexService:
                     )
 
                 expected["on_started"] = remember_delete
+            # Track lookup can take long enough for a reinstatement or a re-selection.
+            if revision is not None:
+                self._require_current_build(conn, document["network_id"], UUID(document["build_id"]))
+                if self.libraries.get(document["library_id"]).revision() != revision:
+                    raise LightRAGError("library changed during cleanup")
+                # A busy response does not start deletion. Retry via cleanup_source so a
+                # reinstatement or ownership change cannot be missed between DELETEs.
+                expected["retry_busy"] = False
             self.lightrag.delete_document(actual, track_id=track_id, **expected)
 
     def _mark_deleted(self, document, cleanup_ms=None):

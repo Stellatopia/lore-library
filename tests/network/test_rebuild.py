@@ -3882,7 +3882,10 @@ def test_reselect_uses_a_new_receipt_only_after_confirmed_cleanup(
 
 
 @pytest.mark.parametrize("basis", ["initial-selection", "manual-votes"])
-def test_reinstatement_keeps_only_current_members_admission(incremental, fake_lightrag, network_db, basis):
+@pytest.mark.parametrize("busy", [False, True])
+def test_reinstatement_keeps_only_current_members_admission(
+    incremental, fake_lightrag, network_db, basis, busy
+):
     files, index, a, b, lib = incremental
     service = index.network
     if basis == "initial-selection":
@@ -3897,7 +3900,10 @@ def test_reinstatement_keeps_only_current_members_admission(incremental, fake_li
             assert approval_post(files, net, vote).status_code == 303
     url = f"{COLLECTION}/{lib}/sources/{raw['id']}"
     assert service.source_approval(*key)["effective"]
+    if busy:
+        fake_lightrag.busy_delete_responses = 2
     assert files.post(url + "/expire", json={"reason": "season ended"}).status_code == 200
+    assert len(fake_lightrag.deleted) == (0 if busy else 2)
     c = service.create_network("joined in winter")["id"]
     assert approval_post(files, c, {"library_id": lib}, "libraries").status_code == 303
     assert service.locate(c, lib, source_id=raw["id"]) is None
@@ -3917,10 +3923,16 @@ def test_reinstatement_keeps_only_current_members_admission(incremental, fake_li
     assert progress == {"total": 3, "waiting": ["joined in winter"]}
     assert approval_post(files, c, vote).status_code == 303
     assert service.source_approval(*key) == {"effective": True, "network_ids": sorted([a, b, c])}
-    assert len(fake_lightrag.inserted) == len(before) + 1
+    if busy:
+        assert len(fake_lightrag.inserted) == len(before) + 1
+    else:
+        assert len(fake_lightrag.inserted) == len(before) + 3
     assert files.post(url + "/reinstate", json={}).status_code == 409
     assert approval_post(files, c, vote).status_code == 303
-    assert len(fake_lightrag.inserted) == len(before) + 1
+    if busy:
+        assert len(fake_lightrag.inserted) == len(before) + 1
+    else:
+        assert len(fake_lightrag.inserted) == len(before) + 3
     with network_db.admin_connect() as conn:
         manual = dict(
             conn.execute(
@@ -4008,3 +4020,207 @@ def test_reinstate_checks_extracted_positions_and_the_original(incremental, fake
     assert len(fake_lightrag.inserted) == (2 if change == "same" else 0)
     for net in (a, b):
         assert [m["source_id"] for m in index.network.list_pending(net)] == [second["id"]]
+
+
+@pytest.mark.parametrize("action", ["expire", "remove"])
+def test_invalidated_source_cleans_both_networks_and_preserves_other_relations(
+    incremental, fake_lightrag, action
+):
+    files, index, a, b, lib = incremental
+    library = index.libraries.get(lib)
+    for title in ("north", "south"):
+        _, _, sid, snapshot = submit_source(files, index, a, b, lib, title)
+        if title == "north":
+            removed = sid
+        path = snapshot["path"]
+        apply_article(
+            library,
+            f"wiki/topics/{title}.md",
+            title,
+            article_body(title, f"{title} rainfall.[^k1]", [path]),
+            [path],
+            citations=[("k1", f"Measure {title} rainwater.", path)],
+            relations=[
+                dict(
+                    subject=title,
+                    subject_type="place",
+                    verb="has",
+                    object="rain",
+                    object_type="event",
+                    evidence="k1",
+                )
+            ],
+        )
+    for network in (a, b):
+        index.update_selected(index.network.list_mappings(network))
+    assert len(fake_lightrag.docs) == 10
+    kept = {key for key, doc in fake_lightrag.docs.items() if "north" not in doc["text"]}
+    assert len(kept) == 4
+
+    response = files.post(f"{COLLECTION}/{lib}/sources/{removed}/{action}", json={})
+    assert response.status_code == 200, response.text
+    assert len(fake_lightrag.docs) == 6, response.json()
+    assert kept <= fake_lightrag.docs.keys()
+    assert len(fake_lightrag.deleted) == 6
+    assert all("north" not in d["text"] for d in fake_lightrag.docs.values())
+    for network in (a, b):
+        result = index.status(network)
+        assert result["state"] == "ready" and result["generation"] == 1
+        docs = [d for d in result["documents"] if not d["deleted_at"]]
+        assert result["latest_build"]["documents_succeeded"] == result["latest_build"]["documents_total"] == 3
+        assert sorted(d["kind"] for d in docs) == ["raw", "relations", "wiki"]
+        summary = next(d for d in docs if d["kind"] == "relations")
+        assert "south has rain" in fake_lightrag.docs[summary["document_id"]]["text"]
+
+
+@pytest.mark.parametrize("reinstate", [False, True])
+def test_invalidated_source_retries_only_unconfirmed_copy_unless_reinstated(
+    incremental, fake_lightrag, reinstate
+):
+    files, index, a, b, lib = incremental
+    first = submit_source(files, index, a, b, lib, "first")
+    other = submit_source(files, index, a, b, lib, "other")
+    for network in (a, b):
+        index.update_selected(index.network.list_mappings(network))
+    failed = index.index_source(*first)
+    remote = fake_lightrag.docs[failed["document_id"]]
+    original = remote["text"]
+    remote["text"] = "unrelated document with the same filename"
+    url = f"{COLLECTION}/{lib}/sources/{first[2]}"
+    response = files.post(url + "/expire", json={})
+    assert response.status_code == 200
+    result = response.json()
+    assert len(result["warnings"]) == 1 and a in result["warnings"][0]
+    assert len(fake_lightrag.deleted) == 1 and failed["document_id"] in fake_lightrag.docs
+    doc = next(d for d in index.status(a)["documents"] if d["source_id"] == first[2])
+    assert doc["cleanup_error"] and doc["cleanup_ms"] >= 0 and not doc["deleted_at"]
+    remote["text"] = original
+    query = NetworkQueryService(index.conninfo, index.libraries, index.lightrag)
+    for member in (a, b):
+        docs = index.status(member)["documents"]
+        fake_lightrag.script_query(
+            {
+                "chunks": [
+                    {
+                        "file_path": d["file_source"],
+                        "content": library_text["text"],
+                        "chunk_id": d["item_key"],
+                    }
+                    for d in docs
+                    if (library_text := fake_lightrag.docs.get(d["document_id"]))
+                ]
+            }
+        )
+        assert [e.excerpt["source_id"] for _, e in query.materials(member, "rain")["evidence"]] == [other[2]]
+    assert len(fake_lightrag.inserted) == 4
+    if reinstate:
+        assert files.post(url + "/reinstate", json={}).status_code == 200
+        # Only the network whose deletion succeeded needs a replacement.
+        (replacement,) = [
+            d for d in index.status(b)["documents"] if not d["deleted_at"] and d["source_id"] == first[2]
+        ]
+        assert fake_lightrag.inserted[-1]["doc_id"] == replacement["document_id"]
+    restarted = NetworkIndexService(index.conninfo, index.libraries, index.lightrag)
+    assert restarted.cleanup_source(result) == []
+    assert restarted.cleanup_source(result) == []
+    assert (failed["document_id"] in fake_lightrag.docs) is reinstate
+    assert len(fake_lightrag.deleted) == (1 if reinstate else 2)
+    assert len(fake_lightrag.inserted) == (5 if reinstate else 4)
+
+
+def test_invalidated_source_rechecks_reinstatement_after_track_lookup(
+    incremental, fake_lightrag, monkeypatch
+):
+    files, index, a, b, lib = incremental
+    args = submit_source(files, index, a, b, lib, "back-again")
+    doc = index.index_source(*args)
+    url = f"{COLLECTION}/{lib}/sources/{args[2]}"
+    lookup = index.lightrag.track_status
+
+    def restore(track_id, **kwargs):
+        result = lookup(track_id, **kwargs)
+        monkeypatch.setattr(index.lightrag, "track_status", lookup)
+        assert files.post(url + "/reinstate", json={}).status_code == 200
+        return result
+
+    monkeypatch.setattr(index.lightrag, "track_status", restore)
+    expired = files.post(url + "/expire", json={})
+    assert expired.status_code == 200 and expired.json()["warnings"]
+    assert not fake_lightrag.deleted
+    assert doc["document_id"] in fake_lightrag.docs
+    verify = NetworkQueryService(index.conninfo, index.libraries, index.lightrag).graph_verifier(a)
+    assert verify(doc["file_source"])
+
+
+@pytest.mark.parametrize("replay", [False, True])
+def test_invalidated_source_busy_must_not_delete_reinstated_copy(
+    incremental, fake_lightrag, monkeypatch, replay
+):
+    files, index, a, b, lib = incremental
+    x = index.index_source(*submit_source(files, index, a, b, lib, "xret"))
+    y = index.index_source(*submit_source(files, index, a, b, lib, "ykept"))
+    query = NetworkQueryService(index.conninfo, index.libraries, index.lightrag)
+    url = f"{COLLECTION}/{lib}/sources/{x['source_id']}"
+
+    def evidence():
+        return {e.excerpt["source_id"] for _, e in query.materials(a, "rainwater")["evidence"]}
+
+    if replay:
+        fake_lightrag.fail_delete = True
+        result = files.post(url + "/expire", json={}).json()
+        assert result["warnings"] and evidence() == {y["source_id"]}
+        fake_lightrag.fail_delete = False
+
+    fake_lightrag.busy_delete_responses = 1
+    request = index.lightrag._request
+    deletes = []
+
+    def reinstate_after_busy(method, path, *args, **kwargs):
+        response = request(method, path, *args, **kwargs)
+        if method == "DELETE":
+            deletes.append(response["status"])
+            if response["status"] == "busy":
+                assert evidence() == {y["source_id"]}
+                assert files.post(url + "/reinstate", json={}).status_code == 200
+                assert query.graph_verifier(a)(x["file_source"])
+        return response
+
+    # The DELETE holds the track lock. Commit reinstatement during busy, then dispatch
+    # its index work once the DELETE has returned and released the lock.
+    releases = []
+    update = index.update_activated
+    monkeypatch.setattr(index, "update_activated", releases.append)
+    monkeypatch.setattr(index.lightrag, "_request", reinstate_after_busy)
+    if replay:
+        warnings = index.cleanup_source(result)
+    else:
+        result = files.post(url + "/expire", json={}).json()
+        warnings = result["warnings"]
+    assert deletes == ["busy"]
+    assert warnings and index.cleanup_source(result) == []
+    assert set(fake_lightrag.docs) == {x["document_id"], y["document_id"]}
+    assert evidence() == {x["source_id"], y["source_id"]}
+    assert all(d["deleted_at"] is None for d in index.status(a)["documents"])
+    (release,) = releases
+    update(release)
+    (other,) = index.status(b)["documents"]
+    assert other["source_id"] == x["source_id"]
+    assert index.cleanup_source(result) == [] and deletes == ["busy"]
+    assert set(fake_lightrag.docs) == {x["document_id"], y["document_id"], other["document_id"]}
+
+
+def test_invalidated_source_busy_replay_checks_owner_before_deleting(incremental, fake_lightrag):
+    files, index, a, b, lib = incremental
+    x = index.index_source(*submit_source(files, index, a, b, lib, "xret"))
+    y = index.index_source(*submit_source(files, index, a, b, lib, "ykept"))
+    fake_lightrag.busy_delete_responses = 1
+    result = files.post(f"{COLLECTION}/{lib}/sources/{x['source_id']}/expire", json={}).json()
+    assert result["warnings"] and not fake_lightrag.deleted
+
+    remote = fake_lightrag.docs[x["document_id"]]
+    remote["file_source"] = y["file_source"]
+    assert index.cleanup_source(result) and not fake_lightrag.deleted
+    remote["file_source"] = x["file_source"]
+    assert index.cleanup_source(result) == []
+    assert fake_lightrag.deleted == [x["document_id"]]
+    assert set(fake_lightrag.docs) == {y["document_id"]}
