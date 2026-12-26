@@ -75,6 +75,7 @@ from lore_library.network import graph as network_graph
 from lore_library.network.lightrag import LightRAGError
 from lore_library.network.page_runtime import NETWORK_DATABASE_VARIABLE, network_runtime
 from lore_library.network.query import NetworkQueryService
+from lore_library.network.rebuild import RELATIONS_FILE
 from lore_library.network.service import NetworkError
 from lore_library.page import home_scope, render, views
 from lore_library.problems import Problem
@@ -1886,6 +1887,45 @@ def wiki_review(request, service, library_id, change_id=None, network_id=None):
     return batch, progress, names
 
 
+def wiki_release_states(runtime, review, library_id):
+    """The released commit and, per network, each batch item's index document (issue #544).
+
+    Only non-deleted derived documents of this library count as live: a removed article whose
+    recorded copy still stands reads as waiting for removal, never as served. A network whose
+    index is unavailable is left out; the other networks still report.
+    """
+    batch, progress, _names = review
+    published = batch.get("published")
+    if not published:
+        return None
+    networks = {}
+    if runtime is not None and runtime.index is not None:
+        for member in progress["selected_at"]:
+            try:
+                documents = runtime.index.status(member)["documents"]
+            except NetworkError:
+                continue
+            live = {
+                (doc["kind"], doc["path"]): doc
+                for doc in documents
+                if doc["library_id"] == library_id and doc["kind"] != "raw" and not doc["deleted_at"]
+            }
+            states = []
+            for item in batch["items"]:
+                doc = live.pop(("wiki", item["path"]), None)
+                if doc is not None and (doc["status"] != "processed" or doc["error"] or doc["cleanup_error"]):
+                    states.append({"path": item["path"], "action": item["action"], "doc": doc})
+                elif doc is None or item["action"] == "remove":
+                    states.append({"path": item["path"], "action": item["action"], "doc": doc})
+                else:
+                    states.append({"path": item["path"], "action": item["action"], "state": "unchanged"})
+            relations = live.pop(("relations", RELATIONS_FILE), None)
+            if relations is not None:
+                states.append({"path": RELATIONS_FILE, "action": "update", "doc": relations})
+            networks[member] = states
+    return {"published": published, "networks": networks}
+
+
 @pages.get("/page/libraries/{library_id}/wiki-changes/{change_id}")
 @pages.get("/page/networks/{network_id}/libraries/{library_id}/wiki-changes/{change_id}")
 async def wiki_review_page(
@@ -1912,12 +1952,33 @@ async def wiki_review_page(
         and selected_at != review[1]["selected_at"][network_id]
     ):
         raise NetworkError("version-changed", "stale library selection")
+    runtime = await run_in_threadpool(network_runtime, request)
+    release = await run_in_threadpool(wiki_release_states, runtime, review, library_id)
     item = None
     if path is not None:
         item = next((item for item in review[0]["items"] if item["path"] == path), None)
         if item is None:
             raise Problem("wiki-not-found")
-    return html(views.wiki_review_page(review, network_id, item))
+    return html(views.wiki_review_page(review, network_id, item, release))
+
+
+@pages.post("/page/networks/{network_id}/wiki-sync")
+async def wiki_sync_page(request: Request, network_id: str):
+    """Retry the release sync of one network; items that already match are never resubmitted."""
+    runtime = await run_in_threadpool(network_runtime, request)
+    if runtime is None:
+        return network_unavailable()
+    if runtime.index is None:
+        return _lightrag_unavailable()
+    form = await form_text(request)
+    library_id = form.get("library_id") or ""
+    change_id = form.get("change_id") or ""
+    await run_in_threadpool(runtime.service.get_network, network_id)
+    try:
+        await run_in_threadpool(runtime.index.sync_wiki_release, network_id, library_id)
+    except NetworkError as error:
+        return network_problem_response(error)
+    return RedirectResponse(f"/page/libraries/{library_id}/wiki-changes/{change_id}", status_code=303)
 
 
 @pages.get("/page/networks/{network_id}")
