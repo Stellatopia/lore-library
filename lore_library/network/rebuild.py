@@ -28,8 +28,8 @@ rejected whole instead of being shown with its kept sources only. A source the b
 recorded is still refused as untrusted, so the whole response is refused only for material the
 build does not know at all.
 
-The service is on-demand only: no watcher, timer, incremental sync, entity conflict resolution or
-second graph is maintained.
+Single-source updates reuse the readable generation and publish an approved raw document only
+after LightRAG processing and a second approval check. Both update paths run on demand.
 
 Only documents of libraries currently selected in the network form the usable set of the latest
 build: documents of a library removed from the network stay recorded, with their track and
@@ -48,6 +48,7 @@ import hashlib
 import json
 import posixpath
 import time
+from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import UTC
 from uuid import UUID, uuid4
@@ -57,8 +58,14 @@ from psycopg.types.json import Jsonb
 from lore_library.citations import parse_article, verify_article
 from lore_library.config import connect_database
 from lore_library.library_disk import LibraryError
-from lore_library.network.lightrag import LightRAGError
-from lore_library.network.service import NetworkError, NetworkService, _library_id
+from lore_library.network.lightrag import LightRAGError, TextInsertRejected, named_document_id
+from lore_library.network.service import (
+    SNAPSHOT_FIELDS,
+    NetworkError,
+    NetworkService,
+    _library_id,
+    _lock_library_membership,
+)
 
 RELATIONS_FILE = "lore/relations.jsonl"
 CHUNK_SEPARATOR = "<SEP>"
@@ -73,7 +80,7 @@ DOCUMENT_COLUMNS = (
     "content_sha256, file_source, track_id, document_id, status, error, deleted_at, "
     "cleanup_error, cleanup_ms"
 )
-MUTABLE_DOCUMENT_FIELDS = frozenset({"track_id", "document_id", "status", "error"})
+MUTABLE_DOCUMENT_FIELDS = frozenset({"track_id", "document_id", "status", "error", "incremental_attempt"})
 
 
 @dataclass(frozen=True)
@@ -115,6 +122,23 @@ def strip_index_header(text, file_source_name):
     """``text`` without the synthetic header of ``file_source_name``, for readback comparison."""
     header = index_header(file_source_name)
     return text[len(header) :] if isinstance(text, str) and text.startswith(header) else text
+
+
+def _raw_text(library, source_id, expected_digest):
+    try:
+        body = library.source(source_id)
+    except LibraryError:
+        raise NetworkError("source-unverified", "source body cannot be read") from None
+    digest = hashlib.sha256(body).hexdigest()
+    if digest != expected_digest:
+        raise NetworkError("source-unverified", "source content digest differs from the approved mapping")
+    try:
+        text = body.decode("utf-8")
+    except UnicodeDecodeError:
+        raise NetworkError("source-unverified", "source body is not UTF-8") from None
+    if not text.strip():
+        raise NetworkError("source-unverified", "source body is empty")
+    return text
 
 
 def _instant(value):
@@ -247,6 +271,231 @@ class NetworkIndexService:
         }
 
     # -- build and rebuild --------------------------------------------------------------------
+
+    @contextmanager
+    def _approved_write(self, conn, network, library_id, source_id, snapshot):
+        library = self.libraries.get(library_id)
+        with library.locked(), conn.transaction():
+            if not conn.execute(
+                "SELECT 1 FROM public.network WHERE id = %s FOR UPDATE", (network,)
+            ).fetchone():
+                raise NetworkError("network-not-found", str(network))
+            _lock_library_membership(conn, library_id)
+            conn.execute(
+                "SELECT network_id FROM public.network_library WHERE library_id = %s "
+                "ORDER BY network_id FOR SHARE",
+                (library_id,),
+            )
+            current = conn.execute(
+                "SELECT recorded_at FROM public.network_source WHERE network_id = %s AND library_id = %s "
+                "AND source_id = %s",
+                (network, library_id, source_id),
+            ).fetchone()
+            if current is None or snapshot.get("recorded_at") != _instant(current[0]):
+                raise NetworkError("source-not-approved", source_id)
+            live = self.network._live_source(library, source_id)
+            if any(
+                field not in snapshot
+                or type(snapshot[field]) is not type(live[field])
+                or snapshot[field] != live[field]
+                for field in SNAPSHOT_FIELDS
+            ):
+                raise NetworkError("source-changed", source_id)
+            state = self.network._approval_state(conn, library_id, live)
+            if str(network) not in state["network_ids"]:
+                raise NetworkError("source-not-approved", source_id)
+            yield _raw_text(library, source_id, live["content_sha256"])
+
+    def index_source(self, network_id, library_id, source_id, snapshot):
+        """Append one raw source using the target network's approved mapping as its snapshot."""
+        network = network_uuid(network_id)
+        if not isinstance(snapshot, dict) or (
+            snapshot.get("network_id"),
+            snapshot.get("library_id"),
+            snapshot.get("source_id"),
+            snapshot.get("status"),
+        ) != (str(network), library_id, source_id, "approved"):
+            raise NetworkError("invalid-approval-snapshot", "expected this network's approved source mapping")
+        snapshot = snapshot.copy()
+        key = f"raw:{library_id}:{source_id}"
+        with connect_database(self.conninfo) as conn:
+            conn.autocommit = True
+            # Serialize retries of this item across processes; readers and membership changes
+            # never take this session lock. Closing the connection releases it after a crash.
+            conn.execute("SELECT pg_advisory_lock(hashtextextended(%s, 467))", (f"{network}:{key}",))
+            with self._approved_write(conn, network, library_id, source_id, snapshot):
+                build_id, doc, fresh = self._reserve_raw(conn, network, key, snapshot)
+                name = doc["file_source"]
+                if doc["status"] == "processed":
+                    if doc["document_id"] != named_document_id(name) or not doc["track_id"]:
+                        raise LightRAGError("recorded document identity does not match the indexed source")
+                    self._check_remote_owner(conn, name, doc["track_id"], doc["document_id"])
+                    return doc
+            with conn.transaction():
+                # Retain the database locks against simultaneous cleanup until the track is
+                # durable. Release the library lock before any HTTP call so its readers can run.
+                with self._approved_write(conn, network, library_id, source_id, snapshot) as text:
+                    self._require_current_build(conn, network, build_id)
+                header = index_header(name)
+                attempt = doc["incremental_attempt"]
+                track = doc["track_id"] or (attempt or {}).get("receipt")
+                listed = False
+                if not fresh:
+                    track, listed = self._locate_track(name, track)
+                if (attempt or {}).get("deleting"):
+                    if track and track != attempt["deleting"]:
+                        raise LightRAGError("LightRAG track changed during deletion")
+                    remaining = self.lightrag.track_status(
+                        attempt["deleting"], file_source=name, header=header
+                    )
+                    if listed and not remaining:
+                        raise LightRAGError("LightRAG lists the document but its deletion track is empty")
+                    if remaining:
+                        # The acknowledged deletion stalled. Finish the identity-checked cleanup
+                        # before submitting anything else under this filename.
+                        self._delete_remote(dict(doc, track_id=attempt["deleting"]))
+                    track, attempt = None, None
+                if not track:
+                    if attempt is not None:
+                        raise LightRAGError("LightRAG submission is not yet visible")
+                    # Commit intent independently before POST. Even a lost response or a
+                    # crash before its receipt is recorded must not lead to another upload.
+                    self._mark_document(build_id, key, track_id=None, incremental_attempt=Jsonb({}))
+                    try:
+                        track = self.lightrag.insert_text(indexed_text(text, name), name)
+                    except TextInsertRejected as error:
+                        self._mark_document(build_id, key, incremental_attempt=None, error=str(error))
+                        raise
+                    conn.execute(
+                        "UPDATE public.network_index_document SET incremental_attempt = %s "
+                        "WHERE build_id = %s AND item_key = %s",
+                        (Jsonb({"receipt": track}), build_id, key),
+                    )
+
+            def remember_verified_track():
+                # The list (or POST response) alone cannot attest the track. Store it only
+                # after polling returns the matching row, before waiting for processing.
+                with conn.transaction():
+                    self._check_remote_owner(conn, name, track, named_document_id(name))
+                    conn.execute(
+                        "UPDATE public.network_index_document SET track_id = %s "
+                        "WHERE build_id = %s AND item_key = %s AND status = 'pending' AND deleted_at IS NULL",
+                        (track, build_id, key),
+                    )
+
+            result = self.lightrag.wait_processed(
+                track, file_source=name, header=header, on_verified=remember_verified_track
+            )
+            if result["status"] != "processed":
+                # Remove only this failed attempt. The durable pending row lets a retry find an
+                # accepted upload even when a submission or deletion response was lost.
+                with conn.transaction():
+                    self._check_remote_owner(conn, name, track, result["document_id"])
+                    self._require_current_build(conn, network, build_id)
+                self._delete_remote(dict(doc, track_id=track, document_id=result["document_id"]))
+                self._mark_document(
+                    build_id, key, track_id=None, incremental_attempt=None, error=result["error"]
+                )
+                raise LightRAGError(result["error"] or "document processing failed")
+            with self._approved_write(conn, network, library_id, source_id, snapshot):
+                self._require_current_build(conn, network, build_id)
+                self._check_remote_owner(conn, name, track, result["document_id"])
+                row = conn.execute(
+                    "UPDATE public.network_index_document SET status = 'processed', "
+                    "track_id = %s, document_id = %s, incremental_attempt = NULL, error = NULL "
+                    "WHERE build_id = %s AND item_key = %s AND status = 'pending' AND deleted_at IS NULL "
+                    f"RETURNING {DOCUMENT_COLUMNS}",
+                    (track, result["document_id"], build_id, key),
+                ).fetchone()
+                if row is None:
+                    raise NetworkError("index-document-changed", source_id)
+                conn.execute(
+                    "UPDATE public.network_index_build SET documents_succeeded = documents_succeeded + 1 "
+                    "WHERE id = %s",
+                    (build_id,),
+                )
+                return _document(row)
+
+    @staticmethod
+    def _reserve_raw(conn, network, key, snapshot):
+        library_id, source_id = snapshot["library_id"], snapshot["source_id"]
+        build = conn.execute(
+            "SELECT id, generation, status FROM public.network_index_build "
+            "WHERE network_id = %s ORDER BY generation DESC LIMIT 1",
+            (network,),
+        ).fetchone()
+        if build is None:
+            # Start with an empty readable set. A pending item is never query evidence.
+            build = conn.execute(
+                "INSERT INTO public.network_index_build "
+                "(id, network_id, generation, status, finished_at) "
+                "VALUES (%s, %s, 1, 'succeeded', now()) RETURNING id, generation, status",
+                (uuid4(), network),
+            ).fetchone()
+        if build[2] != "succeeded":
+            raise NetworkError("index-paused", "a manual rebuild must succeed first")
+        name = file_source(network, f"{key}:{snapshot['version']}:{snapshot['content_sha256']}", build[1])
+        fresh = conn.execute(
+            "INSERT INTO public.network_index_document "
+            "(build_id, network_id, generation, item_key, kind, "
+            "library_id, source_id, path, content_sha256, file_source, status) "
+            "VALUES (%s, %s, %s, %s, 'raw', %s, %s, %s, %s, %s, 'pending') "
+            "ON CONFLICT (build_id, item_key) DO NOTHING RETURNING item_key",
+            (
+                build[0],
+                network,
+                build[1],
+                key,
+                library_id,
+                source_id,
+                snapshot["path"],
+                snapshot["content_sha256"],
+                name,
+            ),
+        ).fetchone()
+        if fresh:
+            conn.execute(
+                "UPDATE public.network_index_build SET documents_total = documents_total + 1 WHERE id = %s",
+                (build[0],),
+            )
+        row = conn.execute(
+            f"SELECT {DOCUMENT_COLUMNS}, incremental_attempt FROM public.network_index_document "
+            "WHERE build_id = %s AND item_key = %s",
+            (build[0], key),
+        ).fetchone()
+        doc = _document(row)
+        if (
+            doc["deleted_at"]
+            or doc["content_sha256"] != snapshot["content_sha256"]
+            or doc["path"] != snapshot["path"]
+        ):
+            raise NetworkError("index-document-changed", source_id)
+        if doc["file_source"] not in (name, file_source(network, key, build[1])):
+            raise NetworkError("index-document-changed", source_id)
+        if doc["status"] != "processed":
+            doc["incremental_attempt"] = row[-1]
+        return build[0], doc, bool(fresh)
+
+    @staticmethod
+    def _check_remote_owner(conn, name, track_id, document_id):
+        # Across connections, the same remote track cannot be claimed for two local items.
+        conn.execute("SELECT pg_advisory_xact_lock(hashtextextended(%s, 4671))", (track_id,))
+        if conn.execute(
+            "SELECT 1 FROM public.network_index_document WHERE file_source <> %s "
+            "AND (track_id = %s OR document_id = %s) LIMIT 1",
+            (name, track_id, document_id),
+        ).fetchone():
+            raise LightRAGError("LightRAG identity is already recorded for another item")
+
+    @staticmethod
+    def _require_current_build(conn, network, build_id):
+        row = conn.execute(
+            "SELECT id, status FROM public.network_index_build WHERE network_id = %s "
+            "ORDER BY generation DESC LIMIT 1",
+            (network,),
+        ).fetchone()
+        if row != (build_id, "succeeded"):
+            raise NetworkError("index-paused", "the readable generation changed")
 
     def rebuild(self, network_id):
         """Build or rebuild the network index and return the recorded build report."""
@@ -461,9 +710,7 @@ class NetworkIndexService:
             started = time.monotonic()
             error = None
             try:
-                if document["track_id"] is not None or document["document_id"] is not None:
-                    self._delete_remote(document)
-                # Never submitted to LightRAG: nothing remote to delete.
+                self._delete_remote(document)
             except LightRAGError as failure:
                 error = str(failure)
             elapsed = round((time.monotonic() - started) * 1000)
@@ -516,9 +763,6 @@ class NetworkIndexService:
     def _delete_documents(self, documents):
         errors = []
         for document in documents:
-            if document["track_id"] is None and document["document_id"] is None:
-                self._mark_deleted(document)
-                continue
             try:
                 self._delete_remote(document)
             except LightRAGError as error:
@@ -527,12 +771,39 @@ class NetworkIndexService:
                 self._mark_deleted(document)
         return errors
 
+    def _locate_track(self, name, saved):
+        listed = self.lightrag.find_track(name, index_header(name))
+        if listed and saved and listed != saved:
+            if any(row["file_path"] == name for row in self.lightrag.track_status(saved)):
+                raise LightRAGError("two LightRAG tracks claim the same filename")
+        return listed or saved, listed is not None
+
     def _delete_remote(self, document):
         track_id = document["track_id"]
-        if not track_id:
-            raise LightRAGError("track id is missing")
-        documents = self.lightrag.track_status(track_id)
+        name = document["file_source"]
+        incremental = name != file_source(
+            document["network_id"], document["item_key"], document["generation"]
+        )
+        expected = {"file_source": name, "header": index_header(name)} if incremental else {}
+        if incremental:
+            with connect_database(self.conninfo) as conn:
+                attempt = conn.execute(
+                    "SELECT incremental_attempt FROM public.network_index_document "
+                    "WHERE build_id = %s AND item_key = %s",
+                    (document["build_id"], document["item_key"]),
+                ).fetchone()[0]
+            saved = track_id or (attempt or {}).get("receipt")
+            track_id, listed = self._locate_track(name, saved)
+        documents = self.lightrag.track_status(track_id, **expected) if track_id else []
         if not documents:
+            if incremental:
+                if attempt is None and not track_id and not document["document_id"]:
+                    return  # The submission was never started or its failed attempt was cleaned.
+                if not listed and track_id and (attempt or {}).get("deleting") == track_id:
+                    return  # The verified DELETE was acknowledged before its track vanished.
+                raise LightRAGError("LightRAG submission or deletion cannot yet be confirmed")
+            if not track_id and document["document_id"]:
+                raise LightRAGError("track id is missing")
             return
         if len(documents) > 1:
             raise LightRAGError("track holds more than one document")
@@ -541,7 +812,19 @@ class NetworkIndexService:
         actual = documents[0]["id"]
         if document["document_id"] is not None and document["document_id"] != actual:
             raise LightRAGError("document id does not match the recorded id")
-        self.lightrag.delete_document(actual, track_id=track_id)
+        with connect_database(self.conninfo) as conn, conn.transaction():
+            self._check_remote_owner(conn, name, track_id, actual)
+            if incremental:
+
+                def remember_delete():
+                    self._mark_document(
+                        document["build_id"],
+                        document["item_key"],
+                        incremental_attempt=Jsonb({"receipt": track_id, "deleting": track_id}),
+                    )
+
+                expected["on_started"] = remember_delete
+            self.lightrag.delete_document(actual, track_id=track_id, **expected)
 
     def _mark_deleted(self, document, cleanup_ms=None):
         with connect_database(self.conninfo) as conn, conn.transaction():
@@ -613,21 +896,13 @@ class NetworkIndexService:
                 skip_unverified(mapping, f"source status is {record['status']}")
                 continue
             try:
-                body = library.source(mapping["source_id"])
-            except LibraryError:
-                skip_unverified(mapping, "source body cannot be read")
-                continue
-            digest = hashlib.sha256(body).hexdigest()
-            if digest != mapping["content_sha256"] or digest != record["content_sha256"]:
-                skip_unverified(mapping, "source content digest differs from the approved mapping")
-                continue
-            try:
-                text = body.decode("utf-8")
-            except UnicodeDecodeError:
-                skip_unverified(mapping, "source body is not UTF-8")
-                continue
-            if not text.strip():
-                skip_unverified(mapping, "source body is empty")
+                if record["content_sha256"] != mapping["content_sha256"]:
+                    raise NetworkError(
+                        "source-unverified", "source content digest differs from the approved mapping"
+                    )
+                text = _raw_text(library, mapping["source_id"], mapping["content_sha256"])
+            except NetworkError as error:
+                skip_unverified(mapping, error.detail)
                 continue
             approved_by_path[mapping["path"]] = mapping
             approved_by_source[mapping["source_id"]] = mapping
@@ -839,7 +1114,6 @@ class NetworkIndexService:
                     (build[0],),
                 ).fetchall()
             ]
-        selected = set(selected)
         by_source = {document["file_source"]: document for document in documents}
         response = self.lightrag.query_data(query, mode=mode, top_k=top_k)
         # The membership can change while the remote call is in flight (issue #463): the removed
@@ -847,6 +1121,15 @@ class NetworkIndexService:
         # removed library are never delivered as fresh ones.
         with connect_database(self.conninfo) as conn:
             selected = set(_selected_libraries(conn, network))
+            pending = {
+                row[0]
+                for row in conn.execute(
+                    "SELECT file_source FROM public.network_index_document WHERE build_id = %s "
+                    "AND status IN ('pending', 'processed') AND deleted_at IS NULL",
+                    (build[0],),
+                )
+                if row[0] not in by_source
+            }
         removed = {
             document["file_source"] for document in documents if document["library_id"] not in selected
         }
@@ -874,6 +1157,16 @@ class NetworkIndexService:
                 if not isinstance(entry, dict):
                     raise NetworkError("index-untrusted", f"LightRAG returned a malformed {section} item")
                 sources = _entry_file_sources(entry, chunk_sources)
+                if pending.intersection(sources) and all(s in pending or s in by_source for s in sources):
+                    rejected.append(
+                        {
+                            "section": section,
+                            "index": index,
+                            "reason": "document-pending",
+                            "file_paths": sources,
+                        }
+                    )
+                    continue
                 documents = [by_source.get(source) for source in sources]
                 if not documents or any(document is None for document in documents):
                     raise NetworkError(

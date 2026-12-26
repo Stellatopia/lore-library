@@ -35,6 +35,8 @@ from lore_library.app import create_app
 from lore_library.config import FILES
 from lore_library.files_relations import relations_bytes
 from lore_library.network.lightrag import LightRAGClient, LightRAGError
+from lore_library.network.page_runtime import NetworkRuntime
+from lore_library.network.query import NetworkQueryService
 from lore_library.network.rebuild import NetworkIndexService, index_header, strip_index_header
 from lore_library.network.service import NetworkError, NetworkService
 
@@ -153,6 +155,9 @@ class FakeLightRAG:
         self.process_after = 1
         self.delay = 0.0
         self.fail_next_insert = False
+        self.block_track = None
+        self.track_entered = threading.Event()
+        self.release_track = threading.Event()
         self.graph_nodes = []
         self.graph_edges = []
         self.graph_truncated = False
@@ -237,6 +242,12 @@ class FakeLightRAG:
         return json.loads(request.rfile.read(length).decode("utf-8")) if length else {}
 
     def handle(self, request, method):
+        if self.block_track and request.path.startswith("/documents/track_status/"):
+            if request.path.endswith("/" + self.block_track):
+                self.track_entered.set()
+                if not self.release_track.wait(12):
+                    self._send(request, 503, {"detail": "test barrier timed out"})
+                    return
         if self.delay:
             time.sleep(self.delay)
         with self.lock:
@@ -248,6 +259,26 @@ class FakeLightRAG:
             path = request.path.split("?", 1)[0]
             if method == "POST" and path == "/documents/text":
                 self._insert(request)
+            elif method == "POST" and path == "/documents/paginated":
+                params = self._body(request)
+                page, size = params["page"], params["page_size"]
+                docs = list(self.docs.values())
+                self._send(
+                    request,
+                    200,
+                    {
+                        "documents": [
+                            {
+                                "id": d["id"],
+                                "file_path": d["file_source"],
+                                "track_id": d["track_id"],
+                                "content_summary": d["text"][:100],
+                            }
+                            for d in docs[(page - 1) * size : page * size]
+                        ],
+                        "pagination": {"page": page, "has_next": len(docs) > page * size},
+                    },
+                )
             elif method == "GET" and path.startswith("/documents/track_status/"):
                 self._track(request, unquote(path.rsplit("/", 1)[-1]))
             elif method == "GET" and path == "/graphs":
@@ -783,6 +814,7 @@ def test_rejection_keeps_a_source_out_of_reselection_and_later_networks(
         "0006_network_source_approval",
         "0007_network_index_cleanup",
         "0008_network_source_rejection",
+        "0009_incremental_submission",
     ]
     with prepared_world(tmp_path, monkeypatch) as world:
         service, network, index, _pending, _marker = prepare_network(world, network_db, fake_lightrag)
@@ -851,6 +883,7 @@ def test_rebuild_indexes_approved_content_skips_unapproved_and_does_not_duplicat
         "0006_network_source_approval",
         "0007_network_index_cleanup",
         "0008_network_source_rejection",
+        "0009_incremental_submission",
     ]
     with prepared_world(tmp_path, monkeypatch) as world:
         service, network, index, pending, _marker = prepare_network(world, network_db, fake_lightrag)
@@ -1053,6 +1086,7 @@ def test_identical_content_across_libraries_and_generations_is_marked_unique(
         "0006_network_source_approval",
         "0007_network_index_cleanup",
         "0008_network_source_rejection",
+        "0009_incremental_submission",
     ]
     with prepared_world(tmp_path, monkeypatch) as world:
         _service, network, index, _pending, _marker = prepare_network(world, network_db, fake_lightrag)
@@ -1113,6 +1147,7 @@ def test_mid_build_failure_reports_failed_cleans_partial_and_pauses_queries(
         "0006_network_source_approval",
         "0007_network_index_cleanup",
         "0008_network_source_rejection",
+        "0009_incremental_submission",
     ]
     with prepared_world(tmp_path, monkeypatch) as world:
         _service, network, index, _pending, _marker = prepare_network(world, network_db, fake_lightrag)
@@ -1178,6 +1213,7 @@ def test_failed_cleanup_keeps_index_paused_and_next_rebuild_removes_leftovers(
         "0006_network_source_approval",
         "0007_network_index_cleanup",
         "0008_network_source_rejection",
+        "0009_incremental_submission",
     ]
     with prepared_world(tmp_path, monkeypatch) as world:
         _service, network, index, _pending, _marker = prepare_network(world, network_db, fake_lightrag)
@@ -1216,6 +1252,7 @@ def test_source_supersedes_lists_and_see_also_are_filtered(tmp_path, monkeypatch
         "0006_network_source_approval",
         "0007_network_index_cleanup",
         "0008_network_source_rejection",
+        "0009_incremental_submission",
     ]
     with prepared_world(tmp_path, monkeypatch) as world:
         _service, network, index, pending, _marker = prepare_network(world, network_db, fake_lightrag)
@@ -1347,6 +1384,7 @@ def test_unverified_approved_sources_are_skipped_with_derived_content(
         "0006_network_source_approval",
         "0007_network_index_cleanup",
         "0008_network_source_rejection",
+        "0009_incremental_submission",
     ]
     with prepared_world(tmp_path, monkeypatch) as world:
         _service, network, index, pending, _marker = prepare_network(world, network_db, fake_lightrag)
@@ -1421,6 +1459,7 @@ def test_query_without_build_and_insert_failure_are_reported_and_paused(
         "0006_network_source_approval",
         "0007_network_index_cleanup",
         "0008_network_source_rejection",
+        "0009_incremental_submission",
     ]
     with prepared_world(tmp_path, monkeypatch) as world:
         _service, network, index, _pending, _marker = prepare_network(world, network_db, fake_lightrag)
@@ -1472,6 +1511,7 @@ def test_removing_library_excludes_its_documents_and_keeps_cleanup_identity(
         "0006_network_source_approval",
         "0007_network_index_cleanup",
         "0008_network_source_rejection",
+        "0009_incremental_submission",
     ]
     with prepared_world(tmp_path, monkeypatch) as world:
         service, network, index, _pending, _marker = prepare_network(world, network_db, fake_lightrag)
@@ -1578,6 +1618,7 @@ def test_query_during_cleanup_keeps_kept_items_and_rejects_removed_and_mixed_one
         "0006_network_source_approval",
         "0007_network_index_cleanup",
         "0008_network_source_rejection",
+        "0009_incremental_submission",
     ]
     with prepared_world(tmp_path, monkeypatch) as world:
         service, network, index, _pending, _marker = prepare_network(world, network_db, fake_lightrag)
@@ -1679,6 +1720,7 @@ def test_query_discards_material_removed_while_the_remote_call_was_in_flight(
         "0006_network_source_approval",
         "0007_network_index_cleanup",
         "0008_network_source_rejection",
+        "0009_incremental_submission",
     ]
     with prepared_world(tmp_path, monkeypatch) as world:
         service, network, index, _pending, _marker = prepare_network(world, network_db, fake_lightrag)
@@ -1766,6 +1808,7 @@ def test_removing_own_default_upload_library_is_refused_with_index_unchanged(
         "0006_network_source_approval",
         "0007_network_index_cleanup",
         "0008_network_source_rejection",
+        "0009_incremental_submission",
     ]
     with prepared_world(tmp_path, monkeypatch) as world:
         service, network, index, _pending, _marker = prepare_network(world, network_db, fake_lightrag)
@@ -1843,6 +1886,7 @@ def test_removing_library_is_refused_while_rebuild_is_running(
         "0006_network_source_approval",
         "0007_network_index_cleanup",
         "0008_network_source_rejection",
+        "0009_incremental_submission",
     ]
     with prepared_world(tmp_path, monkeypatch) as world:
         service, network, index, _pending, _marker = prepare_network(world, network_db, fake_lightrag)
@@ -1898,6 +1942,7 @@ def test_rebuild_collected_before_removal_drops_removed_library(
         "0006_network_source_approval",
         "0007_network_index_cleanup",
         "0008_network_source_rejection",
+        "0009_incremental_submission",
     ]
     with prepared_world(tmp_path, monkeypatch) as world:
         service, network, index, _pending, _marker = prepare_network(world, network_db, fake_lightrag)
@@ -1963,6 +2008,7 @@ def test_archived_selected_library_refuses_rebuild(tmp_path, monkeypatch, networ
         "0006_network_source_approval",
         "0007_network_index_cleanup",
         "0008_network_source_rejection",
+        "0009_incremental_submission",
     ]
     with prepared_world(tmp_path, monkeypatch) as world:
         _service, network, index, _pending, _marker = prepare_network(world, network_db, fake_lightrag)
@@ -1997,6 +2043,7 @@ MIGRATIONS = [
     "0006_network_source_approval",
     "0007_network_index_cleanup",
     "0008_network_source_rejection",
+    "0009_incremental_submission",
 ]
 
 
@@ -2450,3 +2497,614 @@ def test_lightrag_client_errors_timeout_and_configuration(fake_lightrag, tmp_pat
     )
     from_env.insert_text("environment key", "flat-name-env")
     assert fake_lightrag.seen_keys == {TEST_KEY}
+
+
+@pytest.fixture
+def incremental(tmp_path, network_db, fake_lightrag):
+    network_db.migrate()
+    root = tmp_path / "incremental"
+    root.mkdir()
+    with TestClient(
+        create_app(storage=FILES, library_root=root, runtime_dir=tmp_path / "runtime"),
+        base_url="http://127.0.0.1",
+    ) as files:
+        remote = LightRAGClient(fake_lightrag.url, api_key=TEST_KEY, poll_interval=0.01, timeout=10)
+        index = NetworkIndexService(network_db.runtime_dsn, files.app.state.libraries, remote)
+        service = index.network
+        files.app.state.network = NetworkRuntime(service, index)
+        a, b = (service.create_network(name)["id"] for name in ("first", "second"))
+        lib = created_library(files, "observations")["id"]
+        for member in (a, b):
+            service.select_library(member, lib)
+        yield files, index, a, b, lib
+
+
+def submit_source(files, index, a, b, lib, title):
+    source = uploaded(files, lib, title + ".md", f"# Rain\n\nMeasure {title} rainwater.\n".encode())
+    key = (lib, source["id"], source["version"])
+    snapshot = index.network.approve(a, *key)
+    index.network.approve(b, *key)
+    return a, lib, source["id"], snapshot
+
+
+@pytest.mark.parametrize("seed_with_rebuild", [False, True], ids=["bootstrap", "existing-build"])
+def test_incremental_keeps_old_evidence_and_graph_during_processing(
+    incremental, fake_lightrag, seed_with_rebuild
+):
+    files, index, a, b, lib = incremental
+    old = submit_source(files, index, a, b, lib, "older")
+    if seed_with_rebuild:
+        assert index.rebuild(a)["status"] == "succeeded"
+    old_doc = index.index_source(*old)
+    new = submit_source(files, index, a, b, lib, "newer")
+    query = NetworkQueryService(index.conninfo, index.libraries, index.lightrag)
+    fake_lightrag.block_track = "insert_0002"
+    with ThreadPoolExecutor(2) as workers:
+        writing = workers.submit(index.index_source, *new)
+        try:
+            assert fake_lightrag.track_entered.wait(5)
+            duplicate = workers.submit(index.index_source, *new)
+            assert index.status(a)["state"] == "ready"
+            assert index.query(a, "rainwater")["documents"] == [
+                {
+                    k: old_doc[k]
+                    for k in (
+                        "generation",
+                        "item_key",
+                        "kind",
+                        "library_id",
+                        "source_id",
+                        "path",
+                        "content_sha256",
+                        "file_source",
+                    )
+                }
+            ]
+            materials = query.materials(a, "rainwater")
+            assert [d.excerpt["source_id"] for _, d in materials["evidence"]] == [old[2]]
+            assert materials["rejected"]
+            fake_lightrag.graph_nodes = [
+                {
+                    "id": title,
+                    "labels": [],
+                    "properties": {"entity_name": title, "file_path": doc["file_source"]},
+                }
+                for title, doc in zip(("older-visible", "newer-hidden"), fake_lightrag.inserted, strict=True)
+            ]
+            page = files.get(f"/page/networks/{a}/graph")
+            assert page.status_code == 200
+            assert "older-visible" in page.text
+            assert "newer-hidden" not in page.text
+        finally:
+            fake_lightrag.release_track.set()
+        new_doc = writing.result(timeout=5)
+        assert duplicate.result(timeout=5) == new_doc
+    assert index.index_source(*old) == old_doc
+    assert index.index_source(*new) == new_doc
+    assert len(fake_lightrag.inserted) == 2 and fake_lightrag.deleted == []
+    report = index.status(a)["latest_build"]
+    assert report["build_id"] == old_doc["build_id"] == new_doc["build_id"]
+    assert report["documents_total"] == report["documents_succeeded"] == 2
+    reference = query.materials(a, "newer")["evidence"][0][1].excerpt
+    assert (reference["library_id"], reference["source_id"], reference["version"]) == (
+        lib,
+        new[2],
+        new[3]["version"],
+    )
+    lines = index.libraries.get(lib).source(new[2]).decode().splitlines()
+    assert reference["text"] == "\n".join(lines[reference["start_line"] - 1 : reference["end_line"]])
+
+
+def test_incremental_refuses_partial_wrong_snapshot_and_paused_build(incremental, fake_lightrag):
+    files, index, a, b, lib = incremental
+    source = uploaded(files, lib, "note.md", b"Index approval example.")
+    key = lib, source["id"], source["version"]
+    snapshot = index.network.approve(a, *key)
+    with pytest.raises(NetworkError, match="source-not-approved"):
+        index.index_source(a, *key[:2], snapshot)
+    index.network.approve(b, *key)
+    with pytest.raises(NetworkError, match="invalid-approval-snapshot"):
+        index.index_source(b, *key[:2], snapshot)
+    for changed in (dict(version=100), dict(content_sha256="0" * 64), dict(path="raw/elsewhere.md")):
+        with pytest.raises(NetworkError, match="source-changed"):
+            index.index_source(a, *key[:2], dict(snapshot, **changed))
+    incomplete = snapshot.copy()
+    del incomplete["summary"]
+    with pytest.raises(NetworkError, match="source-changed"):
+        index.index_source(a, *key[:2], incomplete)
+    assert index.status(a)["latest_build"] is None
+    fake_lightrag.fail_next_insert = True
+    assert index.rebuild(a)["status"] == "failed"
+    with pytest.raises(NetworkError, match="index-paused"):
+        index.index_source(a, *key[:2], snapshot)
+    assert not fake_lightrag.inserted
+    assert index.status(a)["state"] == "paused"
+
+
+@pytest.mark.parametrize("interruption", ["lost-response", "poll", "publish", "failed-document"])
+def test_incremental_recovers_interrupted_document(
+    incremental, fake_lightrag, monkeypatch, network_db, interruption
+):
+    files, index, a, b, lib = incremental
+    args = submit_source(files, index, a, b, lib, "recover")
+    with monkeypatch.context() as faults:
+        if interruption == "publish":
+            with network_db.admin_connect() as conn:
+                conn.execute("""CREATE FUNCTION fail_publish() RETURNS trigger LANGUAGE plpgsql AS
+                    $$ BEGIN IF NEW.status = 'processed' THEN RAISE EXCEPTION 'publish failed'; END IF;
+                    RETURN NEW; END $$""")
+                conn.execute(
+                    "CREATE CONSTRAINT TRIGGER fail_publish AFTER UPDATE ON network_index_document "
+                    "DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION fail_publish()"
+                )
+        elif interruption == "failed-document":
+            faults.setattr(fake_lightrag, "fail_processing_if_text_contains", "rainwater")
+        elif interruption == "lost-response":
+            original = index.lightrag.insert_text
+
+            def lost(*params):
+                original(*params)
+                raise LightRAGError("lost insert response")
+
+            faults.setattr(index.lightrag, "insert_text", lost)
+        else:
+
+            def timeout(*params, **kwargs):
+                raise LightRAGError("poll timeout")
+
+            faults.setattr(index.lightrag, "wait_processed", timeout)
+        with pytest.raises(psycopg.Error if interruption == "publish" else LightRAGError):
+            index.index_source(*args)
+    assert index.status(a)["documents"][0]["status"] == "pending"
+    if interruption == "publish":
+        with network_db.admin_connect() as conn:
+            conn.execute("DROP TRIGGER fail_publish ON network_index_document")
+    restarted = NetworkIndexService(index.conninfo, index.libraries, index.lightrag)
+    document = restarted.index_source(*args)
+    assert restarted.index_source(*args) == document
+    assert document["status"] == "processed"
+    assert len(fake_lightrag.inserted) == (2 if interruption == "failed-document" else 1)
+    assert len(fake_lightrag.docs) == 1
+    assert restarted.status(a)["latest_build"]["documents_succeeded"] == 1
+
+
+@pytest.mark.parametrize("change", ["unlink", "reselect", "expire", "generation"])
+def test_incremental_rechecks_before_publication(incremental, fake_lightrag, monkeypatch, change):
+    files, index, a, b, lib = incremental
+    args = submit_source(files, index, a, b, lib, "interrupted")
+    wait = index.lightrag.wait_processed
+
+    def change_after_processing(*params, **kwargs):
+        result = wait(*params, **kwargs)
+        monkeypatch.setattr(index.lightrag, "wait_processed", wait)
+        if change in ("unlink", "reselect"):
+            assert index.remove_library(a, lib)["removed"]
+            if change == "reselect":
+                assert index.network.select_library(a, lib)["first"]
+        elif change == "expire":
+            assert files.post(f"{COLLECTION}/{lib}/sources/{args[2]}/expire", json={}).status_code == 200
+        else:
+            assert index.rebuild(a)["status"] == "succeeded"
+        return result
+
+    monkeypatch.setattr(index.lightrag, "wait_processed", change_after_processing)
+    with pytest.raises(NetworkError):
+        index.index_source(*args)
+    with psycopg.connect(index.conninfo) as conn:
+        assert conn.execute(
+            "SELECT status FROM network_index_document WHERE network_id = %s AND generation = 1", (a,)
+        ).fetchall() == [("pending",)]
+
+
+def test_incremental_lost_response_cleanup_checks_remote_identity(incremental, fake_lightrag, monkeypatch):
+    files, index, a, b, lib = incremental
+    args = submit_source(files, index, a, b, lib, "lost")
+    original = index.lightrag.insert_text
+
+    def lost(text, name):
+        original(text, name)
+        raise LightRAGError("lost insert response")
+
+    monkeypatch.setattr(index.lightrag, "insert_text", lost)
+    with pytest.raises(LightRAGError, match="lost insert"):
+        index.index_source(*args)
+    doc = next(iter(fake_lightrag.docs.values()))
+    original_text = doc["text"]
+    doc["text"] = "Other document using the same filename"
+    with pytest.raises(LightRAGError, match="header"):
+        index.index_source(*args)
+    assert index.remove_library(a, lib)["cleanup"][0]["status"] == "failed"
+    assert not fake_lightrag.deleted
+    doc["text"] = original_text
+    assert index.cleanup_removed_library(a, lib)[0]["status"] == "deleted"
+    assert not fake_lightrag.docs
+
+
+@pytest.mark.parametrize(
+    "conflict",
+    ["response-track", "row-track", "header", "processed-id", "failed-id", "list-id", "local-owner"],
+)
+def test_incremental_conflicting_identity_keeps_existing_evidence(
+    incremental, fake_lightrag, monkeypatch, network_db, conflict
+):
+    files, index, a, b, lib = incremental
+    old = index.index_source(*submit_source(files, index, a, b, lib, "kept"))
+    args = submit_source(files, index, a, b, lib, "next")
+    # Retain the durable pending row and force recovery through the real pagination endpoint.
+    insert = index.lightrag.insert_text
+    with monkeypatch.context() as fault:
+
+        def lose_response(text, name):
+            insert(text, name)
+            raise LightRAGError("response lost")
+
+        fault.setattr(index.lightrag, "insert_text", lose_response)
+        with pytest.raises(LightRAGError, match="response lost"):
+            index.index_source(*args)
+    target = fake_lightrag.inserted[-1]
+    send = fake_lightrag._send
+    if conflict == "local-owner":
+        # A conflicting live claim may come from an earlier version of the integration.
+        with network_db.admin_connect() as conn:
+            conn.execute(
+                "UPDATE network_index_document SET track_id = %s WHERE file_source = %s",
+                (target["track_id"], old["file_source"]),
+            )
+
+    def contradict(request, status, payload):
+        if conflict == "list-id" and request.path == "/documents/paginated":
+            next(row for row in payload["documents"] if row["file_path"] == target["file_source"])["id"] = (
+                old["document_id"]
+            )
+        if request.path.endswith("/track_status/" + target["track_id"]):
+            row = payload["documents"][0]
+            if conflict == "response-track":
+                payload["track_id"] = old["track_id"]
+            elif conflict == "row-track":
+                row["track_id"] = old["track_id"]
+            elif conflict == "header":
+                row["content_summary"] = "different original"
+            elif conflict in ("processed-id", "failed-id"):
+                row["id"] = old["document_id"]
+                row["status"] = "failed" if conflict == "failed-id" else "processed"
+        return send(request, status, payload)
+
+    monkeypatch.setattr(fake_lightrag, "_send", contradict)
+    with pytest.raises(LightRAGError):
+        index.index_source(*args)
+    assert not fake_lightrag.deleted and old["document_id"] in fake_lightrag.docs
+    assert index.status(a)["latest_build"]["documents_succeeded"] == 1
+    assert [d["source_id"] for d in index.query(a, "kept")["documents"]] == [old["source_id"]]
+
+
+def test_incremental_unlink_cannot_delete_another_networks_document(incremental, fake_lightrag, monkeypatch):
+    files, index, a, b, lib = incremental
+    args = submit_source(files, index, a, b, lib, "shared")
+    other = index.network.locate(b, lib, source_id=args[2])
+    keep = index.index_source(b, lib, args[2], other)
+    with monkeypatch.context() as faults:
+
+        def interrupted(*args, **kwargs):
+            raise LightRAGError("stopped polling")
+
+        faults.setattr(index.lightrag, "wait_processed", interrupted)
+        with pytest.raises(LightRAGError, match="stopped polling"):
+            index.index_source(*args)
+    send = fake_lightrag._send
+
+    def conflicting_id(request, status, payload):
+        if request.path.endswith("/track_status/insert_0002"):
+            payload["documents"][0]["id"] = keep["document_id"]
+        return send(request, status, payload)
+
+    monkeypatch.setattr(fake_lightrag, "_send", conflicting_id)
+    assert index.remove_library(a, lib)["cleanup"][0]["status"] == "failed"
+    assert keep["document_id"] in fake_lightrag.docs and not fake_lightrag.deleted
+    assert index.status(b)["documents"] == [keep]
+    query = NetworkQueryService(index.conninfo, index.libraries, index.lightrag)
+    assert [d.excerpt["source_id"] for _, d in query.materials(b, "shared")["evidence"]] == [args[2]]
+
+
+@pytest.mark.parametrize("bad_response", ["submit", "list"])
+@pytest.mark.parametrize("recover", ["retry", "rebuild"])
+def test_incremental_bad_track_is_recoverable(
+    incremental, fake_lightrag, monkeypatch, network_db, bad_response, recover
+):
+    files, index, a, b, lib = incremental
+    old = index.index_source(*submit_source(files, index, a, b, lib, "stable"))
+    args = submit_source(files, index, a, b, lib, "latest")
+    index.lightrag.poll_timeout = 0.15
+    send = fake_lightrag._send
+    if bad_response == "list":
+        insert = index.lightrag.insert_text
+        with monkeypatch.context() as mp:
+
+            def lost(text, name):
+                insert(text, name)
+                raise LightRAGError("lost")
+
+            mp.setattr(index.lightrag, "insert_text", lost)
+            with pytest.raises(LightRAGError, match="lost"):
+                index.index_source(*args)
+
+    def wrong_track(request, status, payload):
+        if request.path == "/documents/text" and bad_response == "submit":
+            payload["track_id"] = "insert_wrong"
+        if request.path == "/documents/paginated" and bad_response == "list":
+            payload["documents"][-1]["track_id"] = "insert_wrong"
+        return send(request, status, payload)
+
+    with monkeypatch.context() as mp:
+        mp.setattr(fake_lightrag, "_send", wrong_track)
+        for _ in range(2 if bad_response == "list" else 1):
+            with pytest.raises(LightRAGError):
+                index.index_source(*args)
+    assert len(fake_lightrag.inserted) == 2 and fake_lightrag.deleted == []
+    latest = fake_lightrag.inserted[-1]
+    with network_db.admin_connect() as conn:
+        assert conn.execute(
+            "SELECT track_id, status FROM network_index_document WHERE file_source = %s",
+            (latest["file_source"],),
+        ).fetchone() == (None, "pending")
+        # Reopen a pending row created by the older implementation which saved the wrong track.
+        conn.execute(
+            "UPDATE network_index_document SET track_id = 'insert_wrong' WHERE file_source = %s",
+            (latest["file_source"],),
+        )
+    restart = NetworkIndexService(index.conninfo, index.libraries, index.lightrag)
+    assert [d["source_id"] for d in restart.query(a, "stable")["documents"]] == [old["source_id"]]
+    if recover == "retry":
+        doc = restart.index_source(*args)
+        assert restart.index_source(*args) == doc
+        assert (doc["track_id"], doc["document_id"]) == (latest["track_id"], latest["doc_id"])
+        assert len(fake_lightrag.inserted) == 2 and fake_lightrag.deleted == []
+    else:
+        assert restart.rebuild(a)["status"] == "succeeded"
+        assert sorted(fake_lightrag.deleted) == sorted([old["document_id"], latest["doc_id"]])
+        assert len(fake_lightrag.inserted) == 4
+    assert restart.status(a)["state"] == "ready"
+
+
+@pytest.mark.parametrize("recovery", ["retry", "unlink", "lost-receipt"])
+def test_delayed_incremental_submission_survives_restart(
+    incremental, fake_lightrag, monkeypatch, network_db, recovery
+):
+    files, service, a, b, lib = incremental
+    args = submit_source(files, service, a, b, lib, "delayed")
+    requests = []
+    send = fake_lightrag._send
+    hidden = {}
+
+    def delayed(request, status, payload):
+        if request.path == "/documents/text":
+            requests.append(status)
+            doc_id = fake_lightrag.inserted[-1]["doc_id"]
+            hidden[doc_id] = fake_lightrag.docs.pop(doc_id)
+            if recovery == "lost-receipt":
+                return send(request, 503, {"detail": "response lost after submission"})
+        if "/track_status/" in request.path and hidden and not getattr(delayed, "interrupted", False):
+            delayed.interrupted = True
+            return send(request, 503, {"detail": "not yet visible"})
+        return send(request, status, payload)
+
+    monkeypatch.setattr(fake_lightrag, "_send", delayed)
+    with pytest.raises(LightRAGError, match="503"):
+        service.index_source(*args)
+    restarted = NetworkIndexService(service.conninfo, service.libraries, service.lightrag)
+    restarted.lightrag.poll_timeout = 0.1
+    supplied = fake_lightrag.inserted[0]
+    with network_db.admin_connect() as conn:
+        receipt, track = conn.execute(
+            "SELECT incremental_attempt, track_id FROM network_index_document WHERE file_source = %s",
+            (supplied["file_source"],),
+        ).fetchone()
+    assert receipt == ({} if recovery == "lost-receipt" else {"receipt": supplied["track_id"]})
+    assert track is None
+    if recovery == "unlink":
+        assert restarted.remove_library(a, lib)["cleanup"][0]["status"] == "failed"
+        assert restarted.cleanup_removed_library(a, lib)[0]["status"] == "failed"
+        assert not fake_lightrag.deleted
+    else:
+        with pytest.raises(LightRAGError):
+            restarted.index_source(*args)
+        assert restarted.status(a)["latest_build"]["documents_succeeded"] == 0
+    fake_lightrag.docs.update(hidden)
+    hidden.clear()
+    if recovery == "unlink":
+        assert restarted.cleanup_removed_library(a, lib)[0]["status"] == "deleted"
+        assert restarted.cleanup_removed_library(a, lib) == []
+        assert fake_lightrag.deleted == [supplied["doc_id"]] and not fake_lightrag.docs
+    else:
+        result = restarted.index_source(*args)
+        assert result["status"] == "processed" and result["track_id"] == supplied["track_id"]
+        assert restarted.index_source(*args) == result
+        assert not fake_lightrag.deleted
+    assert requests == [200]
+
+
+def test_confirmed_incremental_delete_survives_lost_verification(incremental, fake_lightrag, monkeypatch):
+    files, service, a, b, lib = incremental
+    args = submit_source(files, service, a, b, lib, "dispose")
+    published = service.index_source(*args)
+    send = fake_lightrag._send
+
+    def disconnect(request, status, payload):
+        if "/track_status/" in request.path and fake_lightrag.deleted:
+            return send(request, 503, {"detail": "lost confirmation"})
+        return send(request, status, payload)
+
+    with monkeypatch.context() as mp:
+        mp.setattr(fake_lightrag, "_send", disconnect)
+        assert service.remove_library(a, lib)["cleanup"][0]["status"] == "failed"
+    restarted = NetworkIndexService(service.conninfo, service.libraries, service.lightrag)
+    assert restarted.cleanup_removed_library(a, lib)[0]["status"] == "deleted"
+    assert restarted.cleanup_removed_library(a, lib) == []
+    assert fake_lightrag.deleted == [published["document_id"]]
+
+
+@pytest.mark.parametrize("status", [401, 422])
+@pytest.mark.parametrize("recovery", ["retry", "rebuild", "unlink"])
+def test_incremental_pre_enqueue_refusal(incremental, fake_lightrag, monkeypatch, status, recovery):
+    files, service, a, b, lib = incremental
+    args = submit_source(files, service, a, b, lib, "refused")
+
+    def refuse(request):
+        fake_lightrag._body(request)
+        fake_lightrag._send(request, status, {"detail": "pre-enqueue refusal"})
+
+    with monkeypatch.context() as faults:
+        faults.setattr(fake_lightrag, "_insert", refuse)
+        with pytest.raises(LightRAGError, match=str(status)):
+            service.index_source(*args)
+    assert not fake_lightrag.inserted
+    restarted = NetworkIndexService(service.conninfo, service.libraries, service.lightrag)
+    if recovery == "retry":
+        doc = restarted.index_source(*args)
+        assert doc["status"] == "processed" and restarted.index_source(*args) == doc
+    elif recovery == "rebuild":
+        assert restarted.rebuild(a)["status"] == "succeeded"
+    else:
+        assert restarted.remove_library(a, lib)["cleanup"][0]["status"] == "deleted"
+        assert restarted.cleanup_removed_library(a, lib) == []
+    assert len(fake_lightrag.inserted) == len(fake_lightrag.docs) == (0 if recovery == "unlink" else 1)
+    assert not fake_lightrag.deleted
+
+
+def test_incremental_listed_document_remains_retryable_after_delete_ack(
+    incremental, fake_lightrag, monkeypatch
+):
+    files, service, a, b, lib = incremental
+    doc = service.index_source(*submit_source(files, service, a, b, lib, "still-listed"))
+    service.lightrag.poll_timeout = 0.1
+    send = fake_lightrag._send
+
+    def defer(request):
+        ids = fake_lightrag._body(request)["doc_ids"]
+        send(request, 200, {"status": "deletion_started", "doc_id": ids[0]})
+
+    with monkeypatch.context() as fault:
+        fault.setattr(fake_lightrag, "_delete", defer)
+        assert service.remove_library(a, lib)["cleanup"][0]["status"] == "failed"
+
+        def empty_poll(request, status, payload):
+            if "/track_status/" in request.path:
+                payload["documents"] = []
+            return send(request, status, payload)
+
+        fault.setattr(fake_lightrag, "_send", empty_poll)
+        assert service.cleanup_removed_library(a, lib)[0]["status"] == "failed"
+        assert doc["document_id"] in fake_lightrag.docs and not fake_lightrag.deleted
+    assert service.cleanup_removed_library(a, lib)[0]["status"] == "deleted"
+    assert service.cleanup_removed_library(a, lib) == []
+    assert not fake_lightrag.docs and fake_lightrag.deleted == [doc["document_id"]]
+
+
+def test_401_while_recovering_cannot_clear_an_earlier_unknown_post(incremental, fake_lightrag, monkeypatch):
+    files, service, a, b, lib = incremental
+    args = submit_source(files, service, a, b, lib, "unknown")
+    send = fake_lightrag._send
+    attempts = []
+
+    def lost(request, status, payload):
+        if request.path == "/documents/text":
+            attempts.append(status)
+            return send(request, 409, {"detail": "conflict"})
+        return send(request, status, payload)
+
+    monkeypatch.setattr(fake_lightrag, "_send", lost)
+    with pytest.raises(LightRAGError, match="409"):
+        service.index_source(*args)
+    doc_id = fake_lightrag.inserted[0]["doc_id"]
+    hidden = fake_lightrag.docs.pop(doc_id)
+    restarted = NetworkIndexService(service.conninfo, service.libraries, service.lightrag)
+    with monkeypatch.context() as fault:
+        fault.setattr(fake_lightrag, "api_key", "different-synthetic-key")
+        with pytest.raises(LightRAGError, match="401"):
+            restarted.index_source(*args)
+    with pytest.raises(LightRAGError, match="not yet visible"):
+        restarted.index_source(*args)
+    fake_lightrag.docs[doc_id] = hidden
+    assert restarted.index_source(*args)["document_id"] == doc_id
+    assert attempts == [200] and not fake_lightrag.deleted
+
+
+def test_failed_incremental_retry_finishes_a_stalled_delete_before_resubmission(
+    incremental, fake_lightrag, monkeypatch
+):
+    files, service, a, b, lib = incremental
+    args = submit_source(files, service, a, b, lib, "stalled-delete")
+    service.lightrag.poll_timeout = 0.15
+
+    def defer(request):
+        ids = fake_lightrag._body(request)["doc_ids"]
+        fake_lightrag._send(request, 200, {"status": "deletion_started", "doc_id": ids[0]})
+
+    with monkeypatch.context() as fault:
+        fault.setattr(fake_lightrag, "fail_processing_if_text_contains", "rainwater")
+        fault.setattr(fake_lightrag, "_delete", defer)
+        with pytest.raises(LightRAGError, match="deletion timed out"):
+            service.index_source(*args)
+    assert len(fake_lightrag.inserted) == 1 and not fake_lightrag.deleted
+    restarted = NetworkIndexService(service.conninfo, service.libraries, service.lightrag)
+    doc = restarted.index_source(*args)
+    assert doc["status"] == "processed" and restarted.index_source(*args) == doc
+    assert len(fake_lightrag.inserted) == 2
+    assert fake_lightrag.deleted == [doc["document_id"]]
+    assert fake_lightrag.docs[doc["document_id"]]["track_id"] == doc["track_id"]
+
+
+@pytest.mark.parametrize(
+    "code, detail, retryable",
+    [
+        (400, "A valid file_source is required for text insertion", True),
+        (403, "Invalid API Key", True),
+        (
+            409,
+            "A retry of failed documents is draining the pipeline. Wait for it to finish "
+            "before submitting new work.",
+            True,
+        ),
+        (413, "Request body too large. This endpoint accepts at most 1024 bytes.", True),
+        (
+            429,
+            "Pipeline is at capacity: 3 document(s) already active or reserved, 1 requested, "
+            "capacity 3. Retry once documents finish processing.",
+            True,
+        ),
+        (
+            503,
+            "Cannot determine how many documents are in flight, so new work cannot be admitted. "
+            "Retry once document storage is healthy.",
+            True,
+        ),
+        (
+            503,
+            "Pipeline is fenced pending recovery: administrative recovery. All mutations are "
+            "refused until the workspace is recovered or force-reset.",
+            True,
+        ),
+        (409, "Document storage already contains this file_source", False),
+        (409, "Pipeline is clearing or deleting documents.", False),
+        (429, "Too many requests", False),
+        (
+            429,
+            "Pipeline is at capacity: 1 document(s) already active or reserved, 1 requested, "
+            "capacity 9. Retry once documents finish processing.",
+            False,
+        ),
+        (503, "Service unavailable", False),
+    ],
+)
+def test_named_text_insert_distinguishes_native_refusals(fake_lightrag, monkeypatch, code, detail, retryable):
+    from lore_library.network.lightrag import TextInsertRejected
+
+    def reject(request):
+        fake_lightrag._body(request)
+        fake_lightrag._send(request, code, {"detail": detail})
+
+    monkeypatch.setattr(fake_lightrag, "_insert", reject)
+    client = LightRAGClient(fake_lightrag.url, api_key=TEST_KEY)
+    with pytest.raises(LightRAGError) as failure:
+        client.insert_text("synthetic text", "named-source")
+    assert failure.value.status == code and isinstance(failure.value, TextInsertRejected) is retryable
+    assert not fake_lightrag.inserted
