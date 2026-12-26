@@ -2008,14 +2008,13 @@ def test_graph_page_hides_source_without_every_network_approval_until_both_appro
                 assert service.select_library(network["id"], library_id)["first"] is True
 
             pending = upload(client, library_id, "pending-notes.md", PENDING_NOTES)
-            add_pending_derived_content(
-                client, library_id, world.sources["a"]["shared-notes.md"], pending
-            )
+            add_pending_derived_content(client, library_id, world.sources["a"]["shared-notes.md"], pending)
             mapping = service.locate(first["id"], library_id, source_id=pending["id"])
             assert mapping["status"] == "pending"
-            assert service.approve(first["id"], library_id, pending["id"], mapping["version"])[
-                "status"
-            ] == "approved"
+            assert (
+                service.approve(first["id"], library_id, pending["id"], mapping["version"])["status"]
+                == "approved"
+            )
             assert service.source_approval(library_id, pending["id"], mapping["version"]) == {
                 "effective": False,
                 "network_ids": [],
@@ -2060,12 +2059,10 @@ def test_graph_page_hides_source_without_every_network_approval_until_both_appro
                 if document["kind"] == "wiki" and document["path"] == WIKI_PATH
             )
             assert service.select_library(second["id"], library_id)["first"] is True
-            assert service.locate(second["id"], library_id, source_id=pending["id"])[
-                "status"
-            ] == "approved"
-            assert service.source_approval(library_id, pending["id"], mapping["version"])[
-                "effective"
-            ] is False
+            assert service.locate(second["id"], library_id, source_id=pending["id"])["status"] == "approved"
+            assert (
+                service.source_approval(library_id, pending["id"], mapping["version"])["effective"] is False
+            )
 
             fake.graph_nodes = [
                 {
@@ -2129,9 +2126,7 @@ def test_graph_page_hides_source_without_every_network_approval_until_both_appro
                     "target": "approved-b-node",
                     "properties": {
                         "description": "mixed-pending-edge-marker",
-                        "file_path": (
-                            f"{pending_raw['file_source']}<SEP>{approved_raw['file_source']}"
-                        ),
+                        "file_path": f"{pending_raw['file_source']}<SEP>{approved_raw['file_source']}",
                     },
                 },
                 {
@@ -2167,12 +2162,11 @@ def test_graph_page_hides_source_without_every_network_approval_until_both_appro
 
             # Both networks now approve the same version; the ordinary rebuild takes the source,
             # its wiki and its relations in, and the graph shows them again.
-            assert service.approve(second["id"], library_id, pending["id"], mapping["version"])[
-                "status"
-            ] == "approved"
-            assert service.source_approval(library_id, pending["id"], mapping["version"])[
-                "effective"
-            ] is True
+            assert (
+                service.approve(second["id"], library_id, pending["id"], mapping["version"])["status"]
+                == "approved"
+            )
+            assert service.source_approval(library_id, pending["id"], mapping["version"])["effective"] is True
             report = index.rebuild(first["id"])
             assert report["status"] == "succeeded", report
             assert report["generation"] == 2
@@ -2248,8 +2242,7 @@ def test_graph_page_hides_source_without_every_network_approval_until_both_appro
                     "properties": {
                         "description": "recovered-mixed-edge-marker",
                         "file_path": (
-                            f"{recovered_pending['file_source']}"
-                            f"<SEP>{recovered_approved['file_source']}"
+                            f"{recovered_pending['file_source']}<SEP>{recovered_approved['file_source']}"
                         ),
                     },
                 }

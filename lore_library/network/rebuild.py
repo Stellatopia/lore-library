@@ -633,9 +633,9 @@ class NetworkIndexService:
             # A local approval is not enough: until every current network has approved this
             # exact live version the source stays out of the index and its derived content
             # (issue #474, using the admission of #472).
-            if not self.network.source_approval(
-                library_id, mapping["source_id"], mapping["version"]
-            )["effective"]:
+            if not self.network.source_approval(library_id, mapping["source_id"], mapping["version"])[
+                "effective"
+            ]:
                 skipped.append(
                     {
                         "library_id": library_id,

@@ -267,9 +267,9 @@ class NetworkQueryService:
             raise _Rejection("content-mismatch", f"{mapping['path']}: body is not UTF-8") from None
         # Local approval does not make a source usable while another current network has not
         # approved this version (issue #474, reusing the admission of #472).
-        if not self.network.source_approval(
-            mapping["library_id"], source_id, mapping["version"]
-        )["effective"]:
+        if not self.network.source_approval(mapping["library_id"], source_id, mapping["version"])[
+            "effective"
+        ]:
             raise _Rejection("source-not-effective", f"{mapping['path']}: not effective")
         return record, body, digest
 

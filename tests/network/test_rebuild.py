@@ -990,9 +990,7 @@ def test_locally_approved_source_stays_out_until_every_network_approves(
         for network in (first, second):
             assert service.select_library(network["id"], library_a)["first"] is True
         pending = uploaded(world.client, library_a, "pending-notes.md", PENDING_NOTES.encode())
-        add_pending_derived_content(
-            world.client, library_a, world.sources["a"]["shared-notes.md"], pending
-        )
+        add_pending_derived_content(world.client, library_a, world.sources["a"]["shared-notes.md"], pending)
         for network in (first, second):
             added = service.refresh(network["id"])
             assert [entry["source_id"] for entry in added] == [pending["id"]]
@@ -1058,9 +1056,7 @@ def test_locally_approved_source_stays_out_until_every_network_approves(
             document["kind"] == "raw" and document["path"] == pending["path"]
             for document in status["documents"]
         )
-        latest = "\n".join(
-            entry["text"] for entry in fake_lightrag.inserted[-7:]
-        )
+        latest = "\n".join(entry["text"] for entry in fake_lightrag.inserted[-7:])
         assert "zephyr42" in latest and pending["path"] in latest
 
 

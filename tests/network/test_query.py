@@ -1283,13 +1283,9 @@ def test_stale_build_with_locally_approved_source_stays_out_of_query_and_graph(
         second = service.create_network("stale-query-b")
         for network in (first, second):
             assert service.select_library(network["id"], library_id)["first"] is True
-        add_shared_topic(
-            world.client, library_id, world.sources["a"]["shared-notes.md"], "a"
-        )
+        add_shared_topic(world.client, library_id, world.sources["a"]["shared-notes.md"], "a")
         pending = uploaded(world.client, library_id, "pending-notes.md", PENDING_NOTES.encode())
-        add_pending_derived_content(
-            world.client, library_id, world.sources["a"]["shared-notes.md"], pending
-        )
+        add_pending_derived_content(world.client, library_id, world.sources["a"]["shared-notes.md"], pending)
         for network in (first, second):
             added = service.refresh(network["id"])
             assert [entry["source_id"] for entry in added] == [pending["id"]]
@@ -1376,9 +1372,7 @@ def test_stale_build_with_locally_approved_source_stays_out_of_query_and_graph(
                     {
                         "entity_name": "mixed-pending-entity",
                         "description": "mixed-pending-entity-marker spanning pending and approved",
-                        "file_path": (
-                            f"{pending_raw['file_source']}<SEP>{approved_raw['file_source']}"
-                        ),
+                        "file_path": f"{pending_raw['file_source']}<SEP>{approved_raw['file_source']}",
                     }
                 ],
                 "relationships": [],
@@ -1430,12 +1424,8 @@ def test_stale_build_with_locally_approved_source_stays_out_of_query_and_graph(
         fake_lightrag.script(
             {
                 "chunks": [
-                    chunk_entry(
-                        inserted(fake_lightrag, recovered_pending["file_source"]), reference_id="1"
-                    ),
-                    chunk_entry(
-                        inserted(fake_lightrag, recovered_approved["file_source"]), reference_id="2"
-                    ),
+                    chunk_entry(inserted(fake_lightrag, recovered_pending["file_source"]), reference_id="1"),
+                    chunk_entry(inserted(fake_lightrag, recovered_approved["file_source"]), reference_id="2"),
                 ],
                 "references": [],
                 "entities": [],
@@ -1474,12 +1464,8 @@ def test_stale_build_with_locally_approved_source_stays_out_of_query_and_graph(
         fake_lightrag.script(
             {
                 "chunks": [
-                    chunk_entry(
-                        inserted(fake_lightrag, recovered_pending["file_source"]), reference_id="1"
-                    ),
-                    chunk_entry(
-                        inserted(fake_lightrag, recovered_approved["file_source"]), reference_id="2"
-                    ),
+                    chunk_entry(inserted(fake_lightrag, recovered_pending["file_source"]), reference_id="1"),
+                    chunk_entry(inserted(fake_lightrag, recovered_approved["file_source"]), reference_id="2"),
                 ],
                 "references": [],
                 "entities": [],
@@ -1489,8 +1475,6 @@ def test_stale_build_with_locally_approved_source_stays_out_of_query_and_graph(
         model_server.say_answer("answered", "velunara7 的合成盘点结果是 12 箱。[E1]")
         changed_result = query.ask(first["id"], "velunara7 的合成盘点结果是什么？", today=TODAY)
         assert changed_result["grounding_status"] == "grounded", changed_result
-        assert [reference["source_id"] for reference in changed_result["references"]] == [
-            shared_source["id"]
-        ]
+        assert [reference["source_id"] for reference in changed_result["references"]] == [shared_source["id"]]
         assert "content-mismatch" in {item["reason"] for item in changed_result["rejected"]}
         assert "zephyr42" not in model_prompt(model_server)
