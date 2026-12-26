@@ -17,7 +17,7 @@ from lore_library.network.entity_mentions import library_mentions
 from lore_library.network.rebuild import network_uuid
 from lore_library.network.service import MAPPING_COLUMNS, NetworkError, _mapping
 
-FIELDS = "decision, source, left_alias, right_alias"
+FIELDS = "decision, source, left_alias, right_alias, left_meaning, right_meaning"
 AFFECTED = """network_id = %(network)s AND (
     (left_library = %(library)s AND left_source = %(source)s AND left_ref->>'version' = %(version)s)
  OR (right_library = %(library)s AND right_source = %(source)s AND right_ref->>'version' = %(version)s))"""
@@ -52,13 +52,15 @@ def _pair(left, right):
 def _result(row, left, right, reverse=False):
     if row is None:
         return None
-    decision, source, a, b = row
+    decision, source, a, b, first, second = row
+    if reverse:
+        a, b, first, second = b, a, second, first
     return {
         "decision": decision,
         "source": source,
         "may_link": decision == "same",
-        "left": {"mention": left, "alias": b if reverse else a},
-        "right": {"mention": right, "alias": a if reverse else b},
+        "left": {"mention": left, "alias": a, "meaning": first},
+        "right": {"mention": right, "alias": b, "meaning": second},
     }
 
 
@@ -152,20 +154,21 @@ def _check(index, conn, snapshot, left, right):
     return _verified(right, hits) is not None
 
 
-def _decision(result):
+def _decision(result, sides):
     decision, source = result.get("decision"), result.get("source")
     if source == "user" and decision in ("same", "different"):
-        return decision, source
+        return decision, source, [None, None]
+    # Pending is not a verdict, but each display explanation still needs its own located quote.
+    verified = []
+    for side in sides:
+        evidence = {k: side.get(k) for k in ("meaning", "label", "quote")}
+        verified.append(_side(side["mention"], evidence))
+    meanings = [item["meaning"] if item else None for item in verified]
     if source in (None, "model") and decision == "pending":
-        return decision, "model"
+        return decision, "model", meanings
     if source == "model" and decision in ("same", "different") and "anchor" in result:
-        sides = []
-        for key in ("left", "right"):
-            side = result[key]
-            evidence = {k: side.get(k) for k in ("meaning", "label", "quote")}
-            sides.append(_side(side["mention"], evidence))
-        if _verdict(result, *sides) == decision:
-            return decision, source
+        if _verdict(result, *verified) == decision:
+            return decision, source, meanings
     raise NetworkError("invalid-input", "explicit user or verified model decision required")
 
 
@@ -201,22 +204,28 @@ class EntityDecisionStore:
         with _snapshot(self.index, network) as (conn, snapshot):
             if not _check(self.index, conn, snapshot, left, right):
                 raise NetworkError("invalid-input", "two distinct current mentions required")
-            decision, source = _decision(result)
+            decision, source, meanings = _decision(result, sides)
             key, refs, reverse = _pair(left, right)
             aliases = [s.get("alias", s["mention"]["name"]) for s in sides]
             if not all(isinstance(a, str) and a.strip() and a.isprintable() for a in aliases):
                 raise NetworkError("invalid-input", "invalid alias")
             if reverse:
                 aliases.reverse()
+                meanings.reverse()
             conn.execute(
                 """INSERT INTO public.network_entity_decision AS d
-                   (network_id, pair_key, left_ref, right_ref, left_alias, right_alias, decision, source)
-                   VALUES (%s,%s,%s,%s,%s,%s,%s,%s)
+                   (network_id, pair_key, left_ref, right_ref, left_alias, right_alias,
+                    left_meaning, right_meaning, decision, source)
+                   VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)
                    ON CONFLICT (network_id, pair_key) DO UPDATE SET
                      decision=excluded.decision, source=excluded.source,
-                     left_alias=excluded.left_alias, right_alias=excluded.right_alias
+                     left_alias=excluded.left_alias, right_alias=excluded.right_alias,
+                     left_meaning=CASE WHEN excluded.source='user' THEN d.left_meaning
+                                       ELSE excluded.left_meaning END,
+                     right_meaning=CASE WHEN excluded.source='user' THEN d.right_meaning
+                                        ELSE excluded.right_meaning END
                    WHERE d.source <> 'user' OR excluded.source = 'user'""",
-                (network, key, Jsonb(refs[0]), Jsonb(refs[1]), *aliases, decision, source),
+                (network, key, Jsonb(refs[0]), Jsonb(refs[1]), *aliases, *meanings, decision, source),
             )
             return _read(conn, network, key, left, right, reverse)
 
@@ -229,18 +238,38 @@ class EntityDecisionStore:
                 f"SELECT left_ref, right_ref, {FIELDS} FROM public.network_entity_decision WHERE {AFFECTED}",
                 params,
             ).fetchall()
-            results = []
-            cache = {}
-            for left, right, *row in rows:
-                pair = []
-                for ref in (left, right):
-                    key = ref["library_id"], ref["source_id"], ref["name"]
-                    if key not in cache:
-                        cache[key] = _hits(self.index, conn, snapshot, ref)
-                    pair.append(next((hit for hit in cache[key] if _ref(hit) == ref), None))
-                if all(pair):
-                    results.append(_result(row, *pair))
-            return results
+            return self._current_pairs(conn, snapshot, rows)
+
+    def review(self, network_id, active_libraries):
+        """Read current pairs for this network only, without requiring a graph or a rebuild."""
+        network = network_uuid(network_id)
+        with _snapshot(self.index, network) as (conn, snapshot):
+            # #526 is still staged. The ordinary management page also serves pre-0012 databases.
+            available = conn.execute(
+                "SELECT has_table_privilege(to_regclass('public.network_entity_decision'), 'SELECT')"
+            ).fetchone()[0]
+            if not available:
+                return None
+            rows = conn.execute(
+                f"SELECT left_ref, right_ref, {FIELDS} FROM public.network_entity_decision "
+                "WHERE network_id=%s AND left_library=ANY(%s) AND right_library=ANY(%s) ORDER BY pair_key",
+                (network, active_libraries, active_libraries),
+            ).fetchall()
+            return self._current_pairs(conn, snapshot, rows)
+
+    def _current_pairs(self, conn, snapshot, rows):
+        results = []
+        cache = {}
+        for left, right, *row in rows:
+            pair = []
+            for ref in (left, right):
+                key = ref["library_id"], ref["source_id"], ref["name"]
+                if key not in cache:
+                    cache[key] = _hits(self.index, conn, snapshot, ref)
+                pair.append(next((hit for hit in cache[key] if _ref(hit) == ref), None))
+            if all(pair):
+                results.append(_result(row, *pair))
+        return results
 
     def invalidate(self, network_id, library_id, source_id, version):
         """A delayed removal must not erase a decision made on newer evidence."""
