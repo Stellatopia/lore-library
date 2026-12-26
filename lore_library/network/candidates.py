@@ -251,7 +251,9 @@ def _candidates(service, build, items, question, revisions):
                 continue
 
 
-def prepare_mentions(service, build, items, question, expansion_budget, result_budget, evidence_chars):
+def prepare_mentions(
+    service, build, items, question, expansion_budget, result_budget, evidence_chars, *, revisions=None
+):
     """Columns are one-based Unicode character positions with an exclusive end."""
     _limit(expansion_budget, "expansion_budget")
     _limit(result_budget, "result_budget")
@@ -267,7 +269,8 @@ def prepare_mentions(service, build, items, question, expansion_budget, result_b
     }
     remaining = evidence_chars
     seen = set()
-    revisions = {}
+    if revisions is None:
+        revisions = {}
     for item in _candidates(service, build, items, question, revisions):
         if result["checked_candidates"] == expansion_budget:
             result["truncated_by"] = "expansion_budget"
