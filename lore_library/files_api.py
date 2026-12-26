@@ -44,7 +44,7 @@ from lore_library.library_disk import LORE, RAW, RAW_TYPES, DiskLibrary, raw_fil
 from lore_library.library_git import LibraryError
 from lore_library.library_hub import HUB, STATUSES, TOPICS, LibraryHub
 from lore_library.pdf_extract import PDF_MAGIC, PdfRejected, extract_pdf
-from lore_library.problems import Problem
+from lore_library.problems import PROBLEMS, Problem
 from lore_library.source_view import page_around, read_lines
 from lore_library.sources import FORMATS, MAX_BYTES, check_text, count_lines, validate_name
 
@@ -1660,14 +1660,15 @@ def register(app):
     """Hang on ``app`` what is common to the routes of ``files``, then one router per capability.
     The routes of the ``postgres`` storage are not hung here: the knowledge pipeline and ``/runtime``
     join when their Issues do."""
-    from psycopg import Error as DatabaseError
-
-    from lore_library.network.api import database_problem, network_problem, networks_router
+    from lore_library.network.api import networks_router
     from lore_library.network.service import NetworkError
+
+    async def network_problem(request, error):
+        kind = error.reason if error.reason in PROBLEMS else "storage-failure"
+        return Problem(kind, detail=str(error)).response()
 
     app.add_exception_handler(LibraryError, library_problem)
     app.add_exception_handler(NetworkError, network_problem)
-    app.add_exception_handler(DatabaseError, database_problem)
     app.include_router(libraries)
     app.include_router(sources)
     from lore_library.files_ask import ask_router  # the ask hangs here, one line
