@@ -225,18 +225,38 @@ class EntityDecisionStore:
                 f"SELECT left_ref, right_ref, {FIELDS} FROM public.network_entity_decision WHERE {AFFECTED}",
                 params,
             ).fetchall()
-            results = []
-            cache = {}
-            for left, right, *row in rows:
-                pair = []
-                for ref in (left, right):
-                    key = ref["library_id"], ref["source_id"], ref["name"]
-                    if key not in cache:
-                        cache[key] = _hits(self.index, conn, snapshot, ref)
-                    pair.append(next((hit for hit in cache[key] if _ref(hit) == ref), None))
-                if all(pair):
-                    results.append(_result(row, *pair))
-            return results
+            return self._current_pairs(conn, snapshot, rows)
+
+    def review(self, network_id, active_libraries):
+        """Read current pairs for this network only, without requiring a graph or a rebuild."""
+        network = network_uuid(network_id)
+        with _snapshot(self.index, network) as (conn, snapshot):
+            # #526 is still staged. The ordinary management page also serves pre-0012 databases.
+            available = conn.execute(
+                "SELECT has_table_privilege(to_regclass('public.network_entity_decision'), 'SELECT')"
+            ).fetchone()[0]
+            if not available:
+                return None
+            rows = conn.execute(
+                f"SELECT left_ref, right_ref, {FIELDS} FROM public.network_entity_decision "
+                "WHERE network_id=%s AND left_library=ANY(%s) AND right_library=ANY(%s) ORDER BY pair_key",
+                (network, active_libraries, active_libraries),
+            ).fetchall()
+            return self._current_pairs(conn, snapshot, rows)
+
+    def _current_pairs(self, conn, snapshot, rows):
+        results = []
+        cache = {}
+        for left, right, *row in rows:
+            pair = []
+            for ref in (left, right):
+                key = ref["library_id"], ref["source_id"], ref["name"]
+                if key not in cache:
+                    cache[key] = _hits(self.index, conn, snapshot, ref)
+                pair.append(next((hit for hit in cache[key] if _ref(hit) == ref), None))
+            if all(pair):
+                results.append(_result(row, *pair))
+        return results
 
     def invalidate(self, network_id, library_id, source_id, version):
         """A delayed removal must not erase a decision made on newer evidence."""

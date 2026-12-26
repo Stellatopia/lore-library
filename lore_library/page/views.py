@@ -1635,6 +1635,64 @@ def _network_index_summary(status, index_error=None):
     return "\n".join(lines)
 
 
+def _entity_side(side, source, labels, offsets):
+    hit = side["mention"]
+    key, name, alias = hit["library_id"], hit["name"], side["alias"]
+    line, column = hit["line"], hit["column"]
+    href = view_url(
+        key,
+        hit["path"],
+        start=line,
+        end=line,
+        column=column,
+        end_column=hit["end_column"],
+        back=f"/page/networks/{hit['network_id']}",
+    )
+    offset = offsets.get((key, hit["source_id"]))
+    if offset is not None:
+        href += f"#L{line + offset}"
+    location = f"{labels.get(key, key)} · {hit['path'].rsplit('/', 1)[-1]} · 正文第 {line} 行第 {column} 列"
+    # #526 retains the alias but not the model explanation. Show only the #525 label
+    # and the verified original in context, never infer a category from a manual alias.
+    category = "未记录"
+    if source == "model" and alias.startswith(name + "（") and alias.endswith("）"):
+        category = alias[len(name) + 1 : -1] or category
+    text, start = hit["context"], hit["context_offset"]
+    return (
+        '<div class="entity-side">'
+        f"<p>原名 <strong>{escape(name)}</strong> · 类别 {escape(category)}</p>"
+        f"<p>别名 {escape(alias)}</p>"
+        f"<p>释义（原文语境）　{render.marked_text(text, start, start + len(name))}</p>"
+        f"{_link(location, href)}</div>"
+    )
+
+
+def _entity_pairs(pairs, labels, offsets):
+    if pairs is None:
+        return ""
+    pending, done = [], []
+    for pair in pairs:
+        decision = pair["decision"]
+        state = {"pending": "待确认", "same": "同一实体", "different": "不同实体"}[decision]
+        source = "人工" if pair["source"] == "user" else "自动"
+        sides = "".join(_entity_side(pair[k], pair["source"], labels, offsets) for k in ("left", "right"))
+        group = pending if decision == "pending" else done
+        group.append(
+            f'<article class="entity-pair"><h4>{state} · {source}</h4>'
+            f'<div class="entity-sides">{sides}</div></article>'
+        )
+    waiting = (
+        '<p class="form-note">待确认期间只暂停这对实体之间的连接，其他连接不受影响。</p>' + "".join(pending)
+        if pending
+        else '<p class="empty">没有待确认的配对。</p>'
+    )
+    return (
+        '<section class="entity-pairs"><h2>实体配对</h2>'
+        f"<h3>待确认（{len(pending)}）</h3>{waiting}"
+        f"<h3>已处理（{len(done)}）</h3>{''.join(done)}</section>"
+    )
+
+
 def network_page(
     network,
     labels,
@@ -1643,6 +1701,8 @@ def network_page(
     pending,
     status,
     *,
+    pairs,
+    offsets,
     index_error=None,
 ):
     """The management page of one knowledge network: its libraries, pending sources, the index
@@ -1742,6 +1802,7 @@ def network_page(
         '<section class="network-libraries-section">\n<h2>关联库</h2>\n'
         f"{libraries_listing}\n{add_library}\n{refresh}\n</section>\n"
         f"{pending_section}\n"
+        f"{_entity_pairs(pairs, labels, offsets)}\n"
         '<section class="network-index">\n<h2>索引更新</h2>\n'
         f"{_network_index_summary(status, index_error)}\n{rebuild}\n</section>"
     )

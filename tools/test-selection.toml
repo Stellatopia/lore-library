@@ -389,6 +389,7 @@
   "tests/files/test_startup.py",
   "tests/network/test_home.py",
   "tests/network/test_pages.py",
+  "tests/network/test_entity_review_page.py",
 ]
 
 # -- browser scenario -------------------------------------------------------------
@@ -512,6 +513,7 @@
   "tests/network/test_rebuild.py",
   "tests/network/test_query.py",
   "tests/network/test_pages.py",
+  "tests/network/test_entity_review_page.py",
   "tests/network/test_home.py",
   "tests/network/test_lightrag_probe.py",
 ]
