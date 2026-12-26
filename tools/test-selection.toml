@@ -512,6 +512,7 @@
   "tests/network/test_entity_decision.py",
   "tests/network/test_entity_decisions_store.py",
   "tests/network/test_entity_graph.py",
+  "tests/network/test_entity_refresh.py",
   "tests/network/test_membership.py",
   "tests/network/test_admission.py",
   "tests/network/test_rebuild.py",
