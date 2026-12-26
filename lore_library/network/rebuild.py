@@ -16,9 +16,10 @@ under another filename, so every fed document starts with one synthetic header l
 ``file_source`` (``[lorelibrary-index] <file_source>``); identical source content then differs
 across libraries and generations. ``strip_index_header`` removes that line for readback
 comparison. The earlier generation's documents are deleted from LightRAG only after every new
-document was processed. Any failure leaves the build ``failed``, removes the documents this build
-inserted, and pauses network queries: ``query`` refuses until a rebuild succeeds, so a half-built
-generation is never visible. A failed cleanup is recorded and retried by the next rebuild. The
+document in the snapshot was processed. Before publishing, reconcile changes to approved content
+in the same generation. A failed build pauses network queries until a rebuild succeeds. Initial
+feed failures clean up partial writes. If publication cannot be verified, retain receipts for the
+next rebuild when document ownership or validity is uncertain. The
 personal library storage and API are never read, written or paused by this module.
 
 LightRAG returns ``<SEP>``-joined ``file_path`` values for entities and relationships found in
@@ -70,6 +71,7 @@ from lore_library.network.service import (
     _lock_library_membership,
 )
 
+MAX_REBUILD_CATCHUPS = 3
 RELATIONS_FILE = "lore/relations.jsonl"
 CHUNK_SEPARATOR = "<SEP>"
 ITEM_PREFIX = "stellatopia-item-"
@@ -648,19 +650,18 @@ class NetworkIndexService:
             raise LightRAGError("LightRAG identity is already recorded for another item")
 
     @staticmethod
-    def _require_current_build(conn, network, build_id):
+    def _require_current_build(conn, network, build_id, status="succeeded"):
         row = conn.execute(
             "SELECT id, status FROM public.network_index_build WHERE network_id = %s "
             "ORDER BY generation DESC LIMIT 1",
             (network,),
         ).fetchone()
-        if row != (build_id, "succeeded"):
+        if row != (build_id, status):
             raise NetworkError("index-paused", "the readable generation changed")
 
     def rebuild(self, network_id):
         """Build or rebuild the network index and return the recorded build report."""
         network = network_uuid(network_id)
-        self.network.list_libraries(str(network))
         items, skipped = self._collect(str(network))
         with connect_database(self.conninfo) as conn, conn.transaction():
             conn.execute("SELECT 1 FROM public.network WHERE id = %s FOR UPDATE", (network,))
@@ -691,69 +692,9 @@ class NetworkIndexService:
                 "VALUES (%s, %s, %s, 'running', %s, %s)",
                 (build_id, network, generation, len(items), Jsonb(skipped)),
             )
-            entries = []
-            for item in items:
-                name = file_source(network, item.item_key, generation)
-                conn.execute(
-                    "INSERT INTO public.network_index_document "
-                    "(build_id, network_id, generation, item_key, kind, library_id, source_id, path, "
-                    "content_sha256, file_source, status) "
-                    "VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, 'pending')",
-                    (
-                        build_id,
-                        network,
-                        generation,
-                        item.item_key,
-                        item.kind,
-                        item.library_id,
-                        item.source_id,
-                        item.path,
-                        hashlib.sha256(item.text.encode("utf-8")).hexdigest(),
-                        name,
-                    ),
-                )
-                entries.append({"item": item, "file_source": name})
-        succeeded = 0
-        failure = None
-        for entry in entries:
-            item = entry["item"]
-            try:
-                track_id = self.lightrag.insert_text(
-                    indexed_text(item.text, entry["file_source"]), entry["file_source"]
-                )
-            except LightRAGError as error:
-                failure = ("insert_failed", str(error))
-                self._mark_document(build_id, item.item_key, status="failed", error=str(error))
-                break
-            self._mark_document(build_id, item.item_key, track_id=track_id)
-            try:
-                result = self.lightrag.wait_processed(track_id)
-            except LightRAGError as error:
-                failure = ("processing_failed", str(error))
-                self._mark_document(
-                    build_id, item.item_key, track_id=track_id, status="failed", error=str(error)
-                )
-                break
-            if result["status"] != "processed":
-                message = result.get("error") or "document processing failed"
-                failure = ("processing_failed", message)
-                self._mark_document(
-                    build_id,
-                    item.item_key,
-                    track_id=track_id,
-                    document_id=result.get("document_id"),
-                    status="failed",
-                    error=message,
-                )
-                break
-            self._mark_document(
-                build_id,
-                item.item_key,
-                track_id=track_id,
-                document_id=result["document_id"],
-                status="processed",
-            )
-            succeeded += 1
+            entries = self._reserve_build_items(conn, network, build_id, generation, items)
+
+        succeeded, failure = self._feed_build(build_id, entries)
         cleanup_errors = []
         if failure is None:
             cleanup_errors = self._delete_older_documents(network, generation)
@@ -770,8 +711,169 @@ class NetworkIndexService:
             message = f"{failure[0]}: {failure[1]}"
             if cleanup_errors:
                 message += f"; cleanup failed: {'; '.join(cleanup_errors)}"
-            return self._finish_build(build_id, "failed", succeeded, message)
-        return self._finish_build(build_id, "succeeded", succeeded, None)
+            with connect_database(self.conninfo) as conn:
+                return self._finish_build(conn, build_id, "failed", succeeded, message)
+
+        # A successful older-generation cleanup can itself overlap a final vote.
+        # Never publish on the strength of the list taken before remote I/O.
+        try:
+            return self._publish_rebuild(network, build_id, generation, entries, skipped)
+        except (LibraryError, LightRAGError, NetworkError, psycopg.Error) as error:
+            # Keep receipts for a retry. In particular, don't retry a refused deletion
+            # through generic failure cleanup without its ownership and revision checks.
+            with connect_database(self.conninfo) as conn:
+                return self._finish_build(conn, build_id, "failed", 0, f"publication failed: {error}")
+
+    @staticmethod
+    def _reserve_build_items(conn, network, build_id, generation, items, used=()):
+        entries = []
+        for item in items:
+            key = item.item_key
+            # A changed relations summary can reuse its logical path but not an old receipt.
+            if key in used:
+                key = f"{key}:{uuid4()}"
+            name = file_source(network, key, generation)
+            conn.execute(
+                "INSERT INTO public.network_index_document "
+                "(build_id, network_id, generation, item_key, kind, library_id, source_id, path, "
+                "content_sha256, file_source, status) "
+                "VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, 'pending')",
+                (
+                    build_id,
+                    network,
+                    generation,
+                    key,
+                    item.kind,
+                    item.library_id,
+                    item.source_id,
+                    item.path,
+                    hashlib.sha256(item.text.encode("utf-8")).hexdigest(),
+                    name,
+                ),
+            )
+            entries.append({"item": item, "key": key, "file_source": name})
+        return entries
+
+    def _feed_build(self, build_id, entries):
+        succeeded = 0
+        failure = None
+        for entry in entries:
+            item, key = entry["item"], entry["key"]
+            try:
+                track_id = self.lightrag.insert_text(
+                    indexed_text(item.text, entry["file_source"]), entry["file_source"]
+                )
+            except LightRAGError as error:
+                failure = ("insert_failed", str(error))
+                self._mark_document(build_id, key, status="failed", error=str(error))
+                break
+            self._mark_document(build_id, key, track_id=track_id)
+            try:
+                result = self.lightrag.wait_processed(track_id)
+            except LightRAGError as error:
+                failure = ("processing_failed", str(error))
+                self._mark_document(build_id, key, track_id=track_id, status="failed", error=str(error))
+                break
+            if result["status"] != "processed":
+                message = result.get("error") or "document processing failed"
+                failure = ("processing_failed", message)
+                self._mark_document(
+                    build_id,
+                    key,
+                    track_id=track_id,
+                    document_id=result.get("document_id"),
+                    status="failed",
+                    error=message,
+                )
+                break
+            self._mark_document(
+                build_id,
+                key,
+                track_id=track_id,
+                document_id=result["document_id"],
+                status="processed",
+            )
+            succeeded += 1
+        return succeeded, failure
+
+    def _publish_rebuild(self, network, build_id, generation, entries, skipped):
+        staged = {entry["item"]: entry["key"] for entry in entries}
+        used = set(staged.values())
+        removed = [entry for entry in skipped if entry["reason"] == "library-not-selected"]
+        # Bound repeated changes. A failed generation stays paused and can be retried.
+        for attempt in range(MAX_REBUILD_CATCHUPS + 1):
+            selected = sorted(row["library_id"] for row in self.network.list_libraries(str(network)))
+            with ExitStack() as locks, connect_database(self.conninfo) as conn, conn.transaction():
+                # Same order as incremental publication. Hold through the success commit,
+                # never across a remote request.
+                libraries = {key: self.libraries.get(key) for key in selected}
+                for library in libraries.values():
+                    locks.enter_context(library.locked())
+                conn.execute("SELECT 1 FROM public.network WHERE id = %s FOR UPDATE", (network,))
+                self._require_current_build(conn, network, build_id, "running")
+                if _selected_libraries(conn, network) != selected:
+                    continue
+                for key in selected:
+                    _lock_library_membership(conn, key)
+                current, reasons = self._collect_selected(str(network), selected)
+                valid = set(current)
+                stale = [item for item in staged if item not in valid]
+                missing = [item for item in current if item not in staged]
+                conn.execute(
+                    "UPDATE public.network_index_build SET documents_total = %s, skipped = %s WHERE id = %s",
+                    (len(current), Jsonb(removed + reasons), build_id),
+                )
+                if not missing and not stale:
+                    return self._finish_build(conn, build_id, "succeeded", len(current), None)
+                if attempt == MAX_REBUILD_CATCHUPS:
+                    raise NetworkError("rebuild-inputs-changed")
+                revisions = {key: library.revision() for key, library in libraries.items()}
+                batch = self._reserve_build_items(conn, network, build_id, generation, missing, used)
+            for item in stale:
+                if not self._discard_staged(network, build_id, generation, item, staged[item], revisions):
+                    break  # The library changed during remote lookup. Recheck before deleting.
+                del staged[item]
+            _, failure = self._feed_build(build_id, batch)
+            if failure:
+                raise LightRAGError(": ".join(failure))
+            staged.update((entry["item"], entry["key"]) for entry in batch)
+            used.update(entry["key"] for entry in batch)
+        raise NetworkError("rebuild-inputs-changed")
+
+    def _discard_staged(self, network, build_id, generation, item, key, revisions):
+        with connect_database(self.conninfo) as conn:
+            row = conn.execute(
+                f"SELECT {DOCUMENT_COLUMNS} FROM public.network_index_document "
+                "WHERE build_id = %s AND item_key = %s AND network_id = %s AND generation = %s "
+                "AND status = 'processed' AND deleted_at IS NULL",
+                (build_id, key, network, generation),
+            ).fetchone()
+        if not row or item.library_id not in revisions:
+            raise NetworkError("rebuild-document-changed", key)
+        doc = _document(row)
+        if (
+            doc["file_source"] != file_source(network, key, generation)
+            or doc["kind"] != item.kind
+            or doc["library_id"] != item.library_id
+            or doc["source_id"] != item.source_id
+            or doc["path"] != item.path
+            or doc["content_sha256"] != hashlib.sha256(item.text.encode()).hexdigest()
+            or not doc["track_id"]
+            or not doc["document_id"]
+        ):
+            raise NetworkError("rebuild-document-changed", key)
+        started = time.monotonic()
+        try:
+            self._delete_remote(doc, verify_named=True, revision=revisions[item.library_id], running=True)
+        except NetworkError as error:
+            if error.reason == "library-changed":
+                return False
+            raise
+        except LightRAGError as error:
+            self._record_cleanup_failure(doc, str(error), round((time.monotonic() - started) * 1000))
+            raise
+        self._mark_deleted(doc)
+        return True
 
     def _mark_document(self, build_id, item_key, **fields):
         if not fields or not set(fields) <= MUTABLE_DOCUMENT_FIELDS:
@@ -784,17 +886,17 @@ class NetworkIndexService:
                 (*fields.values(), build_id, item_key),
             )
 
-    def _finish_build(self, build_id, status, succeeded, error):
-        with connect_database(self.conninfo) as conn, conn.transaction():
-            conn.execute(
-                "UPDATE public.network_index_build SET status = %s, documents_succeeded = %s, "
-                "documents_failed = documents_total - %s, error = %s, finished_at = now() "
-                "WHERE id = %s",
-                (status, succeeded, succeeded, error, build_id),
-            )
-            row = conn.execute(
-                f"SELECT {BUILD_COLUMNS} FROM public.network_index_build WHERE id = %s", (build_id,)
-            ).fetchone()
+    @staticmethod
+    def _finish_build(conn, build_id, status, succeeded, error):
+        conn.execute(
+            "UPDATE public.network_index_build SET status = %s, documents_succeeded = %s, "
+            "documents_failed = documents_total - %s, error = %s, finished_at = now() "
+            "WHERE id = %s",
+            (status, succeeded, succeeded, error, build_id),
+        )
+        row = conn.execute(
+            f"SELECT {BUILD_COLUMNS} FROM public.network_index_build WHERE id = %s", (build_id,)
+        ).fetchone()
         return _build_report(row)
 
     # -- removal and targeted cleanup ----------------------------------------------------------
@@ -1057,7 +1159,8 @@ class NetworkIndexService:
         errors = []
         for document in documents:
             try:
-                self._delete_remote(document)
+                # A refused targeted cleanup must not lose its identity checks on rebuild.
+                self._delete_remote(document, verify_named=bool(document["cleanup_error"]))
             except LightRAGError as error:
                 errors.append(f"{document['file_source']}: {error}")
             else:
@@ -1071,7 +1174,7 @@ class NetworkIndexService:
                 raise LightRAGError("two LightRAG tracks claim the same filename")
         return listed or saved, listed is not None
 
-    def _delete_remote(self, document, *, verify_named=False, revision=None):
+    def _delete_remote(self, document, *, verify_named=False, revision=None, running=False):
         track_id = document["track_id"]
         name = document["file_source"]
         incremental = verify_named or name != file_source(
@@ -1121,8 +1224,15 @@ class NetworkIndexService:
                 expected["on_started"] = remember_delete
             # Track lookup can take long enough for a reinstatement or a re-selection.
             if revision is not None:
-                self._require_current_build(conn, document["network_id"], UUID(document["build_id"]))
+                self._require_current_build(
+                    conn,
+                    document["network_id"],
+                    UUID(document["build_id"]),
+                    "running" if running else "succeeded",
+                )
                 if self.libraries.get(document["library_id"]).revision() != revision:
+                    if running:
+                        raise NetworkError("library-changed")
                     raise LightRAGError("library changed during cleanup")
                 # A busy response does not start deletion. Retry via cleanup_source so a
                 # reinstatement or ownership change cannot be missed between DELETEs.
@@ -1152,15 +1262,17 @@ class NetworkIndexService:
         return items
 
     def _collect(self, network_id):
-        selected = self.network.list_libraries(network_id)
+        selected = [row["library_id"] for row in self.network.list_libraries(network_id)]
+        return self._collect_selected(network_id, selected)
+
+    def _collect_selected(self, network_id, selected):
         approved = self.network.list_mappings(network_id, status="approved")
         by_library = {}
         for mapping in approved:
             by_library.setdefault(mapping["library_id"], []).append(mapping)
         items = []
         skipped = []
-        for selected_library in selected:
-            library_id = selected_library["library_id"]
+        for library_id in selected:
             self._collect_library(library_id, by_library.get(library_id, []), items, skipped)
         return items, skipped
 
