@@ -308,6 +308,8 @@ class LightRAGClient:
             status = response.get("status")
             if status == "deletion_started":
                 if on_started is not None:
+                    if response.get("doc_id") != document_id:
+                        raise LightRAGError("LightRAG acknowledged deletion of a different document")
                     on_started()
                 break
             if status == "busy" and time.monotonic() < deadline:
@@ -317,7 +319,13 @@ class LightRAGClient:
         while time.monotonic() < deadline:
             remaining = self.track_status(track_id, file_source=file_source, header=header)
             if all(document["id"] != document_id for document in remaining):
-                return
+                if file_source is None:
+                    return
+                listed = self.find_track(file_source, header)
+                if listed is None:
+                    return
+                if listed != track_id:
+                    raise LightRAGError("LightRAG filename moved to another track during deletion")
             time.sleep(self.poll_interval)
         raise LightRAGError("LightRAG deletion timed out")
 

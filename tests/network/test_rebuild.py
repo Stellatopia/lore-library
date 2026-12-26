@@ -2854,3 +2854,89 @@ def test_confirmed_incremental_delete_survives_lost_verification(incremental, fa
     assert restarted.cleanup_removed_library(a, lib)[0]["status"] == "deleted"
     assert restarted.cleanup_removed_library(a, lib) == []
     assert fake_lightrag.deleted == [published["document_id"]]
+
+
+@pytest.mark.parametrize("status", [401, 422])
+@pytest.mark.parametrize("recovery", ["retry", "rebuild", "unlink"])
+def test_incremental_pre_enqueue_refusal(incremental, fake_lightrag, monkeypatch, status, recovery):
+    files, service, a, b, lib = incremental
+    args = submit_source(files, service, a, b, lib, "refused")
+
+    def refuse(request):
+        fake_lightrag._body(request)
+        fake_lightrag._send(request, status, {"detail": "pre-enqueue refusal"})
+
+    with monkeypatch.context() as faults:
+        faults.setattr(fake_lightrag, "_insert", refuse)
+        with pytest.raises(LightRAGError, match=str(status)):
+            service.index_source(*args)
+    assert not fake_lightrag.inserted
+    restarted = NetworkIndexService(service.conninfo, service.libraries, service.lightrag)
+    if recovery == "retry":
+        doc = restarted.index_source(*args)
+        assert doc["status"] == "processed" and restarted.index_source(*args) == doc
+    elif recovery == "rebuild":
+        assert restarted.rebuild(a)["status"] == "succeeded"
+    else:
+        assert restarted.remove_library(a, lib)["cleanup"][0]["status"] == "deleted"
+        assert restarted.cleanup_removed_library(a, lib) == []
+    assert len(fake_lightrag.inserted) == len(fake_lightrag.docs) == (0 if recovery == "unlink" else 1)
+    assert not fake_lightrag.deleted
+
+
+def test_incremental_listed_document_remains_retryable_after_delete_ack(
+    incremental, fake_lightrag, monkeypatch
+):
+    files, service, a, b, lib = incremental
+    doc = service.index_source(*submit_source(files, service, a, b, lib, "still-listed"))
+    service.lightrag.poll_timeout = 0.1
+    send = fake_lightrag._send
+
+    def defer(request):
+        ids = fake_lightrag._body(request)["doc_ids"]
+        send(request, 200, {"status": "deletion_started", "doc_id": ids[0]})
+
+    with monkeypatch.context() as fault:
+        fault.setattr(fake_lightrag, "_delete", defer)
+        assert service.remove_library(a, lib)["cleanup"][0]["status"] == "failed"
+
+        def empty_poll(request, status, payload):
+            if "/track_status/" in request.path:
+                payload["documents"] = []
+            return send(request, status, payload)
+
+        fault.setattr(fake_lightrag, "_send", empty_poll)
+        assert service.cleanup_removed_library(a, lib)[0]["status"] == "failed"
+        assert doc["document_id"] in fake_lightrag.docs and not fake_lightrag.deleted
+    assert service.cleanup_removed_library(a, lib)[0]["status"] == "deleted"
+    assert service.cleanup_removed_library(a, lib) == []
+    assert not fake_lightrag.docs and fake_lightrag.deleted == [doc["document_id"]]
+
+
+def test_401_while_recovering_cannot_clear_an_earlier_unknown_post(incremental, fake_lightrag, monkeypatch):
+    files, service, a, b, lib = incremental
+    args = submit_source(files, service, a, b, lib, "unknown")
+    send = fake_lightrag._send
+    attempts = []
+
+    def lost(request, status, payload):
+        if request.path == "/documents/text":
+            attempts.append(status)
+            return send(request, 409, {"detail": "conflict"})
+        return send(request, status, payload)
+
+    monkeypatch.setattr(fake_lightrag, "_send", lost)
+    with pytest.raises(LightRAGError, match="409"):
+        service.index_source(*args)
+    doc_id = fake_lightrag.inserted[0]["doc_id"]
+    hidden = fake_lightrag.docs.pop(doc_id)
+    restarted = NetworkIndexService(service.conninfo, service.libraries, service.lightrag)
+    with monkeypatch.context() as fault:
+        fault.setattr(fake_lightrag, "api_key", "different-synthetic-key")
+        with pytest.raises(LightRAGError, match="401"):
+            restarted.index_source(*args)
+    with pytest.raises(LightRAGError, match="not yet visible"):
+        restarted.index_source(*args)
+    fake_lightrag.docs[doc_id] = hidden
+    assert restarted.index_source(*args)["document_id"] == doc_id
+    assert attempts == [200] and not fake_lightrag.deleted
