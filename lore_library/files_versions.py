@@ -13,8 +13,10 @@ import re
 from contextlib import contextmanager
 from datetime import date
 
+import psycopg
 from fastapi import APIRouter, Depends, Request
 from fastapi.responses import PlainTextResponse
+from starlette.concurrency import run_in_threadpool
 
 from lore_library import frontmatter
 from lore_library.citations import (
@@ -36,6 +38,8 @@ from lore_library.files_relations import RELATIONS_FILE
 from lore_library.frontmatter import FrontmatterError
 from lore_library.library_disk import ARTICLE_CATEGORIES, LORE, WIKI, DiskLibrary
 from lore_library.library_git import LibraryError
+from lore_library.network.page_runtime import network_runtime
+from lore_library.network.service import NetworkError
 from lore_library.problems import Problem
 from lore_library.runtime_locks import try_acquire
 
@@ -527,7 +531,8 @@ async def expire_source(
         replaced_by = _source_id(replaced_by)
     valid_until = _date(values["valid_until"]) if "valid_until" in values else None
     reason = _reason(values["reason"]) if "reason" in values else None
-    return expire_source_with(
+    return await run_in_threadpool(
+        expire_source_with,
         request,
         library_id,
         source_id,
@@ -536,6 +541,20 @@ async def expire_source(
         valid_until=valid_until,
         reason=reason,
     )
+
+
+def _cleanup_source(request, result):
+    """The personal commit stands even if its network copies cannot be cleaned yet."""
+    runtime = network_runtime(request)
+    if runtime is not None:
+        if runtime.index is None:
+            result["warnings"].append("知识网索引未配置，未清理索引副本")
+        else:
+            try:
+                result["warnings"].extend(runtime.index.cleanup_source(result))
+            except (LibraryError, NetworkError, psycopg.Error):
+                result["warnings"].append("知识网索引清理未完成，请重试")
+    return result
 
 
 def expire_source_with(
@@ -583,9 +602,10 @@ def expire_source_with(
         if clean_reason is not None:
             summary += f": {clean_reason}"
         library.apply(_with_relations(request, library, changes, warnings), "expire", summary)
-        return _answer(
+        result = _answer(
             library, library_id, library.record_from_bytes(path, changes[path]), affected, warnings
         )
+    return _cleanup_source(request, result)
 
 
 @versions_router.post(REINSTATE, operation_id="reinstateSource")
@@ -980,7 +1000,7 @@ async def remove_source(
     articles. Nothing is committed when an article cannot be rewritten or its check gets worse."""
     values = await _body(request, {"reason"})
     reason = _reason(values["reason"]) if "reason" in values else None
-    return remove_source_with(request, library_id, source_id, library, reason=reason)
+    return await run_in_threadpool(remove_source_with, request, library_id, source_id, library, reason=reason)
 
 
 def remove_source_with(request, library_id, source_id, library, *, reason=None) -> dict:
@@ -999,7 +1019,7 @@ def remove_source_with(request, library_id, source_id, library, *, reason=None) 
         if clean_reason is not None:
             summary += f": {clean_reason}"
         library.apply(_with_relations(request, library, changes, warnings), "remove-source", summary)
-        return _answer(
+        result = _answer(
             library,
             library_id,
             record,
@@ -1008,6 +1028,7 @@ def remove_source_with(request, library_id, source_id, library, *, reason=None) 
             deleted=deleted,
             changed_sources=changed_sources,
         )
+    return _cleanup_source(request, result)
 
 
 # -- the routes: history -------------------------------------------------------------------------
