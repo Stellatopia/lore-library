@@ -811,6 +811,7 @@ def test_rebuild_indexes_approved_content_skips_unapproved_and_does_not_duplicat
         "0005_network_source_joined_via",
         "0006_network_source_approval",
         "0007_network_index_cleanup",
+        "0009_incremental_submission",
     ]
     with prepared_world(tmp_path, monkeypatch) as world:
         service, network, index, pending, _marker = prepare_network(world, network_db, fake_lightrag)
@@ -1012,6 +1013,7 @@ def test_identical_content_across_libraries_and_generations_is_marked_unique(
         "0005_network_source_joined_via",
         "0006_network_source_approval",
         "0007_network_index_cleanup",
+        "0009_incremental_submission",
     ]
     with prepared_world(tmp_path, monkeypatch) as world:
         _service, network, index, _pending, _marker = prepare_network(world, network_db, fake_lightrag)
@@ -1071,6 +1073,7 @@ def test_mid_build_failure_reports_failed_cleans_partial_and_pauses_queries(
         "0005_network_source_joined_via",
         "0006_network_source_approval",
         "0007_network_index_cleanup",
+        "0009_incremental_submission",
     ]
     with prepared_world(tmp_path, monkeypatch) as world:
         _service, network, index, _pending, _marker = prepare_network(world, network_db, fake_lightrag)
@@ -1135,6 +1138,7 @@ def test_failed_cleanup_keeps_index_paused_and_next_rebuild_removes_leftovers(
         "0005_network_source_joined_via",
         "0006_network_source_approval",
         "0007_network_index_cleanup",
+        "0009_incremental_submission",
     ]
     with prepared_world(tmp_path, monkeypatch) as world:
         _service, network, index, _pending, _marker = prepare_network(world, network_db, fake_lightrag)
@@ -1172,6 +1176,7 @@ def test_source_supersedes_lists_and_see_also_are_filtered(tmp_path, monkeypatch
         "0005_network_source_joined_via",
         "0006_network_source_approval",
         "0007_network_index_cleanup",
+        "0009_incremental_submission",
     ]
     with prepared_world(tmp_path, monkeypatch) as world:
         _service, network, index, pending, _marker = prepare_network(world, network_db, fake_lightrag)
@@ -1302,6 +1307,7 @@ def test_unverified_approved_sources_are_skipped_with_derived_content(
         "0005_network_source_joined_via",
         "0006_network_source_approval",
         "0007_network_index_cleanup",
+        "0009_incremental_submission",
     ]
     with prepared_world(tmp_path, monkeypatch) as world:
         _service, network, index, pending, _marker = prepare_network(world, network_db, fake_lightrag)
@@ -1375,6 +1381,7 @@ def test_query_without_build_and_insert_failure_are_reported_and_paused(
         "0005_network_source_joined_via",
         "0006_network_source_approval",
         "0007_network_index_cleanup",
+        "0009_incremental_submission",
     ]
     with prepared_world(tmp_path, monkeypatch) as world:
         _service, network, index, _pending, _marker = prepare_network(world, network_db, fake_lightrag)
@@ -1425,6 +1432,7 @@ def test_removing_library_excludes_its_documents_and_keeps_cleanup_identity(
         "0005_network_source_joined_via",
         "0006_network_source_approval",
         "0007_network_index_cleanup",
+        "0009_incremental_submission",
     ]
     with prepared_world(tmp_path, monkeypatch) as world:
         service, network, index, _pending, _marker = prepare_network(world, network_db, fake_lightrag)
@@ -1530,6 +1538,7 @@ def test_query_during_cleanup_keeps_kept_items_and_rejects_removed_and_mixed_one
         "0005_network_source_joined_via",
         "0006_network_source_approval",
         "0007_network_index_cleanup",
+        "0009_incremental_submission",
     ]
     with prepared_world(tmp_path, monkeypatch) as world:
         service, network, index, _pending, _marker = prepare_network(world, network_db, fake_lightrag)
@@ -1630,6 +1639,7 @@ def test_query_discards_material_removed_while_the_remote_call_was_in_flight(
         "0005_network_source_joined_via",
         "0006_network_source_approval",
         "0007_network_index_cleanup",
+        "0009_incremental_submission",
     ]
     with prepared_world(tmp_path, monkeypatch) as world:
         service, network, index, _pending, _marker = prepare_network(world, network_db, fake_lightrag)
@@ -1716,6 +1726,7 @@ def test_removing_own_default_upload_library_is_refused_with_index_unchanged(
         "0005_network_source_joined_via",
         "0006_network_source_approval",
         "0007_network_index_cleanup",
+        "0009_incremental_submission",
     ]
     with prepared_world(tmp_path, monkeypatch) as world:
         service, network, index, _pending, _marker = prepare_network(world, network_db, fake_lightrag)
@@ -1792,6 +1803,7 @@ def test_removing_library_is_refused_while_rebuild_is_running(
         "0005_network_source_joined_via",
         "0006_network_source_approval",
         "0007_network_index_cleanup",
+        "0009_incremental_submission",
     ]
     with prepared_world(tmp_path, monkeypatch) as world:
         service, network, index, _pending, _marker = prepare_network(world, network_db, fake_lightrag)
@@ -1846,6 +1858,7 @@ def test_rebuild_collected_before_removal_drops_removed_library(
         "0005_network_source_joined_via",
         "0006_network_source_approval",
         "0007_network_index_cleanup",
+        "0009_incremental_submission",
     ]
     with prepared_world(tmp_path, monkeypatch) as world:
         service, network, index, _pending, _marker = prepare_network(world, network_db, fake_lightrag)
@@ -1910,6 +1923,7 @@ def test_archived_selected_library_refuses_rebuild(tmp_path, monkeypatch, networ
         "0005_network_source_joined_via",
         "0006_network_source_approval",
         "0007_network_index_cleanup",
+        "0009_incremental_submission",
     ]
     with prepared_world(tmp_path, monkeypatch) as world:
         _service, network, index, _pending, _marker = prepare_network(world, network_db, fake_lightrag)
@@ -1943,6 +1957,7 @@ MIGRATIONS = [
     "0005_network_source_joined_via",
     "0006_network_source_approval",
     "0007_network_index_cleanup",
+    "0009_incremental_submission",
 ]
 
 
@@ -2762,3 +2777,80 @@ def test_incremental_bad_track_is_recoverable(
         assert sorted(fake_lightrag.deleted) == sorted([old["document_id"], latest["doc_id"]])
         assert len(fake_lightrag.inserted) == 4
     assert restart.status(a)["state"] == "ready"
+
+
+@pytest.mark.parametrize("recovery", ["retry", "unlink", "lost-receipt"])
+def test_delayed_incremental_submission_survives_restart(
+    incremental, fake_lightrag, monkeypatch, network_db, recovery
+):
+    files, service, a, b, lib = incremental
+    args = submit_source(files, service, a, b, lib, "delayed")
+    requests = []
+    send = fake_lightrag._send
+    hidden = {}
+
+    def delayed(request, status, payload):
+        if request.path == "/documents/text":
+            requests.append(status)
+            doc_id = fake_lightrag.inserted[-1]["doc_id"]
+            hidden[doc_id] = fake_lightrag.docs.pop(doc_id)
+            if recovery == "lost-receipt":
+                return send(request, 503, {"detail": "response lost after submission"})
+        if "/track_status/" in request.path and hidden and not getattr(delayed, "interrupted", False):
+            delayed.interrupted = True
+            return send(request, 503, {"detail": "not yet visible"})
+        return send(request, status, payload)
+
+    monkeypatch.setattr(fake_lightrag, "_send", delayed)
+    with pytest.raises(LightRAGError, match="503"):
+        service.index_source(*args)
+    restarted = NetworkIndexService(service.conninfo, service.libraries, service.lightrag)
+    restarted.lightrag.poll_timeout = 0.1
+    supplied = fake_lightrag.inserted[0]
+    with network_db.admin_connect() as conn:
+        receipt, track = conn.execute(
+            "SELECT incremental_attempt, track_id FROM network_index_document WHERE file_source = %s",
+            (supplied["file_source"],),
+        ).fetchone()
+    assert receipt == ({} if recovery == "lost-receipt" else {"receipt": supplied["track_id"]})
+    assert track is None
+    if recovery == "unlink":
+        assert restarted.remove_library(a, lib)["cleanup"][0]["status"] == "failed"
+        assert restarted.cleanup_removed_library(a, lib)[0]["status"] == "failed"
+        assert not fake_lightrag.deleted
+    else:
+        with pytest.raises(LightRAGError):
+            restarted.index_source(*args)
+        assert restarted.status(a)["latest_build"]["documents_succeeded"] == 0
+    fake_lightrag.docs.update(hidden)
+    hidden.clear()
+    if recovery == "unlink":
+        assert restarted.cleanup_removed_library(a, lib)[0]["status"] == "deleted"
+        assert restarted.cleanup_removed_library(a, lib) == []
+        assert fake_lightrag.deleted == [supplied["doc_id"]] and not fake_lightrag.docs
+    else:
+        result = restarted.index_source(*args)
+        assert result["status"] == "processed" and result["track_id"] == supplied["track_id"]
+        assert restarted.index_source(*args) == result
+        assert not fake_lightrag.deleted
+    assert requests == [200]
+
+
+def test_confirmed_incremental_delete_survives_lost_verification(incremental, fake_lightrag, monkeypatch):
+    files, service, a, b, lib = incremental
+    args = submit_source(files, service, a, b, lib, "dispose")
+    published = service.index_source(*args)
+    send = fake_lightrag._send
+
+    def disconnect(request, status, payload):
+        if "/track_status/" in request.path and fake_lightrag.deleted:
+            return send(request, 503, {"detail": "lost confirmation"})
+        return send(request, status, payload)
+
+    with monkeypatch.context() as mp:
+        mp.setattr(fake_lightrag, "_send", disconnect)
+        assert service.remove_library(a, lib)["cleanup"][0]["status"] == "failed"
+    restarted = NetworkIndexService(service.conninfo, service.libraries, service.lightrag)
+    assert restarted.cleanup_removed_library(a, lib)[0]["status"] == "deleted"
+    assert restarted.cleanup_removed_library(a, lib) == []
+    assert fake_lightrag.deleted == [published["document_id"]]

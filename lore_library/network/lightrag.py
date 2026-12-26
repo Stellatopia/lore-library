@@ -293,7 +293,7 @@ class LightRAGClient:
                 raise LightRAGError("LightRAG processing timed out")
             time.sleep(self.poll_interval)
 
-    def delete_document(self, document_id, *, track_id, file_source=None, header=None):
+    def delete_document(self, document_id, *, track_id, file_source=None, header=None, on_started=None):
         """Delete one document and wait until LightRAG no longer lists it under its track."""
         if not isinstance(document_id, str) or not document_id:
             raise LightRAGError("a LightRAG document id is required for deletion")
@@ -307,6 +307,8 @@ class LightRAGClient:
                 raise LightRAGError("LightRAG returned an invalid delete response")
             status = response.get("status")
             if status == "deletion_started":
+                if on_started is not None:
+                    on_started()
                 break
             if status == "busy" and time.monotonic() < deadline:
                 time.sleep(self.poll_interval)

@@ -80,7 +80,7 @@ DOCUMENT_COLUMNS = (
     "content_sha256, file_source, track_id, document_id, status, error, deleted_at, "
     "cleanup_error, cleanup_ms"
 )
-MUTABLE_DOCUMENT_FIELDS = frozenset({"track_id", "document_id", "status", "error"})
+MUTABLE_DOCUMENT_FIELDS = frozenset({"track_id", "document_id", "status", "error", "incremental_attempt"})
 
 
 @dataclass(frozen=True)
@@ -337,16 +337,31 @@ class NetworkIndexService:
                 with self._approved_write(conn, network, library_id, source_id, snapshot) as text:
                     self._require_current_build(conn, network, build_id)
                 header = index_header(name)
-                track = doc["track_id"]
+                attempt = doc["incremental_attempt"]
+                track = doc["track_id"] or (attempt or {}).get("receipt")
                 if not fresh:
-                    listed = self.lightrag.find_track(name, header)
-                    if listed and track and listed != track:
-                        previous = self.lightrag.track_status(track)
-                        if any(row["file_path"] == name for row in previous):
-                            raise LightRAGError("two LightRAG tracks claim the same filename")
-                    track = listed or track
+                    track = self._locate_track(name, track)
+                if (attempt or {}).get("deleting"):
+                    if track and track != attempt["deleting"]:
+                        raise LightRAGError("LightRAG track changed during deletion")
+                    remaining = self.lightrag.track_status(
+                        attempt["deleting"], file_source=name, header=header
+                    )
+                    if remaining:
+                        raise LightRAGError("the previous LightRAG deletion has not finished")
+                    track, attempt = None, None
                 if not track:
+                    if attempt is not None:
+                        raise LightRAGError("LightRAG submission is not yet visible")
+                    # Commit intent independently before POST. Even a lost response or a
+                    # crash before its receipt is recorded must not lead to another upload.
+                    self._mark_document(build_id, key, track_id=None, incremental_attempt=Jsonb({}))
                     track = self.lightrag.insert_text(indexed_text(text, name), name)
+                    conn.execute(
+                        "UPDATE public.network_index_document SET incremental_attempt = %s "
+                        "WHERE build_id = %s AND item_key = %s",
+                        (Jsonb({"receipt": track}), build_id, key),
+                    )
 
             def remember_verified_track():
                 # The list (or POST response) alone cannot attest the track. Store it only
@@ -368,22 +383,20 @@ class NetworkIndexService:
                 with conn.transaction():
                     self._check_remote_owner(conn, name, track, result["document_id"])
                     self._require_current_build(conn, network, build_id)
-                    conn.execute(
-                        "UPDATE public.network_index_document SET track_id = NULL, error = %s "
-                        "WHERE build_id = %s AND item_key = %s",
-                        (result["error"], build_id, key),
-                    )
                 self._delete_remote(dict(doc, track_id=track, document_id=result["document_id"]))
+                self._mark_document(
+                    build_id, key, track_id=None, incremental_attempt=None, error=result["error"]
+                )
                 raise LightRAGError(result["error"] or "document processing failed")
             with self._approved_write(conn, network, library_id, source_id, snapshot):
                 self._require_current_build(conn, network, build_id)
                 self._check_remote_owner(conn, name, track, result["document_id"])
                 row = conn.execute(
                     "UPDATE public.network_index_document SET status = 'processed', "
-                    "document_id = %s, error = NULL "
-                    "WHERE build_id = %s AND item_key = %s AND deleted_at IS NULL "
+                    "track_id = %s, document_id = %s, incremental_attempt = NULL, error = NULL "
+                    "WHERE build_id = %s AND item_key = %s AND status = 'pending' AND deleted_at IS NULL "
                     f"RETURNING {DOCUMENT_COLUMNS}",
-                    (result["document_id"], build_id, key),
+                    (track, result["document_id"], build_id, key),
                 ).fetchone()
                 if row is None:
                     raise NetworkError("index-document-changed", source_id)
@@ -437,7 +450,7 @@ class NetworkIndexService:
                 (build[0],),
             )
         row = conn.execute(
-            f"SELECT {DOCUMENT_COLUMNS} FROM public.network_index_document "
+            f"SELECT {DOCUMENT_COLUMNS}, incremental_attempt FROM public.network_index_document "
             "WHERE build_id = %s AND item_key = %s",
             (build[0], key),
         ).fetchone()
@@ -450,6 +463,8 @@ class NetworkIndexService:
             raise NetworkError("index-document-changed", source_id)
         if doc["file_source"] not in (name, file_source(network, key, build[1])):
             raise NetworkError("index-document-changed", source_id)
+        if doc["status"] != "processed":
+            doc["incremental_attempt"] = row[-1]
         return build[0], doc, bool(fresh)
 
     @staticmethod
@@ -747,6 +762,13 @@ class NetworkIndexService:
                 self._mark_deleted(document)
         return errors
 
+    def _locate_track(self, name, saved):
+        listed = self.lightrag.find_track(name, index_header(name))
+        if listed and saved and listed != saved:
+            if any(row["file_path"] == name for row in self.lightrag.track_status(saved)):
+                raise LightRAGError("two LightRAG tracks claim the same filename")
+        return listed or saved
+
     def _delete_remote(self, document):
         track_id = document["track_id"]
         name = document["file_source"]
@@ -754,17 +776,24 @@ class NetworkIndexService:
             document["network_id"], document["item_key"], document["generation"]
         )
         expected = {"file_source": name, "header": index_header(name)} if incremental else {}
+        if incremental:
+            with connect_database(self.conninfo) as conn:
+                attempt = conn.execute(
+                    "SELECT incremental_attempt FROM public.network_index_document "
+                    "WHERE build_id = %s AND item_key = %s",
+                    (document["build_id"], document["item_key"]),
+                ).fetchone()[0]
+            saved = track_id or (attempt or {}).get("receipt")
+            track_id = self._locate_track(name, saved)
         documents = self.lightrag.track_status(track_id, **expected) if track_id else []
-        if incremental and not documents:
-            # Older pending rows may hold an unverified POST/list track. Re-locate by
-            # filename, then require a matching document on that track before deleting.
-            track_id = self.lightrag.find_track(name, index_header(name))
-            if track_id:
-                documents = self.lightrag.track_status(track_id, **expected)
-                if not documents:
-                    raise LightRAGError("LightRAG lists the document but its track is empty")
         if not documents:
-            if not incremental and not track_id and document["document_id"]:
+            if incremental:
+                if attempt is None and not track_id and not document["document_id"]:
+                    return  # The submission was never started or its failed attempt was cleaned.
+                if track_id and (attempt or {}).get("deleting") == track_id:
+                    return  # The verified DELETE was acknowledged before its track vanished.
+                raise LightRAGError("LightRAG submission or deletion cannot yet be confirmed")
+            if not track_id and document["document_id"]:
                 raise LightRAGError("track id is missing")
             return
         if len(documents) > 1:
@@ -776,6 +805,16 @@ class NetworkIndexService:
             raise LightRAGError("document id does not match the recorded id")
         with connect_database(self.conninfo) as conn, conn.transaction():
             self._check_remote_owner(conn, name, track_id, actual)
+            if incremental:
+
+                def remember_delete():
+                    self._mark_document(
+                        document["build_id"],
+                        document["item_key"],
+                        incremental_attempt=Jsonb({"receipt": track_id, "deleting": track_id}),
+                    )
+
+                expected["on_started"] = remember_delete
             self.lightrag.delete_document(actual, track_id=track_id, **expected)
 
     def _mark_deleted(self, document, cleanup_ms=None):
