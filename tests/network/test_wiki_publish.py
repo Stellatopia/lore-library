@@ -150,6 +150,26 @@ def test_a_record_failure_after_the_commit_is_repaired_by_the_next_call(proposal
     assert store.preview(change)["published"]["commit"] == published["commit"]
 
 
+def test_remove_mutual_released_pair_stays_out_of_the_library(proposal):
+    service, store, a, b, key, _ = proposal
+    library = store.library
+    naming = see_also(article("First"), ["- [[orbit-1|Orbit]] ([Orbit](../topics/orbit-1.md))"])
+    changes = {PATHS[0]: naming, PATHS[1]: article()}
+    first = store.register(changes, baseline(library))["change_id"]
+    members = approve((service, store, a, b, key, first))
+    service.publish_wiki(key, first, runtime_dir=store.runtime_dir, selected_at=members)
+    assert "[[orbit-0|" in library.read_bytes(PATHS[1]).decode()  # the product linked the pair back
+    second = {**dict.fromkeys(PATHS[2:], article()), PATHS[0]: None, PATHS[1]: None}
+    batch = store.register(second, baseline(library))
+    assert [item["action"] for item in batch["items"]] == ["remove", "remove", *(["create"] * 6)]
+    members = approve((service, store, a, b, key, batch["change_id"]))
+    service.publish_wiki(key, batch["change_id"], runtime_dir=store.runtime_dir, selected_at=members)
+    assert sorted(row["path"] for row in library.articles()) == sorted(PATHS[2:])
+    rows = relation_rows(library)
+    assert {row["article"] for row in rows if row["kind"] == "article-cites-source"} == set(PATHS[2:])
+    assert "orbit-0" not in json.dumps(rows) and "orbit-1" not in json.dumps(rows)
+
+
 def test_a_pending_or_rejected_batch_leaves_the_released_articles_serving(proposal):
     service, store, a, b, key, change = proposal
     library = store.library

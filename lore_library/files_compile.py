@@ -1920,7 +1920,7 @@ def release_changes(library, items):
                 changes[path] = cleaned.encode("utf-8")
         for record in library.articles():
             path = record["path"]
-            if path in texts:
+            if path in changes:  # a batch path, including a drop: the drop must stand
                 continue
             try:
                 text = library.read_bytes(path).decode("utf-8")
