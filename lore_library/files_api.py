@@ -1107,14 +1107,14 @@ def get_source(
 
 async def json_body(request: Request, allowed: set[str], required: set[str]):
     """The JSON object of the body: every field of ``required`` there, none outside ``allowed``.
-    Not JSON, not an object, a field missing or one the route does not take, is 422."""
+    Malformed JSON is 400. A non-object, missing field or unknown field is 422."""
     if request.headers.get("content-type", "").split(";", 1)[0].strip().lower() not in (
         "",
         "application/json",
     ):
         raise invalid()
     try:
-        values = json.loads((await request.body()).decode("utf-8"))
+        values = json.loads((await request.body()).decode("utf-8"), parse_constant=reject_constant)
     except (ValueError, UnicodeDecodeError):
         raise Problem("malformed-json") from None
     if not isinstance(values, dict) or not required <= set(values) or set(values) - allowed:

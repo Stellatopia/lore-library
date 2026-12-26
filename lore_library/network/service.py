@@ -65,6 +65,10 @@ def _network_name(name):
     text = name.strip()
     if not 1 <= len(text) <= 120 or "\0" in text:
         raise NetworkError("invalid-input", "a network name is 1 to 120 characters")
+    try:
+        text.encode("utf-8")
+    except UnicodeEncodeError:
+        raise NetworkError("invalid-input", "a network name must be valid Unicode") from None
     return text
 
 

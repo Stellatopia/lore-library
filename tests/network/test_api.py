@@ -193,6 +193,15 @@ def test_invalid_names_and_bodies_create_nothing(tmp_path, monkeypatch, network_
         malformed = client.post(NETWORKS, content=b"{", headers={"Content-Type": "application/json"})
         assert malformed.status_code == 400, malformed.text
         assert problem(malformed)["type"] == "urn:lorelibrary:problem:malformed-json"
+        for body in (b'{"name": NaN}', b'{"name": Infinity}'):
+            constant = client.post(NETWORKS, content=body, headers={"Content-Type": "application/json"})
+            assert constant.status_code == 400, (body, constant.text)
+            assert problem(constant)["type"] == "urn:lorelibrary:problem:malformed-json"
+        surrogate = client.post(
+            NETWORKS, content=b'{"name": "\\ud800"}', headers={"Content-Type": "application/json"}
+        )
+        assert surrogate.status_code == 422, surrogate.text
+        assert problem(surrogate)["type"] == "urn:lorelibrary:problem:invalid-input"
         assert client.get(NETWORKS).json() == {"items": []}
 
 
