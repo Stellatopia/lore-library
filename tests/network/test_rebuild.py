@@ -4022,10 +4022,7 @@ def test_reinstate_checks_extracted_positions_and_the_original(incremental, fake
         assert [m["source_id"] for m in index.network.list_pending(net)] == [second["id"]]
 
 
-@pytest.mark.parametrize("action", ["expire", "remove"])
-def test_invalidated_source_cleans_both_networks_and_preserves_other_relations(
-    incremental, fake_lightrag, action
-):
+def indexed_observations(incremental, fake_lightrag):
     files, index, a, b, lib = incremental
     library = index.libraries.get(lib)
     for title in ("north", "south"):
@@ -4056,7 +4053,15 @@ def test_invalidated_source_cleans_both_networks_and_preserves_other_relations(
     assert len(fake_lightrag.docs) == 10
     kept = {key for key, doc in fake_lightrag.docs.items() if "north" not in doc["text"]}
     assert len(kept) == 4
+    return removed, kept
 
+
+@pytest.mark.parametrize("action", ["expire", "remove"])
+def test_invalidated_source_cleans_both_networks_and_preserves_other_relations(
+    incremental, fake_lightrag, action
+):
+    files, index, a, b, lib = incremental
+    removed, kept = indexed_observations(incremental, fake_lightrag)
     response = files.post(f"{COLLECTION}/{lib}/sources/{removed}/{action}", json={})
     assert response.status_code == 200, response.text
     assert len(fake_lightrag.docs) == 6, response.json()
@@ -4224,3 +4229,113 @@ def test_invalidated_source_busy_replay_checks_owner_before_deleting(incremental
     assert index.cleanup_source(result) == []
     assert fake_lightrag.deleted == [x["document_id"]]
     assert set(fake_lightrag.docs) == {y["document_id"]}
+
+
+def test_rebuild_publishes_last_votes_during_cleanup_and_catchup(incremental, fake_lightrag, monkeypatch):
+    files, index, a, b, lib = incremental
+    _, _, anchor, _ = submit_source(files, index, a, b, lib, "anchor")
+    for net in (a, b):
+        index.update_selected(index.network.list_mappings(net))
+    votes = []
+    for title in ("late", "latest"):
+        src = uploaded(files, lib, title + ".md", f"{title} rainwater.\n".encode())
+        vote = {"library_id": lib, "source_id": src["id"], "version": src["version"]}
+        assert approval_post(files, a, vote).status_code == 303
+        votes.append(vote)
+
+    cleanup = index._delete_older_documents
+    wait = index.lightrag.wait_processed
+
+    def after_cleanup(*args):
+        result = cleanup(*args)
+        assert approval_post(files, b, votes[0]).status_code == 303
+        monkeypatch.setattr(index.lightrag, "wait_processed", during_catchup)
+        return result
+
+    def during_catchup(*args, **kwargs):
+        monkeypatch.setattr(index.lightrag, "wait_processed", wait)
+        assert approval_post(files, b, votes[1]).status_code == 303
+        return wait(*args, **kwargs)
+
+    monkeypatch.setattr(index, "_delete_older_documents", after_cleanup)
+    report = index.rebuild(a)
+    assert report["status"] == "succeeded" and report["generation"] == 2
+    assert report["documents_total"] == report["documents_succeeded"] == 3
+    assert len(fake_lightrag.inserted) == 7 and len(fake_lightrag.docs) == 6
+    query = NetworkQueryService(index.conninfo, index.libraries, index.lightrag)
+    expected = sorted([anchor, *(v["source_id"] for v in votes)])
+    for net in (a, b):
+        docs = [d for d in index.status(net)["documents"] if not d["deleted_at"]]
+        assert sorted(d["source_id"] for d in docs) == expected
+        assert all(fake_lightrag.docs[d["document_id"]]["track_id"] == d["track_id"] for d in docs)
+        evidence = query.materials(net, "rainwater")["evidence"]
+        assert sorted(e.excerpt["source_id"] for _, e in evidence) == expected
+
+
+def test_rebuild_discards_expired_source_and_replaces_mixed_relations(
+    incremental, fake_lightrag, monkeypatch
+):
+    files, index, a, b, lib = incremental
+    removed, kept = indexed_observations(incremental, fake_lightrag)
+    cleanup = index._delete_older_documents
+
+    def expire(*args):
+        assert files.post(f"{COLLECTION}/{lib}/sources/{removed}/expire", json={}).status_code == 200
+        return cleanup(*args)
+
+    monkeypatch.setattr(index, "_delete_older_documents", expire)
+    report = index.rebuild(a)
+    assert report["status"] == "succeeded" and report["generation"] == 2
+    assert report["documents_total"] == report["documents_succeeded"] == 3
+    assert len(kept.intersection(fake_lightrag.docs)) == 2  # B's south raw and Wiki never moved.
+    assert len(fake_lightrag.docs) == 6
+    assert all("north" not in d["text"] for d in fake_lightrag.docs.values())
+    for net in (a, b):
+        docs = [d for d in index.status(net)["documents"] if not d["deleted_at"]]
+        assert sorted(d["kind"] for d in docs) == ["raw", "relations", "wiki"]
+        assert all("south" in fake_lightrag.docs[d["document_id"]]["text"] for d in docs)
+
+
+@pytest.mark.parametrize("change", ["reinstate", "wrong-owner"])
+def test_rebuild_spares_restored_or_unverified_copy(incremental, fake_lightrag, monkeypatch, change):
+    files, index, a, b, lib = incremental
+    source = submit_source(files, index, a, b, lib, "back")
+    for net in (a, b):
+        index.update_selected(index.network.list_mappings(net))
+    url = f"{COLLECTION}/{lib}/sources/{source[2]}"
+    cleanup = index._delete_older_documents
+    lookup = index.lightrag.track_status
+    staged = {}
+
+    def restore(track_id, **kwargs):
+        result = lookup(track_id, **kwargs)
+        if track_id == staged["track_id"]:
+            monkeypatch.setattr(index.lightrag, "track_status", lookup)
+            assert files.post(url + "/reinstate", json={}).status_code == 200
+        return result
+
+    def expire(*args):
+        monkeypatch.setattr(index, "_delete_older_documents", cleanup)
+        result = cleanup(*args)
+        staged.update(fake_lightrag.inserted[-1])
+        assert files.post(url + "/expire", json={}).status_code == 200
+        if change == "reinstate":
+            monkeypatch.setattr(index.lightrag, "track_status", restore)
+        else:
+            fake_lightrag.docs[staged["doc_id"]]["text"] = "another owner's document"
+        return result
+
+    monkeypatch.setattr(index, "_delete_older_documents", expire)
+    report = index.rebuild(a)
+    assert staged["doc_id"] in fake_lightrag.docs
+    if change == "reinstate":
+        assert report["status"] == "succeeded" and report["documents_succeeded"] == 1
+        assert index.status(a)["documents"][0]["document_id"] == staged["doc_id"]
+        assert len(fake_lightrag.docs) == 2
+    else:
+        assert report["status"] == "failed" and index.status(a)["state"] == "paused"
+        assert index.rebuild(a)["status"] == "failed"
+        assert staged["doc_id"] in fake_lightrag.docs
+        fake_lightrag.docs[staged["doc_id"]]["text"] = staged["text"]
+        assert index.rebuild(a)["status"] == "succeeded"
+        assert not fake_lightrag.docs
