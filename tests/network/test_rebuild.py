@@ -3259,3 +3259,115 @@ def test_page_reopens_unstarted_updates_after_release(incremental, fake_lightrag
     assert len(fake_lightrag.inserted) == 1
     assert "已入索引" in files.get(f"/page/networks/{a}").text
     assert "已批准，待入索引" in files.get(f"/page/networks/{b}").text
+
+
+def test_unlink_releases_only_remaining_voter_after_commit(incremental, fake_lightrag, monkeypatch):
+    files, index, a, b, lib = incremental
+    old = submit_source(files, index, a, b, lib, "visible")
+    index.index_source(*old)
+    new = uploaded(files, lib, "eligible.md", b"New rainwater observations.")
+    denied = uploaded(files, lib, "refused.md", b"Refused rainwater observations.")
+    key = (lib, new["id"], new["version"])
+    first_vote = index.network.approve(a, *key)
+    rejection = index.network.reject(b, lib, denied["id"], denied["version"], "unreliable")
+    calls = []
+    original = index.index_source
+
+    def update(network, library, source, snapshot):
+        calls.append((network, source))
+        return original(network, library, source, snapshot)
+
+    monkeypatch.setattr(index, "index_source", update)
+    fake_lightrag.block_track = "insert_0002"
+    route = f"libraries/{lib}/remove"
+    with ThreadPoolExecutor(1) as worker:
+        leaving = worker.submit(approval_post, files, b, {}, route)
+        try:
+            assert fake_lightrag.track_entered.wait(5)
+            assert index.network.list_libraries(b) == []
+            assert index.network.source_approval(*key) == {"effective": True, "network_ids": [a]}
+            query = NetworkQueryService(index.conninfo, index.libraries, index.lightrag)
+            assert [d.excerpt["source_id"] for _, d in query.materials(a, "rainwater")["evidence"]] == [
+                old[2]
+            ]
+        finally:
+            fake_lightrag.release_track.set()
+        assert leaving.result(10).status_code == 303
+    assert index.network.locate(a, lib, source_id=new["id"]) == first_vote
+    assert index.network.source_rejection(lib, denied["id"]) == rejection
+    assert files.app.state.libraries.get(lib).source(denied["id"]) == b"Refused rainwater observations."
+    assert calls == [(a, new["id"])]
+    assert approval_post(files, b, {}, route).status_code == 303
+    assert approval_post(files, a, {}, "refresh").status_code == 303
+    assert index.network.approve_with_result(a, *key)["activated_network_ids"] == []
+    assert calls == [(a, new["id"])] and len(fake_lightrag.inserted) == 2
+    assert [d["source_id"] for d in index.status(a)["documents"] if d["status"] == "processed"] == sorted(
+        [old[2], new["id"]]
+    )
+
+
+@pytest.mark.parametrize("leave_approved", [False, True])
+def test_unlink_waits_for_remaining_pending_voters(incremental, fake_lightrag, leave_approved):
+    files, index, a, b, lib = incremental
+    c = index.network.create_network("third-voter")["id"]
+    index.network.select_library(c, lib)
+    item = uploaded(files, lib, "later.md", b"Three-network observation.")
+    form = {"library_id": lib, "source_id": item["id"], "version": item["version"]}
+    assert approval_post(files, a, form).status_code == 303
+    departing, other = (a, b) if leave_approved else (b, a)
+    assert approval_post(files, departing, {}, f"libraries/{lib}/remove").status_code == 303
+    assert approval_post(files, departing, form).status_code == 409
+    assert approval_post(files, departing, form, "reject", reason="stale page").status_code == 409
+    assert approval_post(files, other, form).status_code == 303
+    assert not fake_lightrag.inserted
+    assert [row["source_id"] for row in index.network.list_pending(c)] == [item["id"]]
+    assert approval_post(files, c, form).status_code == 303
+    assert len(fake_lightrag.inserted) == 2
+    for target in (other, c):
+        assert index.status(target)["documents"][0]["source_id"] == item["id"]
+    assert not index.status(departing)["documents"]
+
+
+def test_failed_unlink_release_rolls_back_votes_and_membership(incremental, network_db, fake_lightrag):
+    files, index, a, b, lib = incremental
+    item = uploaded(files, lib, "rollback.md", b"Rollback specimen.")
+    vote = index.network.approve(a, lib, item["id"], item["version"])
+    with network_db.admin_connect() as conn:
+        conn.execute("""CREATE FUNCTION deny_unlink_release() RETURNS trigger LANGUAGE plpgsql AS $$
+            BEGIN RAISE EXCEPTION 'release refused'; END $$""")
+        conn.execute("""CREATE CONSTRAINT TRIGGER deny_release AFTER UPDATE ON network_source_activation
+            DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION deny_unlink_release()""")
+    assert approval_post(files, b, {}, f"libraries/{lib}/remove").status_code >= 500
+    assert [m["library_id"] for m in index.network.list_libraries(b)] == [lib]
+    assert [m["source_id"] for m in index.network.list_pending(b)] == [item["id"]]
+    assert index.network.locate(a, lib, source_id=item["id"]) == vote
+    assert not index.network.source_approval(lib, item["id"], item["version"])["effective"]
+    assert not fake_lightrag.inserted
+
+
+def test_concurrent_unlinks_do_not_release_an_expired_source(incremental, fake_lightrag, network_db):
+    files, index, a, b, lib = incremental
+    valid = uploaded(files, lib, "usable.md", b"Current surviving observation.")
+    expired = uploaded(files, lib, "expired.md", b"Obsolete observation.")
+    for item in (valid, expired):
+        index.network.approve(a, lib, item["id"], item["version"])
+    assert files.post(f"{COLLECTION}/{lib}/sources/{expired['id']}/expire", json={}).status_code == 200
+    barrier = threading.Barrier(2)
+
+    def unlink():
+        barrier.wait(5)
+        return index.remove_library(b, lib)["removed"]
+
+    with ThreadPoolExecutor(2) as workers:
+        results = [workers.submit(unlink) for _ in range(2)]
+        assert sorted(task.result(15) for task in results) == [False, True]
+    assert len(fake_lightrag.inserted) == 1
+    assert "Current surviving observation." in fake_lightrag.inserted[0]["text"]
+    with network_db.admin_connect() as conn:
+        receipts = dict(
+            conn.execute(
+                "SELECT source_id, snapshot IS NOT NULL FROM network_source_activation WHERE library_id=%s",
+                (lib,),
+            )
+        )
+    assert receipts == {valid["id"]: True, expired["id"]: False}

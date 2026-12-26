@@ -1,14 +1,9 @@
 """The network services the knowledge-network pages use (issue #359)."""
 
-import logging
 from dataclasses import dataclass
 
-import psycopg
-
-from lore_library.library_disk import LibraryError
-from lore_library.network.lightrag import LightRAGError
 from lore_library.network.rebuild import NetworkIndexService
-from lore_library.network.service import SNAPSHOT_FIELDS, NetworkError, NetworkService
+from lore_library.network.service import NetworkError, NetworkService
 
 
 @dataclass(frozen=True)
@@ -20,20 +15,8 @@ class NetworkRuntime:
     lightrag_error: str | None = None
 
     def update_activated(self, result):
-        """Dispatch once from the committed final vote; one failed target cannot cancel its peers."""
-        if self.index is None:
-            return
-        voted = result["mapping"]
-        for target in result["activated_network_ids"]:
-            try:
-                rows = self.service.voted_mappings(
-                    target, library_id=voted["library_id"], source_id=voted["source_id"]
-                )
-                for mapping in rows:
-                    if mapping["released"] and all(mapping[key] == voted[key] for key in SNAPSHOT_FIELDS):
-                        self.index.index_source(target, mapping["library_id"], mapping["source_id"], mapping)
-            except (LightRAGError, NetworkError, LibraryError, psycopg.Error):
-                logging.getLogger(__name__).exception("Incremental update failed for network %s", target)
+        if self.index is not None:
+            self.index.update_activated(result)
 
     def retry_update(self, network_id, library_id, source_id, version):
         rows = self.service.voted_mappings(network_id, library_id=library_id, source_id=source_id)

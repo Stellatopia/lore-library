@@ -314,7 +314,7 @@ class NetworkService:
             "added": added,
         }
 
-    def remove_library(self, network_id, library_id):
+    def remove_library(self, network_id, library_id, *, on_activated=None):
         """Remove the selected ``library_id`` from the network and drop its source mappings.
 
         Approved and pending mappings and the membership are removed in one transaction. The
@@ -324,16 +324,28 @@ class NetworkService:
         may remove its membership. Repeating the call, or naming a library the network does not
         select, changes nothing and reports ``removed`` false. While the network index is
         rebuilding the call is refused with ``build-in-progress`` so a build that read the
-        library earlier cannot publish it after the removal commits.
+        library earlier cannot publish it after the removal commits. Remaining unanimous votes
+        claim their release in this transaction; on_activated receives each result after commit.
         """
         network = _network_uuid(network_id)
         library_id = _library_id(library_id)
-        with connect_database(self.conninfo) as conn, conn.transaction():
+        # Take the original's lock before database locks, as for a manual vote. A removed
+        # library can still be unlinked, but it cannot supply a current source for release.
+        with ExitStack() as source_lock, connect_database(self.conninfo) as conn, conn.transaction():
+            try:
+                library = self.libraries.get(library_id)
+            except LibraryError as error:
+                if error.reason not in ("library-not-found", "library-archived"):
+                    raise
+                library = None
+            if library is not None:
+                source_lock.enter_context(library.locked())
             locked = conn.execute(
                 "SELECT 1 FROM public.network WHERE id = %s FOR UPDATE", (network,)
             ).fetchone()
             if locked is None:
                 raise NetworkError("network-not-found", str(network))
+            _lock_library_membership(conn, library_id)
             membership = conn.execute(
                 "SELECT is_default FROM public.network_library "
                 "WHERE network_id = %s AND library_id = %s FOR UPDATE",
@@ -365,6 +377,10 @@ class NetworkService:
                 "DELETE FROM public.network_library WHERE network_id = %s AND library_id = %s",
                 (network, library_id),
             )
+            releases = self._release_after_removal(conn, library_id, library) if library is not None else []
+        if on_activated is not None:
+            for release in releases:
+                on_activated(release)
         return {
             "network_id": str(network),
             "library_id": library_id,
@@ -372,6 +388,38 @@ class NetworkService:
             "mappings_removed": len(removed),
             "was_default": False,
         }
+
+    def _release_after_removal(self, conn, library_id, library):
+        # Only unreleased rounds with surviving manual votes can become effective.
+        rows = conn.execute(
+            f"SELECT DISTINCT ON (s.source_id, s.version) {MAPPING_SELECT} FROM public.network_source s "
+            "JOIN public.network_source_activation a USING (library_id, source_id, version) "
+            "WHERE s.library_id = %s AND a.snapshot IS NULL AND s.explicit_vote AND s.status = 'approved' "
+            "AND NOT EXISTS (SELECT 1 FROM public.network_source_rejection r "
+            "WHERE (r.library_id, r.source_id) = (s.library_id, s.source_id)) "
+            "ORDER BY s.source_id, s.version, s.network_id",
+            (library_id,),
+        ).fetchall()
+        releases = []
+        for row in rows:
+            mapping = _mapping(row)
+            try:
+                live = self._live_source(library, mapping["source_id"])
+            except LibraryError as error:
+                if error.reason not in ("source-not-found", "invalid-source-file"):
+                    raise
+                continue
+            except NetworkError as error:
+                if error.reason != "source-not-current":
+                    raise
+                continue
+            if not _same_snapshot(mapping, live):
+                continue
+            state = self._approval_state(conn, library_id, live)
+            targets = self._claim_activation(conn, library_id, live, state)
+            if targets:
+                releases.append({"mapping": mapping, "effective": True, "activated_network_ids": targets})
+        return releases
 
     def refresh(self, network_id, library_id=None):
         """Read selected libraries again and add sources that appeared since as ``pending``.
@@ -638,17 +686,20 @@ class NetworkService:
             ).fetchone()
             mapping = _mapping(updated)
             state = self._approval_state(conn, library_id, live)
-            activate = []
-            if not before["effective"] and state["effective"]:
-                receipt = conn.execute(
-                    "UPDATE public.network_source_activation SET snapshot = %s "
-                    "WHERE library_id = %s AND source_id = %s AND version = %s AND snapshot IS NULL "
-                    "RETURNING version",
-                    (Jsonb(live), library_id, source_id, version),
-                ).fetchone()
-                if receipt:
-                    activate = state["network_ids"]
+            activate = [] if before["effective"] else self._claim_activation(conn, library_id, live, state)
             return {"mapping": mapping, "effective": state["effective"], "activated_network_ids": activate}
+
+    @staticmethod
+    def _claim_activation(conn, library_id, live, state):
+        if not state["effective"] or not state["network_ids"]:
+            return []
+        receipt = conn.execute(
+            "UPDATE public.network_source_activation SET snapshot = %s "
+            "WHERE library_id = %s AND source_id = %s AND version = %s AND snapshot IS NULL "
+            "RETURNING version",
+            (Jsonb(live), library_id, live["source_id"], live["version"]),
+        ).fetchone()
+        return state["network_ids"] if receipt else []
 
     def source_approval(self, library_id, source_id, version):
         """Whether this live source version is effective, and which current networks can use it.
