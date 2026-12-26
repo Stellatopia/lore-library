@@ -664,7 +664,14 @@ class NetworkIndexService:
         network = network_uuid(network_id)
         items, skipped = self._collect(str(network))
         with connect_database(self.conninfo) as conn, conn.transaction():
-            conn.execute("SELECT 1 FROM public.network WHERE id = %s FOR UPDATE", (network,))
+            # A delete that committed while this rebuild waited on the row must refuse the
+            # build here, before any build row or remote submission: a clear retry signal
+            # instead of a foreign-key failure on the gone network row.
+            if (
+                conn.execute("SELECT 1 FROM public.network WHERE id = %s FOR UPDATE", (network,)).fetchone()
+                is None
+            ):
+                raise NetworkError("network-not-found", str(network))
             selected = set(_selected_libraries(conn, network))
             kept = []
             for item in items:
@@ -1083,6 +1090,49 @@ class NetworkIndexService:
                 (network, library_id),
             ).fetchall()
         return [_document(row) for row in rows]
+
+    def pending_cleanup(self, network_id):
+        """The pending remote cleanup recorded for ``network_id`` (issue #485).
+
+        The record survives the network's own deletion, so this read does not require the
+        network row: a deleted network's still undeleted copies — all generations, failed
+        builds and detached libraries included — stay listed with their attribution, failure
+        basis, originating build and verbatim ``incremental_attempt`` receipt state until a
+        later targeted cleanup removes them remotely. A recorded receipt is provenance, never
+        a deletion authorization: a copy whose receipt is unverified stays listed. A network
+        that was deleted fully clean lists nothing.
+        """
+        network = network_uuid(network_id)
+        with connect_database(self.conninfo) as conn:
+            rows = conn.execute(
+                "SELECT network_id::text, generation, item_key, kind, library_id, source_id, path, "
+                "content_sha256, file_source, track_id, document_id, status, error, cleanup_error, "
+                "incremental_attempt, build_id::text, recorded_at FROM public.network_index_cleanup "
+                "WHERE network_id = %s ORDER BY generation, item_key",
+                (network,),
+            ).fetchall()
+        return [
+            {
+                "network_id": row[0],
+                "generation": row[1],
+                "item_key": row[2],
+                "kind": row[3],
+                "library_id": row[4],
+                "source_id": row[5],
+                "path": row[6],
+                "content_sha256": row[7],
+                "file_source": row[8],
+                "track_id": row[9],
+                "document_id": row[10],
+                "status": row[11],
+                "error": row[12],
+                "cleanup_error": row[13],
+                "incremental_attempt": row[14],
+                "build_id": row[15],
+                "recorded_at": _instant(row[16]),
+            }
+            for row in rows
+        ]
 
     def _cleanup_library_documents(self, network, library_id):
         with connect_database(self.conninfo) as conn:

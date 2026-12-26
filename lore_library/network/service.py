@@ -41,6 +41,14 @@ the network row, with the same per-library release logic as a removal — a fail
 library leaves every membership, mapping and decision unchanged. The default upload library
 is unlinked like any other and stays an ordinary personal library; rejections, other
 networks' decisions and the originals are never touched.
+
+An index that was never fully cleaned no longer refuses the delete (issue #485): the same
+transaction copies every still undeleted recorded index document of the network into
+``network_index_cleanup`` before the network row is deleted — across all generations, failed
+builds included and detached libraries included, each with its attribution and recorded
+failure basis, so a later targeted cleanup can find what to remove across a restart. Cleaned
+items are not registered. A still running build refuses the delete as before: it could
+recover, publish and record new copies after the pending list was written.
 """
 
 from contextlib import ExitStack, contextmanager
@@ -257,14 +265,19 @@ class NetworkService:
     def delete_network(self, network_id, *, on_activated=None):
         """Delete the network with this stable id, unlinking its selected libraries.
 
-        Empty means no uncleaned index residue: every recorded index document of the network
-        was removed from LightRAG (``deleted_at`` set, no ``cleanup_error``). Any still
+        Every recorded index document that is still not deleted from LightRAG is copied into
+        ``network_index_cleanup`` in the deleting transaction (issue #485): all generations,
+        failed builds included, detached libraries included, each with its attribution and
+        recorded failure basis. Cleaned items (``deleted_at`` set, no ``cleanup_error``) are
+        not registered, and nothing is guessed: a copy whose remote identity is unknown keeps
+        its failure basis for the later targeted cleanup instead of being dropped. Any still
         running build refuses with ``build-in-progress`` like a removal, whichever generation
         it is: an older running build can recover and publish after a newer one succeeded, so
         the newest build's status alone is never sufficient. The network row is locked ``FOR
-        UPDATE`` first, the same write mutex as a removal or a rebuild publication, so a
-        concurrent selection waits on the row and then finds the network gone. An unknown id
-        raises ``network-not-found``, so repeating the call or using a stale id after the
+        UPDATE`` first, the same write mutex as a removal, a rebuild publication or an
+        incremental write, so a concurrent selection, build or single-source update waits on
+        the row and then finds the network gone and retries against a fresh read. An unknown
+        id raises ``network-not-found``, so repeating the call or using a stale id after the
         user recreated the same-named network cannot touch the new network or any other one.
 
         A network that still selects libraries (issue #484) is deleted in the same one
@@ -329,18 +342,33 @@ class NetworkService:
             ).fetchone()
             if running is not None:
                 raise NetworkError("build-in-progress", str(network))
-            residue = conn.execute(
-                "SELECT 1 FROM public.network_index_document WHERE network_id = %s "
-                "AND (deleted_at IS NULL OR cleanup_error IS NOT NULL) LIMIT 1",
-                (network,),
-            ).fetchone()
-            if residue is not None:
-                raise NetworkError("network-index-residue", str(network))
             releases = []
             for library_id, library in libraries:
                 _lock_library_membership(conn, library_id)
                 _, unlink_releases = self._unlink_membership(conn, network, library_id, library)
                 releases.extend(unlink_releases)
+            # Record the pending remote cleanup in the same transaction that deletes the
+            # network (issue #485): every not-yet-deleted copy of every generation, failed
+            # builds included, detached libraries included, keeps its attribution, failure
+            # basis, originating build and verbatim incremental receipt state here, where it
+            # survives the cascade. A fully cleaned copy is not registered, and a recorded
+            # receipt is provenance only: it never counts as a completed deletion. Under the
+            # row lock no build can publish or record new copies.
+            conn.execute(
+                """
+                INSERT INTO public.network_index_cleanup
+                    (network_id, generation, build_id, item_key, kind, library_id, source_id,
+                     path, content_sha256, file_source, track_id, document_id, status, error,
+                     cleanup_error, incremental_attempt, recorded_at)
+                SELECT network_id, generation, build_id, item_key, kind, library_id, source_id,
+                       path, content_sha256, file_source, track_id, document_id, status, error,
+                       cleanup_error, incremental_attempt, recorded_at
+                FROM public.network_index_document
+                WHERE network_id = %s AND (deleted_at IS NULL OR cleanup_error IS NOT NULL)
+                ON CONFLICT (network_id, generation, item_key) DO NOTHING
+                """,
+                (network,),
+            )
             conn.execute("DELETE FROM public.network WHERE id = %s", (network,))
         if on_activated is not None:
             for release in releases:

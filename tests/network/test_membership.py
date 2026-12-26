@@ -31,6 +31,7 @@ from lore_library.files_relations import relations_bytes
 from lore_library.library_disk import raw_file
 from lore_library.library_git import LibraryError
 from lore_library.network import service as network_service_module
+from lore_library.network.rebuild import NetworkIndexService
 from lore_library.network.service import NetworkError, NetworkService
 from lore_library.problems import Problem
 from lore_library.repository import Repository
@@ -298,6 +299,7 @@ def test_selecting_two_libraries_maps_existing_sources_once_and_scopes_same_name
         "0008_network_source_rejection",
         "0009_incremental_submission",
         "0011_reinstated_admission",
+        "0013_network_delete_cleanup",
     ]
     service = world.service(network_db)
     network = service.create_network("synthetic-net")
@@ -424,6 +426,7 @@ def test_mapping_survives_restart_and_new_sources_stay_pending(world, network_db
         "0008_network_source_rejection",
         "0009_incremental_submission",
         "0011_reinstated_admission",
+        "0013_network_delete_cleanup",
     ]
     service = world.service(network_db)
     network = service.create_network("restart-net")
@@ -523,6 +526,7 @@ def test_invalid_and_archived_libraries_are_refused_and_expired_sources_are_excl
         "0008_network_source_rejection",
         "0009_incremental_submission",
         "0011_reinstated_admission",
+        "0013_network_delete_cleanup",
     ]
     service = world.service(network_db)
     network = service.create_network("boundary-net")
@@ -602,6 +606,7 @@ def test_network_migration_is_isolated_from_phase_one_storage_and_startup(networ
         "0008_network_source_rejection",
         "0009_incremental_submission",
         "0011_reinstated_admission",
+        "0013_network_delete_cleanup",
     ]
     assert migrate.applied(network_db.admin_dsn) == phase_versions
     assert network_migrate.apply(network_db.admin_dsn) == []
@@ -630,6 +635,7 @@ def test_network_migration_is_isolated_from_phase_one_storage_and_startup(networ
         "0008_network_source_rejection",
         "0009_incremental_submission",
         "0011_reinstated_admission",
+        "0013_network_delete_cleanup",
     ]
     assert {
         "network",
@@ -748,6 +754,7 @@ def test_upgrade_from_existing_network_schema_keeps_data_and_has_no_default(worl
         "0008_network_source_rejection",
         "0009_incremental_submission",
         "0011_reinstated_admission",
+        "0013_network_delete_cleanup",
     ]
     assert network_migrate.apply(network_db.admin_dsn) == []
     with network_db.admin_connect() as conn:
@@ -827,6 +834,7 @@ def test_source_pending_marker_migration_upgrades_default_upload_schema(world, n
         "0008_network_source_rejection",
         "0009_incremental_submission",
         "0011_reinstated_admission",
+        "0013_network_delete_cleanup",
     ]
     assert network_migrate.apply(network_db.admin_dsn) == []
     service = world.service(network_db)
@@ -853,6 +861,7 @@ def test_default_upload_library_is_one_by_stable_id_across_restarts_renames_and_
         "0008_network_source_rejection",
         "0009_incremental_submission",
         "0011_reinstated_admission",
+        "0013_network_delete_cleanup",
     ]
     service = world.service(network_db)
     first_net = service.create_network("default-net-a")
@@ -934,6 +943,7 @@ def test_concurrent_default_registration_leaves_exactly_one_library(world, netwo
         "0008_network_source_rejection",
         "0009_incremental_submission",
         "0011_reinstated_admission",
+        "0013_network_delete_cleanup",
     ]
     service = world.service(network_db)
     network = service.create_network("race-net")
@@ -995,6 +1005,7 @@ def test_first_upload_creates_one_ordinary_library_and_reuses_it(world, network_
         "0008_network_source_rejection",
         "0009_incremental_submission",
         "0011_reinstated_admission",
+        "0013_network_delete_cleanup",
     ]
     service = world.service(network_db)
     network = service.create_network("upload-net")
@@ -1069,6 +1080,7 @@ def test_browsing_selection_and_invalid_requests_do_not_create_a_library(world, 
         "0008_network_source_rejection",
         "0009_incremental_submission",
         "0011_reinstated_admission",
+        "0013_network_delete_cleanup",
     ]
     service = world.service(network_db)
     network = service.create_network("no-create-net")
@@ -1131,6 +1143,7 @@ def test_concurrent_first_uploads_create_and_reuse_one_library(world, network_db
         "0008_network_source_rejection",
         "0009_incremental_submission",
         "0011_reinstated_admission",
+        "0013_network_delete_cleanup",
     ]
     service = world.service(network_db)
     network = service.create_network("concurrent-upload-net")
@@ -1176,6 +1189,7 @@ def test_archived_default_upload_library_is_refused_and_restored_by_same_id(worl
         "0008_network_source_rejection",
         "0009_incremental_submission",
         "0011_reinstated_admission",
+        "0013_network_delete_cleanup",
     ]
     service = world.service(network_db)
     network = service.create_network("archive-upload-net")
@@ -1214,6 +1228,7 @@ def test_a_stale_default_binding_is_refused_without_creating_or_redirecting(worl
         "0008_network_source_rejection",
         "0009_incremental_submission",
         "0011_reinstated_admission",
+        "0013_network_delete_cleanup",
     ]
     service = world.service(network_db)
     network = service.create_network("stale-upload-net")
@@ -1244,6 +1259,7 @@ def test_failed_registration_names_the_created_library_and_records_no_default(wo
         "0008_network_source_rejection",
         "0009_incremental_submission",
         "0011_reinstated_admission",
+        "0013_network_delete_cleanup",
     ]
     service = world.service(network_db)
     network = service.create_network("failed-registration-net")
@@ -1294,6 +1310,7 @@ def test_removing_own_default_upload_library_is_refused_with_zero_changes(world,
         "0008_network_source_rejection",
         "0009_incremental_submission",
         "0011_reinstated_admission",
+        "0013_network_delete_cleanup",
     ]
     service = world.service(network_db)
     network_a = service.create_network("default-refuse-a")
@@ -1427,6 +1444,7 @@ def test_removing_one_library_membership_clears_only_its_mapping(world, network_
         "0008_network_source_rejection",
         "0009_incremental_submission",
         "0011_reinstated_admission",
+        "0013_network_delete_cleanup",
     ]
     service = world.service(network_db)
     network_a = service.create_network("unlink-net-a")
@@ -1513,6 +1531,7 @@ def test_remove_library_clears_only_this_network_mappings_and_keeps_default(worl
         "0008_network_source_rejection",
         "0009_incremental_submission",
         "0011_reinstated_admission",
+        "0013_network_delete_cleanup",
     ]
     service = world.service(network_db)
     network_a = service.create_network("remove-net-a")
@@ -1681,6 +1700,7 @@ def test_removing_last_non_default_library_leaves_empty_network(world, network_d
         "0008_network_source_rejection",
         "0009_incremental_submission",
         "0011_reinstated_admission",
+        "0013_network_delete_cleanup",
     ]
     service = world.service(network_db)
     network = service.create_network("last-library-net")
@@ -1738,6 +1758,7 @@ def test_removing_network_a_record_at_database_layer_clears_only_its_rows(world,
         "0008_network_source_rejection",
         "0009_incremental_submission",
         "0011_reinstated_admission",
+        "0013_network_delete_cleanup",
     ]
     service = world.service(network_db)
     network_a = service.create_network("delete-record-net-a")
@@ -2081,6 +2102,7 @@ def test_deleting_an_empty_network_removes_it_durable_and_recreate_gets_new_id(w
         "0008_network_source_rejection",
         "0009_incremental_submission",
         "0011_reinstated_admission",
+        "0013_network_delete_cleanup",
     ]
     service = world.service(network_db)
     network = service.create_network("empty-delete-net")
@@ -2118,9 +2140,9 @@ def test_deleting_an_empty_network_removes_it_durable_and_recreate_gets_new_id(w
     assert service.get_network(other["id"])["name"] == "kept-net"
 
 
-def test_deleting_a_writing_network_is_refused_before_any_change(world, network_db):
-    """A network whose index is still building or still holds residue refuses the delete
-    before any library is unlinked, and keeps every association."""
+def test_deleting_a_building_network_is_refused_before_any_change(world, network_db):
+    """A network whose index is still building refuses the delete before any library is
+    unlinked; once no build runs, the delete records the pending cleanup and succeeds."""
     assert network_db.migrate() == [
         "0001_network",
         "0002_network_index",
@@ -2132,6 +2154,7 @@ def test_deleting_a_writing_network_is_refused_before_any_change(world, network_
         "0008_network_source_rejection",
         "0009_incremental_submission",
         "0011_reinstated_admission",
+        "0013_network_delete_cleanup",
     ]
     service = world.service(network_db)
     network = service.create_network("guarded-delete-net")
@@ -2144,6 +2167,8 @@ def test_deleting_a_writing_network_is_refused_before_any_change(world, network_
     assert building.value.reason == "build-in-progress"
     assert service.get_network(network["id"])["name"] == "guarded-delete-net"
     assert [row["library_id"] for row in service.list_libraries(network["id"])] == [library_id]
+    with network_db.admin_connect() as conn:
+        assert conn.execute("SELECT count(*) FROM public.network_index_cleanup").fetchone() == (0,)
 
     with psycopg.connect(network_db.admin_dsn, autocommit=True) as conn:
         conn.execute(
@@ -2155,11 +2180,15 @@ def test_deleting_a_writing_network_is_refused_before_any_change(world, network_
             "UPDATE public.network_index_document SET deleted_at = NULL WHERE network_id = %s",
             (network["id"],),
         )
-    with pytest.raises(NetworkError) as residue:
-        service.delete_network(network["id"])
-    assert residue.value.reason == "network-index-residue"
-    assert service.get_network(network["id"])["name"] == "guarded-delete-net"
-    assert [row["library_id"] for row in service.list_libraries(network["id"])] == [library_id]
+    assert service.delete_network(network["id"]) == {"network_id": network["id"], "deleted": True}
+    with pytest.raises(NetworkError) as missing:
+        service.get_network(network["id"])
+    assert missing.value.reason == "network-not-found"
+    with network_db.admin_connect() as conn:
+        assert conn.execute(
+            "SELECT count(*) FROM public.network_index_cleanup WHERE network_id = %s::uuid",
+            (network["id"],),
+        ).fetchone() == (1,)
 
 
 def test_deleting_a_linked_network_unlinks_libraries_and_releases_once(world, network_db):
@@ -2182,6 +2211,7 @@ def test_deleting_a_linked_network_unlinks_libraries_and_releases_once(world, ne
         "0008_network_source_rejection",
         "0009_incremental_submission",
         "0011_reinstated_admission",
+        "0013_network_delete_cleanup",
     ]
     service = attach_network(world, network_db)
     shared, solo = world.libraries["a"]["id"], world.libraries["b"]["id"]
@@ -2286,6 +2316,7 @@ def test_a_failing_library_rolls_the_whole_delete_back(world, network_db):
         "0008_network_source_rejection",
         "0009_incremental_submission",
         "0011_reinstated_admission",
+        "0013_network_delete_cleanup",
     ]
     service = attach_network(world, network_db)
     doomed = service.create_network("rollback-delete-net")
@@ -2361,6 +2392,7 @@ def test_a_membership_added_during_the_delete_refuses_and_the_retry_settles_it(w
         "0008_network_source_rejection",
         "0009_incremental_submission",
         "0011_reinstated_admission",
+        "0013_network_delete_cleanup",
     ]
     service = attach_network(world, network_db)
     shared, late = world.libraries["a"]["id"], world.libraries["b"]["id"]
@@ -2434,7 +2466,12 @@ def test_a_membership_added_during_the_delete_refuses_and_the_retry_settles_it(w
         ).fetchone() == (1,)
 
 
-def test_deleting_a_network_with_unclean_index_residue_is_refused_until_cleaned(world, network_db):
+def test_deleting_a_network_with_unclean_copies_records_the_pending_cleanup(world, network_db):
+    """issue #485: a network whose index copies were never all deleted is deleted anyway,
+    and the one transaction records every still undeleted copy — older failed builds and
+    detached libraries included, each with attribution and failure basis — where the record
+    survives the network row and a restart. Fully cleaned copies are not registered, and the
+    deleted network can no longer be queried, approved against or rebuilt."""
     assert network_db.migrate() == [
         "0001_network",
         "0002_network_index",
@@ -2446,32 +2483,190 @@ def test_deleting_a_network_with_unclean_index_residue_is_refused_until_cleaned(
         "0008_network_source_rejection",
         "0009_incremental_submission",
         "0011_reinstated_admission",
+        "0013_network_delete_cleanup",
     ]
     service = world.service(network_db)
-    network = service.create_network("residue-delete-net")
-    seed_index_rows(network_db.admin_dsn, network["id"])
-    with pytest.raises(NetworkError) as residue:
-        service.delete_network(network["id"])
-    assert residue.value.reason == "network-index-residue"
-    assert service.get_network(network["id"])["name"] == "residue-delete-net"
+    doomed = service.create_network("cleanup-record-net")
+    kept = service.create_network("cleanup-kept-net")
+    shared = world.libraries["a"]["id"]
+    # Both networks select the library: the selection maps the sample sources already in the
+    # library, so the kept network can approve and the post-delete approval below is refused
+    # at the network row, not at a missing mapping.
+    service.select_library(doomed["id"], shared)
+    service.select_library(kept["id"], shared)
+    source = world.sources["a"]["shared-notes.md"]
+    service.approve(kept["id"], shared, source["id"], source["version"])
 
-    # A failed remote cleanup is residue too, even though ``deleted_at`` is set.
-    failed = service.create_network("failed-cleanup-delete-net")
-    seed_index_rows(network_db.admin_dsn, failed["id"], cleaned=True, cleanup_error="remote timeout")
-    with pytest.raises(NetworkError) as failed_cleanup:
-        service.delete_network(failed["id"])
-    assert failed_cleanup.value.reason == "network-index-residue"
-    assert service.get_network(failed["id"])["name"] == "failed-cleanup-delete-net"
-
-    # Once the recorded residue is fully cleaned the empty network deletes.
-    with psycopg.connect(network_db.admin_dsn, autocommit=True) as conn:
+    sha = "0" * 64
+    old_build, new_build = uuid4(), uuid4()
+    with network_db.admin_connect() as conn:
+        # Generation 1: a failed build. Its raw copy failed remotely, was never deleted and
+        # belongs to a library detached from the network long ago.
         conn.execute(
-            "UPDATE public.network_index_document SET deleted_at = now(), cleanup_error = NULL "
-            "WHERE network_id = %s",
-            (network["id"],),
+            "INSERT INTO public.network_index_build (id, network_id, generation, status, error, finished_at) "
+            "VALUES (%s, %s, 1, 'failed', 'insert_failed: boom', now())",
+            (old_build, doomed["id"]),
         )
-    assert service.delete_network(network["id"]) == {"network_id": network["id"], "deleted": True}
-    assert [row["name"] for row in service.list_networks()] == ["failed-cleanup-delete-net"]
+        conn.execute(
+            "INSERT INTO public.network_index_document (build_id, network_id, generation, item_key, "
+            "kind, library_id, path, content_sha256, file_source, status, error, cleanup_error) "
+            "VALUES (%s, %s, 1, 'raw:detached:old', 'raw', 'detached-library-9', 'notes/old.md', %s, "
+            "'stellatopia-item-old-g1', 'failed', 'insert_failed: boom', 'remote timeout')",
+            (old_build, doomed["id"], sha),
+        )
+        # Generation 2: a succeeded build. One undeleted wiki copy with an empty attempt
+        # record (unknown remote identity is kept with its error, never guessed), one raw
+        # copy whose saved submission receipt was never verified as a deletion, one relations
+        # copy whose verified DELETE was still in flight, and one fully cleaned raw copy.
+        conn.execute(
+            "INSERT INTO public.network_index_build (id, network_id, generation, status, finished_at) "
+            "VALUES (%s, %s, 2, 'succeeded', now())",
+            (new_build, doomed["id"]),
+        )
+        conn.execute(
+            "INSERT INTO public.network_index_document (build_id, network_id, generation, item_key, "
+            "kind, library_id, source_id, path, content_sha256, file_source, status, error, "
+            "incremental_attempt) VALUES (%s, %s, 2, 'wiki:shared-topic', 'wiki', %s, %s, "
+            "'wiki/topics/shared-topic.md', %s, 'stellatopia-item-wiki-g2', 'failed', "
+            "'deletion cannot yet be confirmed', '{}'::jsonb)",
+            (new_build, doomed["id"], shared, source["id"], sha),
+        )
+        conn.execute(
+            "INSERT INTO public.network_index_document (build_id, network_id, generation, item_key, "
+            "kind, library_id, source_id, path, content_sha256, file_source, track_id, document_id, "
+            "status, incremental_attempt) VALUES (%s, %s, 2, 'raw:receipt', 'raw', %s, %s, "
+            "'notes/shared-notes.md', %s, 'stellatopia-item-receipt-g2', 't-receipt', 'd-receipt', "
+            "'processed', %s::jsonb)",
+            (new_build, doomed["id"], shared, source["id"], sha, '{"receipt": "t-receipt"}'),
+        )
+        conn.execute(
+            "INSERT INTO public.network_index_document (build_id, network_id, generation, item_key, "
+            "kind, library_id, source_id, path, content_sha256, file_source, track_id, document_id, "
+            "status, incremental_attempt) VALUES (%s, %s, 2, 'relations:receipt', 'relations', %s, %s, "
+            "'lore/relations.jsonl', %s, 'stellatopia-item-relations-g2', 't-inflight', 'd-inflight', "
+            "'processed', %s::jsonb)",
+            (new_build, doomed["id"], shared, source["id"], sha, '{"deleting": "t-inflight"}'),
+        )
+        conn.execute(
+            "INSERT INTO public.network_index_document (build_id, network_id, generation, item_key, "
+            "kind, library_id, source_id, path, content_sha256, file_source, track_id, document_id, "
+            "status, deleted_at) VALUES (%s, %s, 2, 'raw:kept', 'raw', %s, %s, 'notes/kept-note.md', %s, "
+            "'stellatopia-item-raw-g2', 't-clean', 'd-clean', 'processed', now())",
+            (new_build, doomed["id"], shared, source["id"], sha),
+        )
+
+    assert service.delete_network(doomed["id"]) == {"network_id": doomed["id"], "deleted": True}
+    with pytest.raises(NetworkError) as missing:
+        service.get_network(doomed["id"])
+    assert missing.value.reason == "network-not-found"
+    with pytest.raises(NetworkError) as stale_vote:
+        service.approve(doomed["id"], shared, source["id"], source["version"])
+    assert stale_vote.value.reason == "network-not-found"
+    with pytest.raises(NetworkError) as stale_page:
+        service.list_pending(doomed["id"])
+    assert stale_page.value.reason == "network-not-found"
+
+    def recorded():
+        with network_db.admin_connect() as conn:
+            return conn.execute(
+                "SELECT generation, build_id, item_key, kind, library_id, source_id, path, file_source, "
+                "track_id, document_id, status, error, cleanup_error, incremental_attempt "
+                "FROM public.network_index_cleanup WHERE network_id = %s::uuid "
+                "ORDER BY generation, item_key",
+                (doomed["id"],),
+            ).fetchall()
+
+    # The four undeleted copies are registered verbatim, each with its originating build and
+    # its exact incremental receipt state; the cleaned raw copy is not. A saved or in-flight
+    # receipt is provenance only: neither copy is dropped as already deleted.
+    assert recorded() == [
+        (
+            1,
+            old_build,
+            "raw:detached:old",
+            "raw",
+            "detached-library-9",
+            None,
+            "notes/old.md",
+            "stellatopia-item-old-g1",
+            None,
+            None,
+            "failed",
+            "insert_failed: boom",
+            "remote timeout",
+            None,
+        ),
+        (
+            2,
+            new_build,
+            "raw:receipt",
+            "raw",
+            shared,
+            source["id"],
+            "notes/shared-notes.md",
+            "stellatopia-item-receipt-g2",
+            "t-receipt",
+            "d-receipt",
+            "processed",
+            None,
+            None,
+            {"receipt": "t-receipt"},
+        ),
+        (
+            2,
+            new_build,
+            "relations:receipt",
+            "relations",
+            shared,
+            source["id"],
+            "lore/relations.jsonl",
+            "stellatopia-item-relations-g2",
+            "t-inflight",
+            "d-inflight",
+            "processed",
+            None,
+            None,
+            {"deleting": "t-inflight"},
+        ),
+        (
+            2,
+            new_build,
+            "wiki:shared-topic",
+            "wiki",
+            shared,
+            source["id"],
+            "wiki/topics/shared-topic.md",
+            "stellatopia-item-wiki-g2",
+            None,
+            None,
+            "failed",
+            "deletion cannot yet be confirmed",
+            None,
+            {},
+        ),
+    ]
+
+    # The record is durable: a restarted service still reads the cleanup basis, including
+    # each copy's build and receipt state, by the deleted network's id alone.
+    world.restart()
+    restarted = world.service(network_db)
+    assert restarted.get_network(kept["id"])["name"] == "cleanup-kept-net"
+    index = NetworkIndexService(network_db.runtime_dsn, restarted.libraries, None)
+    pending = index.pending_cleanup(doomed["id"])
+    assert [(row["item_key"], row["build_id"], row["incremental_attempt"]) for row in pending] == [
+        ("raw:detached:old", str(old_build), None),
+        ("raw:receipt", str(new_build), {"receipt": "t-receipt"}),
+        ("relations:receipt", str(new_build), {"deleting": "t-inflight"}),
+        ("wiki:shared-topic", str(new_build), {}),
+    ]
+    # A receipted copy is still pending: the unverified receipt is not a deletion authorization.
+    assert all(row["status"] != "deleted" for row in pending)
+    assert [row["id"] for row in restarted.list_networks()] == [kept["id"]]
+    assert [row["library_id"] for row in restarted.list_libraries(kept["id"])] == [shared]
+    assert restarted.source_approval(shared, source["id"], source["version"]) == {
+        "effective": True,
+        "network_ids": [kept["id"]],
+    }
 
 
 def test_deleting_is_refused_while_any_generation_is_still_running(world, network_db):
@@ -2487,6 +2682,7 @@ def test_deleting_is_refused_while_any_generation_is_still_running(world, networ
         "0008_network_source_rejection",
         "0009_incremental_submission",
         "0011_reinstated_admission",
+        "0013_network_delete_cleanup",
     ]
     service = world.service(network_db)
     network = service.create_network("two-generation-delete-net")
@@ -2535,6 +2731,7 @@ def test_create_network_after_a_concurrent_delete_returns_a_live_network(world, 
         "0008_network_source_rejection",
         "0009_incremental_submission",
         "0011_reinstated_admission",
+        "0013_network_delete_cleanup",
     ]
     service = world.service(network_db)
     name = "recreate-after-delete-net"
