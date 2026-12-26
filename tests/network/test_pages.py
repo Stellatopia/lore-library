@@ -2139,7 +2139,7 @@ def test_graph_page_hides_source_without_every_network_approval_until_both_appro
                 },
             ]
 
-            base = f"/page/networks/{first['id']}/graph"
+            base = f"http://127.0.0.1/page/networks/{first['id']}/graph"
             graph = client.get(base)
             assert graph.status_code == 200, graph.text
             for marker in (

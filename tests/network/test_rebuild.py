@@ -970,8 +970,9 @@ def test_rebuild_indexes_approved_content_skips_unapproved_and_does_not_duplicat
         assert index.query(network["id"], "velunara7")["status"] == "mapped"
 
 
+@pytest.mark.parametrize("approved_here", [True, False], ids=["locally-approved", "awaiting-local-vote"])
 def test_locally_approved_source_stays_out_until_every_network_approves(
-    tmp_path, monkeypatch, network_db, fake_lightrag
+    tmp_path, monkeypatch, network_db, fake_lightrag, approved_here
 ):
     assert network_db.migrate() == [
         "0001_network",
@@ -1012,26 +1013,27 @@ def test_locally_approved_source_stays_out_until_every_network_approves(
             poll_interval=0.01,
         )
         index = NetworkIndexService(network_db.runtime_dsn, world.client.app.state.libraries, client)
-        for network in (first, second):
-            report = index.rebuild(network["id"])
-            assert report["status"] == "succeeded", report
-            assert report["generation"] == 1
-            assert report["documents_total"] == 4 and report["documents_succeeded"] == 4
-            assert {entry["path"] for entry in report["skipped"] if entry["kind"] == "wiki"} == {
-                PENDING_PATH,
-                MIXED_PATH,
-            }
-            if network is first:
-                assert any(
-                    entry["kind"] == "raw"
-                    and entry["source_id"] == pending["id"]
-                    and entry["reason"] == "source-not-effective"
-                    for entry in report["skipped"]
-                )
-            status = index.status(network["id"])
-            assert all(document["path"] != pending["path"] for document in status["documents"])
-            assert index.query(network["id"], "velunara7 的合成盘点结果是什么？")["status"] == "mapped"
-            assert index.query(network["id"], "zephyr42")["status"] == "empty"
+        # The fake searches every document it holds. Give each target its own two-network scenario.
+        network = first if approved_here else second
+        report = index.rebuild(network["id"])
+        assert report["status"] == "succeeded", report
+        assert report["generation"] == 1
+        assert report["documents_total"] == 4 and report["documents_succeeded"] == 4
+        assert {entry["path"] for entry in report["skipped"] if entry["kind"] == "wiki"} == {
+            PENDING_PATH,
+            MIXED_PATH,
+        }
+        if approved_here:
+            assert any(
+                entry["kind"] == "raw"
+                and entry["source_id"] == pending["id"]
+                and entry["reason"] == "source-not-effective"
+                for entry in report["skipped"]
+            )
+        status = index.status(network["id"])
+        assert all(document["path"] != pending["path"] for document in status["documents"])
+        assert index.query(network["id"], "velunara7 的合成盘点结果是什么？")["status"] == "mapped"
+        assert index.query(network["id"], "zephyr42")["status"] == "empty"
         fed = "\n".join(entry["text"] for entry in fake_lightrag.inserted)
         assert "zephyr42" not in fed and pending["path"] not in fed and pending["id"] not in fed
         assert "velunara7" in fed
@@ -1042,11 +1044,11 @@ def test_locally_approved_source_stays_out_until_every_network_approves(
             "approved"
         )
         assert service.source_approval(library_a, pending["id"], mapping["version"])["effective"] is True
-        report = index.rebuild(first["id"])
+        report = index.rebuild(network["id"])
         assert report["status"] == "succeeded", report
         assert report["generation"] == 2
         assert report["documents_total"] == 7 and report["documents_succeeded"] == 7
-        status = index.status(first["id"])
+        status = index.status(network["id"])
         assert {document["path"] for document in status["documents"] if document["kind"] == "wiki"} == {
             WIKI_PATH,
             PENDING_PATH,
