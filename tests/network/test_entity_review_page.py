@@ -77,6 +77,7 @@ def test_pending_pair_opens_each_library_and_is_local_to_the_network(review):
     html = pairs(client, net)
     assert "待确认（1）" in html and "只暂停这对实体之间的连接" in html
     assert "east" in html and "west" in html and "类别 未记录" in html
+    assert html.count("<p>释义 未记录</p>") == 2 and html.count("<p>原文 ") == 2
     links = [unescape(url) for url in re.findall('href="([^"]+)"', html)]
     assert len(links) == 2
     for hit in (a, c):

@@ -1662,7 +1662,8 @@ def _entity_side(side, source, labels, offsets):
         '<div class="entity-side">'
         f"<p>原名 <strong>{escape(name)}</strong> · 类别 {escape(category)}</p>"
         f"<p>别名 {escape(alias)}</p>"
-        f"<p>释义（原文语境）　{render.marked_text(text, start, start + len(name))}</p>"
+        f"<p>释义 {escape(side.get('meaning') or '未记录')}</p>"
+        f"<p>原文 {render.marked_text(text, start, start + len(name))}</p>"
         f"{_link(location, href)}</div>"
     )
 
