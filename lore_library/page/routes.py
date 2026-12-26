@@ -24,7 +24,7 @@ from fastapi.responses import HTMLResponse, RedirectResponse, Response
 from fastapi.routing import APIRoute
 from python_multipart.exceptions import FormParserError
 from python_multipart.multipart import MultipartParser, parse_options_header
-from starlette.background import BackgroundTask
+from starlette.background import BackgroundTask, BackgroundTasks
 from starlette.concurrency import run_in_threadpool
 from starlette.datastructures import Headers, UploadFile
 
@@ -2059,13 +2059,19 @@ async def network_remove_library_page(request: Request, network_id: str, library
         return network_unavailable()
     if runtime.index is None:
         return _lightrag_unavailable()
+    updates = BackgroundTasks()
     try:
-        result = await run_in_threadpool(runtime.index.remove_library, network_id, library_id)
+        result = await run_in_threadpool(
+            runtime.index.remove_library,
+            network_id,
+            library_id,
+            on_activated=lambda release: updates.add_task(runtime.update_activated, release),
+        )
     except NetworkError as error:
         return network_problem_response(error)
     outcome = "removed" if result["removed"] else "none"
     query = urlencode({"removed": library_id, "outcome": outcome})
-    return RedirectResponse(f"/page/networks/{network_id}?{query}", status_code=303)
+    return RedirectResponse(f"/page/networks/{network_id}?{query}", status_code=303, background=updates)
 
 
 @pages.post("/page/networks/{network_id}/cleanup")

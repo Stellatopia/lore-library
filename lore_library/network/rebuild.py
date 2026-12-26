@@ -46,6 +46,7 @@ that are still not deleted, and skips a library that was associated again (issue
 
 import hashlib
 import json
+import logging
 import posixpath
 import time
 from contextlib import ExitStack, contextmanager
@@ -53,6 +54,7 @@ from dataclasses import dataclass
 from datetime import UTC
 from uuid import UUID, uuid4
 
+import psycopg
 from psycopg.types.json import Jsonb
 
 from lore_library.citations import parse_article, verify_article
@@ -654,7 +656,21 @@ class NetworkIndexService:
 
     # -- removal and targeted cleanup ----------------------------------------------------------
 
-    def remove_library(self, network_id, library_id):
+    def update_activated(self, result):
+        """Index each network in a committed release, continuing if an individual target fails."""
+        voted = result["mapping"]
+        for target in result["activated_network_ids"]:
+            try:
+                rows = self.network.voted_mappings(
+                    target, library_id=voted["library_id"], source_id=voted["source_id"]
+                )
+                for mapping in rows:
+                    if mapping["released"] and all(mapping[key] == voted[key] for key in SNAPSHOT_FIELDS):
+                        self.index_source(target, mapping["library_id"], mapping["source_id"], mapping)
+            except (LightRAGError, NetworkError, LibraryError, psycopg.Error):
+                logging.getLogger(__name__).exception("Incremental update failed for network %s", target)
+
+    def remove_library(self, network_id, library_id, *, on_activated=None):
         """Remove the library from the network, then clean up its index documents there.
 
         The membership and mappings are removed by ``NetworkService.remove_library``; afterwards
@@ -667,7 +683,9 @@ class NetworkIndexService:
         associated again is skipped whole instead of deleting its newly built documents.
         """
         network = network_uuid(network_id)
-        result = self.network.remove_library(str(network), library_id)
+        result = self.network.remove_library(
+            str(network), library_id, on_activated=on_activated or self.update_activated
+        )
         result["cleanup"] = self._cleanup_library_documents(network, result["library_id"])
         return result
 
