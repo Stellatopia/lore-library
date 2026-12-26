@@ -2,9 +2,12 @@
 
 from uuid import uuid4
 
+import pytest
 from test_admission import created_library, rewritten_source, shared_submission, uploaded
 from test_admission import files as files
 from test_admission import network_db as network_db
+
+from lore_library.network.service import NetworkError
 
 
 def admission_path(source):
@@ -140,3 +143,89 @@ def test_prior_votes_and_release_do_not_approve_a_different_snapshot(files, netw
     assert files.post(base + "/remove", json={}).status_code == 200
     removed = files.get(admission_path(source))
     assert removed.status_code == 404 and removed.json()["type"].endswith(":source-not-found")
+
+
+# -- re-upload at the same path after removal restarts admission (issue #505 rework) --------
+
+
+def approved_both_ways(files, network_db):
+    service, (a, b), source = shared_submission(files, network_db)
+    service.approve(a, *source)
+    service.approve(b, *source)
+    assert admission(files, source)["decision"] == "approved"
+    assert pending(files, a) == pending(files, b) == []
+    return service, (a, b), source
+
+
+def removed(files, source):
+    base = admission_path(source).removesuffix("/admission")
+    response = files.post(base + "/remove", json={})
+    assert response.status_code == 200, response.text
+
+
+def test_reupload_with_new_content_at_the_same_path_enters_pending(files, network_db):
+    service, (a, b), source = approved_both_ways(files, network_db)
+    removed(files, source)
+    fresh = uploaded(files, source[0], "sample.md", b"# Sample\n\nA different body entirely.\n")
+    assert fresh["id"] != source[1]
+    fresh_key = (source[0], fresh["id"], fresh["version"])
+    expected = [
+        {
+            "library_id": source[0],
+            "source_id": fresh["id"],
+            "version": fresh["version"],
+            "filename": "sample.md",
+        }
+    ]
+    assert pending(files, a) == pending(files, b) == expected
+    state = admission(files, fresh_key)
+    assert state["decision"] == "pending" and state["pending_network_ids"] == sorted([a, b])
+    assert state["version"] == fresh["version"]
+    assert all(n["status"] == "pending" for n in state["networks"])
+    assert service.approve(a, *fresh_key)["status"] == "approved"
+
+
+def test_reupload_with_the_same_bytes_does_not_inherit_the_old_approval(files, network_db):
+    service, (a, b), source = approved_both_ways(files, network_db)
+    removed(files, source)
+    again = uploaded(files, source[0], "sample.md", b"# Sample\n\nA synthetic observation.\n")
+    assert again["id"] == source[1] and again["version"] != source[2]
+    again_key = (source[0], again["id"], again["version"])
+    expected = [
+        {
+            "library_id": source[0],
+            "source_id": again["id"],
+            "version": again["version"],
+            "filename": "sample.md",
+        }
+    ]
+    assert pending(files, a) == pending(files, b) == expected
+    state = admission(files, again_key)
+    assert state["decision"] == "pending" and state["pending_network_ids"] == sorted([a, b])
+    with pytest.raises(NetworkError) as stale:
+        service.approve(a, source[0], again["id"], source[2])
+    assert stale.value.reason == "version-changed"
+    with network_db.admin_connect() as conn:
+        rows = conn.execute(
+            "SELECT count(*) FROM network_source WHERE library_id = %s AND source_id = %s",
+            source[:2],
+        ).fetchone()[0]
+    assert rows == 2  # one pending mapping per network, no duplicates
+    assert service.approve(a, *again_key)["status"] == "approved"
+
+
+def test_reupload_after_a_rejection_keeps_the_refusal_and_its_record(files, network_db):
+    service, (a, b), source = shared_submission(files, network_db)
+    service.reject(a, *source, "incorrect calibration")
+    removed(files, source)
+    again = uploaded(files, source[0], "sample.md", b"# Sample\n\nA synthetic observation.\n")
+    assert again["id"] == source[1]
+    again_key = (source[0], again["id"], again["version"])
+    state = admission(files, again_key)
+    assert state["decision"] == "rejected"
+    assert state["rejection"]["reason"] == "incorrect calibration"
+    assert {n["network_id"]: n["status"] for n in state["networks"]} == {a: "rejected", b: "closed"}
+    assert pending(files, a) == pending(files, b) == []
+    other = uploaded(files, source[0], "sample.md", b"# Sample\n\nA different body entirely.\n")
+    fresh_state = admission(files, (source[0], other["id"], other["version"]))
+    assert fresh_state["decision"] == "pending" and fresh_state["rejection"] is None

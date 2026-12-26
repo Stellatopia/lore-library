@@ -513,14 +513,17 @@ class NetworkService:
                 (library_id, source_id),
             )
 
-    def register_source(self, library_id, source_id, *, direct_network_id=None):
+    def register_source(self, library_id, source_id, *, direct_network_id=None, replace=False):
         """Record the current source ``source_id`` of ``library_id`` as ``pending`` in every
         network selecting the library.
 
         Uploads call this after committing a new source and again for the same bytes, so a failed
         registration can be completed by repeating the upload or calling this method directly.
-        A source that is not current records nothing. Existing mappings, approved or pending, are
-        left untouched: the call never changes a decision and never duplicates a row. A mapping
+        A source that is not current records nothing. Existing mappings whose snapshot still
+        matches the file keep their decision, so the call never changes a decision and never
+        duplicates a row. With ``replace`` — the upload wrote the original anew, as after the
+        path was removed — a mapping at that path restarts its admission with the current
+        snapshot, without the stale votes. A mapping
         for ``direct_network_id`` records that this network uploaded the source directly; every
         other mapping records that the source came from the library.
         """
@@ -546,7 +549,9 @@ class NetworkService:
             for (network_id,) in networks:
                 joined_via = "direct-upload" if network_id == direct else "library"
                 added.extend(
-                    self._record_sources(conn, network_id, library_id, [source], "pending", joined_via)
+                    self._record_sources(
+                        conn, network_id, library_id, [source], "pending", joined_via, replace=replace
+                    )
                 )
             conn.execute(
                 "DELETE FROM public.network_source_pending WHERE library_id = %s AND source_id = %s",
@@ -1036,7 +1041,9 @@ class NetworkService:
         )
 
     @staticmethod
-    def _record_sources(conn, network_id, library_id, sources, status, joined_via="library"):
+    def _record_sources(
+        conn, network_id, library_id, sources, status, joined_via="library", *, replace=False
+    ):
         # Only the through-0005 upgrade fixture records mappings before 0008 exists; there is
         # nothing to refuse yet, and no production path runs this code on an older schema.
         rejections_tracked = conn.execute(
@@ -1055,29 +1062,73 @@ class NetworkService:
                 ).fetchone()
                 else status
             )
-            row = conn.execute(
-                "INSERT INTO public.network_source ("
-                "network_id, library_id, source_id, path, version, content_sha256, title, filename, "
-                "line_count, line_offset, summary, status, joined_via) "
-                "VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s) "
-                "ON CONFLICT DO NOTHING "
-                f"RETURNING {MAPPING_COLUMNS}",
-                (
-                    network_id,
-                    library_id,
-                    source["source_id"],
-                    source["path"],
-                    source["version"],
-                    source["content_sha256"],
-                    source["title"],
-                    source["filename"],
-                    source["line_count"],
-                    source["line_offset"],
-                    source["summary"],
-                    recorded,
-                    joined_via,
-                ),
-            ).fetchone()
+            snapshot = (
+                source["source_id"],
+                source["path"],
+                source["version"],
+                source["content_sha256"],
+                source["title"],
+                source["filename"],
+                source["line_count"],
+                source["line_offset"],
+                source["summary"],
+            )
+            # Only a re-upload that wrote the original anew (``replace``) restarts the admission
+            # of a mapping at this path: it takes the current snapshot and loses the stale votes.
+            # Reading the library again or repeating a registration never touches a mapping.
+            # Only schemas from 0006 on carry the vote columns the reset clears.
+            votes = (
+                "".join(
+                    f", {name} = false"
+                    for (name,) in conn.execute(
+                        "SELECT column_name FROM information_schema.columns "
+                        "WHERE table_schema = 'public' AND table_name = 'network_source' "
+                        "AND column_name IN ('explicit_vote', 'reinstated_grant') "
+                        "ORDER BY column_name DESC"
+                    ).fetchall()
+                )
+                if replace
+                else ""
+            )
+            row = (
+                conn.execute(
+                    "UPDATE public.network_source SET source_id = %s, version = %s, content_sha256 = %s, "
+                    "title = %s, filename = %s, line_count = %s, line_offset = %s, summary = %s, "
+                    f"status = %s{votes} "
+                    "WHERE network_id = %s AND library_id = %s AND path = %s "
+                    "AND (source_id, version, content_sha256, title, filename, line_count, line_offset, "
+                    "summary) IS DISTINCT FROM (%s, %s, %s, %s, %s, %s, %s, %s) "
+                    f"RETURNING {MAPPING_COLUMNS}",
+                    (
+                        *snapshot[:1],
+                        *snapshot[2:],
+                        recorded,
+                        network_id,
+                        library_id,
+                        source["path"],
+                        *snapshot[:1],
+                        *snapshot[2:],
+                    ),
+                ).fetchone()
+                if replace
+                else None
+            )
+            if row is None:
+                row = conn.execute(
+                    "INSERT INTO public.network_source ("
+                    "network_id, library_id, source_id, path, version, content_sha256, title, filename, "
+                    "line_count, line_offset, summary, status, joined_via) "
+                    "VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s) "
+                    "ON CONFLICT DO NOTHING "
+                    f"RETURNING {MAPPING_COLUMNS}",
+                    (
+                        network_id,
+                        library_id,
+                        *snapshot,
+                        recorded,
+                        joined_via,
+                    ),
+                ).fetchone()
             if row is not None:
                 if recorded == "pending":
                     NetworkService._track_approval(conn, library_id, source)

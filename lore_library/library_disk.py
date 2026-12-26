@@ -864,7 +864,8 @@ class DiskLibrary:
         """The revision of the commit that added each raw file, by its path below the library.
 
         Counted once per HEAD: one ``git rev-list HEAD``, oldest first, its nth commit being the
-        revision n; and one ``git log`` of the files added below ``raw/``. A file whose adding
+        revision n; and one ``git log`` of the files added below ``raw/``. A path that was removed
+        and added again counts the commit that added it most recently. A file whose adding
         commit cannot be told, as one that was there before the history began, has none here: the
         caller answers the revision the library is at now for it.
         """
@@ -884,7 +885,7 @@ class DiskLibrary:
                     if re.fullmatch(r"[0-9a-f]{40}", line):
                         commit = line
                     elif line:
-                        versions[line] = numbers.get(commit)
+                        versions.setdefault(line, numbers.get(commit))
                 self._versions, self._versions_head = versions, head
             return dict(self._versions)
 
