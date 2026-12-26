@@ -19,7 +19,9 @@ class NetworkRuntime:
             self.index.update_activated(result)
 
     def retry_update(self, network_id, library_id, source_id, version):
-        rows = self.service.voted_mappings(network_id, library_id=library_id, source_id=source_id)
+        rows = self.service.voted_mappings(
+            network_id, library_id=library_id, source_id=source_id, include_selected=True
+        )
         if not rows or not rows[0]["released"] or rows[0]["version"] != version:
             raise NetworkError("source-not-approved", source_id)
         status = self.index.status(network_id)
@@ -49,6 +51,8 @@ class NetworkRuntime:
                 or doc["path"] != mapping["path"]
             ):
                 state = "waiting"
+            elif doc.get("cleanup_error"):
+                state = "failed"
             elif doc["status"] == "processed" and status["state"] == "ready":
                 state = "indexed"
             elif doc["status"] == "failed" or doc["error"]:

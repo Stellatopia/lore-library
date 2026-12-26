@@ -561,6 +561,23 @@ class NetworkIndexService:
                 (build[0], kind, library_id, path, digest),
             ).fetchone()
             key = stored[0] if stored else f"{item.item_key}:{uuid4()}"
+        else:
+            # Keep earlier receipts for ownership checks. A new membership may start a fresh
+            # remote identity only after cleanup confirms deletion of every previous raw copy.
+            previous = conn.execute(
+                "SELECT item_key, deleted_at, recorded_at < %s FROM public.network_index_document "
+                "WHERE build_id = %s AND kind = 'raw' AND library_id = %s AND source_id = %s "
+                "ORDER BY deleted_at NULLS FIRST LIMIT 1",
+                (snapshot["recorded_at"], build[0], library_id, source_id),
+            ).fetchone()
+            if previous:
+                previous_key, deleted_at, predates_mapping = previous
+                if deleted_at is not None:
+                    key = f"{key}:{uuid4()}"
+                elif predates_mapping:
+                    raise NetworkError("index-document-changed", source_id)
+                else:
+                    key = previous_key
         name = file_source(network, f"{key}:{version}:{digest}", build[1])
         fresh = conn.execute(
             "INSERT INTO public.network_index_document "
@@ -763,6 +780,21 @@ class NetworkIndexService:
 
     # -- removal and targeted cleanup ----------------------------------------------------------
 
+    def update_selected(self, mappings):
+        """Index only the mappings returned by the committed first selection of this library."""
+        for mapping in mappings:
+            try:
+                self._update_mapping(mapping)
+            except (LightRAGError, NetworkError, LibraryError, psycopg.Error):
+                logging.getLogger(__name__).exception(
+                    "Incremental update failed for source %s", mapping["source_id"]
+                )
+
+    def _update_mapping(self, mapping):
+        args = mapping["network_id"], mapping["library_id"], mapping["source_id"], mapping
+        self.index_source(*args)
+        self.index_derived(*args)
+
     def update_activated(self, result):
         """Index each network in a committed release, continuing if an individual target fails."""
         voted = result["mapping"]
@@ -773,8 +805,7 @@ class NetworkIndexService:
                 )
                 for mapping in rows:
                     if mapping["released"] and all(mapping[key] == voted[key] for key in SNAPSHOT_FIELDS):
-                        self.index_source(target, mapping["library_id"], mapping["source_id"], mapping)
-                        self.index_derived(target, mapping["library_id"], mapping["source_id"], mapping)
+                        self._update_mapping(mapping)
             except (LightRAGError, NetworkError, LibraryError, psycopg.Error):
                 logging.getLogger(__name__).exception("Incremental update failed for network %s", target)
 
