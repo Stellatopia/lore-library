@@ -507,10 +507,12 @@
 # -- knowledge network (phase 2) ------------------------------------------------------
 
 "lore_library/network/" = [
+  "tests/network/test_api.py",
   "tests/network/test_membership.py",
   "tests/network/test_admission.py",
   "tests/network/test_concurrent_approval.py",
   "tests/network/test_rebuild.py",
+  "tests/network/test_rebuild_558.py",
   "tests/network/test_query.py",
   "tests/network/test_pages.py",
   "tests/network/test_home.py",
@@ -528,6 +530,7 @@
   "tests/network/test_admission.py",
   "tests/network/test_concurrent_approval.py",
   "tests/network/test_rebuild.py",
+  "tests/network/test_rebuild_558.py",
   "tests/network/test_query.py",
   "tests/network/test_pages.py",
   "tests/network/test_home.py",
