@@ -33,6 +33,7 @@ from lore_library.network.page_runtime import NetworkRuntime
 from lore_library.network.service import NetworkError, NetworkService
 from lore_library.problems import Problem
 from lore_library.sources import count_lines
+from lore_library.wiki_candidates import WikiCandidates
 
 COLLECTION = "/v1/libraries"
 SOURCES = COLLECTION + "/{library_id}/sources"
@@ -2038,13 +2039,25 @@ def test_wiki_compile_excludes_pending_sources_until_approved(network_db, tmp_pa
     with TestClient(
         create_app(
             storage=FILES, library_root=tmp_path / "libraries", runtime_dir=tmp_path / "runtime", model=model
-        )
+        ),
+        base_url="http://127.0.0.1",
     ) as client:
         service = NetworkService(network_db.runtime_dsn, client.app.state.libraries)
         network = service.create_network("compile-net")
         library = created_library(client, "compile", "编译库")
         first = uploaded(client, library["id"], "first.md", b"# First\n\nalpha1 appears here.\n")
+        # Publish the ordinary library's valid old version before either selection.
+        model.replies = {
+            "plan": compile_plan([first["path"]]),
+            "write:first-note": compile_write([first["path"]]),
+        }
+        url = f"/v1/libraries/{library['id']}/wiki/generate"
+        report = client.post(url, json={}).json()
+        assert report["published"] is True
+        assert "change_id" not in report and "wiki_changes" not in report
         assert service.select_library(network["id"], library["id"])["first"] is True
+        other = service.create_network("second-net")["id"]
+        assert service.select_library(other, library["id"])["first"] is True
         later = uploaded(client, library["id"], "later.md", b"# Later\n\nzephyr42 appears later.\n")
         # B supersedes the effective A — a row the relations rebuild would say of it. The edit
         # happens before the pending mapping is recorded, so the vote can name the live version.
@@ -2059,15 +2072,25 @@ def test_wiki_compile_excludes_pending_sources_until_approved(network_db, tmp_pa
         )
         later_version = holding.source_versions().get(later["path"], holding.revision())
         assert [m["source_id"] for m in service.refresh(network["id"])] == [later["id"]]
-        client.app.state.network = NetworkRuntime(service, None)  # the compile reads the admission
-
-        # A is approved, B waits: the compile takes A only, and B never reaches the model.
+        assert [m["source_id"] for m in service.refresh(other)] == [later["id"]]
+        client.app.state.network = NetworkRuntime(service, None)
+        service.approve(other, library["id"], later["id"], later_version)
+        # A second vote is missing. The rewrite sees only the first source.
+        plan = json.loads(compile_plan([first["path"]]))
+        plan["articles"][0]["action"] = "update"
         model.replies = {
-            "plan": compile_plan([first["path"]]),
-            "write:first-note": compile_write([first["path"]]),
+            "plan": json.dumps(plan),
+            "write:first-note": compile_write([first["path"]]).replace("第一条", "待审修改"),
         }
-        report = client.post(f"/v1/libraries/{library['id']}/wiki/generate", json={}).json()
-        assert report["published"] is True
+        store = WikiCandidates(tmp_path / "runtime", holding)
+        before = holding.git.head()
+        page = client.post(f"/page/libraries/{library['id']}/compile", data={"scope": "all"}, headers=SAME)
+        batch = store.pending()
+        assert page.status_code == 200 and batch and batch["change_id"] in page.text
+        assert "待审修改" in batch["items"][0]["text"] and list(batch["sources"]) == [first["path"]]
+        report = client.post(url, json={"scope": "all"}).json()
+        assert report["published"] is False and report["change_id"] == batch["change_id"]
+        assert holding.git.head() == before and "待审修改" not in str(model.prompts)
         for prompt in model.prompts.values():
             assert "zephyr42" not in prompt
         backlog = client.get(f"/v1/libraries/{library['id']}/wiki/backlog").json()
@@ -2082,6 +2105,7 @@ def test_wiki_compile_excludes_pending_sources_until_approved(network_db, tmp_pa
         if release == "vote":
             service.approve(network["id"], library["id"], later["id"], later_version)
         else:
+            assert service.remove_library(other, library["id"])["removed"]
             assert service.remove_library(network["id"], library["id"])["removed"]
         plan = json.loads(compile_plan(list((first["path"], later["path"]))))
         plan["articles"][0]["action"] = "update"
@@ -2104,7 +2128,17 @@ def test_wiki_compile_excludes_pending_sources_until_approved(network_db, tmp_pa
             "plan": json.dumps(plan, ensure_ascii=False),
             "write:first-note": json.dumps(written, ensure_ascii=False),
         }
-        report = client.post(f"/v1/libraries/{library['id']}/wiki/generate", json={}).json()
+        report = client.post(url, json={}).json()
+        if release == "vote":
+            assert not report["published"] and report["change_id"] != batch["change_id"]
+            updated = store.pending(report["change_id"])
+            assert set(updated["sources"]) == {first["path"], later["path"]}
+            assert "lore_relations" in updated["items"][0]["text"]
+            assert holding.git.head() == before and store.pending(batch["change_id"]) is None
+            assert service.remove_library(other, library["id"])["removed"]
+            assert service.remove_library(network["id"], library["id"])["removed"]
+            report = client.post(url, json={}).json()
+        # The original publication assertions apply only after the final association is gone.
         assert report["published"] is True
         article = client.get(f"/v1/libraries/{library['id']}/wiki/first-note.md").json()
         assert [check["path"] for check in article["checks"]] == [first["path"], later["path"]]

@@ -860,6 +860,24 @@
           "published": {
             "type": "boolean"
           },
+          "change_id": {
+            "description": "For a linked library, the single batch ID, or null when no item changed.",
+            "type": ["string", "null"]
+          },
+          "wiki_changes": {
+            "description": "Validated proposals in a linked library. Only committed articles appear in articles and dropped. Refusals and conflicts stay in not_accepted and skipped.",
+            "type": "array",
+            "items": {
+              "type": "object",
+              "required": ["slug", "path", "action", "status"],
+              "properties": {
+                "slug": {"type": "string"},
+                "path": {"type": "string"},
+                "action": {"type": "string", "enum": ["create", "update", "remove"]},
+                "status": {"type": "string", "enum": ["pending", "unchanged", "rejected"]}
+              }
+            }
+          },
           "scope": {
             "type": "string",
             "enum": [

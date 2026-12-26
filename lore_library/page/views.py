@@ -1247,6 +1247,15 @@ def compile_result_page(library_id, report):
         f'<p class="compile-scope">范围：{"全量" if report.get("scope") == "all" else "增量"}</p>',
         f'<p class="compile-written">写了 {len(articles)} 篇</p>',
     ]
+    if report.get("wiki_changes"):
+        if report["change_id"]:
+            parts.append(f"<p>变更批次：{escape(report['change_id'])}（未发布）</p>")
+        states = {"pending": "待审", "unchanged": "无变化", "rejected": "已拒绝"}
+        parts.append('<ul class="wiki-changes">')
+        for change in report["wiki_changes"]:
+            action = "建议移除" if change["action"] == "remove" else ""
+            parts.append(f"<li>{escape(change['slug'])}：{action}{states[change['status']]}</li>")
+        parts.append("</ul>")
     if report.get("failure_reason"):
         detail = report.get("failure_detail")
         reason = f"{report['failure_reason']}" + (f"：{detail}" if detail else "")

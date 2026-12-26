@@ -15,6 +15,7 @@ from llm_harness import env_for, model_for
 from lore_library import frontmatter
 from lore_library.knowledge.llm import ModelError, ModelResponse
 from lore_library.runtime_locks import LOCKS
+from lore_library.wiki_candidates import WikiCandidates
 
 ATTENDANCE = "全职员工每个工作日工作八小时。\n\n加班每天不超过两小时。\n"
 OVERTIME = "加班需要部门负责人批准。\n"
@@ -2877,8 +2878,13 @@ def test_a_plan_that_is_an_empty_object_reports_the_missing_fields_and_one_call(
 class StubNetwork:
     """A network service that says per source whether it is effective, as the test scripts it."""
 
-    def __init__(self, effective=()):
+    def __init__(self, effective=(), members=()):
         self.effective = set(effective)
+        self.members = list(members)
+
+    @contextmanager
+    def archive_reference_guard(self, library_id):
+        yield self.members
 
     def source_approval(self, library_id, source_id, version):
         return {"effective": source_id in self.effective, "network_ids": []}
@@ -3014,3 +3020,132 @@ def test_a_source_that_loses_approval_while_compiling_is_not_published(compiled)
     assert report["published"] is False
     assert {"slug": SLUG, "code": "source-not-effective", "path": paths[1]} in report["skipped"]
     assert report["status"] == "failed"  # nothing else was planned, so nothing is published
+
+
+def test_linked_compile_registers_only_changed_accepted_items_together(compiled, monkeypatch):
+    client, library_id, model, paths = compiled
+    library = library_of(client, library_id)
+    store = WikiCandidates(client.app.state.runtime_dir, library)
+    stub = StubNetwork(source_ids(client, library_id).values())
+    client.app.state.network = SimpleNamespace(service=stub)
+    plan = two_article_plan(paths)
+    plan["articles"].append({**plan["articles"][0], "slug": "bad"})
+    model.replies = {
+        "plan": json.dumps(plan),
+        f"write:{SLUG}": write_reply(paths[:1]),
+        "write:overtime-rules": one_article_reply(paths[1], "加班需要部门负责人批准。"),
+        "write:bad": write_reply(paths[:1], quote_ok=False),
+        "write:bad:repair": write_reply(paths[:1], quote_ok=False),
+    }
+    # Selection after the survey must still stop the direct publish.
+    model.hand["write:overtime-rules"] = lambda: stub.members.extend(["a", "b"])
+    before = library.git.head()
+    calls = []
+    for hook in ("relations_bytes", "refresh_search_index"):
+        monkeypatch.setattr(client.app.state.hooks, hook, lambda *a, **kw: calls.append("publication hook"))
+    report = generate(client, library_id).json()
+    assert report["status"] == "partial" and report["published"] is False
+    assert report["articles"] == report["dropped"] == []
+    assert [item["slug"] for item in report["not_accepted"]] == ["bad"]
+    assert [(item["slug"], item["status"]) for item in report["wiki_changes"]] == [
+        (SLUG, "pending"),
+        ("overtime-rules", "pending"),
+    ]
+    batch = store.pending(report["change_id"])
+    assert [item["path"] for item in batch["items"]] == [item["path"] for item in report["wiki_changes"]]
+    assert library.git.head() == before and not library.articles()
+    assert not (library.path / "lore/relations.jsonl").exists()
+    assert client.get(f"/v1/libraries/{library_id}/wiki/{SLUG}.md").status_code == 404
+    assert generate(client, library_id, "all").json()["change_id"] == batch["change_id"]
+    assert "全职员工每天工作八小时。" not in model.prompts["plan"]
+    assert calls == []
+
+
+def test_linked_full_compile_distinguishes_unchanged_and_rejected(compiled):
+    client, library_id, model, paths = compiled
+    library = compile_single_article(client, library_id, model, paths)
+    before = library.git.head()
+    stub = StubNetwork(source_ids(client, library_id).values(), members=["a"])
+    client.app.state.network = SimpleNamespace(service=stub)
+    plan = json.loads(plan_reply(paths))
+    plan["articles"][0]["action"] = "update"
+    model.replies["plan"] = json.dumps(plan)
+    store = WikiCandidates(client.app.state.runtime_dir, library)
+    same = generate(client, library_id, "all").json()
+    assert not same["published"] and same["change_id"] is None
+    assert same["wiki_changes"][0]["status"] == "unchanged" and store.pending() is None
+    model.replies[f"write:{SLUG}"] = write_reply(paths).replace("全职员工每天", "候选专用内容每天")
+    changed = generate(client, library_id, "all").json()
+    assert changed["wiki_changes"][0]["status"] == "pending"
+    store.record_rejection(changed["change_id"], "引用需核对")
+    repeated = generate(client, library_id, "all").json()
+    assert not repeated["published"] and repeated["change_id"] == changed["change_id"]
+    assert repeated["wiki_changes"][0]["status"] == "rejected" and store.pending() is None
+    assert library.git.head() == before and "候选专用内容" not in str(model.prompts)
+
+
+def test_linked_drop_preserves_published_articles_backlinks_and_relations(compiled):
+    client, library_id, model, paths = compiled
+    library = compile_linked_pair(client, library_id, model, paths)
+    drop = "wiki/references/overtime-rules.md"
+    flag_article(library, drop)
+    before = {p: library.read_bytes(p) for p in (f"wiki/references/{SLUG}.md", drop, "lore/relations.jsonl")}
+    stub = StubNetwork(source_ids(client, library_id).values(), members=["a", "b"])
+    client.app.state.network = SimpleNamespace(service=stub)
+    model.replies = {
+        "plan": json.dumps(
+            {"articles": [], "drop": [{"slug": "overtime-rules", "reason": "合并"}], "not_covered": []}
+        )
+    }
+    report = generate(client, library_id).json()
+    assert not report["published"] and not report["dropped"]
+    assert report["wiki_changes"] == [
+        {"slug": "overtime-rules", "path": drop, "action": "remove", "status": "pending"}
+    ]
+    batch = WikiCandidates(client.app.state.runtime_dir, library).pending(report["change_id"])
+    assert len(batch["items"]) == 1 and batch["items"][0]["text"] is None
+    assert {p: library.read_bytes(p) for p in before} == before
+
+
+@pytest.mark.parametrize("failure", ["membership", "register"])
+def test_failed_wiki_approval_check_never_falls_back_to_direct_publish(compiled, monkeypatch, failure):
+    client, library_id, model, paths = compiled
+    library = library_of(client, library_id)
+    before = library.git.head()
+    stub = StubNetwork(source_ids(client, library_id).values(), members=["a"])
+
+    def fail(*args):
+        raise OSError("unavailable")
+
+    if failure == "membership":
+        monkeypatch.setattr(stub, "archive_reference_guard", fail)
+    else:
+        monkeypatch.setattr(WikiCandidates, "register", fail)
+    report = compile_effective(client, library_id, model, stub, paths)
+    assert report["status"] == "failed" and not report["published"]
+    assert not library.articles() and library.git.head() == before
+    assert WikiCandidates(client.app.state.runtime_dir, library).pending() is None
+
+
+def test_linked_rewrite_cannot_reuse_withheld_text_from_a_published_article(compiled):
+    client, library_id, model, paths = compiled
+    library = compile_single_article(client, library_id, model, paths)
+    mark_superseded(library, paths[0], paths[1])
+    stub = StubNetwork(source_ids(client, library_id).values(), members=["a"])
+    client.app.state.network = SimpleNamespace(service=stub)
+    plan = json.loads(plan_reply(paths[1:]))
+    plan["articles"][0]["action"] = "update"
+    model.replies = {
+        "plan": json.dumps(plan),
+        f"write:{SLUG}": one_article_reply(paths[1], "加班需要部门负责人批准。"),
+    }
+    report = generate(client, library_id, "all").json()
+    for marker in ("全职员工每个工作日工作八小时", "全职员工每天工作八小时", "全职员工的工作时间"):
+        assert marker not in str(model.prompts)
+    batch = WikiCandidates(client.app.state.runtime_dir, library).pending()
+    assert batch and batch["change_id"] == report["change_id"]
+    assert list(batch["sources"]) == paths[1:]
+    plan["articles"][0]["sources"] = paths
+    model.replies["plan"] = json.dumps(plan)
+    report = generate(client, library_id, "all").json()
+    assert report["failure_reason"] == "compile-plan-invalid"
