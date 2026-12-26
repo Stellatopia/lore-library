@@ -77,7 +77,9 @@ def network_runtime(request):
     conninfo = os.environ.get(NETWORK_DATABASE_VARIABLE, "").strip()
     if not conninfo:
         return None
-    service = NetworkService(conninfo, state.libraries)
+    # One bound service: the publisher's release sync lives on the index service's own
+    # NetworkService, so the runtime reuses that instance when an index is configured and
+    # publication reaches the per-network sync (issue #544 rework).
     index = None
     error = None
     try:
@@ -86,6 +88,9 @@ def network_runtime(request):
         error = str(failure)
     else:
         index = NetworkIndexService(conninfo, state.libraries, client)
-    runtime = NetworkRuntime(service, index, error)
+        runtime = NetworkRuntime(index.network, index, error)
+        state.network = runtime
+        return runtime
+    runtime = NetworkRuntime(NetworkService(conninfo, state.libraries), None, error)
     state.network = runtime
     return runtime

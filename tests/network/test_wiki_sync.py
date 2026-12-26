@@ -9,6 +9,8 @@ result and a retry — service call or page action — only retries what failed.
 each item against the released texts, never against an earlier version.
 """
 
+from types import SimpleNamespace
+
 import pytest
 from test_admission import created_library
 from test_admission import files as files
@@ -18,7 +20,7 @@ from test_rebuild import fake_lightrag as fake_lightrag  # noqa: F401
 
 from files.test_wiki_candidates import DATA, PATHS, RAW, article, baseline
 from lore_library.network.lightrag import LightRAGClient, LightRAGError
-from lore_library.network.page_runtime import NetworkRuntime
+from lore_library.network.page_runtime import NetworkRuntime, network_runtime
 from lore_library.network.rebuild import NetworkIndexService
 from lore_library.wiki_candidates import WikiCandidates
 
@@ -179,3 +181,41 @@ def test_the_page_presents_the_released_state_of_a_completed_sync(world):
     assert published["commit"][:12] in page.text
     assert "已发布" in page.text and "已索引" in page.text
     assert "待同步" not in page.text and "同步失败：" not in page.text
+
+
+def test_configured_runtime_binds_one_publishing_service_and_auto_syncs(
+    files, network_db, fake_lightrag, monkeypatch
+):
+    """Through the real ``network_runtime`` assembly (issue #544 rework): the publisher and the
+    sync share one bound service, so a release publishes and reaches every member in one call."""
+    network_db.migrate()
+    monkeypatch.setenv("LORE_LIBRARY_NETWORK_DATABASE_URL", network_db.runtime_dsn)
+    monkeypatch.setenv("LORE_LIBRARY_LIGHTRAG_URL", fake_lightrag.url)
+    monkeypatch.setenv("LORE_LIBRARY_LIGHTRAG_KEY", TEST_KEY)
+    monkeypatch.setenv("LORE_LIBRARY_LIGHTRAG_TIMEOUT_S", "2")
+    monkeypatch.setenv("LORE_LIBRARY_LIGHTRAG_POLL_TIMEOUT_S", "5")
+    runtime = network_runtime(SimpleNamespace(app=files.app))
+    assert runtime.index is not None and runtime.service is runtime.index.network
+    key = created_library(files, "personal")["id"]
+    library = runtime.service.libraries.get(key)
+    library.apply({RAW: DATA}, "upload", "Synthetic evidence")
+    a, b = (runtime.service.create_network(name)["id"] for name in ("alpha", "beta"))
+    for network in (a, b):
+        runtime.service.select_library(network, key)
+        assert not runtime.service.list_pending(network)
+        assert runtime.index.rebuild(network)["status"] == "succeeded"
+    store = WikiCandidates(files.app.state.runtime_dir, library)
+    change = store.register({path: article() for path in PATHS[:3]}, baseline(library))["change_id"]
+    for network in (a, b):
+        runtime.service.approve_wiki(network, key, change, runtime_dir=store.runtime_dir)
+    submitted = len(fake_lightrag.inserted)
+    published = runtime.service.publish_wiki(key, change, runtime_dir=store.runtime_dir)
+    assert len(fake_lightrag.inserted) - submitted == 8  # three articles and the relations, twice
+    for network in (a, b):
+        assert [item["state"] for item in published["sync"][network]["items"]] == ["synced"] * 4
+        assert len(live_documents(runtime.index, network, key)) == 4
+    head = library.git.head()
+    assert store.preview(change)["published"]["commit"] == head
+    again = runtime.service.publish_wiki(key, change, runtime_dir=store.runtime_dir)
+    assert again["sync"] is None and len(fake_lightrag.inserted) == submitted + 8
+    assert library.git.head() == head  # nothing was published or synced twice
