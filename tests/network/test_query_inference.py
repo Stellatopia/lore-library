@@ -353,3 +353,88 @@ def test_library_drift_during_decision_lookup_stops_before_model(comparison, mon
             run(decision_for=drift)
     service.model.complete.assert_not_called()
     assert changed and materials["evidence"]
+
+
+@pytest.mark.parametrize("keep_last", [False, True])
+def test_earlier_pair_changes_during_last_check(comparison, keep_last):
+    service, run, _, _ = comparison
+    first, last = (LEFT, RIGHT), (LEFT, "甲院")
+    visits = 0
+
+    def decide(net, build, left, right):
+        nonlocal visits
+        pair = left["name"], right["name"]
+        if pair == first:
+            return "unjudged" if visits < 2 else "pending"
+        if pair == last:
+            visits += 1
+            return "unjudged" if visits == 1 or keep_last else "pending"
+        return "different"
+
+    service.model.complete.side_effect = lambda req: reply([same(p) for p in json.loads(req.prompt)])
+    result = run(decision_for=decide)
+    assert visits >= 2
+    assert result["model_calls"] == service.model.complete.call_count == int(keep_last)
+    assert result["requested_pairs"] == len(result["pairs"]) == int(keep_last)
+    if keep_last:
+        (row,) = json.loads(service.model.complete.call_args.args[0].prompt)
+        assert (row["left"]["mention"], row["right"]["mention"]) == last
+        assert RIGHT not in service.model.complete.call_args.args[0].prompt
+
+
+@pytest.mark.parametrize("unstable", [False, True])
+def test_decision_revision_invalidates_the_whole_read(comparison, unstable):
+    service, run, materials, network = comparison
+    first, last = (LEFT, RIGHT), (LEFT, "甲院")
+
+    class Decisions:
+        version = 0
+        reads = 0
+
+        def revision(self, net, build):
+            assert (net, build) == (network, materials["build_id"])
+            return self.version
+
+        def __call__(self, net, build, left, right):
+            pair = left["name"], right["name"]
+            if pair == first:
+                return "pending" if self.version else "unjudged"
+            if pair == last:
+                self.reads += 1
+                if self.reads == 2 or (unstable and self.reads > 2):
+                    self.version += 1
+                return "unjudged"
+            return "different"
+
+    reader = Decisions()
+    service.model.complete.return_value = reply([])
+    result = run(decision_for=reader)
+    assert reader.reads == 3
+    assert result["model_calls"] == result["requested_pairs"] == int(not unstable)
+    if unstable:
+        service.model.complete.assert_not_called()
+    else:
+        service.model.complete.assert_called_once()
+        (row,) = json.loads(service.model.complete.call_args.args[0].prompt)
+        assert (row["left"]["mention"], row["right"]["mention"]) == last
+
+
+def test_admission_changed_during_final_pair_read_stops_dispatch(comparison, monkeypatch):
+    service, run, _, _ = comparison
+    build = service._build
+    visits = 0
+
+    def decide(net, generation, left, right):
+        nonlocal visits
+        pair = left["name"], right["name"]
+        if pair == ("甲院", "乙院"):
+            visits += 1
+            if visits == 2:
+                monkeypatch.setattr(service, "_build", lambda net: dict(build(net), approved_paths={}))
+            return "unjudged"
+        return "unjudged" if pair == (LEFT, RIGHT) else "different"
+
+    service.model.complete.return_value = reply([])
+    with pytest.raises(NetworkError, match="index-changed"):
+        run(decision_for=decide)
+    service.model.complete.assert_not_called()

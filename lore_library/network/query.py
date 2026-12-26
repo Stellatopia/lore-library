@@ -713,6 +713,8 @@ class NetworkQueryService:
 
         decision_for(network_id, build_id, left, right) reads the current unordered pair by its
         full source and endpoint positions. Only an explicit "unjudged" permits a comparison.
+        A reader that can return a judged pair to "unjudged" must also expose
+        revision(network_id, build_id), a monotonic token covering all decision changes.
         Without this trusted reader or an injected model, leave direct materials alone.
         """
         from lore_library.network.inference import compare_pairs

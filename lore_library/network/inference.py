@@ -65,6 +65,34 @@ def _confirmed(text, requested):
             yield key, answer
 
 
+def _dispatch_keys(batch, allowed, decision_for, build):
+    """Filter the bounded batch without adding candidates or refilling removed rows."""
+    revision = getattr(decision_for, "revision", None)
+    if revision is None:
+        # For one-way decisions, bracket the last lookup with reads of each earlier pair.
+        # Every survivor was unjudged at that common point, including across a slow last read.
+        last = next(reversed(batch))
+        eligible = [key for key in batch if allowed(*key)]
+        return {key for key in reversed(eligible) if key == last or allowed(*key)}
+
+    # A mutable reader must cover the whole network/build with one monotonic revision.
+    # Retry a torn read once, then withhold the batch on continued churn or read failure.
+    scope = build["network_id"], build["build_id"]
+    try:
+        before = revision(*scope)
+        for _ in range(2):
+            if before is None:
+                break
+            eligible = {key for key in batch if allowed(*key)}
+            after = revision(*scope)
+            if before == after:
+                return eligible
+            before = after
+    except (NetworkError, TimeoutError):
+        pass
+    return set()
+
+
 def compare_pairs(
     service, network, query, materials, hops, expansion_budget, result_budget, decision_for, chars
 ):
@@ -91,7 +119,8 @@ def compare_pairs(
     endpoints = {c["ref"]: c for c in found["candidates"] if c["endpoint"]}
     inputs = {item["ref"]: item for item in found["model_inputs"]}
 
-    def allowed(left, right):
+    def allowed(a, b):
+        left, right = endpoints[a], endpoints[b]
         try:
             state = decision_for(build["network_id"], build["build_id"], left, right)
         except (NetworkError, TimeoutError):
@@ -120,7 +149,7 @@ def compare_pairs(
             continue
         if all(left[k] == right[k] for k in ("library_id", "source_id", "line", "column", "end_column")):
             continue
-        if not allowed(left, right):
+        if not allowed(a, b):
             continue
         pair = {"left": inputs[a], "right": inputs[b]}
         encoded = json.dumps(pair, ensure_ascii=False, separators=(",", ":"))
@@ -135,11 +164,13 @@ def compare_pairs(
     if not batch:
         return result
     current()
-    # Decisions can change independently of the build while later pairs are checked.
+    eligible = _dispatch_keys(batch, allowed, decision_for, build)
+    # A decision lookup can itself wait while a source loses admission.
+    current()
     # Only the pairs actually sent can authorize a reply.
     requested, rows = {}, []
     for (a, b), (pair, encoded) in batch.items():
-        if allowed(endpoints[a], endpoints[b]):
+        if (a, b) in eligible:
             requested[a, b] = pair
             rows.append(encoded)
     if not rows:
@@ -158,7 +189,7 @@ def compare_pairs(
         return result
 
     for (a, b), answer in _confirmed(reply.text, requested):
-        if not allowed(endpoints[a], endpoints[b]):
+        if not allowed(a, b):
             continue
         item = {
             "network_id": build["network_id"],
