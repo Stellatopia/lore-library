@@ -665,6 +665,14 @@ class NetworkQueryService:
         self, network_id, query, materials, *, expansion_budget, result_budget, evidence_chars=None
     ):
         """Prepare mentions from a single materials() result, rechecking its build and live originals."""
+        mentions, _, _ = self._verified_mentions(
+            network_id, query, materials, expansion_budget, result_budget, evidence_chars
+        )
+        return mentions
+
+    def _verified_mentions(
+        self, network_id, query, materials, expansion_budget, result_budget, evidence_chars
+    ):
         from lore_library.network.candidates import prepare_mentions
 
         network = str(network_uuid(network_id))
@@ -674,6 +682,7 @@ class NetworkQueryService:
             raise NetworkError(
                 "index-changed", "the retrieved materials belong to a different network or build"
             )
+        revisions = {}
         result = prepare_mentions(
             self,
             build,
@@ -682,10 +691,43 @@ class NetworkQueryService:
             expansion_budget,
             result_budget,
             files_ask.ask_settings()[1] if evidence_chars is None else evidence_chars,
+            revisions=revisions,
         )
         if self._build(network) != build:
             raise NetworkError("index-changed", "the approved sources changed during candidate preparation")
-        return result
+        return result, build, revisions
+
+    def infer_pairs(
+        self,
+        network_id,
+        query,
+        materials,
+        *,
+        max_hops=0,
+        expansion_budget,
+        result_budget,
+        decision_for=None,
+        evidence_chars=None,
+    ):
+        """Compare verified relation endpoints for this query only, without selecting starts or paths.
+
+        decision_for(network_id, build_id, left, right) reads the current unordered pair by its
+        full source and endpoint positions. Only an explicit "unjudged" permits a comparison.
+        Without this trusted reader or an injected model, leave direct materials alone.
+        """
+        from lore_library.network.inference import compare_pairs
+
+        return compare_pairs(
+            self,
+            network_id,
+            query,
+            materials,
+            self.validate_max_hops(max_hops),
+            expansion_budget,
+            result_budget,
+            decision_for,
+            files_ask.ask_settings()[1] if evidence_chars is None else evidence_chars,
+        )
 
     def materials(self, network_id, query, *, mode="mix", top_k=None, max_hops=0):
         """Call LightRAG and return the verified evidence of the current build."""
