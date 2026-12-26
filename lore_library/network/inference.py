@@ -87,6 +87,9 @@ def _dispatch_keys(batch, allowed, decision_for, build, current):
         current()
         after = version()
         if before == after:
+            # The source can be revoked while this last revision is read; admission must hold
+            # as of after that read, or the batch is withheld.
+            current()
             return eligible
         before = after
     return set()

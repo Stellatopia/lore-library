@@ -3,7 +3,9 @@
 import json
 from copy import deepcopy
 from unittest.mock import Mock
+from uuid import UUID
 
+import psycopg
 import pytest
 from network.test_query import (
     apply_relation_article,
@@ -503,3 +505,80 @@ def test_revision_covers_both_pairs_through_final_admission(comparison, monkeypa
     result = run(decision_for=decide)
     assert result["requested_pairs"] == result["model_calls"] == len(result["pairs"]) == 1
     service.model.complete.assert_called_once()
+
+
+@pytest.mark.parametrize("order", ["reverse-first", "reverse-second", "same-both"])
+def test_mixed_direction_answers_never_authorize_the_pair(comparison, order):
+    """A conflict or a second reading in either direction cannot establish identity."""
+    service, run, _, _ = comparison
+    shape = {
+        "reverse-first": "先反序后正序",
+        "reverse-second": "先正序后反序",
+        "same-both": "两次正序",
+    }[order]
+
+    def respond(request):
+        (pair,) = json.loads(request.prompt)
+        forward = same(pair)
+        swapped = {
+            "decision": "different",
+            "basis": f"顺序颠倒的回答（{shape}）",
+            "left": {"ref": pair["right"]["ref"], "quote": pair["right"]["context"], "meaning": "右侧释义"},
+            "right": {"ref": pair["left"]["ref"], "quote": pair["left"]["context"], "meaning": "左侧释义"},
+        }
+        rows = {
+            "reverse-first": [swapped, forward],
+            "reverse-second": [forward, swapped],
+            "same-both": [forward, dict(forward, basis=f"重复的同一方向回答（{shape}）")],
+        }[order]
+        return reply(rows)
+
+    service.model.complete.side_effect = respond
+    result = run()
+    assert result["pairs"] == [] and result["model_calls"] == 1
+    service.model.complete.assert_called_once()
+
+
+def test_source_revoked_during_the_last_revision_read_stops_dispatch(comparison, network_db):
+    """A mapping revoked while the final revision is read cannot reach the model request.
+
+    Both pairs stay unjudged and the decision revision reads 0 throughout; a separate
+    PostgreSQL writer flips the first pair's left endpoint to pending inside the second
+    revision read and only returns after a read-only connection confirms it. The dispatch
+    must recheck admission after that read and withhold the batch.
+    """
+    service, run, materials, network = comparison
+    mentions = service.mention_candidates(network, QUESTION, materials, **LIMITS)
+    left = next(c for c in mentions["candidates"] if c["name"] == LEFT)
+    readonly = make_conninfo(network_db.runtime_dsn, options="-c default_transaction_read_only=on")
+    reads = {"count": 0}
+
+    def revision(net, build):
+        reads["count"] += 1
+        if reads["count"] == 2:
+            with psycopg.connect(network_db.runtime_dsn, autocommit=True) as conn:
+                conn.execute(
+                    "UPDATE public.network_source SET status = 'pending' "
+                    "WHERE network_id = %s AND library_id = %s AND source_id = %s",
+                    (UUID(network), left["library_id"], left["source_id"]),
+                )
+            with psycopg.connect(readonly) as conn:
+                (status,) = conn.execute(
+                    "SELECT status FROM public.network_source "
+                    "WHERE network_id = %s AND library_id = %s AND source_id = %s",
+                    (UUID(network), left["library_id"], left["source_id"]),
+                ).fetchone()
+            assert status == "pending"
+        return 0
+
+    def decide(net, build, a, b):
+        return "unjudged"
+
+    decide.revision = revision
+    sent = Mock()
+    sent.complete.side_effect = AssertionError("revoked source reached the model")
+    service.model = sent
+    with pytest.raises(NetworkError, match="index-changed"):
+        run(decision_for=decide)
+    sent.complete.assert_not_called()
+    assert reads["count"] == 2
