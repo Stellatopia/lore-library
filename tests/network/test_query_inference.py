@@ -183,6 +183,37 @@ def test_no_call_without_scope_or_budget(comparison):
     assert not run()["pairs"] and materials["evidence"]
 
 
+@pytest.mark.parametrize("keep_other", [False, True])
+def test_recheck_pending_before_dispatch(comparison, keep_other):
+    service, run, _, _ = comparison
+    pending = False
+
+    def decide(net, build, left, right):
+        nonlocal pending
+        names = left["name"], right["name"]
+        if names == (LEFT, RIGHT):
+            return "pending" if pending else "unjudged"
+        if names == (LEFT, "甲院"):
+            pending = True  # The earlier pair changed while we inspected a later one.
+            if keep_other:
+                return "unjudged"
+        return "different"
+
+    service.model.complete.return_value = reply([])
+    result = run(decision_for=decide)
+    assert pending and result["pairs"] == []
+    if not keep_other:
+        assert result["model_calls"] == result["requested_pairs"] == 0
+        service.model.complete.assert_not_called()
+        return
+    assert result["model_calls"] == result["requested_pairs"] == 1
+    service.model.complete.assert_called_once()
+    prompt = service.model.complete.call_args.args[0].prompt
+    (pair,) = json.loads(prompt)
+    assert (pair["left"]["mention"], pair["right"]["mention"]) == (LEFT, "甲院")
+    assert RIGHT not in prompt
+
+
 def test_invalid_model_answers_and_timeout_never_publish_a_pair(comparison):
     service, run, materials, _ = comparison
     complete = service.model.complete
@@ -203,6 +234,13 @@ def test_invalid_model_answers_and_timeout_never_publish_a_pair(comparison):
         }
         if error == "timeout":
             raise ModelError("runtime-timeout", "synthetic")
+        if error in ("different-first", "same-first"):
+            decisions = ('"decision": "different"', '"decision": "same"')
+            if error == "same-first":
+                decisions = decisions[::-1]
+            text = reply([valid]).text.replace('"decision": "same"', ", ".join(decisions))
+            assert text.count('"decision"') == 2
+            return ModelResponse(text, None, {})
         if error == "malformed":
             return ModelResponse("{", None, {})
         return reply(answers[error])
@@ -216,6 +254,8 @@ def test_invalid_model_answers_and_timeout_never_publish_a_pair(comparison):
         "off-position",
         "blank",
         "conflict",
+        "different-first",
+        "same-first",
         "reverse",
         "timeout",
         "malformed",

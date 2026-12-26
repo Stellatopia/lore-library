@@ -28,9 +28,15 @@ def _supports(side, payload):
     )
 
 
+def _unique_object(fields):
+    # Reject an ambiguous answer or side before JSON's last value can win.
+    obj = dict(fields)
+    return obj if len(obj) == len(fields) else None
+
+
 def _confirmed(text, requested):
     try:
-        answers = json.loads(text)
+        answers = json.loads(text, object_pairs_hook=_unique_object)
     except (ValueError, TypeError, RecursionError):
         return
     if not isinstance(answers, list):
@@ -100,12 +106,12 @@ def compare_pairs(
             raise NetworkError("index-changed", "the evidence changed during endpoint comparison")
 
     remaining = chars - len(_SYSTEM) - 2  # JSON array brackets
-    requested, rows = {}, []
+    batch = {}
     for a, b in combinations(endpoints, 2):
         if result["checked_candidates"] >= expansion_budget:
             result["truncated_by"] = result["truncated_by"] or "expansion_budget"
             break
-        if len(rows) >= result_budget:
+        if len(batch) >= result_budget:
             result["truncated_by"] = result["truncated_by"] or "result_budget"
             break
         result["checked_candidates"] += 1
@@ -118,18 +124,26 @@ def compare_pairs(
             continue
         pair = {"left": inputs[a], "right": inputs[b]}
         encoded = json.dumps(pair, ensure_ascii=False, separators=(",", ":"))
-        cost = len(encoded) + bool(rows)
+        cost = len(encoded) + bool(batch)
         if cost > remaining:
             result["truncated_by"] = result["truncated_by"] or "evidence_chars"
             break
         remaining -= cost
-        requested[a, b] = pair
-        rows.append(encoded)
+        batch[a, b] = pair, encoded
 
     result["truncated"] = result["truncated_by"] is not None
-    if not rows:
+    if not batch:
         return result
     current()
+    # Decisions can change independently of the build while later pairs are checked.
+    # Only the pairs actually sent can authorize a reply.
+    requested, rows = {}, []
+    for (a, b), (pair, encoded) in batch.items():
+        if allowed(endpoints[a], endpoints[b]):
+            requested[a, b] = pair
+            rows.append(encoded)
+    if not rows:
+        return result
     request = ModelRequest(
         system=_SYSTEM,
         prompt="[" + ",".join(rows) + "]",
