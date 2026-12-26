@@ -1066,6 +1066,16 @@ def network_service(request):
     return NetworkService(conninfo, request.app.state.libraries)
 
 
+def search_admission(request):
+    """The effectiveness check of the knowledge network for search, or None without one.
+
+    Search takes it to leave out originals whose approval round has not released them yet
+    (#552). A service without a network admits everything, as before the check existed.
+    """
+    network = network_service(request)
+    return None if network is None else network.source_approval
+
+
 @sources.post(SOURCE_COLLECTION, status_code=201, operation_id="createSource")
 def create_source(
     request: Request,
@@ -1433,10 +1443,19 @@ async def resolve_source(
     quote = values.get("quote")
     if quote is not None and not isinstance(quote, str):
         raise invalid()
-    return await run_in_threadpool(resolved, library, library_id, values["source_ref"], context, quote, pages)
+    return await run_in_threadpool(
+        resolved, library, library_id, values["source_ref"], context, quote, pages, search_admission(request)
+    )
 
 
-def resolved(library, library_id, ref, context_lines, quote, context_pages=None):
+def citation_effective(admission, library, library_id, record):
+    if admission is None:
+        return True
+    version = library.source_versions().get(record["path"]) or library.revision()
+    return admission(library_id, record["source_id"], version)["effective"]
+
+
+def resolved(library, library_id, ref, context_lines, quote, context_pages=None, admission=None):
     """The answer of one resolve: ``failed`` with the reason, or the lines, the context asked for
     and the check of the quote."""
     failure = {"status": "failed", "content_hash_verified": False, "library_id": library_id}
@@ -1447,7 +1466,10 @@ def resolved(library, library_id, ref, context_lines, quote, context_pages=None)
     if not whole(start) or not whole(end) or (digest is not None and not isinstance(digest, str)):
         raise invalid()
     try:
-        record, data, fields = library.record_and_bytes(ref["source_id"])
+        with library.locked():
+            record, data, fields = library.record_and_bytes(ref["source_id"])
+            if not citation_effective(admission, library, library_id, record):
+                raise LibraryError("source-not-found", ref["source_id"])
     except LibraryError as error:
         if error.reason == "source-not-found":
             return {
@@ -1565,11 +1587,18 @@ async def verify_citation(
     ):
         raise invalid()
     return await run_in_threadpool(
-        verified, library, path, values["start_line"], values["end_line"], values["quote"]
+        verified,
+        library,
+        path,
+        values["start_line"],
+        values["end_line"],
+        values["quote"],
+        library_id=library_id,
+        admission=search_admission(request),
     )
 
 
-def verified(library, path, start, end, quote):
+def verified(library, path, start, end, quote, *, library_id=None, admission=None):
     """The answer of one check: the eight codes of ``citations``, and where the lines are in the
     file for whoever jumps to them. The ``file_line`` numbers are counted for every source that is
     there, a check that failed included: the route knows the file and where its body begins."""
@@ -1589,7 +1618,12 @@ def verified(library, path, start, end, quote):
         "status": None,
     }
     try:
-        source = library.read_source(path)
+        with library.locked():
+            source = library.read_source(path)
+            if admission is not None:
+                record = library.record_from_bytes(path, library.read_bytes(path))
+                if not citation_effective(admission, library, library_id, record):
+                    return answer
     except LibraryError as error:
         if error.reason == "source-not-found":  # the one answer that says no source: 200 all the same
             return answer
