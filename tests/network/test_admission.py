@@ -2133,3 +2133,51 @@ def test_unparsable_wiki_pages_stay_out_where_the_check_answers(network_search, 
             assert len(baseline["hits"]) == 1 and baseline["hits"][0]["layer"] == "wiki"
             assert baseline["hits"][0]["mapping_status"] == "missing"
             assert baseline["hits"][0]["source_refs"] == []
+
+
+def test_personal_ask_and_citation_wait_for_the_final_vote(network_search):
+    client, network, qmd, _ = network_search
+    library = created_library(client, "observations")["id"]
+    base = f"/v1/libraries/{library}"
+    kept = uploaded(client, library, "first.md", b"Amber observation.\n")
+    a, b = [network.create_network(name)["id"] for name in ("east", "west")]
+    for member in (a, b):
+        network.select_library(member, library)
+    pending = uploaded(client, library, "later.md", b"Violet observation.\n")
+    identity = (library, pending["id"], pending["version"])
+    collection = f"raw-{library}"
+    qmd.results[collection, "observation"] = [
+        qmd_hit(collection, item["path"].removeprefix("raw/")) for item in (pending, kept)
+    ]
+    model = CompileScript(
+        {"ask": json.dumps({"status": "answered", "answer": "Observation [E1].", "missing": None})}
+    )
+    client.app.state.model = model
+
+    for voter, effective in ((a, False), (b, True)):
+        assert network.approve_with_result(voter, *identity)["effective"] is effective
+        assert client.get(f"{base}/sources/{pending['id']}/content").content == b"Violet observation.\n"
+        model.prompts.clear()
+        answer = client.post(f"{base}/ask", json={"question": "observation"}).json()
+        assert answer["grounding_status"] == "grounded"
+        assert "Amber observation." in model.prompts["ask"]
+        assert ("Violet observation." in model.prompts["ask"]) is effective
+        expected = pending if effective else kept
+        assert [ref["source_id"] for ref in answer["references"]] == [expected["id"]]
+
+        lines = {"start_line": 1, "end_line": 1}
+        resolved = client.post(
+            f"{base}/sources/resolve", json={"source_ref": {"source_id": pending["id"], **lines}}
+        ).json()
+        verified = client.post(
+            f"{base}/citations/verify",
+            json={"path": pending["path"], "quote": "Violet observation.", **lines},
+        ).json()
+        if effective:
+            assert resolved["status"] == "resolved" and resolved["text"] == "Violet observation."
+            assert verified["ok"] is True
+        else:
+            assert resolved["status"] == "failed" and resolved["error"] == "source_not_found"
+            assert "text" not in resolved and "lines" not in resolved
+            assert verified["ok"] is False and verified["code"] == "source_not_found"
+            assert verified["title"] is None and verified["file_line_start"] is None
