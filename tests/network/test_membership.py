@@ -30,6 +30,7 @@ from lore_library.config import FILES, connect_database
 from lore_library.files_relations import relations_bytes
 from lore_library.library_disk import raw_file
 from lore_library.library_git import LibraryError
+from lore_library.network import service as network_service_module
 from lore_library.network.service import NetworkError, NetworkService
 from lore_library.problems import Problem
 from lore_library.repository import Repository
@@ -1946,3 +1947,31 @@ def test_a_failing_network_check_is_never_read_as_no_references(world, network_d
 
     monkeypatch.undo()
     assert archive_attempt(world.client, library_id, revision).status_code == 200
+
+
+def test_selecting_while_an_archive_slips_in_writes_no_relation(world, network_db, monkeypatch):
+    """An archive that reads zero references and completes while a first association waits for
+    the membership lock leaves no relation: the lock taken, the library is opened again and an
+    archived one refuses the selection (issue #541). The archive is injected between the source
+    read and the lock, the same window a real contender uses."""
+    network_db.migrate()
+    service = attach_network(world, network_db)
+    network = service.create_network("select-archive-race")
+    library_id = world.libraries["a"]["id"]
+    revision = revision_of(world.client, library_id)
+    original_lock = network_service_module._lock_library_membership
+
+    def archive_then_lock(conn, locked_library_id):
+        archived = archive_attempt(world.client, library_id, revision)
+        assert archived.status_code == 200, archived.text
+        original_lock(conn, locked_library_id)
+
+    monkeypatch.setattr(network_service_module, "_lock_library_membership", archive_then_lock)
+    with pytest.raises(LibraryError):
+        service.select_library(network["id"], library_id)
+    monkeypatch.undo()
+
+    assert service.list_libraries(network["id"]) == []
+    assert service.list_mappings(network["id"]) == []
+    listed = world.client.get(COLLECTION, params={"status": "archived"}).json()["items"]
+    assert [item["id"] for item in listed] == [library_id]

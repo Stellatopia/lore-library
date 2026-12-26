@@ -239,6 +239,11 @@ class NetworkService:
         sources = self._current_sources(library_id)
         with connect_database(self.conninfo) as conn, conn.transaction():
             _lock_library_membership(conn, library_id)
+            # The sources above were read before this lock. An archive that read zero references
+            # may have run while this call waited for it (issue #541): the library is opened
+            # again here, so an archived one refuses the selection instead of leaving the
+            # network a membership and mappings that point at it.
+            self.libraries.get(library_id)
             inserted = conn.execute(
                 "INSERT INTO public.network_library (network_id, library_id) VALUES (%s, %s) "
                 "ON CONFLICT (network_id, library_id) DO NOTHING RETURNING selected_at",
@@ -756,6 +761,10 @@ class NetworkService:
                             library.close()
                         created = (library_id, name)
                         _lock_library_membership(conn, library_id)
+                        # The library was created before this lock; an archive that read zero
+                        # references may have run meanwhile (issue #541). Opened again here, an
+                        # archived one is refused before a default membership can point at it.
+                        self.libraries.get(library_id)
                         inserted = conn.execute(
                             "INSERT INTO public.network_library "
                             "(network_id, library_id, is_default) VALUES (%s, %s, true) "
@@ -768,7 +777,7 @@ class NetworkService:
                             "selected_at": _instant(inserted[2]),
                             "created": True,
                         }
-            except psycopg.Error as error:
+            except (psycopg.Error, LibraryError) as error:
                 if created is None:
                     raise
                 raise NetworkError(
