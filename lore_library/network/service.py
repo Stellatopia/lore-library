@@ -991,6 +991,30 @@ class NetworkService:
             rows = conn.execute(query, parameters).fetchall()
         return [_mapping(row) for row in rows]
 
+    def voted_mappings(self, network_id, *, library_id=None, source_id=None):
+        """Local manual votes and whether each snapshot has a matching all-network release."""
+        clauses = ["s.network_id = %s", "s.explicit_vote", "s.status = 'approved'"]
+        params = [_network_uuid(network_id)]
+        if library_id is not None:
+            clauses.append("s.library_id = %s")
+            params.append(_library_id(library_id))
+        if source_id is not None:
+            clauses.append("s.source_id = %s")
+            params.append(_source_id(source_id))
+        with connect_database(self.conninfo) as conn:
+            rows = conn.execute(
+                f"SELECT {MAPPING_SELECT}, a.snapshot FROM public.network_source s "
+                "JOIN public.network_source_activation a USING (library_id, source_id, version) "
+                f"WHERE {' AND '.join(clauses)}",
+                params,
+            ).fetchall()
+        votes = []
+        for row in rows:
+            mapping = _mapping(row)
+            mapping["released"] = row[-1] is not None and _same_snapshot(mapping, row[-1])
+            votes.append(mapping)
+        return votes
+
     def locate(self, network_id, library_id, *, source_id=None, path=None):
         """One mapping of a selected library by its source identity and/or original path.
 

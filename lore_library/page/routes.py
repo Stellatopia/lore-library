@@ -24,6 +24,7 @@ from fastapi.responses import HTMLResponse, RedirectResponse, Response
 from fastapi.routing import APIRoute
 from python_multipart.exceptions import FormParserError
 from python_multipart.multipart import MultipartParser, parse_options_header
+from starlette.background import BackgroundTask
 from starlette.concurrency import run_in_threadpool
 from starlette.datastructures import Headers, UploadFile
 
@@ -1651,6 +1652,7 @@ def network_page_data(runtime, hub, network_id):
         "documents": [],
     }
     status = runtime.index.status(network_id) if runtime.index is not None else empty_status
+    updates = runtime.update_states(runtime.service.voted_mappings(network_id), status)
     labels = library_labels(hub, [item["library_id"] for item in selected_records])
     approved_counts, pending_counts = {}, {}
     for mapping in mappings:
@@ -1682,7 +1684,11 @@ def network_page_data(runtime, hub, network_id):
         "selected": selected,
         "choices": choices,
         "pending": pending,
-        "approved": [mapping for mapping in mappings if mapping["status"] == "approved"],
+        "approved": [
+            dict(mapping, index_update=updates.get((mapping["library_id"], mapping["source_id"])))
+            for mapping in mappings
+            if mapping["status"] == "approved"
+        ],
         "status": status,
     }
 
@@ -1942,12 +1948,36 @@ async def network_approve_page(request: Request, network_id: str):
     raw_version = (form.get("version") or "").strip()
     if not raw_version.isdigit():
         raise Problem("invalid-input")
-    await run_in_threadpool(
-        runtime.service.approve,
+    result = await run_in_threadpool(
+        runtime.service.approve_with_result,
         network_id,
         form.get("library_id") or "",
         form.get("source_id") or "",
         int(raw_version),
+    )
+    task = BackgroundTask(runtime.update_activated, result) if result["activated_network_ids"] else None
+    return RedirectResponse(f"/page/networks/{network_id}", status_code=303, background=task)
+
+
+@pages.post("/page/networks/{network_id}/retry-source")
+async def network_retry_source_page(request: Request, network_id: str):
+    runtime = await run_in_threadpool(network_runtime, request)
+    if runtime is None:
+        return network_unavailable()
+    if runtime.index is None:
+        return html(
+            views.error_page(503, "lightrag-unconfigured", runtime.lightrag_error or "LightRAG 未配置"), 503
+        )
+    form = await form_text(request)
+    version = (form.get("version") or "").strip()
+    if not version.isdigit():
+        raise Problem("invalid-input")
+    await run_in_threadpool(
+        runtime.retry_update,
+        network_id,
+        form.get("library_id") or "",
+        form.get("source_id") or "",
+        int(version),
     )
     return RedirectResponse(f"/page/networks/{network_id}", status_code=303)
 

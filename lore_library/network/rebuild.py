@@ -48,7 +48,7 @@ import hashlib
 import json
 import posixpath
 import time
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass
 from datetime import UTC
 from uuid import UUID, uuid4
@@ -318,7 +318,7 @@ class NetworkIndexService:
             raise NetworkError("invalid-approval-snapshot", "expected this network's approved source mapping")
         snapshot = snapshot.copy()
         key = f"raw:{library_id}:{source_id}"
-        with connect_database(self.conninfo) as conn:
+        with connect_database(self.conninfo) as conn, ExitStack() as outcome:
             conn.autocommit = True
             # Serialize retries of this item across processes; readers and membership changes
             # never take this session lock. Closing the connection releases it after a crash.
@@ -331,6 +331,7 @@ class NetworkIndexService:
                         raise LightRAGError("recorded document identity does not match the indexed source")
                     self._check_remote_owner(conn, name, doc["track_id"], doc["document_id"])
                     return doc
+            outcome.enter_context(self._record_source_error(conn, build_id, key))
             with conn.transaction():
                 # Retain the database locks against simultaneous cleanup until the track is
                 # durable. Release the library lock before any HTTP call so its readers can run.
@@ -415,6 +416,20 @@ class NetworkIndexService:
                     (build_id,),
                 )
                 return _document(row)
+
+    @staticmethod
+    @contextmanager
+    def _record_source_error(conn, build_id, key):
+        # Keep the pending receipt retryable. The item lock still belongs to this attempt.
+        try:
+            yield
+        except (LightRAGError, NetworkError) as error:
+            conn.execute(
+                "UPDATE public.network_index_document SET error = %s WHERE build_id = %s "
+                "AND item_key = %s AND status = 'pending' AND deleted_at IS NULL",
+                (str(error), build_id, key),
+            )
+            raise
 
     @staticmethod
     def _reserve_raw(conn, network, key, snapshot):
