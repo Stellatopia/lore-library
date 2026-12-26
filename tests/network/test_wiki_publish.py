@@ -1,5 +1,6 @@
-"""The check immediately before a whole Wiki publication. No publisher or index service."""
+"""The check immediately before a whole Wiki publication, and the publication itself."""
 
+import json
 from contextlib import contextmanager
 from datetime import date
 from hashlib import sha256
@@ -21,7 +22,7 @@ from test_wiki_votes import proposal as proposal
 
 from files.test_wiki_candidates import DATA, PATHS, RAW, RELATIONS, article, baseline
 from lore_library.files_index import marks_of
-from lore_library.library_disk import raw_file
+from lore_library.library_disk import LibraryError, raw_file
 from lore_library.network.service import NetworkError
 from lore_library.wiki_candidates import WikiCandidates
 
@@ -32,6 +33,132 @@ def approve(proposal):
     last = service.approve_wiki(b, key, change, runtime_dir=store.runtime_dir)
     assert last["ready"]
     return last["selected_at"]
+
+
+def see_also(text, lines):
+    return text + b"\n## See Also\n\n" + "".join(f"{line}\n" for line in lines).encode()
+
+
+def relation_rows(library):
+    data = library.read_bytes(RELATIONS).decode()
+    return [json.loads(line) for line in data.splitlines() if line]
+
+
+def test_publication_commits_whole_batch_once_after_the_completed_vote(proposal):
+    service, store, a, b, key, change = proposal
+    library = store.library
+    head = library.git.head()
+    service.approve_wiki(a, key, change, runtime_dir=store.runtime_dir)
+    with pytest.raises(NetworkError, match="wiki-votes-pending"):
+        service.publish_wiki(key, change, runtime_dir=store.runtime_dir)
+    assert library.git.head() == head and not library.articles() and store.pending(change)
+    assert service.approve_wiki(b, key, change, runtime_dir=store.runtime_dir)["ready"]
+    published = service.publish_wiki(key, change, runtime_dir=store.runtime_dir)
+    assert published["commit"] == library.git.head()
+    assert library.history()[0]["commit"] == published["commit"]
+    assert library.history()[1]["commit"] == head  # exactly one commit for the whole batch
+    assert sorted(published["approved"]) == sorted([a, b])
+    assert sorted(row["path"] for row in library.articles()) == sorted(PATHS)
+    rows = relation_rows(library)
+    assert {row["article"] for row in rows if row["kind"] == "article-cites-source"} == set(PATHS)
+    assert any(row["kind"] == "concept-relation" and row["verb"] == "orbits" for row in rows)
+    saved = store.preview(change)
+    assert saved["published"]["commit"] == published["commit"]
+    assert sorted(saved["approvals"]) == sorted([a, b])
+    assert store.pending() is None and store.pending(change) is None
+    assert service.publish_wiki(key, change, runtime_dir=store.runtime_dir) == published
+    assert library.git.head() == published["commit"]
+    assert not service.approve_wiki(b, key, change, runtime_dir=store.runtime_dir)["ready"]
+
+
+def test_publication_links_the_batch_back_into_itself_and_held_articles(proposal):
+    service, store, a, b, key, _ = proposal
+    library = store.library
+    held = PATHS[0]
+    library.apply({held: article("Held")}, "compile", "a held article")
+    naming = see_also(
+        article("Names others"),
+        [
+            "- [[orbit-1|Orbit]] ([Orbit](../topics/orbit-1.md))",
+            "- [[orbit-0|Orbit]] ([Orbit](../topics/orbit-0.md))",
+        ],
+    )
+    changes = dict.fromkeys(PATHS, article())
+    changes[held] = article("Held")  # unchanged: the held article stays out of the batch
+    changes[PATHS[2]] = naming
+    batch = store.register(changes, baseline(library))
+    assert [item["path"] for item in batch["items"]] == PATHS[1:]
+    members = approve((service, store, a, b, key, batch["change_id"]))
+    service.publish_wiki(key, batch["change_id"], runtime_dir=store.runtime_dir, selected_at=members)
+    back = "- [[orbit-2|Orbit]] ([Orbit](../topics/orbit-2.md))"
+    assert back in library.read_bytes(PATHS[1]).decode()  # another article of the batch
+    assert back in library.read_bytes(held).decode()  # an article the library already held
+    assert library.read_bytes(PATHS[2]) == naming  # the reviewed text itself is untouched
+    rows = relation_rows(library)
+    # the named articles name the origin back, so their own lines add rows too
+    assert {row["target"] for row in rows if row["kind"] == "article-see-also"} == {held, PATHS[1], PATHS[2]}
+
+
+def test_failed_publication_leaves_no_partial_state_and_retries_into_one_commit(proposal):
+    service, store, a, b, key, change = proposal
+    library = store.library
+    head = library.git.head()
+    members = approve(proposal)
+    with patch.object(library, "apply", side_effect=LibraryError("io-failure", "disk gone")):
+        with pytest.raises(NetworkError):
+            service.publish_wiki(key, change, runtime_dir=store.runtime_dir, selected_at=members)
+    assert library.git.head() == head and not library.articles()
+    assert store.pending(change)["change_id"] == change  # the votes and the batch survive
+    published = service.publish_wiki(key, change, runtime_dir=store.runtime_dir, selected_at=members)
+    assert published["commit"] == library.git.head()
+    assert library.history()[1]["commit"] == head  # the retry committed once, not twice
+
+
+def test_a_released_removal_takes_the_article_and_its_derived_items_out(proposal):
+    service, store, a, b, key, _ = proposal
+    library = store.library
+    linking, dropped = PATHS[0], PATHS[1]
+    linked = see_also(article("Kept"), ["- [[orbit-1|Orbit]] ([Orbit](../topics/orbit-1.md))"])
+    library.apply({linking: linked, dropped: article("Drop")}, "compile", "two held articles")
+    changes = dict.fromkeys(PATHS, article())
+    changes[linking] = linked  # unchanged here; its link to the dropped article goes at release
+    changes[dropped] = None
+    batch = store.register(changes, baseline(library))
+    assert [item["action"] for item in batch["items"]] == ["remove", *(["create"] * 6)]
+    members = approve((service, store, a, b, key, batch["change_id"]))
+    service.publish_wiki(key, batch["change_id"], runtime_dir=store.runtime_dir, selected_at=members)
+    with pytest.raises(LibraryError):
+        library.read_bytes(dropped)
+    kept = library.read_bytes(linking).decode()
+    assert "orbit-1" not in kept and "## See Also" not in kept
+    rows = relation_rows(library)
+    assert "orbit-1" not in json.dumps(rows)
+    assert linking in {row["article"] for row in rows if row["kind"] == "article-cites-source"}
+
+
+def test_a_pending_or_rejected_batch_leaves_the_released_articles_serving(proposal):
+    service, store, a, b, key, change = proposal
+    library = store.library
+    members = approve(proposal)
+    first = service.publish_wiki(key, change, runtime_dir=store.runtime_dir, selected_at=members)
+    old = library.read_bytes(PATHS[0])
+    changes = dict.fromkeys(PATHS, article(line=2))
+    second = store.register(changes, baseline(library))["change_id"]
+    assert second != change
+    service.approve_wiki(a, key, second, runtime_dir=store.runtime_dir)
+    service.approve_wiki(b, key, second, runtime_dir=store.runtime_dir)
+    library.apply({RAW: DATA + b"More.\n"}, "update", "the evidence moved elsewhere")
+    with pytest.raises(NetworkError, match="version-changed"):
+        service.publish_wiki(key, second, runtime_dir=store.runtime_dir)
+    assert library.read_bytes(PATHS[0]) == old
+    base = baseline(library)
+    third = store.register(dict.fromkeys(PATHS, article("Once more")), base)["change_id"]
+    service.approve_wiki(a, key, third, runtime_dir=store.runtime_dir)
+    service.reject_wiki(b, key, third, "晚了一步", runtime_dir=store.runtime_dir)
+    with pytest.raises(NetworkError, match="wiki-rejected"):
+        service.publish_wiki(key, third, runtime_dir=store.runtime_dir)
+    assert sorted(row["path"] for row in library.articles()) == sorted(PATHS)
+    assert store.preview(change)["published"]["commit"] == first["commit"]
 
 
 @contextmanager

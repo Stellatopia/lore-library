@@ -1893,6 +1893,80 @@ def _with_backlinks(text, lines):
     return "\n".join([*lines_of_text[:section_end], *lines, *lines_of_text[section_end:]])
 
 
+def release_changes(library, items):
+    """The change map of one checked Wiki batch (issue #538): every reviewed text or drop as it
+    stands, each link to a dropped article taken out — also on the articles the library already
+    holds — and the See Also line that names every article of the batch back. The reciprocal name
+    of an article is the title of its front matter, or its slug without one; the lines are the
+    same shape ``_publish`` writes. ``{path: bytes or None}`` without the relations file: the
+    caller rebuilds it over the same map. The batch texts are only read, never changed beyond
+    the removal of the links to a dropped article."""
+    changes, texts, deleted = {}, {}, set()
+    slugs = {}  # slug -> path, of the articles this batch brings
+    for item in items:
+        path, slug = item["path"], posixpath.basename(item["path"]).removesuffix(".md")
+        if item["action"] == "remove":
+            deleted.add(slug)
+            changes[path] = None
+            continue
+        texts[path] = item["text"]
+        slugs[slug] = path
+        changes[path] = item["text"].encode("utf-8")
+    if deleted:
+        for path, text in list(texts.items()):
+            cleaned = remove_links_to_deleted(text, deleted)
+            if cleaned != text:
+                texts[path] = cleaned
+                changes[path] = cleaned.encode("utf-8")
+        for record in library.articles():
+            path = record["path"]
+            if path in texts:
+                continue
+            try:
+                text = library.read_bytes(path).decode("utf-8")
+            except Exception:  # an unreadable file holds no link worth cleaning
+                continue
+            if any(f"[[{slug}" in text for slug in deleted):
+                cleaned = remove_links_to_deleted(text, deleted)
+                if cleaned != text:
+                    texts[path] = cleaned
+                    changes[path] = cleaned.encode("utf-8")
+    for item in items:
+        if item["action"] == "remove":
+            continue
+        origin_path = item["path"]
+        origin = posixpath.basename(origin_path).removesuffix(".md")
+        origin_dir = posixpath.basename(posixpath.dirname(origin_path))
+        article = parse_article(texts[origin_path], posixpath.dirname(origin_path))
+        name = str(article.frontmatter.get("title") or origin)
+        line = f"- [[{origin}|{name}]] ([{name}](../{origin_dir}/{origin}.md))"
+        for target in article.see_also:
+            if target == origin or target in deleted:
+                continue
+            target_path = slugs.get(target)
+            if target_path is None:
+                target_path = next(
+                    (
+                        record["path"]
+                        for record in library.articles()
+                        if posixpath.basename(record["path"]).removesuffix(".md") == target
+                    ),
+                    None,
+                )
+            if target_path is None:  # a dangling name is left as it is
+                continue
+            if target_path not in texts:
+                try:
+                    texts[target_path] = library.read_bytes(target_path).decode("utf-8")
+                except Exception:
+                    continue
+            if origin in _see_also_of_text(texts[target_path]):
+                continue
+            texts[target_path] = _with_backlinks(texts[target_path], [line])
+            changes[target_path] = texts[target_path].encode("utf-8")
+    return changes
+
+
 # -- the route ----------------------------------------------------------------------------------
 
 

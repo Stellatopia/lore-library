@@ -164,7 +164,8 @@ class WikiCandidates:
             items, sources = _manifest(self.library, changes, baseline)
             current = self._read(directory)
             if current and _same_changes(current, items, sources):
-                return current if items else None
+                # An already published batch is the library as it stands: nothing is proposed again.
+                return None if current.get("published") else (current if items else None)
             if not items and (not current or current["reason"]):
                 return None
             last = current["last_rejection"] if current else None
@@ -183,10 +184,10 @@ class WikiCandidates:
             return batch if items else None
 
     def pending(self, change_id=None):
-        """Management lookup only. A stale or rejected version never resolves as pending."""
+        """Management lookup only. A stale, rejected or already published version never resolves."""
         with self._directory() as directory:
             batch = self._read(directory)
-            if not batch or not batch["change_id"] or batch["reason"]:
+            if not batch or not batch["change_id"] or batch["reason"] or batch.get("published"):
                 return None
             return batch if change_id is None or batch["change_id"] == change_id else None
 
@@ -266,6 +267,22 @@ class WikiCandidates:
                     # Restore the previous votes so a retry can still complete this batch.
                     _save(directory, CURRENT, batch)
                     raise
+
+    def record_publication(self, change_id: str, commit: str, revision: int):
+        """Keep the released result with the approvals it carried, beside the version it judged.
+
+        The batch stops being pending but stays resolvable by its exact change ID, so a retry of
+        the publication or a later audit finds the commit the votes name. Retaining the snapshot
+        under its own file keeps ``preview`` working after the current one is replaced.
+        """
+        with self._directory() as directory:
+            batch = self._read(directory)
+            if not batch or batch["change_id"] != change_id or batch.get("published"):
+                raise ValueError("stale or already published Wiki candidate")
+            batch["published"] = dict(commit=commit, revision=revision)
+            _save(directory, CURRENT, batch)
+            _save(directory, f"{UUID(change_id)}.json", batch)
+            return batch
 
     def record_rejection(self, change_id: str, reason: str, *, network_id: str | None = None):
         """Persist the terminal result supplied by the approval owner. Do not tally votes."""
