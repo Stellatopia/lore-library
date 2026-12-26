@@ -85,6 +85,35 @@ def _snapshot(index, network):
             raise NetworkError("version-changed", "source validity day changed")
 
 
+def _approved_source(index, conn, snapshot, ref):
+    """Lock the current source mapping and pin its library revision for the whole operation."""
+    library_id = ref["library_id"]
+    row = conn.execute(
+        f"SELECT {MAPPING_COLUMNS} FROM public.network_source "
+        "WHERE network_id=%s AND library_id=%s AND source_id=%s AND status='approved' FOR SHARE",
+        (snapshot.network, library_id, ref["source_id"]),
+    ).fetchone()
+    if not row:
+        return None
+    mapping = _mapping(row)
+    library = index.libraries.get(library_id)
+    if library is None:
+        return None
+    if library_id not in snapshot.heads:
+        snapshot.heads[library_id] = library.git.head()
+    revision = library.revision()
+    if library.source_versions().get(mapping["path"]) != mapping["version"]:
+        return None
+    # source_versions can report the first addition when a path was deleted and added again.
+    # The approved version must identify the latest addition, even for byte-identical originals.
+    additions = library.git.run("log", "-2", "--diff-filter=A", "--format=%H", "--", mapping["path"]).split()
+    if not additions or (
+        len(additions) > 1 and library.history()[-mapping["version"]]["commit"] != additions[0]
+    ):
+        return None
+    return library, mapping, revision
+
+
 def _hits(index, conn, snapshot, ref):
     """Lock only this admission and use the build's own raw checks and location rules."""
     library_id = ref.get("library_id")
@@ -95,29 +124,10 @@ def _hits(index, conn, snapshot, ref):
         return []
     if len(name) > 200 or "\n" in name:
         return []
-    row = conn.execute(
-        f"SELECT {MAPPING_COLUMNS} FROM public.network_source "
-        "WHERE network_id=%s AND library_id=%s AND source_id=%s AND status='approved' FOR SHARE",
-        (snapshot.network, library_id, ref["source_id"]),
-    ).fetchone()
-    if not row:
+    approved = _approved_source(index, conn, snapshot, ref)
+    if not approved:
         return []
-    mapping = _mapping(row)
-    library = index.libraries.get(library_id)
-    if library is None:
-        return []
-    if library_id not in snapshot.heads:
-        snapshot.heads[library_id] = library.git.head()
-    revision = library.revision()
-    if library.source_versions().get(mapping["path"]) != mapping["version"]:
-        return []
-    # source_versions can report the first addition when a path was deleted and added again.
-    # The approved version must identify the latest addition, even for byte-identical originals.
-    additions = library.git.run("log", "-2", "--diff-filter=A", "--format=%H", "--", mapping["path"]).split()
-    if not additions or (
-        len(additions) > 1 and library.history()[-mapping["version"]]["commit"] != additions[0]
-    ):
-        return []
+    library, mapping, revision = approved
     day = snapshot.day
     items = []
     paths, _, _ = index._collect_library(library, library_id, [mapping], items, [], as_of=day)
