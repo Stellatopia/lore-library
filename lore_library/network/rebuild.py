@@ -286,9 +286,19 @@ class NetworkIndexService:
                 "ORDER BY network_id FOR SHARE",
                 (library_id,),
             )
+            current = conn.execute(
+                "SELECT recorded_at FROM public.network_source WHERE network_id = %s AND library_id = %s "
+                "AND source_id = %s",
+                (network, library_id, source_id),
+            ).fetchone()
+            if current is None or snapshot.get("recorded_at") != _instant(current[0]):
+                raise NetworkError("source-not-approved", source_id)
             live = self.network._live_source(library, source_id)
-            if type(snapshot.get("version")) is not int or any(
-                snapshot.get(field) != live[field] for field in SNAPSHOT_FIELDS
+            if any(
+                field not in snapshot
+                or type(snapshot[field]) is not type(live[field])
+                or snapshot[field] != live[field]
+                for field in SNAPSHOT_FIELDS
             ):
                 raise NetworkError("source-changed", source_id)
             state = self.network._approval_state(conn, library_id, live)

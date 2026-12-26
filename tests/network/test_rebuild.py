@@ -2507,6 +2507,10 @@ def test_incremental_refuses_partial_wrong_snapshot_and_paused_build(incremental
     for changed in (dict(version=100), dict(content_sha256="0" * 64), dict(path="raw/elsewhere.md")):
         with pytest.raises(NetworkError, match="source-changed"):
             index.index_source(a, *key[:2], dict(snapshot, **changed))
+    incomplete = snapshot.copy()
+    del incomplete["summary"]
+    with pytest.raises(NetworkError, match="source-changed"):
+        index.index_source(a, *key[:2], incomplete)
     assert index.status(a)["latest_build"] is None
     fake_lightrag.fail_next_insert = True
     assert index.rebuild(a)["status"] == "failed"
@@ -2563,7 +2567,7 @@ def test_incremental_recovers_interrupted_document(
     assert restarted.status(a)["latest_build"]["documents_succeeded"] == 1
 
 
-@pytest.mark.parametrize("change", ["unlink", "expire", "generation"])
+@pytest.mark.parametrize("change", ["unlink", "reselect", "expire", "generation"])
 def test_incremental_rechecks_before_publication(incremental, fake_lightrag, monkeypatch, change):
     files, index, a, b, lib = incremental
     args = submit_source(files, index, a, b, lib, "interrupted")
@@ -2572,8 +2576,10 @@ def test_incremental_rechecks_before_publication(incremental, fake_lightrag, mon
     def change_after_processing(*params, **kwargs):
         result = wait(*params, **kwargs)
         monkeypatch.setattr(index.lightrag, "wait_processed", wait)
-        if change == "unlink":
+        if change in ("unlink", "reselect"):
             assert index.remove_library(a, lib)["removed"]
+            if change == "reselect":
+                assert index.network.select_library(a, lib)["first"]
         elif change == "expire":
             assert files.post(f"{COLLECTION}/{lib}/sources/{args[2]}/expire", json={}).status_code == 200
         else:
