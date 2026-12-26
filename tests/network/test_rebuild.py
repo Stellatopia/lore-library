@@ -639,6 +639,23 @@ def add_shared_topic(client, library_id, source, key):
     )
 
 
+def unlink_before_479(database, network_id, library_id, source_id):
+    """Reproduce the pre-#479 unlink transaction, which removed mappings and membership without a receipt."""
+    with psycopg.connect(database.runtime_dsn) as conn:
+        assert conn.execute(
+            "DELETE FROM network_source WHERE network_id = %s AND library_id = %s RETURNING source_id",
+            (network_id, library_id),
+        ).fetchall()
+        assert conn.execute(
+            "DELETE FROM network_library WHERE network_id = %s AND library_id = %s RETURNING library_id",
+            (network_id, library_id),
+        ).fetchone() == (library_id,)
+        assert conn.execute(
+            "SELECT snapshot FROM network_source_activation WHERE library_id = %s AND source_id = %s",
+            (library_id, source_id),
+        ).fetchone() == (None,)
+
+
 def add_pending_derived_content(client, library_id, shared_source, pending):
     library = client.app.state.libraries.get(library_id)
     shared_quote = sample_data.SAMPLE_FILES["a"]["shared-notes.md"].splitlines()[2]
@@ -1091,6 +1108,100 @@ def test_rebuild_indexes_approved_content_skips_unapproved_and_does_not_duplicat
         assert crossed_unknown.value.reason == "index-untrusted"
         fake_lightrag.rogue_cross_entity = None
         assert index.query(network["id"], "velunara7")["status"] == "mapped"
+
+
+@pytest.mark.parametrize("approved_here", [True, False], ids=["locally-approved", "awaiting-local-vote"])
+def test_locally_approved_source_stays_out_until_every_network_approves(
+    tmp_path, monkeypatch, network_db, fake_lightrag, approved_here
+):
+    assert network_db.migrate() == [
+        "0001_network",
+        "0002_network_index",
+        "0003_network_default_upload",
+        "0004_network_source_pending",
+        "0005_network_source_joined_via",
+        "0006_network_source_approval",
+        "0007_network_index_cleanup",
+        "0008_network_source_rejection",
+        "0009_incremental_submission",
+    ]
+    with prepared_world(tmp_path, monkeypatch) as world:
+        service = NetworkService(network_db.runtime_dsn, world.client.app.state.libraries)
+        library_a = world.libraries["a"]["id"]
+        first = service.create_network("approval-net-a")
+        second = service.create_network("approval-net-b")
+        for network in (first, second):
+            assert service.select_library(network["id"], library_a)["first"] is True
+        pending = uploaded(world.client, library_a, "pending-notes.md", PENDING_NOTES.encode())
+        add_pending_derived_content(world.client, library_a, world.sources["a"]["shared-notes.md"], pending)
+        for network in (first, second):
+            added = service.refresh(network["id"])
+            assert [entry["source_id"] for entry in added] == [pending["id"]]
+            assert all(entry["status"] == "pending" for entry in added)
+
+        mapping = service.locate(first["id"], library_a, source_id=pending["id"])
+        assert service.approve(first["id"], library_a, pending["id"], mapping["version"])["status"] == (
+            "approved"
+        )
+        assert service.source_approval(library_a, pending["id"], mapping["version"]) == {
+            "effective": False,
+            "network_ids": [],
+        }
+        client = LightRAGClient(
+            fake_lightrag.url,
+            key_command=("sh", "-c", f"echo {TEST_KEY}"),
+            timeout=5,
+            poll_timeout=10,
+            poll_interval=0.01,
+        )
+        index = NetworkIndexService(network_db.runtime_dsn, world.client.app.state.libraries, client)
+        # The fake searches every document it holds. Give each target its own two-network scenario.
+        network = first if approved_here else second
+        report = index.rebuild(network["id"])
+        assert report["status"] == "succeeded", report
+        assert report["generation"] == 1
+        assert report["documents_total"] == 4 and report["documents_succeeded"] == 4
+        assert {entry["path"] for entry in report["skipped"] if entry["kind"] == "wiki"} == {
+            PENDING_PATH,
+            MIXED_PATH,
+        }
+        if approved_here:
+            assert any(
+                entry["kind"] == "raw"
+                and entry["source_id"] == pending["id"]
+                and entry["reason"] == "source-not-effective"
+                for entry in report["skipped"]
+            )
+        status = index.status(network["id"])
+        assert all(document["path"] != pending["path"] for document in status["documents"])
+        assert index.query(network["id"], "velunara7 的合成盘点结果是什么？")["status"] == "mapped"
+        assert index.query(network["id"], "zephyr42")["status"] == "empty"
+        fed = "\n".join(entry["text"] for entry in fake_lightrag.inserted)
+        assert "zephyr42" not in fed and pending["path"] not in fed and pending["id"] not in fed
+        assert "velunara7" in fed
+
+        # Once every network approves the same version, the ordinary rebuild takes it in and
+        # derived articles and relations follow.
+        assert service.approve(second["id"], library_a, pending["id"], mapping["version"])["status"] == (
+            "approved"
+        )
+        assert service.source_approval(library_a, pending["id"], mapping["version"])["effective"] is True
+        report = index.rebuild(network["id"])
+        assert report["status"] == "succeeded", report
+        assert report["generation"] == 2
+        assert report["documents_total"] == 7 and report["documents_succeeded"] == 7
+        status = index.status(network["id"])
+        assert {document["path"] for document in status["documents"] if document["kind"] == "wiki"} == {
+            WIKI_PATH,
+            PENDING_PATH,
+            MIXED_PATH,
+        }
+        assert any(
+            document["kind"] == "raw" and document["path"] == pending["path"]
+            for document in status["documents"]
+        )
+        latest = "\n".join(entry["text"] for entry in fake_lightrag.inserted[-7:])
+        assert "zephyr42" in latest and pending["path"] in latest
 
 
 def test_identical_content_across_libraries_and_generations_is_marked_unique(

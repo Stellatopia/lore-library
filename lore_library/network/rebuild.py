@@ -1,11 +1,12 @@
 """Manual build and rebuild of a knowledge network's LightRAG index (issue #150).
 
 A rebuild reads only the selected libraries and the ``approved`` source mappings of one network
-from the phase-2 schema and the ``files`` storage. An approved raw source is fed from its parsed
-body, a Wiki article only when every cited source is approved and verifies against the library,
-and relations only when their article and every evidence source are approved and current. An
-approved source that is no longer current, changed or unreadable is skipped with its derived
-content. Derived content that mixes a non-approved source is skipped; every skip is named with its
+from the phase-2 schema and the ``files`` storage. Only a source that is also effective for this
+live version (every current network has approved it, issue #472) is fed (issue #474); a raw source
+is fed from its parsed body, a Wiki article only when every cited source is effective and verifies
+against the library, and relations only when their article and every evidence source are effective
+and current. A source that is no longer current, changed or unreadable is skipped with its derived
+content. Derived content that mixes a non-effective source is skipped; every skip is named with its
 reason in the build report.
 
 Each rebuild uses a new generation and flat, network-unique ``file_source`` names
@@ -1076,6 +1077,22 @@ class NetworkIndexService:
             except NetworkError as error:
                 skip_unverified(mapping, error.detail)
                 continue
+            # A local approval is not enough: until every current network has approved this
+            # exact live version the source stays out of the index and its derived content
+            # (issue #474, using the admission of #472).
+            if not self.network.source_approval(library_id, mapping["source_id"], mapping["version"])[
+                "effective"
+            ]:
+                skipped.append(
+                    {
+                        "library_id": library_id,
+                        "kind": "raw",
+                        "source_id": mapping["source_id"],
+                        "path": mapping["path"],
+                        "reason": "source-not-effective",
+                    }
+                )
+                continue
             approved_by_path[mapping["path"]] = mapping
             approved_by_source[mapping["source_id"]] = mapping
             items.append(
@@ -1257,6 +1274,8 @@ class NetworkIndexService:
 
     def query(self, network_id, query, *, mode="mix", top_k=None):
         """Query the current build; refuse while the index is paused and never expose unmapped data."""
+        from lore_library.network.query import NetworkQueryService
+
         network = network_uuid(network_id)
         with connect_database(self.conninfo) as conn:
             _require_network(conn, network)
@@ -1318,6 +1337,9 @@ class NetworkIndexService:
             file_path = chunk.get("file_path")
             if isinstance(chunk_id, str) and isinstance(file_path, str) and file_path:
                 chunk_sources[chunk_id] = file_path
+        # A published generation may predate the current approval round. Use the same
+        # request-scoped verifier as the graph for raw, cited Wiki and relation documents.
+        verify = NetworkQueryService(self.conninfo, self.libraries, self.lightrag).graph_verifier(network)
         items = []
         rejected = []
         for section in ("chunks", "references", "entities", "relationships"):
@@ -1345,13 +1367,14 @@ class NetworkIndexService:
                         "index-untrusted", "LightRAG returned a document outside the current build"
                     )
                 if any(source in removed for source in sources):
+                    reason = "library-not-selected"
+                elif not all(verify(source) for source in sources):
+                    reason = "document-unverified"
+                else:
+                    reason = None
+                if reason:
                     rejected.append(
-                        {
-                            "section": section,
-                            "index": index,
-                            "reason": "library-not-selected",
-                            "file_paths": sources,
-                        }
+                        {"section": section, "index": index, "reason": reason, "file_paths": sources}
                     )
                     continue
                 text = entry.get("content")
