@@ -3371,3 +3371,28 @@ def test_concurrent_unlinks_do_not_release_an_expired_source(incremental, fake_l
             )
         )
     assert receipts == {valid["id"]: True, expired["id"]: False}
+
+
+def test_final_unlink_from_the_page_never_dispatches_to_the_departed_network(incremental, fake_lightrag):
+    files, index, a, b, lib = incremental
+    old = submit_source(files, index, a, b, lib, "earlier")
+    index.index_source(*old)
+    assert index.remove_library(b, lib)["removed"]
+    valid = uploaded(files, lib, "later.md", b"Later rainwater sample.")
+    denied = uploaded(files, lib, "denied.md", b"Rejected rainwater sample.")
+    rejection = index.network.reject(a, lib, denied["id"], denied["version"], "invalid sample")
+    form = {"library_id": lib, "source_id": valid["id"], "version": valid["version"]}
+    assert [d["source_id"] for d in index.query(a, "rainwater")["documents"]] == [old[2]]
+    count = len(fake_lightrag.inserted)
+    route = f"libraries/{lib}/remove"
+    for _ in range(2):
+        assert approval_post(files, a, {}, route).status_code == 303
+        assert index.network.source_approval(lib, valid["id"], valid["version"]) == {
+            "effective": True,
+            "network_ids": [],
+        }
+        assert index.query(a, "rainwater")["documents"] == []
+    assert approval_post(files, a, form).status_code == 409
+    assert approval_post(files, a, form, "reject", reason="late refusal").status_code == 409
+    assert index.network.source_rejection(lib, denied["id"]) == rejection
+    assert len(fake_lightrag.inserted) == count
