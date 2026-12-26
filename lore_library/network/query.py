@@ -77,6 +77,7 @@ class _Source:
     record: dict | None
     mapping: dict | None
     body: str
+    wiki_file_sha256: str | None = None
     article: object | None = None
     citations: list = field(default_factory=list)
 
@@ -212,10 +213,11 @@ class NetworkQueryService:
                     "path": one[4],
                     "content_sha256": one[5],
                     "file_source": one[6],
+                    "wiki_file_sha256": one[7],
                 }
                 for one in conn.execute(
-                    "SELECT item_key, kind, library_id, source_id, path, content_sha256, file_source "
-                    "FROM public.network_index_document "
+                    "SELECT item_key, kind, library_id, source_id, path, content_sha256, "
+                    "file_source, wiki_file_sha256 FROM public.network_index_document "
                     "WHERE build_id = %s AND status = 'processed' AND deleted_at IS NULL "
                     "ORDER BY item_key",
                     (row[0],),
@@ -224,6 +226,7 @@ class NetworkQueryService:
         selected = {entry["library_id"] for entry in self.network.list_libraries(str(network))}
         all_mappings = self.network.list_mappings(str(network))
         return {
+            "network_id": str(network),
             "build_id": row[0],
             "generation": row[1],
             "documents": {document["file_source"]: document for document in documents},
@@ -329,7 +332,8 @@ class NetworkQueryService:
     def _verify_wiki(self, document, library, name, title, build):
         path = document["path"]
         try:
-            full_text = library.read_bytes(path).decode("utf-8")
+            file_bytes = library.read_bytes(path)
+            full_text = file_bytes.decode("utf-8")
             head, _ = frontmatter.split(full_text)
             fields = frontmatter.load(head)
             article = parse_article(full_text, posixpath.dirname(path))
@@ -373,6 +377,7 @@ class NetworkQueryService:
             record=None,
             mapping=None,
             body=article.body,
+            wiki_file_sha256=hashlib.sha256(file_bytes).hexdigest(),
             article=article,
             citations=citations,
         )
@@ -558,6 +563,11 @@ class NetworkQueryService:
                 f"{library_id}: {article_path} is not a verified Wiki of the current build",
             )
         source = self._verified_document(document["file_source"], build, {})
+        return self._evidence_for_article(source, relation)
+
+    def _evidence_for_article(self, source, relation):
+        """Verify the specified relation against its already verified article and originals."""
+        article_path = source.path
         given = relation.get("evidence")
         if not isinstance(given, list) or not given:
             raise _Rejection("relation-without-evidence", f"{article_path}: the relation has no evidence")
@@ -651,6 +661,32 @@ class NetworkQueryService:
 
     # -- query materials --------------------------------------------------------------------
 
+    def mention_candidates(
+        self, network_id, query, materials, *, expansion_budget, result_budget, evidence_chars=None
+    ):
+        """Prepare mentions from a single materials() result, rechecking its build and live originals."""
+        from lore_library.network.candidates import prepare_mentions
+
+        network = str(network_uuid(network_id))
+        question = _question(query)
+        build = self._build(network)
+        if materials.get("network_id") != network or materials.get("build_id") != build["build_id"]:
+            raise NetworkError(
+                "index-changed", "the retrieved materials belong to a different network or build"
+            )
+        result = prepare_mentions(
+            self,
+            build,
+            materials["items"],
+            question,
+            expansion_budget,
+            result_budget,
+            files_ask.ask_settings()[1] if evidence_chars is None else evidence_chars,
+        )
+        if self._build(network) != build:
+            raise NetworkError("index-changed", "the approved sources changed during candidate preparation")
+        return result
+
     def materials(self, network_id, query, *, mode="mix", top_k=None, max_hops=0):
         """Call LightRAG and return the verified evidence of the current build."""
         max_hops = self.validate_max_hops(max_hops)
@@ -694,6 +730,8 @@ class NetworkQueryService:
                             if key not in seen:
                                 seen.add(key)
                                 evidence.append((kind, material))
+                    if section == "entities" and isinstance(entry.get("entity_name"), str):
+                        item["entity_name"] = entry["entity_name"]
                     item["status"] = "accepted"
                 except _Rejection as rejection:
                     item["status"] = "rejected"
