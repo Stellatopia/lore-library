@@ -514,6 +514,11 @@
   "tests/network/test_pages.py",
   "tests/network/test_home.py",
   "tests/network/test_lightrag_probe.py",
+  "tests/network/test_entity_mentions.py",
+  "tests/network/test_entity_decision.py",
+  "tests/network/test_entity_decisions_store.py",
+  "tests/network/test_entity_graph.py",
+  "tests/network/test_entity_refresh.py",
 ]
 
 "lore_library/network_migrate.py" = [
