@@ -95,12 +95,66 @@ def test_pending_pair_opens_each_library_and_is_local_to_the_network(review):
     assert "同一实体 · 人工" in manual and "没有待确认" in manual
 
 
+def test_pending_meanings_survive_reversal_and_manual_rename(review, network_db):
+    client, store, net, a, b, _ = review
+
+    def pending(request):
+        row = answer(request)
+        row["pairs"][0]["decision"] = "pending"
+        return row
+
+    model = fixed(pending)
+    (row,) = decide_mentions(store.index, net, [(a, b)], model)
+    fruit, company = row["left"]["meaning"], row["right"]["meaning"]
+    reverse = {**row, "left": row["right"], "right": row["left"]}
+    saved = store.register(net, reverse)
+    assert not saved["may_link"] and saved["left"]["meaning"] == company
+    assert store.get(net, b, a) == saved
+    forward = store.get(net, a, b)
+    assert forward["left"] == saved["right"] and forward["right"] == saved["left"]
+    assert store.affected(net, a["library_id"], a["source_id"], a["version"]) == [forward]
+
+    left, right = re.findall('<div class="entity-side">(.*?)</div>', pairs(client, net))
+    for side, hit, meaning, other in ((left, a, fruit, company), (right, b, company, fruit)):
+        assert f"<p>释义 {meaning}</p>" in side and other not in side
+        assert f"column={hit['column']}&" in side and "<p>原文 " in side
+    assert model.complete.call_count == 1
+
+    manual = verdict(b, a, "different")
+    manual["left"].update(meaning="冒充说明", quote=SECOND, label="企业")
+    renamed = store.register(net, manual)
+    assert renamed["source"] == "user" and renamed["left"]["alias"] == "甲"
+    assert renamed["left"]["meaning"] == company and renamed["right"]["meaning"] == fruit
+    assert store.register(net, reverse) == renamed
+    with network_db.admin_connect() as conn:
+        ((left_ref, right_ref),) = conn.execute(
+            "SELECT left_ref,right_ref FROM network_entity_decision"
+        ).fetchall()
+        assert all("meaning" not in ref and "quote" not in ref for ref in (left_ref, right_ref))
+        conn.execute("UPDATE network_source SET status='pending' WHERE network_id=%s", (net,))
+    html = pairs(client, net)
+    assert fruit not in html and company not in html and "没有待确认" in html
+
+
+def test_only_verified_meanings_are_saved_even_for_pending(review):
+    client, store, net, a, b, _ = review
+    (row,) = decide_mentions(store.index, net, [(a, b)], fixed())
+    row.update(decision="pending", source=None)
+    for invalid in ({"quote": SECOND}, {"quote": None}, {"meaning": "长" * 81}, {"label": ""}):
+        saved = store.register(net, {**row, "left": {**row["left"], **invalid}})
+        assert saved["decision"] == "pending" and not saved["may_link"]
+        assert saved["left"]["meaning"] is None
+        assert saved["right"]["meaning"] == row["right"]["meaning"]
+    assert pairs(client, net).count("<p>释义 未记录</p>") == 1
+
+
 def test_model_alias_and_label_are_plain_text(review):
     client, store, net, a, b, _ = review
 
     def hostile(request):
         result = answer(request)
         left = result["pairs"][0]["left"]
+        result["mentions"][left]["meaning"] = "<script>合成说明</script>"
         result["mentions"][left]["label"] = '<img src="x">&'
         return result
 
@@ -108,6 +162,7 @@ def test_model_alias_and_label_are_plain_text(review):
     store.register(net, auto)
     html = pairs(client, net)
     assert "苹果（&lt;img src=&quot;x&quot;&gt;&amp;）" in html
+    assert "&lt;script&gt;合成说明&lt;/script&gt;" in html and "<script>" not in html
     assert "类别 &lt;img src=&quot;x&quot;&gt;&amp;" in html and "<img" not in html
 
 

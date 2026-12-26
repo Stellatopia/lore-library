@@ -1652,8 +1652,7 @@ def _entity_side(side, source, labels, offsets):
     if offset is not None:
         href += f"#L{line + offset}"
     location = f"{labels.get(key, key)} · {hit['path'].rsplit('/', 1)[-1]} · 正文第 {line} 行第 {column} 列"
-    # #526 retains the alias but not the model explanation. Show only the #525 label
-    # and the verified original in context, never infer a category from a manual alias.
+    # Only #525 model aliases carry a category. Never infer one from a manual alias.
     category = "未记录"
     if source == "model" and alias.startswith(name + "（") and alias.endswith("）"):
         category = alias[len(name) + 1 : -1] or category

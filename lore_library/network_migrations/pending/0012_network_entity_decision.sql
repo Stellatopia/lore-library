@@ -10,6 +10,8 @@ CREATE TABLE public.network_entity_decision (
     right_source text GENERATED ALWAYS AS (right_ref->>'source_id') STORED NOT NULL,
     left_alias text NOT NULL CHECK (left_alias <> ''),
     right_alias text NOT NULL CHECK (right_alias <> ''),
+    left_meaning varchar(80),
+    right_meaning varchar(80),
     decision text NOT NULL CHECK (decision IN ('same', 'different', 'pending')),
     source text NOT NULL CHECK (source IN ('model', 'user')),
     PRIMARY KEY (network_id, pair_key),
