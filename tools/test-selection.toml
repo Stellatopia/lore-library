@@ -515,11 +515,15 @@
   "tests/network/test_wiki_votes.py",
   "tests/network/test_membership.py",
   "tests/network/test_admission.py",
+  "tests/network/test_concurrent_approval.py",
   "tests/network/test_rebuild.py",
+  "tests/network/test_rebuild_558.py",
   "tests/network/test_query.py",
   "tests/network/test_pages.py",
   "tests/network/test_home.py",
   "tests/network/test_lightrag_probe.py",
+  "tests/network/test_rejection_reupload.py",
+  "tests/network/test_upload_library_flow.py",
 ]
 
 "lore_library/network_migrate.py" = [
@@ -529,10 +533,14 @@
 "lore_library/network_migrations/" = [
   "tests/network/test_membership.py",
   "tests/network/test_admission.py",
+  "tests/network/test_concurrent_approval.py",
   "tests/network/test_rebuild.py",
+  "tests/network/test_rebuild_558.py",
   "tests/network/test_query.py",
   "tests/network/test_pages.py",
   "tests/network/test_home.py",
+  "tests/network/test_rejection_reupload.py",
+  "tests/network/test_upload_library_flow.py",
 ]
 
 "e2e/test_network.py" = [
