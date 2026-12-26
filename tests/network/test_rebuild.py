@@ -835,6 +835,7 @@ def test_rejection_keeps_a_source_out_of_reselection_and_later_networks(
         "0008_network_source_rejection",
         "0009_incremental_submission",
         "0011_reinstated_admission",
+        "0013_network_delete_cleanup",
     ]
     with prepared_world(tmp_path, monkeypatch) as world:
         service, network, index, pending, _marker = prepare_network(world, network_db, fake_lightrag)
@@ -922,6 +923,7 @@ def test_rebuild_indexes_approved_content_skips_unapproved_and_does_not_duplicat
         "0008_network_source_rejection",
         "0009_incremental_submission",
         "0011_reinstated_admission",
+        "0013_network_delete_cleanup",
     ]
     with prepared_world(tmp_path, monkeypatch) as world:
         service, network, index, pending, _marker = prepare_network(world, network_db, fake_lightrag)
@@ -1127,6 +1129,7 @@ def test_locally_approved_source_stays_out_until_every_network_approves(
         "0008_network_source_rejection",
         "0009_incremental_submission",
         "0011_reinstated_admission",
+        "0013_network_delete_cleanup",
     ]
     with prepared_world(tmp_path, monkeypatch) as world:
         service = NetworkService(network_db.runtime_dsn, world.client.app.state.libraries)
@@ -1221,6 +1224,7 @@ def test_identical_content_across_libraries_and_generations_is_marked_unique(
         "0008_network_source_rejection",
         "0009_incremental_submission",
         "0011_reinstated_admission",
+        "0013_network_delete_cleanup",
     ]
     with prepared_world(tmp_path, monkeypatch) as world:
         _service, network, index, _pending, _marker = prepare_network(world, network_db, fake_lightrag)
@@ -1283,6 +1287,7 @@ def test_mid_build_failure_reports_failed_cleans_partial_and_pauses_queries(
         "0008_network_source_rejection",
         "0009_incremental_submission",
         "0011_reinstated_admission",
+        "0013_network_delete_cleanup",
     ]
     with prepared_world(tmp_path, monkeypatch) as world:
         _service, network, index, _pending, _marker = prepare_network(world, network_db, fake_lightrag)
@@ -1350,6 +1355,7 @@ def test_failed_cleanup_keeps_index_paused_and_next_rebuild_removes_leftovers(
         "0008_network_source_rejection",
         "0009_incremental_submission",
         "0011_reinstated_admission",
+        "0013_network_delete_cleanup",
     ]
     with prepared_world(tmp_path, monkeypatch) as world:
         _service, network, index, _pending, _marker = prepare_network(world, network_db, fake_lightrag)
@@ -1390,6 +1396,7 @@ def test_source_supersedes_lists_and_see_also_are_filtered(tmp_path, monkeypatch
         "0008_network_source_rejection",
         "0009_incremental_submission",
         "0011_reinstated_admission",
+        "0013_network_delete_cleanup",
     ]
     with prepared_world(tmp_path, monkeypatch) as world:
         _service, network, index, pending, _marker = prepare_network(world, network_db, fake_lightrag)
@@ -1523,6 +1530,7 @@ def test_unverified_approved_sources_are_skipped_with_derived_content(
         "0008_network_source_rejection",
         "0009_incremental_submission",
         "0011_reinstated_admission",
+        "0013_network_delete_cleanup",
     ]
     with prepared_world(tmp_path, monkeypatch) as world:
         _service, network, index, pending, _marker = prepare_network(world, network_db, fake_lightrag)
@@ -1599,6 +1607,7 @@ def test_query_without_build_and_insert_failure_are_reported_and_paused(
         "0008_network_source_rejection",
         "0009_incremental_submission",
         "0011_reinstated_admission",
+        "0013_network_delete_cleanup",
     ]
     with prepared_world(tmp_path, monkeypatch) as world:
         _service, network, index, _pending, _marker = prepare_network(world, network_db, fake_lightrag)
@@ -1652,6 +1661,7 @@ def test_removing_library_excludes_its_documents_and_keeps_cleanup_identity(
         "0008_network_source_rejection",
         "0009_incremental_submission",
         "0011_reinstated_admission",
+        "0013_network_delete_cleanup",
     ]
     with prepared_world(tmp_path, monkeypatch) as world:
         service, network, index, _pending, _marker = prepare_network(world, network_db, fake_lightrag)
@@ -1760,6 +1770,7 @@ def test_query_during_cleanup_keeps_kept_items_and_rejects_removed_and_mixed_one
         "0008_network_source_rejection",
         "0009_incremental_submission",
         "0011_reinstated_admission",
+        "0013_network_delete_cleanup",
     ]
     with prepared_world(tmp_path, monkeypatch) as world:
         service, network, index, _pending, _marker = prepare_network(world, network_db, fake_lightrag)
@@ -1863,6 +1874,7 @@ def test_query_discards_material_removed_while_the_remote_call_was_in_flight(
         "0008_network_source_rejection",
         "0009_incremental_submission",
         "0011_reinstated_admission",
+        "0013_network_delete_cleanup",
     ]
     with prepared_world(tmp_path, monkeypatch) as world:
         service, network, index, _pending, _marker = prepare_network(world, network_db, fake_lightrag)
@@ -1952,6 +1964,7 @@ def test_removing_own_default_upload_library_is_refused_with_index_unchanged(
         "0008_network_source_rejection",
         "0009_incremental_submission",
         "0011_reinstated_admission",
+        "0013_network_delete_cleanup",
     ]
     with prepared_world(tmp_path, monkeypatch) as world:
         service, network, index, _pending, _marker = prepare_network(world, network_db, fake_lightrag)
@@ -2031,6 +2044,7 @@ def test_removing_library_is_refused_while_rebuild_is_running(
         "0008_network_source_rejection",
         "0009_incremental_submission",
         "0011_reinstated_admission",
+        "0013_network_delete_cleanup",
     ]
     with prepared_world(tmp_path, monkeypatch) as world:
         service, network, index, _pending, _marker = prepare_network(world, network_db, fake_lightrag)
@@ -2088,6 +2102,7 @@ def test_rebuild_collected_before_removal_drops_removed_library(
         "0008_network_source_rejection",
         "0009_incremental_submission",
         "0011_reinstated_admission",
+        "0013_network_delete_cleanup",
     ]
     with prepared_world(tmp_path, monkeypatch) as world:
         service, network, index, _pending, _marker = prepare_network(world, network_db, fake_lightrag)
@@ -2155,6 +2170,7 @@ def test_archived_selected_library_refuses_rebuild(tmp_path, monkeypatch, networ
         "0008_network_source_rejection",
         "0009_incremental_submission",
         "0011_reinstated_admission",
+        "0013_network_delete_cleanup",
     ]
     with prepared_world(tmp_path, monkeypatch) as world:
         _service, network, index, _pending, _marker = prepare_network(world, network_db, fake_lightrag)
@@ -2191,6 +2207,7 @@ MIGRATIONS = [
     "0008_network_source_rejection",
     "0009_incremental_submission",
     "0011_reinstated_admission",
+    "0013_network_delete_cleanup",
 ]
 
 
