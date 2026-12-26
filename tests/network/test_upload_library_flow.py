@@ -284,7 +284,8 @@ def test_upload_library_is_ordinary_and_releases_only_after_every_network_approv
 # -- acceptance: same name with other bytes replaces nothing; expired content is not cited ---
 
 
-def test_same_name_other_bytes_stays_independent_and_expired_content_is_not_cited(upload_world):
+@pytest.mark.parametrize("busy", [False, True], ids=["deleted", "busy"])
+def test_same_name_other_bytes_stays_independent_and_expired_content_is_not_cited(upload_world, busy):
     files, index, service, a, fake = upload_world
     query = NetworkQueryService(index.conninfo, index.libraries, index.lightrag)
 
@@ -323,11 +324,15 @@ def test_same_name_other_bytes_stays_independent_and_expired_content_is_not_cite
     # Nothing is expired: each network serves and cites the original under its own name, and
     # the two raw files on disk carry the two unique markers.
     assert service.source_approval(library_id, original["source_id"], original["version"])["effective"]
+    old_hits = {}
     for network in (a, b):
         docs = served_document_of(index, fake, network, own_file_source[network])["documents"]
         assert len(docs) == 1 and docs[0]["source_id"] == original["source_id"]
         cited, rejected = materials_of(query, fake, network, own_file_source[network])
         assert cited == [original["source_id"]] and rejected == []
+        # Capture each network's response while its physical copy still exists.
+        scripted_query(fake, own_file_source[network])
+        old_hits[network] = index.lightrag.query_data(ORIGINAL_MARKER)["data"]
     raw_paths = original_files(files, files.get(f"{COLLECTION}/{library_id}").json())
     raw_bodies = [path.read_bytes().decode() for path in raw_paths]
     assert any(ORIGINAL_MARKER in body for body in raw_bodies)
@@ -335,30 +340,49 @@ def test_same_name_other_bytes_stays_independent_and_expired_content_is_not_cite
 
     # The user expires the old source; while the replacement is still pending neither the
     # expired content nor the pending replacement may be cited, proven by the two markers.
+    original_ids = set(fake.docs)
+    assert len(original_ids) == 2
+    if busy:
+        fake.busy_delete_responses = 2
     expired = files.post(
         SOURCE_EXPIRE.format(library_id=library_id, source_id=original["source_id"]), json={}
     )
     assert expired.status_code == 200, expired.text
     approval = service.source_approval(library_id, original["source_id"], original["version"])
     assert approval["effective"] is False
+    assert set(fake.deleted) == (set() if busy else original_ids)
+    assert set(fake.docs) == (original_ids if busy else set())
+
+    # The pending upload has no index receipt. Inject its own path and bytes as a separate
+    # untrusted hit so a rejection of the stale original cannot mask a pending-source leak.
+    pending_hit = {
+        "chunks": [
+            {"chunk_id": replacement["id"], "file_path": replacement["path"], "content": REPLACEMENT_BODY}
+        ]
+    }
     for network in (a, b):
-        # Feeding each network its own copy of the expired document for real: whether the
-        # build has already dropped it or the verifier reads the expiry, nothing is served.
-        if any(doc["source_id"] == original["source_id"] for doc in index.status(network)["documents"]):
-            served = served_document_of(index, fake, network, own_file_source[network])
-            assert served["documents"] == []
-            assert {item["reason"] for item in served["rejected"]} == {"document-unverified"}
-            cited, rejected = materials_of(query, fake, network, own_file_source[network])
-            assert cited == [] and set(rejected) == {"source-not-current"}
-        else:
-            scripted_query(fake, own_file_source[network])
-            with pytest.raises(NetworkError, match="index-untrusted"):
-                index.query(network, REPLACEMENT_MARKER)
-            scripted_query(fake, own_file_source[network])
-            cited, rejected = materials_of(query, fake, network, own_file_source[network])
-            assert cited == [] and set(rejected) == {"mapping-missing"}
-        # The pending replacement has no build document anywhere: the builds cannot serve it.
         assert all(doc["source_id"] != replacement["id"] for doc in index.status(network)["documents"])
+        for marker, hit in ((ORIGINAL_MARKER, old_hits[network]), (REPLACEMENT_MARKER, pending_hit)):
+            fake.script_query(hit)
+            if busy and marker == ORIGINAL_MARKER:
+                served = index.query(network, REPLACEMENT_MARKER)
+                assert served["documents"] == []
+                assert {item["reason"] for item in served["rejected"]} == {"document-unverified"}
+            else:
+                with pytest.raises(NetworkError, match="index-untrusted"):
+                    index.query(network, REPLACEMENT_MARKER)
+            assert not fake.scripted_queries
+
+            fake.script_query(hit)
+            materials = query.materials(network, REPLACEMENT_MARKER)
+            assert not fake.scripted_queries
+            assert any(marker in item["text"] for item in materials["rejected"])
+            cited = [entry.excerpt["source_id"] for _, entry in materials["evidence"]]
+            rejected = [item["reason"] for item in materials["rejected"]]
+            if busy and marker == ORIGINAL_MARKER:
+                assert cited == [] and set(rejected) == {"source-not-current"}
+            else:
+                assert cited == [] and set(rejected) == {"mapping-missing"}
     # The original raw file itself is untouched by the expiry.
     assert any(ORIGINAL_MARKER in path.read_bytes().decode() for path in raw_paths)
 
