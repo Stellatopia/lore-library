@@ -508,6 +508,7 @@
 
 "lore_library/network/" = [
   "tests/network/test_membership.py",
+  "tests/network/test_network_delete_cleanup.py",
   "tests/network/test_admission.py",
   "tests/network/test_concurrent_approval.py",
   "tests/network/test_rebuild.py",
