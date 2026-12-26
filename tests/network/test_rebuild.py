@@ -20,6 +20,7 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from datetime import date
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
 from urllib.parse import parse_qs, quote, unquote, urlsplit
 from uuid import uuid4
 
@@ -3371,3 +3372,155 @@ def test_concurrent_unlinks_do_not_release_an_expired_source(incremental, fake_l
             )
         )
     assert receipts == {valid["id"]: True, expired["id"]: False}
+
+
+@pytest.mark.parametrize("scenario", ["final-vote", "processing-failure", "cleanup-failure", "unlink"])
+def test_final_source_updates_published_437_wiki_and_relations(
+    incremental, fake_lightrag, monkeypatch, scenario
+):
+    files, index, a, b, lib = incremental
+    samples = Path(__file__).parent / "samples" / "437"
+    monkeypatch.setattr(files_api, "today", lambda: date(2026, 12, 25))
+    old = uploaded(files, lib, "heating-notes.md", (samples / "heating-notes.md").read_bytes())
+    for member in (a, b):
+        index.network.approve(member, lib, old["id"], old["version"])
+    pending = uploaded(
+        files, lib, "heating-maintenance.md", (samples / "heating-maintenance.md").read_bytes()
+    )
+    path = "wiki/concepts/chengchuan-night-heating-maintenance.md"
+    library = index.libraries.get(lib)
+    garden = created_library(files, "garden")["id"]
+    other_source = uploaded(files, garden, "heating-maintenance.md", b"# Garden\n\ngardenappr437c.\n")
+    for member in (a, b):
+        index.network.select_library(member, garden)
+    other_wiki = "wiki/topics/power.md"
+    quote = (samples / "heating-notes.md").read_text().splitlines()[2]
+    apply_article(
+        library,
+        other_wiki,
+        "Power",
+        article_body("Power", "Existing observation.[^k1]", [old["path"]]),
+        [old["path"]],
+        citations=[("k1", quote, old["path"])],
+        relations=[
+            {
+                "subject": "other-station",
+                "subject_type": "place",
+                "verb": "located-in",
+                "object": "other-region",
+                "object_type": "place",
+                "evidence": "k1",
+            }
+        ],
+    )
+    # A locally approved third source cannot release another article in the same personal library.
+    third = uploaded(files, lib, "third.md", b"# Third\n\nAnother pending source.\n")
+    published = (samples / Path(path).name).read_bytes()
+    third_wiki = "wiki/concepts/still-waiting.md"
+    invalid_wiki = "wiki/concepts/invalid-quotation.md"
+    changes = {
+        path: published,
+        third_wiki: published.replace(b"sources: [", ('sources: ["' + third["path"] + '", ').encode(), 1),
+        invalid_wiki: published.replace(b'[^k3]: "', b'[^k3]: "absent-quote ', 1),
+    }
+    changes["lore/relations.jsonl"] = relations_bytes(library, changes)
+    library.apply(changes, "compile", "fixture: published two-source article from #437")
+    for member in (a, b):
+        initial = index.rebuild(member)
+        assert initial["documents_total"] == 4, initial
+    if scenario != "unlink":
+        index.network.approve(a, lib, third["id"], third["version"])
+    before = list(fake_lightrag.inserted)
+    original_ids = {
+        member: {
+            d["file_source"]: d["document_id"]
+            for d in index.status(member)["documents"]
+            if d["kind"] != "relations"
+        }
+        for member in (a, b)
+    }
+    if scenario == "cleanup-failure":
+        fake_lightrag.fail_delete = True
+    if scenario == "processing-failure":
+        fake_lightrag.fail_processing_if_text_contains = "concept-relation: 聚热阵列 part-of"
+
+    vote = {"library_id": lib, "source_id": pending["id"], "version": pending["version"]}
+    assert approval_post(files, a, vote).status_code == 303
+    assert fake_lightrag.inserted == before
+    if scenario == "unlink":
+        assert index.remove_library(b, lib)["removed"]
+        targets = [a]
+    else:
+        assert approval_post(files, b, vote).status_code == 303
+        targets = [a, b]
+    if scenario in ("processing-failure", "cleanup-failure"):
+        fake_lightrag.fail_delete = False
+        fake_lightrag.fail_processing_if_text_contains = None
+        for member in targets:
+            docs = index.status(member)["documents"]
+            errors = [d for d in docs if d["error"] or d["cleanup_error"]]
+            assert len(errors) == 1 and errors[0]["kind"] == "relations"
+            assert errors[0]["error" if scenario == "processing-failure" else "cleanup_error"]
+            assert any(
+                d["kind"] == "relations" and d["status"] == "processed" and not d["deleted_at"] for d in docs
+            )
+            raw = next(d for d in docs if d["source_id"] == other_source["id"])
+            script_one = {
+                "file_path": raw["file_source"],
+                "content": "gardenappr437c.",
+                "chunk_id": "garden-chunk",
+            }
+            fake_lightrag.script_query({"chunks": [script_one]})
+            materials = NetworkQueryService(index.conninfo, index.libraries, index.lightrag).materials(
+                member, "gardenappr437c"
+            )
+            assert [draft.excerpt["source_id"] for _, draft in materials["evidence"]] == [other_source["id"]]
+            attempts = len(fake_lightrag.inserted)
+            assert approval_post(files, member, vote, "retry-source").status_code == 303
+            if scenario == "processing-failure":
+                assert len(fake_lightrag.inserted) == attempts + 1
+                assert "concept-relation:" in fake_lightrag.inserted[-1]["text"]
+            else:
+                assert len(fake_lightrag.inserted) == attempts
+    for member in targets:
+        documents = [d for d in index.status(member)["documents"] if not d["deleted_at"]]
+        assert {(d["kind"], d["path"]) for d in documents} == {
+            ("raw", old["path"]),
+            ("raw", pending["path"]),
+            ("wiki", path),
+            ("wiki", other_wiki),
+            ("raw", other_source["path"]),
+            ("relations", "lore/relations.jsonl"),
+        }
+        assert all(d["status"] == "processed" for d in documents)
+        assert {
+            d["file_source"]: d["document_id"] for d in documents if d["file_source"] in original_ids[member]
+        } == original_ids[member]
+        assert len(documents) == 6
+        relation = next(d["file_source"] for d in documents if d["kind"] == "relations")
+        text = next(entry["text"] for entry in fake_lightrag.inserted if entry["file_source"] == relation)
+        assert text.count("concept-relation:") == 4 and "other-station located-in other-region" in text
+        article = next(d for d in documents if d["path"] == path)
+        wiki_chunk = {
+            "file_path": article["file_source"],
+            "content": index.libraries.get(lib).article(path),
+            "chunk_id": "wiki-chunk",
+        }
+        fake_lightrag.script_query(
+            {"chunks": [wiki_chunk, {"file_path": relation, "content": text, "chunk_id": "relations-chunk"}]}
+        )
+        traced = NetworkQueryService(index.conninfo, index.libraries, index.lightrag).materials(
+            member, "mainpending437b"
+        )
+        assert {draft.excerpt["source_id"] for kind, draft in traced["evidence"] if kind == "E"} == {
+            old["id"],
+            pending["id"],
+        }
+        assert any(kind == "A" for kind, _ in traced["evidence"])
+        assert any(item["reason"] == "unverifiable-document" for item in traced["rejected"])
+        assert "part-of" in text and pending["path"] in text
+    after = list(fake_lightrag.inserted)
+    assert len(after) == len(before) + len(targets) * 3 + (2 if scenario == "processing-failure" else 0)
+    for member in targets:
+        assert approval_post(files, member, vote, "retry-source").status_code == 303
+    assert fake_lightrag.inserted == after

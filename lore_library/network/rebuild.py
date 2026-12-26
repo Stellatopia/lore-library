@@ -275,7 +275,7 @@ class NetworkIndexService:
     # -- build and rebuild --------------------------------------------------------------------
 
     @contextmanager
-    def _approved_write(self, conn, network, library_id, source_id, snapshot):
+    def _approved_write(self, conn, network, library_id, source_id, snapshot, item=None):
         library = self.libraries.get(library_id)
         with library.locked(), conn.transaction():
             if not conn.execute(
@@ -306,7 +306,48 @@ class NetworkIndexService:
             state = self.network._approval_state(conn, library_id, live)
             if str(network) not in state["network_ids"]:
                 raise NetworkError("source-not-approved", source_id)
-            yield _raw_text(library, source_id, live["content_sha256"])
+            if item is None:
+                yield _raw_text(library, source_id, live["content_sha256"])
+            elif item in self._affected_items(network, library_id, source_id):
+                yield item.text
+            else:
+                raise NetworkError("derived-item-changed", item.path)
+
+    def _affected_items(self, network, library_id, source_id):
+        """Compare today's published library with and without the triggering vote.
+
+        The existing collector verifies complete articles and assembles one whole-library
+        relations document. Only a change attributable to this source is submitted.
+        """
+        approved = [
+            m
+            for m in self.network.list_mappings(str(network), library_id=library_id, status="approved")
+            if str(network)
+            in self.network.source_approval(library_id, m["source_id"], m["version"])["network_ids"]
+        ]
+        before = {
+            i
+            for i in self.library_items(library_id, [m for m in approved if m["source_id"] != source_id])
+            if i.kind != "raw"
+        }
+        return [i for i in self.library_items(library_id, approved) if i.kind != "raw" and i not in before]
+
+    def index_derived(self, network_id, library_id, source_id, snapshot):
+        """Update each published Wiki or relation summary newly eligible through this source."""
+        network = network_uuid(network_id)
+        with (
+            connect_database(self.conninfo) as conn,
+            self._approved_write(conn, network, library_id, source_id, snapshot),
+        ):
+            items = self._affected_items(network, library_id, source_id)
+        first_error = None
+        for item in items:
+            try:
+                self._index_item(network, library_id, source_id, snapshot, item)
+            except (NetworkError, LightRAGError) as error:
+                first_error = first_error or error
+        if first_error is not None:
+            raise first_error
 
     def index_source(self, network_id, library_id, source_id, snapshot):
         """Append one raw source using the target network's approved mapping as its snapshot."""
@@ -318,26 +359,32 @@ class NetworkIndexService:
             snapshot.get("status"),
         ) != (str(network), library_id, source_id, "approved"):
             raise NetworkError("invalid-approval-snapshot", "expected this network's approved source mapping")
-        snapshot = snapshot.copy()
-        key = f"raw:{library_id}:{source_id}"
+        return self._index_item(network, library_id, source_id, snapshot.copy())
+
+    def _index_item(self, network, library_id, source_id, snapshot, item=None):
+        key = item.item_key if item else f"raw:{library_id}:{source_id}"
         with connect_database(self.conninfo) as conn, ExitStack() as outcome:
             conn.autocommit = True
             # Serialize retries of this item across processes; readers and membership changes
             # never take this session lock. Closing the connection releases it after a crash.
             conn.execute("SELECT pg_advisory_lock(hashtextextended(%s, 467))", (f"{network}:{key}",))
-            with self._approved_write(conn, network, library_id, source_id, snapshot):
-                build_id, doc, fresh = self._reserve_raw(conn, network, key, snapshot)
+            with self._approved_write(conn, network, library_id, source_id, snapshot, item):
+                build_id, doc, fresh = self._reserve_item(conn, network, key, snapshot, item)
+                key = doc["item_key"]
                 name = doc["file_source"]
                 if doc["status"] == "processed":
                     if doc["document_id"] != named_document_id(name) or not doc["track_id"]:
                         raise LightRAGError("recorded document identity does not match the indexed source")
                     self._check_remote_owner(conn, name, doc["track_id"], doc["document_id"])
-                    return doc
+            if doc["status"] == "processed":
+                if item:
+                    self._cleanup_other_versions(conn, doc)
+                return doc
             outcome.enter_context(self._record_source_error(conn, build_id, key))
             with conn.transaction():
                 # Retain the database locks against simultaneous cleanup until the track is
                 # durable. Release the library lock before any HTTP call so its readers can run.
-                with self._approved_write(conn, network, library_id, source_id, snapshot) as text:
+                with self._approved_write(conn, network, library_id, source_id, snapshot, item) as text:
                     self._require_current_build(conn, network, build_id)
                 header = index_header(name)
                 attempt = doc["incremental_attempt"]
@@ -400,7 +447,7 @@ class NetworkIndexService:
                     build_id, key, track_id=None, incremental_attempt=None, error=result["error"]
                 )
                 raise LightRAGError(result["error"] or "document processing failed")
-            with self._approved_write(conn, network, library_id, source_id, snapshot):
+            with self._approved_write(conn, network, library_id, source_id, snapshot, item):
                 self._require_current_build(conn, network, build_id)
                 self._check_remote_owner(conn, name, track, result["document_id"])
                 row = conn.execute(
@@ -412,12 +459,61 @@ class NetworkIndexService:
                 ).fetchone()
                 if row is None:
                     raise NetworkError("index-document-changed", source_id)
+                retired = 0
+                if item:
+                    # Publish the replacement and withdraw the previous receipt in the same commit.
+                    # Remote cleanup may be slow; pending documents never supply query evidence.
+                    retired = conn.execute(
+                        "UPDATE public.network_index_document SET status = 'pending' WHERE build_id = %s "
+                        "AND library_id = %s AND kind = %s AND path = %s AND item_key <> %s "
+                        "AND status = 'processed' AND deleted_at IS NULL",
+                        (build_id, library_id, item.kind, item.path, key),
+                    ).rowcount
                 conn.execute(
-                    "UPDATE public.network_index_build SET documents_succeeded = documents_succeeded + 1 "
+                    "UPDATE public.network_index_build "
+                    "SET documents_succeeded = documents_succeeded + 1 - %s "
                     "WHERE id = %s",
-                    (build_id,),
+                    (retired, build_id),
                 )
-                return _document(row)
+            published = _document(row)
+            if item:
+                self._cleanup_other_versions(conn, published)
+            return published
+
+    def _cleanup_other_versions(self, conn, published):
+        # Called under this logical item's session lock, including on a retry of a successful
+        # publish. A failed deletion leaves the old named receipt pending and retryable.
+        rows = conn.execute(
+            f"SELECT {DOCUMENT_COLUMNS} FROM public.network_index_document WHERE build_id = %s "
+            "AND library_id = %s AND kind = %s AND path = %s AND item_key <> %s "
+            "AND status = 'pending' AND deleted_at IS NULL",
+            (
+                published["build_id"],
+                published["library_id"],
+                published["kind"],
+                published["path"],
+                published["item_key"],
+            ),
+        ).fetchall()
+        for row in rows:
+            previous = _document(row)
+            try:
+                self._delete_remote(previous)
+            except LightRAGError as error:
+                self._record_cleanup_failure(previous, str(error), None)
+                raise
+            with conn.transaction():
+                removed = conn.execute(
+                    "UPDATE public.network_index_document SET deleted_at = now(), cleanup_error = NULL "
+                    "WHERE build_id = %s AND item_key = %s AND deleted_at IS NULL",
+                    (previous["build_id"], previous["item_key"]),
+                ).rowcount
+                if removed:
+                    conn.execute(
+                        "UPDATE public.network_index_build SET documents_total = documents_total - 1 "
+                        "WHERE id = %s",
+                        (previous["build_id"],),
+                    )
 
     @staticmethod
     @contextmanager
@@ -434,7 +530,7 @@ class NetworkIndexService:
             raise
 
     @staticmethod
-    def _reserve_raw(conn, network, key, snapshot):
+    def _reserve_item(conn, network, key, snapshot, item):
         library_id, source_id = snapshot["library_id"], snapshot["source_id"]
         build = conn.execute(
             "SELECT id, generation, status FROM public.network_index_build "
@@ -451,22 +547,37 @@ class NetworkIndexService:
             ).fetchone()
         if build[2] != "succeeded":
             raise NetworkError("index-paused", "a manual rebuild must succeed first")
-        name = file_source(network, f"{key}:{snapshot['version']}:{snapshot['content_sha256']}", build[1])
+        digest, path, kind = snapshot["content_sha256"], snapshot["path"], "raw"
+        version = snapshot["version"]
+        if item:
+            kind, path, source_id = item.kind, item.path, None
+            digest, version = hashlib.sha256(item.text.encode()).hexdigest(), "derived"
+            # A replacement needs a separate receipt until it is ready to displace the old
+            # document. Reuse an existing receipt, including one from a manual rebuild.
+            stored = conn.execute(
+                "SELECT item_key FROM public.network_index_document WHERE build_id = %s "
+                "AND kind = %s AND library_id = %s AND path = %s "
+                "AND content_sha256 = %s AND deleted_at IS NULL",
+                (build[0], kind, library_id, path, digest),
+            ).fetchone()
+            key = stored[0] if stored else f"{item.item_key}:{uuid4()}"
+        name = file_source(network, f"{key}:{version}:{digest}", build[1])
         fresh = conn.execute(
             "INSERT INTO public.network_index_document "
             "(build_id, network_id, generation, item_key, kind, "
             "library_id, source_id, path, content_sha256, file_source, status) "
-            "VALUES (%s, %s, %s, %s, 'raw', %s, %s, %s, %s, %s, 'pending') "
+            "VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, 'pending') "
             "ON CONFLICT (build_id, item_key) DO NOTHING RETURNING item_key",
             (
                 build[0],
                 network,
                 build[1],
                 key,
+                kind,
                 library_id,
                 source_id,
-                snapshot["path"],
-                snapshot["content_sha256"],
+                path,
+                digest,
                 name,
             ),
         ).fetchone()
@@ -481,11 +592,7 @@ class NetworkIndexService:
             (build[0], key),
         ).fetchone()
         doc = _document(row)
-        if (
-            doc["deleted_at"]
-            or doc["content_sha256"] != snapshot["content_sha256"]
-            or doc["path"] != snapshot["path"]
-        ):
+        if doc["deleted_at"] or doc["content_sha256"] != digest or doc["path"] != path:
             raise NetworkError("index-document-changed", source_id)
         if doc["file_source"] not in (name, file_source(network, key, build[1])):
             raise NetworkError("index-document-changed", source_id)
@@ -667,6 +774,7 @@ class NetworkIndexService:
                 for mapping in rows:
                     if mapping["released"] and all(mapping[key] == voted[key] for key in SNAPSHOT_FIELDS):
                         self.index_source(target, mapping["library_id"], mapping["source_id"], mapping)
+                        self.index_derived(target, mapping["library_id"], mapping["source_id"], mapping)
             except (LightRAGError, NetworkError, LibraryError, psycopg.Error):
                 logging.getLogger(__name__).exception("Incremental update failed for network %s", target)
 
