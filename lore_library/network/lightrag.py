@@ -219,7 +219,34 @@ class LightRAGClient:
             raise LightRAGError("LightRAG returned an invalid track status response")
         return [_normalized_document(document) for document in response["documents"]]
 
-    def wait_processed(self, track_id, *, timeout=None):
+    def find_track(self, file_source, expected_header):
+        """Recover a lost submission response by its exact, network-unique filename."""
+        page = 1
+        while True:
+            result = self._request("POST", "/documents/paginated", {"page": page, "page_size": 100})
+            if not isinstance(result, dict) or not isinstance(result.get("documents"), list):
+                raise LightRAGError("invalid LightRAG document list")
+            for row in result["documents"]:
+                if not isinstance(row, dict):
+                    raise LightRAGError("invalid LightRAG document")
+                if row.get("file_path") == file_source:
+                    summary = row.get("content_summary")
+                    if not isinstance(summary, str) or not summary.startswith(expected_header):
+                        raise LightRAGError("matching LightRAG filename has a different document header")
+                    track = row.get("track_id")
+                    if not isinstance(track, str) or not track:
+                        raise LightRAGError("matching LightRAG document has no track")
+                    return track
+            pagination = result.get("pagination")
+            if not isinstance(pagination, dict) or type(pagination.get("has_next")) is not bool:
+                raise LightRAGError("invalid LightRAG document pagination")
+            if not pagination["has_next"]:
+                return None
+            if pagination.get("page") != page or not result["documents"]:
+                raise LightRAGError("LightRAG document pagination did not advance")
+            page += 1
+
+    def wait_processed(self, track_id, *, timeout=None, file_source=None):
         """Wait for the one document of ``track_id``; return its terminal outcome."""
         deadline = time.monotonic() + (self.poll_timeout if timeout is None else timeout)
         while True:
@@ -228,6 +255,8 @@ class LightRAGClient:
                 raise LightRAGError("LightRAG track holds more than one document")
             if documents:
                 document = documents[0]
+                if file_source is not None and document["file_path"] != file_source:
+                    raise LightRAGError("LightRAG track does not match the submitted filename")
                 if document["status"] == TERMINAL_FAILED:
                     return {
                         "status": TERMINAL_FAILED,
