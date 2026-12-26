@@ -202,6 +202,64 @@ def test_a_compile_commit_quoting_the_release_is_not_claimed(proposal):
     assert not library.articles()
 
 
+def lose_history_once(change, real_save):
+    """A history copy that fails exactly once, as a transient fault would."""
+    spent = []
+
+    def save(directory, name, data):
+        if name == f"{change}.json" and not spent:
+            spent.append(1)
+            raise OSError("history lost once")
+        real_save(directory, name, data)
+
+    return save
+
+
+def test_the_next_batch_keeps_the_released_snapshot_readable(proposal, monkeypatch):
+    service, store, a, b, key, change = proposal
+    library = store.library
+    members = approve(proposal)
+    monkeypatch.setattr(
+        "lore_library.wiki_candidates._save", lose_history_once(change, wiki_candidates._save)
+    )
+    published = service.publish_wiki(key, change, runtime_dir=store.runtime_dir, selected_at=members)
+    assert published["commit"] == library.git.head()
+    monkeypatch.undo()
+    # the user does not retry the publication and registers the next batch directly
+    second = store.register({PATHS[0]: article("Next")}, baseline(library))["change_id"]
+    assert second != change
+    assert store.preview(change)["published"]["commit"] == published["commit"]
+
+
+def test_a_failed_snapshot_copy_keeps_the_record_until_the_register_retries(proposal, monkeypatch):
+    service, store, a, b, key, change = proposal
+    library = store.library
+    members = approve(proposal)
+    monkeypatch.setattr(
+        "lore_library.wiki_candidates._save", lose_history_once(change, wiki_candidates._save)
+    )
+    published = service.publish_wiki(key, change, runtime_dir=store.runtime_dir, selected_at=members)
+    monkeypatch.undo()
+    real_save = wiki_candidates._save
+
+    def lose_copy(directory, name, data):
+        if name == f"{change}.json":
+            raise OSError("copy keeps failing")
+        real_save(directory, name, data)
+
+    monkeypatch.setattr("lore_library.wiki_candidates._save", lose_copy)
+    saved = store.preview(change)
+    with pytest.raises(OSError):
+        store.register({PATHS[0]: article("Next")}, baseline(library))
+    assert store.preview(change) == saved  # the original record stands and stays retryable
+    progress = service.wiki_vote_progress(key, change, runtime_dir=store.runtime_dir)
+    assert progress["status"] == "approved"  # no vote changed
+    assert library.git.head() == published["commit"]  # nothing was published twice
+    monkeypatch.undo()
+    store.register({PATHS[0]: article("Next")}, baseline(library))  # the retry goes through
+    assert store.preview(change)["published"]["commit"] == published["commit"]
+
+
 def test_remove_mutual_released_pair_stays_out_of_the_library(proposal):
     service, store, a, b, key, _ = proposal
     library = store.library

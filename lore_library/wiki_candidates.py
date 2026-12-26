@@ -172,6 +172,11 @@ class WikiCandidates:
             if current and current["reason"]:
                 last = {"change_id": current["change_id"], "reason": current["reason"]}
                 _save(directory, f"{UUID(current['change_id'])}.json", current)
+            if current and current.get("published"):
+                # The current record is about to be replaced: the released snapshot goes under
+                # its own ID first. A failed copy raises before CURRENT is touched, so the
+                # register can be retried with the original record standing.
+                _save(directory, f"{UUID(current['change_id'])}.json", current)
             batch = dict(
                 library_id=self.library.wiki_id,
                 change_id=str(uuid4()) if items else None,
