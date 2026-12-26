@@ -43,6 +43,7 @@ from psycopg.types.json import Jsonb
 
 from lore_library.config import connect_database
 from lore_library.library_disk import LibraryError
+from lore_library.wiki_candidates import WikiCandidates
 
 MAPPING_COLUMNS = (
     "network_id::text, library_id, source_id, path, version, content_sha256, "
@@ -133,6 +134,17 @@ def _lock_library_membership(conn, library_id):
 
 def _instant(value):
     return value.astimezone(UTC).isoformat(timespec="microseconds").replace("+00:00", "Z")
+
+
+def _vote_members(conn, library_id):
+    """Keep both joins and departures out until the vote is recorded."""
+    _lock_library_membership(conn, library_id)
+    rows = conn.execute(
+        "SELECT network_id::text, selected_at FROM public.network_library WHERE library_id = %s "
+        "ORDER BY network_id FOR SHARE",
+        (library_id,),
+    ).fetchall()
+    return {network: _instant(selected) for network, selected in rows}
 
 
 def _mapping(row):
@@ -553,6 +565,61 @@ class NetworkService:
         """The mappings of selected libraries that wait for the user's consent."""
         return self.list_mappings(network_id, library_id=library_id, status="pending")
 
+    def wiki_vote_progress(self, library_id, change_id, *, runtime_dir):
+        """Current votes on a whole compilation, independent of source admission."""
+        return self._wiki_vote(library_id, change_id, runtime_dir)
+
+    def approve_wiki(self, network_id, library_id, change_id, *, runtime_dir):
+        return self._wiki_vote(library_id, change_id, runtime_dir, str(_network_uuid(network_id)))
+
+    def reject_wiki(self, network_id, library_id, change_id, reason, *, runtime_dir):
+        return self._wiki_vote(
+            library_id, change_id, runtime_dir, str(_network_uuid(network_id)), _reason(reason)
+        )
+
+    def _wiki_vote(self, library_id, change_id, runtime_dir, network=None, reason=None):
+        """Only the vote completing the batch returns ready. Publication must recheck it."""
+        library = self.libraries.get(_library_id(library_id))
+        store = WikiCandidates(runtime_dir, library)
+        with library.locked(), connect_database(self.conninfo) as conn, conn.transaction():
+            members = _vote_members(conn, library_id)
+            if network is not None and network not in members:
+                raise NetworkError("library-not-selected", library_id)
+            batch = store.current(change_id)
+            if not batch:
+                raise NetworkError("version-changed", "stale Wiki candidate")
+            # A network leaving and selecting the same library again needs a fresh vote.
+            votes = batch.get("approvals", {})
+            approved = {member for member, since in members.items() if votes.get(member) == since}
+            if batch["reason"] and network is not None and reason is None:
+                raise NetworkError("wiki-rejected", change_id)
+            if network in approved and reason is not None:
+                raise NetworkError("already-approved", change_id)
+
+            added = False
+            if network is not None and network not in approved and not batch["reason"]:
+                if reason is not None:
+                    batch = store.record_rejection(change_id, reason, network_id=network)
+                else:
+                    store.record_approval(change_id, network, members[network])
+                    approved.add(network)
+                    added = True
+
+            waiting = sorted(members.keys() - approved)
+            status = "approved" if members and not waiting else "pending"
+            if batch["reason"]:
+                status, waiting = "rejected", []
+            return {
+                "library_id": library_id,
+                "change_id": change_id,
+                "status": status,
+                "approved": sorted(approved),
+                "waiting": waiting,
+                "reason": batch["reason"],
+                "rejected_by": batch.get("rejected_by"),
+                "ready": added and status == "approved",
+            }
+
     def reject(self, network_id, library_id, source_id, version, reason):
         """Reject the source ``source_id`` of a selected library at ``version`` with a reason.
 
@@ -674,14 +741,7 @@ class NetworkService:
                 raise NetworkError("library-not-selected", library_id)
             library = self.libraries.get(library_id)
             source_lock.enter_context(library.locked())
-            _lock_library_membership(conn, library_id)
-            # Existing memberships cannot disappear while this vote commits.
-            members = conn.execute(
-                "SELECT network_id FROM public.network_library WHERE library_id = %s "
-                "ORDER BY network_id FOR SHARE",
-                (library_id,),
-            ).fetchall()
-            if (network,) not in members:
+            if str(network) not in _vote_members(conn, library_id):
                 raise NetworkError("library-not-selected", library_id)
             # A late vote cannot revive a rejected source or touch its saved reason.
             if self._saved_rejection(conn, library_id, source_id) is not None:

@@ -3,7 +3,8 @@
 The private runtime directory is outside the library and QMD collections. Unlike run
 traces these files are not pruned. As with apply(), the hub owns one open DiskLibrary
 per library. Callers checking a version before a write must hold library.locked()
-through that write. A pending snapshot says nothing about votes or source admission.
+through that write. Pending here means unpublished and not rejected. Only NetworkService checks votes
+against current memberships.
 """
 
 import json
@@ -188,7 +189,22 @@ class WikiCandidates:
                 return current
             return self._read(directory, f"{UUID(change_id)}.json")
 
-    def record_rejection(self, change_id: str, reason: str):
+    def current(self, change_id: str):
+        """An exact version match, including a refusal but never a historical snapshot."""
+        with self._directory() as directory:
+            batch = self._read(directory)
+            return batch if change_id and batch and batch["change_id"] == change_id else None
+
+    def record_approval(self, change_id: str, network_id: str, selected_at: str):
+        """Persist a single membership's decision alongside the version it judged."""
+        with self._directory() as directory:
+            batch = self._read(directory)
+            if not change_id or not batch or batch["change_id"] != change_id or batch["reason"]:
+                raise ValueError("stale or rejected Wiki candidate")
+            batch.setdefault("approvals", {})[network_id] = selected_at
+            _save(directory, CURRENT, batch)
+
+    def record_rejection(self, change_id: str, reason: str, *, network_id: str | None = None):
         """Persist the terminal result supplied by the approval owner. Do not tally votes."""
         if not isinstance(reason, str) or not reason.strip():
             raise ValueError("a rejection reason is required")
@@ -201,5 +217,7 @@ class WikiCandidates:
                     raise ValueError("Wiki candidate already rejected")
                 return batch
             batch["reason"] = reason
+            if network_id is not None:
+                batch["rejected_by"] = network_id
             _save(directory, CURRENT, batch)
             return batch
