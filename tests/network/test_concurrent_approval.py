@@ -89,7 +89,8 @@ def wait_for_contender(database, timeout=10):
     while time.monotonic() < deadline:
         with database.admin_connect() as conn:
             (waiting,) = conn.execute(
-                "SELECT count(*) FROM pg_locks WHERE locktype = 'advisory' AND NOT granted"
+                "SELECT count(*) FROM pg_locks l JOIN pg_stat_activity a ON a.pid = l.pid "
+                "WHERE l.locktype = 'advisory' AND NOT l.granted AND a.datname = current_database()"
             ).fetchone()
         if waiting:
             return
@@ -195,7 +196,9 @@ def test_joining_member_and_last_vote_settle_in_one_direction(files, network_db,
             assert selected["first"] is True
             assert [m["source_id"] for m in service.list_pending(c)] == [queued["id"]]
             page = files.get(f"/page/networks/{a}").text
-            assert "已批准 1/3 · 待批知识网 beta-net、gamma-net" in page
+            # Order-insensitive: the queued vote of B may commit at any moment here, but it
+            # cannot change the round (its consent alone is not effective).
+            assert "已批准 1/3" in page and "gamma-net" in page and "待批知识网" in page
             assert service.source_approval(library, queued["id"], queued["version"]) == UNAVAILABLE
             vote_b = voting.result(timeout=30)
             assert vote_b["effective"] is False and vote_b["activated_network_ids"] == []
@@ -360,7 +363,10 @@ def test_leaving_member_and_last_vote_update_each_remaining_network_once(
             wait_for_contender(network_db)
             hold["gate"].release()
             assert leaving.result(timeout=30)["removed"] is True
-            assert "已批准 1/2 · 待批知识网 gamma-net" in files.get(f"/page/networks/{a}").text
+            # Order-insensitive: C's queued vote may commit first and close the round here, so
+            # only the removal itself must already show: B gone, C still in.
+            page = files.get(f"/page/networks/{a}").text
+            assert "beta-net" not in page and "gamma-net" in page
             final = voting.result(timeout=30)
             assert final["effective"] is True
             assert final["activated_network_ids"] == sorted([a, c])
