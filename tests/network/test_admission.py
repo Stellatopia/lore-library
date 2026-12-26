@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import secrets
 import shutil
 import threading
@@ -2018,7 +2019,8 @@ def compile_write(paths):
     )
 
 
-def test_wiki_compile_excludes_pending_sources_until_approved(network_db, tmp_path, monkeypatch):
+@pytest.mark.parametrize("release", ["vote", "final-unlink"])
+def test_wiki_compile_excludes_pending_sources_until_approved(network_db, tmp_path, monkeypatch, release):
     assert network_db.migrate() == [
         "0001_network",
         "0002_network_index",
@@ -2077,8 +2079,10 @@ def test_wiki_compile_excludes_pending_sources_until_approved(network_db, tmp_pa
         rows = client.get(f"/v1/libraries/{library['id']}/relations").json()["relations"]
         assert rows and all(row.get("path") != later["path"] for row in rows)  # no supersede row of B
 
-        # Every network approves B: the next compile may take it, relations included.
-        service.approve(network["id"], library["id"], later["id"], later_version)
+        if release == "vote":
+            service.approve(network["id"], library["id"], later["id"], later_version)
+        else:
+            assert service.remove_library(network["id"], library["id"])["removed"]
         plan = json.loads(compile_plan(list((first["path"], later["path"]))))
         plan["articles"][0]["action"] = "update"
         written = json.loads(compile_write([first["path"], later["path"]]))
@@ -2193,7 +2197,8 @@ def test_unparsable_wiki_pages_stay_out_where_the_check_answers(network_search, 
             assert baseline["hits"][0]["source_refs"] == []
 
 
-def test_personal_ask_and_citation_wait_for_the_final_vote(network_search):
+@pytest.mark.parametrize("release", ["vote", "final-unlink"])
+def test_personal_ask_and_citation_wait_for_the_final_vote(network_search, release):
     client, network, qmd, _ = network_search
     library = created_library(client, "observations")["id"]
     base = f"/v1/libraries/{library}"
@@ -2213,7 +2218,11 @@ def test_personal_ask_and_citation_wait_for_the_final_vote(network_search):
     client.app.state.model = model
 
     for voter, effective in ((a, False), (b, True)):
-        assert network.approve_with_result(voter, *identity)["effective"] is effective
+        if release == "vote":
+            assert network.approve_with_result(voter, *identity)["effective"] is effective
+        else:
+            assert network.remove_library(voter, library)["removed"]
+            assert network.source_approval(*identity)["effective"] is effective
         assert client.get(f"{base}/sources/{pending['id']}/content").content == b"Violet observation.\n"
         model.prompts.clear()
         answer = client.post(f"{base}/ask", json={"question": "observation"}).json()
@@ -2502,3 +2511,90 @@ def test_reselect_recovers_preexisting_unvoted_initial_grant(files, network_db):
     assert service.select_library(c, source[0])["added"] == []
     assert service.locate(c, source[0], source_id=source[1]) == explicit
     assert service.approve_with_result(b, *source)["activated_network_ids"] == sorted([a, b, c])
+
+
+def test_final_unlink_releases_only_current_registered_originals(files, network_db):
+    service, (a,), valid = shared_submission(files, network_db, count=1)
+    library = valid[0]
+    items = {
+        name: uploaded(files, library, name + ".md", (name + " specimen.").encode())
+        for name in ("rejected", "expired", "removed", "unregistered", "changed", "missing")
+    }
+    rejection = service.reject(a, library, items["rejected"]["id"], items["rejected"]["version"], "bad data")
+    for name, route in (("expired", SOURCE_EXPIRE), ("removed", SOURCE_REMOVE)):
+        url = route.format(library_id=library, source_id=items[name]["id"])
+        assert files.post(url, json={}).status_code == 200
+    service.mark_pending_source(library, items["unregistered"]["id"])
+    disk = files.app.state.libraries.get(library)
+    path = items["changed"]["path"]
+    disk.apply({path: rewritten_source(disk, path, "Changed original.\n")}, "revise", "changed")
+    with network_db.admin_connect() as conn:
+        conn.execute("DELETE FROM network_source WHERE source_id=%s", (items["missing"]["id"],))
+    revision = disk.revision()
+    assert not service.source_approval(*valid)["effective"]
+    assert service.remove_library(a, library)["removed"]
+    assert not service.remove_library(a, library)["removed"]
+    restarted = service_for(files, network_db)
+    assert restarted.source_approval(*valid) == {"effective": True, "network_ids": []}
+    for item in items.values():
+        version = disk.source_versions().get(item["path"], item["version"])
+        assert not restarted.source_approval(library, item["id"], version)["effective"]
+    assert restarted.source_rejection(library, items["rejected"]["id"]) == rejection
+    assert disk.source(items["rejected"]["id"]) == b"rejected specimen."
+    assert disk.revision() == revision
+    with network_db.admin_connect() as conn:
+        rows = conn.execute("SELECT source_id, snapshot FROM network_source_activation").fetchall()
+    assert [source_id for source_id, receipt in rows if receipt] == [valid[1]]
+    assert dict(rows)[valid[1]]["version"] == valid[2]
+    c = restarted.create_network("new member")["id"]
+    added = {m["source_id"]: m["status"] for m in restarted.select_library(c, library)["added"]}
+    assert added[valid[1]] == "approved" and added[items["rejected"]["id"]] == "rejected"
+    assert items["removed"]["id"] not in added and items["expired"]["id"] not in added
+    assert restarted.source_approval(*valid) == {"effective": True, "network_ids": [c]}
+
+
+def test_missing_membership_is_not_a_committed_final_unlink(files, network_db):
+    service, (a,), source = shared_submission(files, network_db, count=1)
+    with network_db.admin_connect() as conn:
+        conn.execute("DELETE FROM network_library WHERE network_id=%s", (a,))
+    assert not service.remove_library(a, source[0])["removed"]
+    assert service.source_approval(*source) == {"effective": False, "network_ids": []}
+
+
+def test_final_unlink_commit_failure_leaves_the_source_pending(files, network_db):
+    service, (a,), source = shared_submission(files, network_db, count=1)
+    with network_db.admin_connect() as conn:
+        conn.execute("""CREATE FUNCTION refuse_last_removal() RETURNS trigger LANGUAGE plpgsql AS $$
+            BEGIN RAISE EXCEPTION 'cannot commit unlink'; END $$""")
+        conn.execute("""CREATE CONSTRAINT TRIGGER refuse_removal AFTER DELETE ON network_library
+            DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION refuse_last_removal()""")
+    with pytest.raises(psycopg.errors.RaiseException, match="cannot commit unlink"):
+        service.remove_library(a, source[0])
+    assert service.source_approval(*source) == {"effective": False, "network_ids": []}
+    assert [m["source_id"] for m in service.list_pending(a)] == [source[1]]
+    with network_db.admin_connect() as conn:
+        assert conn.execute("SELECT snapshot FROM network_source_activation").fetchone() == (None,)
+
+
+def test_real_qmd_retrieves_the_original_after_final_unlink(tmp_path, monkeypatch, network_db):
+    binary = os.getenv("LORE_LIBRARY_TEST_QMD_BIN") or shutil.which("qmd")
+    if not binary:
+        pytest.skip("local QMD executable unavailable")
+    monkeypatch.setenv("LORE_LIBRARY_QMD_BIN", binary)
+    network_db.migrate()
+    with files_service(tmp_path / "libraries", tmp_path / "runtime") as client:
+        service = attach_network(client, network_db)
+        a = service.create_network("spectroscopy")["id"]
+        library = created_library(client, "spectroscopy")["id"]
+        service.select_library(a, library)
+        valid = uploaded(client, library, "current.md", b"Spectrum calibration recorded at noon.\n")
+        denied = uploaded(client, library, "untrusted.md", b"Spectrum calibration from a faulty gauge.\n")
+        service.reject(a, library, denied["id"], denied["version"], "faulty gauge")
+        assert search_for(client, library, "calibration")["hits"] == []
+        assert client.get(f"{COLLECTION}/{library}/sources/{valid['id']}/content").content.startswith(
+            b"Spectrum calibration"
+        )
+        assert service.remove_library(a, library)["removed"]
+        hits = search_for(client, library, "calibration")["hits"]
+        assert [(hit["layer"], hit["document"]["filename"]) for hit in hits] == [("raw", valid["path"])]
+        assert hits[0]["source_refs"][0]["text"].strip() == "Spectrum calibration recorded at noon."

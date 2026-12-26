@@ -803,8 +803,9 @@ def prepare_network(world, database, fake):
 REFUSED_NOTES = b"# Refused\n\nrefused-token omega9 appears here.\n"
 
 
+@pytest.mark.parametrize("last_unlink", [False, True], ids=["remaining-member", "last-member"])
 def test_rejection_keeps_a_source_out_of_reselection_and_later_networks(
-    tmp_path, monkeypatch, network_db, fake_lightrag
+    tmp_path, monkeypatch, network_db, fake_lightrag, last_unlink
 ):
     assert network_db.migrate() == [
         "0001_network",
@@ -837,6 +838,11 @@ def test_rejection_keeps_a_source_out_of_reselection_and_later_networks(
         fed = "\n".join(entry["text"] for entry in fake_lightrag.inserted)
         assert "refused-token omega9" not in fed and "velunara7" in fed
 
+        if not last_unlink:
+            remaining = service.create_network("remaining-admission-net")["id"]
+            service.select_library(remaining, world.libraries["a"]["id"])
+            assert [row["source_id"] for row in service.list_pending(remaining)] == [pending["id"]]
+
         # Removing and re-selecting the library cannot reopen the rejection.
         assert service.remove_library(network["id"], world.libraries["a"]["id"])["removed"]
         assert service.select_library(network["id"], world.libraries["a"]["id"])["first"] is True
@@ -854,11 +860,18 @@ def test_rejection_keeps_a_source_out_of_reselection_and_later_networks(
         assert refused["id"] not in {
             entry["source_id"] for entry in service.list_mappings(later, status="approved")
         }
-        # The separate, still-open source joins this network's queue. The rejected one never does.
-        assert [item["source_id"] for item in service.list_pending(later)] == [pending["id"]]
-        assert not service.approve_with_result(
-            later, world.libraries["a"]["id"], pending["id"], pending["version"]
-        )["effective"]
+        if last_unlink:
+            assert service.list_pending(later) == []
+            assert service.source_approval(world.libraries["a"]["id"], pending["id"], pending["version"]) == {
+                "effective": True,
+                "network_ids": sorted([later, network["id"]]),
+            }
+        else:
+            # The separate, still-open source joins this network's queue. The rejected one never does.
+            assert [item["source_id"] for item in service.list_pending(later)] == [pending["id"]]
+            assert not service.approve_with_result(
+                later, world.libraries["a"]["id"], pending["id"], pending["version"]
+            )["effective"]
         assert service.list_pending(later) == []
         assert service.source_approval(world.libraries["a"]["id"], refused["id"], refused["version"]) == {
             "effective": False,
@@ -3524,3 +3537,28 @@ def test_final_source_updates_published_437_wiki_and_relations(
     for member in targets:
         assert approval_post(files, member, vote, "retry-source").status_code == 303
     assert fake_lightrag.inserted == after
+
+
+def test_final_unlink_from_the_page_never_dispatches_to_the_departed_network(incremental, fake_lightrag):
+    files, index, a, b, lib = incremental
+    old = submit_source(files, index, a, b, lib, "earlier")
+    index.index_source(*old)
+    assert index.remove_library(b, lib)["removed"]
+    valid = uploaded(files, lib, "later.md", b"Later rainwater sample.")
+    denied = uploaded(files, lib, "denied.md", b"Rejected rainwater sample.")
+    rejection = index.network.reject(a, lib, denied["id"], denied["version"], "invalid sample")
+    form = {"library_id": lib, "source_id": valid["id"], "version": valid["version"]}
+    assert [d["source_id"] for d in index.query(a, "rainwater")["documents"]] == [old[2]]
+    count = len(fake_lightrag.inserted)
+    route = f"libraries/{lib}/remove"
+    for _ in range(2):
+        assert approval_post(files, a, {}, route).status_code == 303
+        assert index.network.source_approval(lib, valid["id"], valid["version"]) == {
+            "effective": True,
+            "network_ids": [],
+        }
+        assert index.query(a, "rainwater")["documents"] == []
+    assert approval_post(files, a, form).status_code == 409
+    assert approval_post(files, a, form, "reject", reason="late refusal").status_code == 409
+    assert index.network.source_rejection(lib, denied["id"]) == rejection
+    assert len(fake_lightrag.inserted) == count

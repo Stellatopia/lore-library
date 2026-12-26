@@ -326,6 +326,7 @@ class NetworkService:
         rebuilding the call is refused with ``build-in-progress`` so a build that read the
         library earlier cannot publish it after the removal commits. Remaining unanimous votes
         claim their release in this transaction; on_activated receives each result after commit.
+        At the last unlink the release is personal only, with no network indexing target.
         """
         network = _network_uuid(network_id)
         library_id = _library_id(library_id)
@@ -370,14 +371,24 @@ class NetworkService:
                 raise NetworkError("build-in-progress", str(network))
             removed = conn.execute(
                 "DELETE FROM public.network_source WHERE network_id = %s AND library_id = %s "
-                "RETURNING source_id",
+                f"RETURNING {MAPPING_COLUMNS}",
                 (network, library_id),
             ).fetchall()
-            conn.execute(
-                "DELETE FROM public.network_library WHERE network_id = %s AND library_id = %s",
+            deletion = conn.execute(
+                "DELETE FROM public.network_library WHERE network_id = %s AND library_id = %s RETURNING 1",
                 (network, library_id),
-            )
-            releases = self._release_after_removal(conn, library_id, library) if library is not None else []
+            ).fetchone()
+            if deletion is None:
+                raise NetworkError("library-not-removed", library_id)
+            releases = []
+            if library is not None:
+                remaining = conn.execute(
+                    "SELECT 1 FROM public.network_library WHERE library_id = %s LIMIT 1", (library_id,)
+                ).fetchone()
+                if remaining:
+                    releases = self._release_after_removal(conn, library_id, library)
+                else:
+                    self._release_to_personal_library(conn, library_id, library, removed)
         if on_activated is not None:
             for release in releases:
                 on_activated(release)
@@ -403,23 +414,48 @@ class NetworkService:
         releases = []
         for row in rows:
             mapping = _mapping(row)
-            try:
-                live = self._live_source(library, mapping["source_id"])
-            except LibraryError as error:
-                if error.reason not in ("source-not-found", "invalid-source-file"):
-                    raise
-                continue
-            except NetworkError as error:
-                if error.reason != "source-not-current":
-                    raise
-                continue
-            if not _same_snapshot(mapping, live):
+            live = self._current_mapped_source(library, mapping)
+            if live is None:
                 continue
             state = self._approval_state(conn, library_id, live)
             targets = self._claim_activation(conn, library_id, live, state)
             if targets:
                 releases.append({"mapping": mapping, "effective": True, "activated_network_ids": targets})
         return releases
+
+    def _release_to_personal_library(self, conn, library_id, library, removed):
+        # The deleted association and its recorded source identify a real final unlink.
+        # Save the same release receipt used by first selection, without a network target.
+        pending = set(
+            conn.execute(
+                "SELECT a.source_id, a.version FROM public.network_source_activation a "
+                "WHERE a.library_id = %s AND a.snapshot IS NULL "
+                "AND NOT EXISTS (SELECT 1 FROM public.network_source_rejection r "
+                "WHERE (r.library_id, r.source_id) = (a.library_id, a.source_id)) "
+                "AND NOT EXISTS (SELECT 1 FROM public.network_source_pending p "
+                "WHERE (p.library_id, p.source_id) = (a.library_id, a.source_id))",
+                (library_id,),
+            )
+        )
+        for row in removed:
+            mapping = _mapping(row)
+            if (mapping["source_id"], mapping["version"]) in pending and mapping["status"] != "rejected":
+                live = self._current_mapped_source(library, mapping)
+                if live is not None:
+                    self._save_activation(conn, library_id, live)
+
+    def _current_mapped_source(self, library, mapping):
+        try:
+            live = self._live_source(library, mapping["source_id"])
+        except LibraryError as error:
+            if error.reason not in ("source-not-found", "invalid-source-file"):
+                raise
+            return None
+        except NetworkError as error:
+            if error.reason != "source-not-current":
+                raise
+            return None
+        return live if _same_snapshot(mapping, live) else None
 
     def refresh(self, network_id, library_id=None):
         """Read selected libraries again and add sources that appeared since as ``pending``.
@@ -690,16 +726,19 @@ class NetworkService:
             return {"mapping": mapping, "effective": state["effective"], "activated_network_ids": activate}
 
     @staticmethod
-    def _claim_activation(conn, library_id, live, state):
-        if not state["effective"] or not state["network_ids"]:
-            return []
-        receipt = conn.execute(
+    def _save_activation(conn, library_id, live):
+        return conn.execute(
             "UPDATE public.network_source_activation SET snapshot = %s "
             "WHERE library_id = %s AND source_id = %s AND version = %s AND snapshot IS NULL "
             "RETURNING version",
             (Jsonb(live), library_id, live["source_id"], live["version"]),
         ).fetchone()
-        return state["network_ids"] if receipt else []
+
+    @classmethod
+    def _claim_activation(cls, conn, library_id, live, state):
+        if state["effective"] and state["network_ids"] and cls._save_activation(conn, library_id, live):
+            return state["network_ids"]
+        return []
 
     def source_approval(self, library_id, source_id, version):
         """Whether this live source version is effective, and which current networks can use it.
@@ -730,7 +769,10 @@ class NetworkService:
         # One SQL snapshot for the registration marker, release receipt, memberships and
         # all votes. Keep an empty electorate distinguishable from a missing decision.
         rows = conn.execute(
-            "SELECT p.unregistered, r.version IS NOT NULL, a.version IS NOT NULL, a.snapshot, "
+            "SELECT p.unregistered, r.version IS NOT NULL, "
+            "a.version IS NOT NULL OR (l.network_id IS NULL AND EXISTS ("
+            "SELECT 1 FROM public.network_source_activation history "
+            "WHERE history.library_id = %s AND history.source_id = %s)), a.snapshot, "
             "l.network_id::text, "
             f"{MAPPING_SELECT}, s.explicit_vote "
             "FROM (SELECT EXISTS(SELECT 1 FROM public.network_source_pending "
@@ -741,6 +783,8 @@ class NetworkService:
             "LEFT JOIN public.network_source s ON s.network_id = l.network_id "
             "AND s.library_id = l.library_id AND s.source_id = %s ORDER BY l.network_id",
             (
+                library_id,
+                live["source_id"],
                 library_id,
                 live["source_id"],
                 library_id,
@@ -766,7 +810,7 @@ class NetworkService:
         if receipt is not None:
             effective = receipt == live
         elif tracked:
-            effective = voters == members
+            effective = bool(members) and voters == members
         else:
             # Ordinary or historically selected material has no pending approval round.
             effective = approved == members
