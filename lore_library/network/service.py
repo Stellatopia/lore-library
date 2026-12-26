@@ -43,6 +43,8 @@ from psycopg.types.json import Jsonb
 
 from lore_library.clock import today
 from lore_library.config import connect_database
+from lore_library.files_compile import release_changes
+from lore_library.files_relations import RELATIONS_FILE, relations_bytes
 from lore_library.library_disk import LibraryError
 from lore_library.wiki_candidates import WikiCandidates, active_source
 
@@ -151,6 +153,77 @@ def _vote_members(conn, library_id):
 def _wiki_approvals(batch, members):
     votes = batch.get("approvals", {})
     return {member for member, since in members.items() if votes.get(member) == since}
+
+
+def _repair_release_record(store, library, batch, change_id):
+    """Complete a publication whose record save failed after its commit stood (issue #538 R2).
+
+    The release commit names the change ID in its summary, so finding that line in the history
+    means the batch is already out and only the record needs saving. Nothing is published again,
+    and a batch without such a commit is left for the ordinary checks.
+    """
+    if not batch or batch.get("published"):
+        return None
+    found = library.git.run(
+        "log", "--max-count=1", "--format=%H", "--fixed-strings", "--grep", f"wiki release {change_id}"
+    ).strip()
+    if not found:
+        return None
+    commit = found.splitlines()[0]
+    # Only the release itself may be claimed: its operation names the release and the commit
+    # carries every article of the batch. A message that merely quotes the release text, or a
+    # commit that touched only part of the batch, is not evidence and refuses the claim.
+    subject = library.git.run("log", "-1", "--format=%s", commit)
+    touched = set(library.git.run("diff-tree", "--no-commit-id", "--name-only", "-r", commit).split())
+    if not subject.startswith("wiki-release:") or not {item["path"] for item in batch["items"]} <= touched:
+        return None
+    history = library.history()
+    revision = next(
+        (len(history) - position for position, entry in enumerate(history) if entry["commit"] == commit),
+        None,
+    )
+    if revision is None:
+        return None
+    try:
+        return store.record_publication(change_id, commit, revision)
+    except (OSError, ValueError):
+        return None
+
+
+def _published_result(library_id, change_id, batch):
+    """What a publication reports, the first time and on every repeat."""
+    published = batch["published"]
+    return {
+        "library_id": library_id,
+        "change_id": change_id,
+        "status": "published",
+        "commit": published["commit"],
+        "revision": published["revision"],
+        "approved": sorted(batch.get("approvals", {})),
+        "items": len(batch["items"]),
+    }
+
+
+def _verify_release(conn, library_id, library, store, batch, members):
+    """The whole recheck of one release, under the membership lock: the reviewed evidence and the
+    approval state of every cited source, against the memberships the votes named (#553)."""
+    if batch["reason"]:
+        raise NetworkError("wiki-rejected", batch["change_id"])
+    if _wiki_approvals(batch, members) != members.keys():
+        raise NetworkError("wiki-votes-pending", batch["change_id"])
+    try:
+        store.verify_evidence(batch)
+        day = today().isoformat()
+        for path, source in batch["sources"].items():
+            record = library.record(source["source_id"])
+            if record["path"] != path or not active_source(record, day):
+                raise NetworkError("version-changed", path)
+            live = _mapped_source(record, source["version"])
+            state = NetworkService._approval_state(conn, library_id, live)
+            if not state["effective"] or set(state["network_ids"]) != members.keys():
+                raise NetworkError("version-changed", path)
+    except (ValueError, LibraryError) as error:
+        raise NetworkError("version-changed", "invalid Wiki evidence") from error
 
 
 def _mapping(row):
@@ -710,6 +783,22 @@ class NetworkService:
                 raise NetworkError("wiki-rejected", change_id)
             if network in approved and reason is not None:
                 raise NetworkError("already-approved", change_id)
+            # A released batch is frozen: no membership that joined later, and no later decision,
+            # reaches the record the publication kept.
+            if batch.get("published"):
+                if network is not None and network not in approved:
+                    raise NetworkError("wiki-published", change_id)
+                return {
+                    "library_id": library_id,
+                    "change_id": change_id,
+                    "status": "approved",
+                    "selected_at": members,
+                    "approved": sorted(batch.get("approvals", {})),
+                    "waiting": [],
+                    "reason": None,
+                    "rejected_by": None,
+                    "ready": False,
+                }
 
             added = False
             if network is not None and network not in approved and not batch["reason"]:
@@ -749,24 +838,68 @@ class NetworkService:
             batch = store.current(change_id)
             if not batch or not members or members != selected_at:
                 raise NetworkError("version-changed", "stale Wiki candidate or membership")
-            if batch["reason"]:
-                raise NetworkError("wiki-rejected", change_id)
-            if _wiki_approvals(batch, members) != members.keys():
-                raise NetworkError("wiki-votes-pending", change_id)
-            try:
-                store.verify_evidence(batch)
-                day = today().isoformat()
-                for path, source in batch["sources"].items():
-                    record = library.record(source["source_id"])
-                    if record["path"] != path or not active_source(record, day):
-                        raise NetworkError("version-changed", path)
-                    live = _mapped_source(record, source["version"])
-                    state = self._approval_state(conn, library_id, live)
-                    if not state["effective"] or set(state["network_ids"]) != members.keys():
-                        raise NetworkError("version-changed", path)
-            except (ValueError, LibraryError) as error:
-                raise NetworkError("version-changed", "invalid Wiki evidence") from error
+            _verify_release(conn, library_id, library, store, batch, members)
             yield batch
+
+    def publish_wiki(self, library_id, change_id, *, runtime_dir, selected_at=None):
+        """Publish the whole checked batch in one commit once every network has voted (issue #538).
+
+        The call rechecks, in the scope that holds the membership lock, the same things the vote
+        judged: the exact batch, the unanimity of the current memberships, the reviewed evidence
+        and the approval state of every cited source. The release is the reviewed texts with the
+        backlinks between them, every link to a dropped article taken out and the rebuilt
+        ``lore/relations.jsonl`` — one ``library.apply``, so no partial switch can appear. The
+        commit is kept beside the approvals it carried, and a repeat of the call returns that
+        record without publishing again; a failed call can be retried the same way, and one whose
+        commit outcome stayed unknown must be settled against the Git history first. Without
+        ``selected_at`` the current memberships are the ones judged; the search index and the
+        network rebuilds stay out of this call.
+        """
+        library_id = _library_id(library_id)
+        library = self.libraries.get(library_id)
+        store = WikiCandidates(runtime_dir, library)
+        with library.locked(), connect_database(self.conninfo) as conn, conn.transaction():
+            members = _vote_members(conn, library_id)
+            batch = store.current(change_id)
+            if batch and batch.get("published"):
+                try:
+                    # A repeat of the call also rewrites a history copy a failure may have lost.
+                    batch = store.record_publication(
+                        change_id, batch["published"]["commit"], batch["published"]["revision"]
+                    )
+                except OSError:
+                    pass  # the records stay as they are; the result is still the commit
+                return _published_result(library_id, change_id, batch)
+            repaired = _repair_release_record(store, library, batch, change_id)
+            if repaired is not None:
+                return _published_result(library_id, change_id, repaired)
+            if selected_at is None:
+                selected_at = members
+            if not batch or not members or members != selected_at:
+                raise NetworkError("version-changed", "stale Wiki candidate or membership")
+            _verify_release(conn, library_id, library, store, batch, members)
+            changes = release_changes(library, batch["items"])
+            relations = relations_bytes(library, changes, [])
+            if relations is not None:
+                changes[RELATIONS_FILE] = relations
+            actions = [item["action"] for item in batch["items"]]
+            summary = (
+                f"wiki release {change_id}: {actions.count('create')} new, "
+                f"{actions.count('update')} updated, {actions.count('remove')} removed"
+            )
+            try:
+                revision, commit = library.apply(changes, "wiki-release", summary)
+            except LibraryError as error:
+                if error.reason == "commit-outcome-unknown":
+                    # The commit may exist: settle it against the history before any retry.
+                    raise NetworkError("commit-outcome-unknown", str(error)) from error
+                raise NetworkError("version-changed", f"the release did not commit: {error}") from error
+            try:
+                saved = store.record_publication(change_id, commit, revision)
+            except OSError:
+                # The commit stands on its own; a later call repairs the record from the history.
+                saved = dict(batch, published={"commit": commit, "revision": revision})
+            return _published_result(library_id, change_id, saved)
 
     def reject(self, network_id, library_id, source_id, version, reason):
         """Reject the source ``source_id`` of a selected library at ``version`` with a reason.
