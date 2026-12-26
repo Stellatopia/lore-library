@@ -1680,7 +1680,7 @@ def network_page_data(runtime, hub, network_id):
         "documents": [],
     }
     status = runtime.index.status(network_id) if runtime.index is not None else empty_status
-    updates = runtime.update_states(runtime.service.voted_mappings(network_id), status)
+    updates = runtime.update_states(runtime.service.voted_mappings(network_id, include_selected=True), status)
     errors = {
         (doc["library_id"], doc["source_id"], doc["path"], doc["content_sha256"]): doc["error"]
         for doc in status["documents"]
@@ -1957,8 +1957,14 @@ async def network_select_library_page(request: Request, network_id: str):
     if runtime is None:
         return network_unavailable()
     form = await form_text(request)
-    await run_in_threadpool(runtime.service.select_library, network_id, form.get("library_id") or "")
-    return RedirectResponse(f"/page/networks/{network_id}", status_code=303)
+    selection = await run_in_threadpool(
+        runtime.service.select_library, network_id, form.get("library_id") or ""
+    )
+    approved = [mapping for mapping in selection["added"] if mapping["status"] == "approved"]
+    task = None
+    if selection["first"] and approved and runtime.index is not None:
+        task = BackgroundTask(runtime.index.update_selected, approved)
+    return RedirectResponse(f"/page/networks/{network_id}", status_code=303, background=task)
 
 
 @pages.post("/page/networks/{network_id}/refresh")

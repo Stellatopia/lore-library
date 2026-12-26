@@ -1118,9 +1118,11 @@ class NetworkService:
             rows = conn.execute(query, parameters).fetchall()
         return [_mapping(row) for row in rows]
 
-    def voted_mappings(self, network_id, *, library_id=None, source_id=None):
-        """Local manual votes and whether each snapshot has a matching all-network release."""
-        clauses = ["s.network_id = %s", "s.explicit_vote", "s.status = 'approved'"]
+    def voted_mappings(self, network_id, *, library_id=None, source_id=None, include_selected=False):
+        """Manual votes, optionally including ordinary grants from first selection for index progress."""
+        clauses = ["s.network_id = %s", "s.status = 'approved'"]
+        if not include_selected:
+            clauses.extend(["s.explicit_vote", "a.version IS NOT NULL"])
         params = [_network_uuid(network_id)]
         if library_id is not None:
             clauses.append("s.library_id = %s")
@@ -1130,15 +1132,17 @@ class NetworkService:
             params.append(_source_id(source_id))
         with connect_database(self.conninfo) as conn:
             rows = conn.execute(
-                f"SELECT {MAPPING_SELECT}, a.snapshot FROM public.network_source s "
-                "JOIN public.network_source_activation a USING (library_id, source_id, version) "
+                f"SELECT {MAPPING_SELECT}, a.version, a.snapshot FROM public.network_source s "
+                "LEFT JOIN public.network_source_activation a USING (library_id, source_id, version) "
                 f"WHERE {' AND '.join(clauses)}",
                 params,
             ).fetchall()
         votes = []
         for row in rows:
             mapping = _mapping(row)
-            mapping["released"] = row[-1] is not None and _same_snapshot(mapping, row[-1])
+            mapping["released"] = row[-2] is None or (
+                row[-1] is not None and _same_snapshot(mapping, row[-1])
+            )
             votes.append(mapping)
         return votes
 

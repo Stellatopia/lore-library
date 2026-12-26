@@ -3562,3 +3562,148 @@ def test_final_unlink_from_the_page_never_dispatches_to_the_departed_network(inc
     assert approval_post(files, a, form, "reject", reason="late refusal").status_code == 409
     assert index.network.source_rejection(lib, denied["id"]) == rejection
     assert len(fake_lightrag.inserted) == count
+
+
+def test_selecting_libraries_updates_only_new_effective_items(incremental, fake_lightrag, monkeypatch):
+    files, index, a, b, shared = incremental
+    target = index.network.create_network("first selection")["id"]
+    samples = Path(__file__).parent / "samples" / "437"
+    monkeypatch.setattr(files_api, "today", lambda: date(2026, 12, 25))
+    first = created_library(files, "heating")["id"]
+    raws = [
+        uploaded(files, first, name, (samples / name).read_bytes())
+        for name in ("heating-maintenance.md", "heating-notes.md")
+    ]
+    article = "wiki/concepts/chengchuan-night-heating-maintenance.md"
+    changes = {article: (samples / Path(article).name).read_bytes()}
+    library = index.libraries.get(first)
+    changes["lore/relations.jsonl"] = relations_bytes(library, changes)
+    library.apply(changes, "compile", "published synthetic heating article")
+
+    def select(lib):
+        return approval_post(files, target, {"library_id": lib}, "libraries")
+
+    rebuilds = []
+    rebuild = index.rebuild
+
+    def counted(network_id):
+        rebuilds.append(network_id)
+        return rebuild(network_id)
+
+    monkeypatch.setattr(index, "rebuild", counted)
+    empty = created_library(files, "empty")["id"]
+    assert select(empty).status_code == 303
+    assert index.status(target)["latest_build"] is None
+    assert select(first).status_code == 303
+    original = index.status(target)["documents"]
+    assert {(d["kind"], d["path"]) for d in original} == {
+        *(("raw", raw["path"]) for raw in raws),
+        ("wiki", article),
+        ("relations", "lore/relations.jsonl"),
+    }
+    ids = {d["document_id"] for d in original}
+    assert len(ids) == len(fake_lightrag.inserted) == 4
+    valid = submit_source(files, index, a, b, shared, "newlibrary")
+    pending = uploaded(files, shared, "waiting.md", b"Pending source private text.")
+    refused = uploaded(files, shared, "refused.md", b"Refused source private text.")
+    index.network.reject(a, shared, refused["id"], refused["version"], "Test refusal")
+    expired = uploaded(files, shared, "expired.md", b"Expired private text.")
+    assert files.post(f"{COLLECTION}/{shared}/sources/{expired['id']}/expire", json={}).status_code == 200
+    blocked_path = "wiki/topics/waiting.md"
+    apply_article(
+        index.libraries.get(shared),
+        blocked_path,
+        "Pending",
+        article_body("Pending", "Blocked observation.[^k1]", [pending["path"]]),
+        [pending["path"]],
+        citations=[("k1", "Pending source private text.", pending["path"])],
+        relations=[
+            {
+                "subject": "awaiting",
+                "subject_type": "place",
+                "verb": "located-in",
+                "object": "testing",
+                "object_type": "place",
+                "evidence": "k1",
+            }
+        ],
+    )
+    fake_lightrag.block_track = "insert_0005"
+    with ThreadPoolExecutor(1) as worker:
+        append = worker.submit(select, shared)
+        try:
+            assert fake_lightrag.track_entered.wait(10)
+            assert {
+                d["item_key"]
+                for d in index.query(target, "heating arrayappr437a mainpending437b")["documents"]
+            } == {d["item_key"] for d in original}
+        finally:
+            fake_lightrag.release_track.set()
+        assert append.result(15).status_code == 303
+    assert select(shared).status_code == approval_post(files, target, {}, "refresh").status_code == 303
+    docs = index.status(target)["documents"]
+    assert ids == {d["document_id"] for d in docs if d["library_id"] == first}
+    assert [d["source_id"] for d in docs if d["library_id"] == shared] == [valid[2]]
+    assert pending["id"] in {m["source_id"] for m in index.network.list_pending(target)}
+    assert len(fake_lightrag.inserted) == 5 and not fake_lightrag.deleted and not rebuilds
+    assert approval_post(files, target, {}, "rebuild").status_code == 303
+    assert rebuilds == [target] and index.status(target)["latest_build"]["generation"] == 2
+
+
+@pytest.mark.parametrize("interruption", ["retry", "unlink", "rollback"])
+def test_first_selection_is_committed_and_retries_individual_items(
+    incremental, fake_lightrag, network_db, monkeypatch, interruption
+):
+    files, index, target, _other, _lib = incremental
+    lib = created_library(files, "measurements")["id"]
+    good = uploaded(files, lib, "kept.md", b"Gauge certified measurement.")
+    other = uploaded(files, lib, "trial.md", b"Calibration trial measurement.")
+    if interruption == "rollback":
+        with network_db.admin_connect() as conn:
+            conn.execute("""CREATE FUNCTION refuse_selection() RETURNS trigger LANGUAGE plpgsql AS
+                $$ BEGIN RAISE EXCEPTION 'selection failed'; END $$""")
+            conn.execute("""CREATE CONSTRAINT TRIGGER refuse_selection AFTER INSERT ON network_library
+                DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION refuse_selection()""")
+        response = approval_post(files, target, {"library_id": lib}, "libraries")
+        assert response.status_code >= 500
+        assert lib not in {row["library_id"] for row in index.network.list_libraries(target)}
+        assert index.status(target)["latest_build"] is None and not fake_lightrag.inserted
+        return
+    if interruption == "unlink":
+        submitted, resume = threading.Event(), threading.Event()
+        wait = index.lightrag.wait_processed
+
+        def delayed_wait(*args, **kwargs):
+            result = wait(*args, **kwargs)
+            submitted.set()
+            assert resume.wait(10)
+            return result
+
+        monkeypatch.setattr(index.lightrag, "wait_processed", delayed_wait)
+        with ThreadPoolExecutor(1) as worker:
+            selecting = worker.submit(approval_post, files, target, {"library_id": lib}, "libraries")
+            try:
+                assert submitted.wait(10)
+                removal = index.remove_library(target, lib)
+                assert removal["removed"] and [d["status"] for d in removal["cleanup"]] == ["deleted"]
+            finally:
+                resume.set()
+            assert selecting.result(15).status_code == 303
+        assert index.status(target)["documents"] == []
+        assert len(fake_lightrag.inserted) == 1 and not fake_lightrag.docs
+        return
+    fake_lightrag.fail_processing_if_text_contains = "Calibration trial"
+    assert approval_post(files, target, {"library_id": lib}, "libraries").status_code == 303
+    docs = {d["source_id"]: d for d in index.status(target)["documents"]}
+    assert docs[other["id"]]["error"] and docs[good["id"]]["status"] == "processed"
+    page = files.get(f"/page/networks/{target}")
+    assert page.text.count(f"/networks/{target}/retry-source") == 1
+    assert "失败原因" in page.text
+    attempts = len(fake_lightrag.inserted)
+    fake_lightrag.fail_processing_if_text_contains = None
+    retry = {"library_id": lib, "source_id": other["id"], "version": other["version"]}
+    assert approval_post(files, target, retry, "retry-source").status_code == 303
+    assert len(fake_lightrag.inserted) == attempts + 1
+    final = {d["source_id"]: d for d in index.status(target)["documents"]}
+    assert final[good["id"]]["document_id"] == docs[good["id"]]["document_id"]
+    assert all(d["status"] == "processed" for d in final.values())
