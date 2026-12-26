@@ -3156,7 +3156,9 @@ def test_linked_rewrite_excludes_old_summary_after_losing_a_source(compiled, los
     client, library_id, model, paths = compiled
     library = compile_single_article(client, library_id, model, paths)
     ids = source_ids(client, library_id)
-    client.app.state.network = SimpleNamespace(service=StubNetwork(ids.values(), members=["a", "b"]))
+    client.app.state.network = SimpleNamespace(
+        service=StubNetwork(ids.values(), members=["a", "b"]), index=None
+    )
     if loss == "remove":
         result = client.post(f"/v1/libraries/{library_id}/sources/{ids[paths[0]]}/remove", json={})
         assert result.status_code == 200

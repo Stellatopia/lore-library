@@ -66,7 +66,7 @@ from lore_library.library_git import LibraryError
 from lore_library.problems import Problem
 from lore_library.runs import Run, new_run, read_run
 from lore_library.runtime_locks import try_acquire
-from lore_library.wiki_candidates import WikiCandidates
+from lore_library.wiki_candidates import WikiCandidates, active_source
 
 ITEM = "/v1/libraries/{library_id}"
 GENERATE = ITEM + "/wiki/generate"
@@ -250,13 +250,7 @@ def _stale_of(article, records):
 def _inactive_sources(records):
     """Validity days are inclusive. A raw file can still say current after its last day."""
     day = today().isoformat()
-    inactive = set()
-    for path, record in records.items():
-        fields = record["frontmatter"]
-        start, end = fields.get("lore_valid_from"), fields.get("lore_valid_until")
-        if record["status"] not in ("current", "") or (start and day < start) or (end and day > end):
-            inactive.add(path)
-    return inactive
+    return {path for path, record in records.items() if not active_source(record, day)}
 
 
 def _blocked_sources(library, records, admission):

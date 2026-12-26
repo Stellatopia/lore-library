@@ -17,7 +17,8 @@ from pathlib import Path
 from uuid import UUID, uuid4
 
 from lore_library import frontmatter, source_store
-from lore_library.citations import parse_article
+from lore_library.citations import parse_article, verify_article
+from lore_library.files_relations import check_relations, relations_of
 from lore_library.library_disk import (
     ARTICLE_CATEGORIES,
     INDEX,
@@ -30,6 +31,13 @@ from lore_library.library_disk import (
 )
 
 CURRENT = "current.json"
+
+
+def active_source(record, day):
+    """Compile and release use the same inclusive validity days."""
+    fields = record["frontmatter"]
+    start, end = fields.get("lore_valid_from"), fields.get("lore_valid_until")
+    return record["status"] in ("current", "") and (not start or start <= day) and (not end or day <= end)
 
 
 def _content(text):
@@ -124,11 +132,12 @@ class WikiCandidates:
         self.key = sha256(library.wiki_id.encode()).hexdigest()
 
     @contextmanager
-    def _directory(self):
+    def _directory(self, *, create=True):
         with self.library.locked():
-            self.runtime_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+            if create:
+                self.runtime_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
             root = os.open(self.runtime_dir, source_store.DIR_FLAGS)
-            directory = _chain(root, "wiki-candidates", self.key, create=True)
+            directory = _chain(root, "wiki-candidates", self.key, create=create)
             try:
                 yield directory
             finally:
@@ -204,9 +213,50 @@ class WikiCandidates:
 
     def current(self, change_id: str):
         """An exact version match, including a refusal but never a historical snapshot."""
-        with self._directory() as directory:
-            batch = self._read(directory)
-            return batch if change_id and batch and batch["change_id"] == change_id else None
+        try:
+            with self._directory(create=False) as directory:
+                batch = self._read(directory)
+        except FileNotFoundError:
+            return None
+        except LibraryError as error:
+            if error.reason == "path-missing":
+                return None
+            raise
+        return batch if change_id and batch and batch["change_id"] == change_id else None
+
+    def verify_evidence(self, batch):
+        """Recheck the complete reviewed delta while the caller holds the library lock."""
+        items = batch["items"]
+        base = {i["path"]: i["base_sha256"] for i in items if i["base_sha256"] is not None}
+        cited = set()
+        for item in items:
+            path = item["path"]
+            _checked_bytes(self.library, path, base)
+            if item["action"] == "remove":
+                continue
+            article = parse_article(item["text"], posixpath.dirname(path))
+            if not verify_article(article, self.library.raw_source).ok:
+                raise ValueError(f"invalid Wiki citations: {path}")
+            keys = {citation.key for citation in article.citations}
+            _, errors, _ = check_relations(relations_of(article.frontmatter), keys, set())
+            if errors:
+                raise ValueError(f"invalid Wiki relation: {path}")
+            cited.update(citation.path for citation in article.citations)
+
+        sources = batch["sources"]
+        files = {path: source["file_sha256"] for path, source in sources.items()}
+        if _source_snapshot(self.library, cited, files) != sources:
+            raise ValueError("changed Wiki evidence")
+        # source_versions can still identify the first addition after a byte-identical re-upload.
+        for path in cited:
+            additions = self.library.git.run(
+                "log", "-2", "--diff-filter=A", "--format=%H", "--", path
+            ).split()
+            if (
+                len(additions) > 1
+                and self.library.history()[-sources[path]["version"]]["commit"] != additions[0]
+            ):
+                raise ValueError(f"replaced Wiki source: {path}")
 
     def record_approval(self, change_id: str, network_id: str, selected_at: str):
         """Persist a single membership's decision alongside the version it judged."""
