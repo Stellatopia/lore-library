@@ -54,6 +54,7 @@ def upload_world(tmp_path, request):
         "0007_network_index_cleanup",
         "0008_network_source_rejection",
         "0009_incremental_submission",
+        "0011_reinstated_admission",
     ]
     (tmp_path / "libraries").mkdir()
     with TestClient(

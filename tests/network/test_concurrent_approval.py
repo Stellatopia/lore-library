@@ -126,6 +126,7 @@ def world(files, database, members=(A, B)):
         "0007_network_index_cleanup",
         "0008_network_source_rejection",
         "0009_incremental_submission",
+        "0011_reinstated_admission",
     ]
     service = NetworkService(database.runtime_dsn, files.app.state.libraries)
     runtime = RecordingRuntime(service, None)
@@ -179,6 +180,7 @@ def test_joining_member_and_last_vote_settle_in_one_direction(files, network_db,
         # behind it and only then the gate opens, fixing the commit order with both
         # transactions provably open at once.
         if joins_first:
+            vote_hold = {"gate": Gate(), "ready": threading.Event()}
             joining = pool.submit(
                 worker,
                 files,
@@ -187,19 +189,22 @@ def test_joining_member_and_last_vote_settle_in_one_direction(files, network_db,
                 lambda service, library_id=library: service.select_library(c, library_id),
                 hold,
             )
-            assert hold["ready"].wait(15), "the joining worker never took the lock"
-            voting = pool.submit(approve_worker, files, network_db, library, queued, b)
-            wait_for_contender(network_db)
-            hold["gate"].release()
-            # C joined the open round: its vote is now required, and the pages say so.
-            selected = joining.result(timeout=30)
-            assert selected["first"] is True
-            assert [m["source_id"] for m in service.list_pending(c)] == [queued["id"]]
-            page = files.get(f"/page/networks/{a}").text
-            # Order-insensitive: the queued vote of B may commit at any moment here, but it
-            # cannot change the round (its consent alone is not effective).
-            assert "已批准 1/3" in page and "gamma-net" in page and "待批知识网" in page
-            assert service.source_approval(library, queued["id"], queued["version"]) == UNAVAILABLE
+            try:
+                assert hold["ready"].wait(15), "the joining worker never took the lock"
+                voting = pool.submit(approve_worker, files, network_db, library, queued, b, vote_hold)
+                wait_for_contender(network_db)
+                hold["gate"].release()
+                selected = joining.result(timeout=30)
+                assert selected["first"] is True
+                # Read after C joined and while B holds the lock before recording its vote.
+                assert vote_hold["ready"].wait(15), "the voting worker never took the lock"
+                assert [m["source_id"] for m in service.list_pending(c)] == [queued["id"]]
+                page = files.get(f"/page/networks/{a}").text
+                assert "已批准 1/3" in page and "gamma-net" in page and "待批知识网" in page
+                assert service.source_approval(library, queued["id"], queued["version"]) == UNAVAILABLE
+            finally:
+                hold["gate"].release()
+                vote_hold["gate"].release()
             vote_b = voting.result(timeout=30)
             assert vote_b["effective"] is False and vote_b["activated_network_ids"] == []
             release = service.approve_with_result(c, library, queued["id"], queued["version"])
@@ -357,16 +362,21 @@ def test_leaving_member_and_last_vote_update_each_remaining_network_once(
     hold = {"gate": Gate(), "ready": threading.Event()}
     with ThreadPoolExecutor(max_workers=2) as pool:
         if leaves_first:
+            vote_hold = {"gate": Gate(), "ready": threading.Event()}
             leaving = pool.submit(unlink_worker, files, network_db, library, b, hold, runtime)
-            assert hold["ready"].wait(15), "the leaving worker never took the lock"
-            voting = pool.submit(approve_worker, files, network_db, library, queued, c)
-            wait_for_contender(network_db)
-            hold["gate"].release()
-            assert leaving.result(timeout=30)["removed"] is True
-            # Order-insensitive: C's queued vote may commit first and close the round here, so
-            # only the removal itself must already show: B gone, C still in.
-            page = files.get(f"/page/networks/{a}").text
-            assert "beta-net" not in page and "gamma-net" in page
+            try:
+                assert hold["ready"].wait(15), "the leaving worker never took the lock"
+                voting = pool.submit(approve_worker, files, network_db, library, queued, c, vote_hold)
+                wait_for_contender(network_db)
+                hold["gate"].release()
+                assert leaving.result(timeout=30)["removed"] is True
+                # Read after B left and while C holds the lock before recording its vote.
+                assert vote_hold["ready"].wait(15), "the voting worker never took the lock"
+                page = files.get(f"/page/networks/{a}").text
+                assert "beta-net" not in page and "gamma-net" in page
+            finally:
+                hold["gate"].release()
+                vote_hold["gate"].release()
             final = voting.result(timeout=30)
             assert final["effective"] is True
             assert final["activated_network_ids"] == sorted([a, c])
