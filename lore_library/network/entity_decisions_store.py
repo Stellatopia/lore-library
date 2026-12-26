@@ -1,0 +1,210 @@
+"""Network-local decisions for concrete #524 occurrences. Never persist the raw contexts."""
+
+import json
+from hashlib import sha256
+from operator import itemgetter
+
+from psycopg.types.json import Jsonb
+
+from lore_library.clock import today
+from lore_library.config import connect_database
+from lore_library.network.entity_decision import _side, _verdict, _verified
+from lore_library.network.entity_mentions import library_mentions
+from lore_library.network.rebuild import network_uuid
+from lore_library.network.service import MAPPING_COLUMNS, NetworkError, _mapping
+
+FIELDS = "decision, source, left_alias, right_alias"
+AFFECTED = """network_id = %(network)s AND (
+    (left_library = %(library)s AND left_source = %(source)s AND left_ref->>'version' = %(version)s)
+ OR (right_library = %(library)s AND right_source = %(source)s AND right_ref->>'version' = %(version)s))"""
+
+
+def _ref(hit):
+    fields = (
+        "library_id",
+        "source_id",
+        "path",
+        "version",
+        "content_sha256",
+        "name",
+        "line",
+        "column",
+        "end_column",
+    )
+    return {k: hit[k] for k in fields}
+
+
+def _pair(left, right):
+    # Keep long paths out of the B-tree. Direction and display text are not identity.
+    refs = [_ref(left), _ref(right)]
+    position = itemgetter("library_id", "source_id", "line", "column", "end_column")
+    reverse = position(left) > position(right)
+    if reverse:
+        refs.reverse()
+    key = sha256(json.dumps(refs, sort_keys=True).encode()).digest()
+    return key, refs, reverse
+
+
+def _result(row, left, right, reverse=False):
+    if row is None:
+        return None
+    decision, source, a, b = row
+    return {
+        "decision": decision,
+        "source": source,
+        "may_link": decision == "same",
+        "left": {"mention": left, "alias": b if reverse else a},
+        "right": {"mention": right, "alias": a if reverse else b},
+    }
+
+
+def _hits(index, conn, network, ref):
+    """Lock only this admission and use the build's own raw checks and location rules."""
+    library_id = ref.get("library_id")
+    name = ref.get("name")
+    if not all(
+        isinstance(v, str) and v.strip() and "\0" not in v for v in (library_id, ref.get("source_id"), name)
+    ):
+        return []
+    if len(name) > 200 or "\n" in name:
+        return []
+    row = conn.execute(
+        f"SELECT {MAPPING_COLUMNS} FROM public.network_source "
+        "WHERE network_id=%s AND library_id=%s AND source_id=%s AND status='approved' FOR SHARE",
+        (network, library_id, ref["source_id"]),
+    ).fetchone()
+    if not row:
+        return []
+    mapping = _mapping(row)
+    library = index.libraries.get(library_id)
+    if library is None:
+        return []
+    revision = library.revision()
+    if library.source_versions().get(mapping["path"]) != mapping["version"]:
+        return []
+    # source_versions can report the first addition when a path was deleted and added again.
+    # The approved version must identify the latest addition, even for byte-identical originals.
+    additions = library.git.run("log", "-2", "--diff-filter=A", "--format=%H", "--", mapping["path"]).split()
+    if not additions or (
+        len(additions) > 1 and library.history()[-mapping["version"]]["commit"] != additions[0]
+    ):
+        return []
+    day = today()
+    items = []
+    paths, _, _ = index._collect_library(library, library_id, [mapping], items, [], as_of=day)
+    if library.revision() != revision:
+        raise NetworkError("version-changed", library_id)
+    raw = {item.path: item.text for item in items if item.kind == "raw"}
+    return library_mentions(name, paths, raw, {}, revision, day)[0]
+
+
+def _check(index, conn, network, left, right):
+    if not isinstance(left, dict) or not isinstance(right, dict) or left == right:
+        return False
+    hits = _hits(index, conn, network, left)
+    if not _verified(left, hits):
+        return False
+    if any(left[k] != right.get(k) for k in ("library_id", "source_id", "name")):
+        hits = _hits(index, conn, network, right)
+    return _verified(right, hits) is not None
+
+
+def _decision(result):
+    decision, source = result.get("decision"), result.get("source")
+    if source == "user" and decision in ("same", "different"):
+        return decision, source
+    if source in (None, "model") and decision == "pending":
+        return decision, "model"
+    if source == "model" and decision in ("same", "different") and "anchor" in result:
+        sides = []
+        for key in ("left", "right"):
+            side = result[key]
+            evidence = {k: side.get(k) for k in ("meaning", "label", "quote")}
+            sides.append(_side(side["mention"], evidence))
+        if _verdict(result, *sides) == decision:
+            return decision, source
+    raise NetworkError("invalid-input", "explicit user or verified model decision required")
+
+
+def _read(conn, network, key, left, right, reverse):
+    row = conn.execute(
+        f"SELECT {FIELDS} FROM public.network_entity_decision WHERE network_id=%s AND pair_key=%s",
+        (network, key),
+    ).fetchone()
+    return _result(row, left, right, reverse)
+
+
+class EntityDecisionStore:
+    def __init__(self, index):
+        self.index = index
+
+    def get(self, network_id, left, right):
+        network = network_uuid(network_id)
+        with connect_database(self.index.conninfo) as conn:
+            if not _check(self.index, conn, network, left, right):
+                return None
+            key, _, reverse = _pair(left, right)
+            return _read(conn, network, key, left, right, reverse)
+
+    def register(self, network_id, result):
+        """Accept a #525 result or an explicit user verdict. A retry cannot replace a user verdict."""
+        network = network_uuid(network_id)
+        if not isinstance(result, dict):
+            raise NetworkError("invalid-input", "decision required")
+        sides = [result.get(k) for k in ("left", "right")]
+        if not all(isinstance(s, dict) for s in sides):
+            raise NetworkError("invalid-input", "two located mentions required")
+        left, right = [s.get("mention") for s in sides]
+        with connect_database(self.index.conninfo) as conn:
+            if not _check(self.index, conn, network, left, right):
+                raise NetworkError("invalid-input", "two distinct current mentions required")
+            decision, source = _decision(result)
+            key, refs, reverse = _pair(left, right)
+            aliases = [s.get("alias", s["mention"]["name"]) for s in sides]
+            if not all(isinstance(a, str) and a.strip() and a.isprintable() for a in aliases):
+                raise NetworkError("invalid-input", "invalid alias")
+            if reverse:
+                aliases.reverse()
+            conn.execute(
+                """INSERT INTO public.network_entity_decision AS d
+                   (network_id, pair_key, left_ref, right_ref, left_alias, right_alias, decision, source)
+                   VALUES (%s,%s,%s,%s,%s,%s,%s,%s)
+                   ON CONFLICT (network_id, pair_key) DO UPDATE SET
+                     decision=excluded.decision, source=excluded.source,
+                     left_alias=excluded.left_alias, right_alias=excluded.right_alias
+                   WHERE d.source <> 'user' OR excluded.source = 'user'""",
+                (network, key, Jsonb(refs[0]), Jsonb(refs[1]), *aliases, decision, source),
+            )
+            return _read(conn, network, key, left, right, reverse)
+
+    def affected(self, network_id, library_id, source_id, version):
+        """Read only pairs involving this source version. Reconstruct both sides from current originals."""
+        network = network_uuid(network_id)
+        params = dict(network=network, library=library_id, source=source_id, version=str(version))
+        with connect_database(self.index.conninfo) as conn:
+            rows = conn.execute(
+                f"SELECT left_ref, right_ref, {FIELDS} FROM public.network_entity_decision WHERE {AFFECTED}",
+                params,
+            ).fetchall()
+            results = []
+            cache = {}
+            for left, right, *row in rows:
+                pair = []
+                for ref in (left, right):
+                    key = ref["library_id"], ref["source_id"], ref["name"]
+                    if key not in cache:
+                        cache[key] = _hits(self.index, conn, network, ref)
+                    pair.append(next((hit for hit in cache[key] if _ref(hit) == ref), None))
+                if all(pair):
+                    results.append(_result(row, *pair))
+            return results
+
+    def invalidate(self, network_id, library_id, source_id, version):
+        """A delayed removal must not erase a decision made on newer evidence."""
+        params = dict(
+            network=network_uuid(network_id), library=library_id, source=source_id, version=str(version)
+        )
+        with connect_database(self.index.conninfo) as conn:
+            return conn.execute(
+                f"DELETE FROM public.network_entity_decision WHERE {AFFECTED}", params
+            ).rowcount
