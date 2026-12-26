@@ -11,6 +11,7 @@ from network.test_membership import network_db as network_db
 
 from lore_library import network_migrate
 from lore_library.library_disk import raw_file
+from lore_library.network import entity_decisions_store
 from lore_library.network.entity_decision import decide_mentions
 from lore_library.network.entity_decisions_store import EntityDecisionStore
 from lore_library.network.rebuild import NetworkIndexService
@@ -227,3 +228,38 @@ def test_versioned_invalidation_is_local_even_if_bytes_and_locations_repeat(worl
     with network_db.admin_connect() as conn:
         assert conn.execute("SELECT network_id::text FROM network_entity_decision").fetchall() == [(other,)]
     assert store.get(other, x, y) is None and other_local["may_link"]
+
+
+@pytest.mark.parametrize("operation", ["get", "affected", "register"])
+def test_two_valid_reads_at_disjoint_times_cannot_authorize_a_pair(world, network_db, monkeypatch, operation):
+    store, net, (a, _, c, _) = world
+    east, west = (store.index.libraries[key] for key in ("east", "west"))
+    if operation != "register":
+        assert store.register(net, verdict(a, c))["may_link"]
+    path, expired = raw_file(
+        "notes.md", BODY.encode(), ingested=date(2026, 1, 1), lore={"lore_status": "expired"}
+    )
+    original = west.read_bytes(path)
+    west.apply({path: expired}, "update", "expire west")
+    assert store.get(net, a, c) is None
+    hits = entity_decisions_store._hits
+
+    def switch_after_east(*args):
+        result = hits(*args)
+        if a in result:
+            east.apply({path: expired}, "update", "expire east before restoring west")
+            west.apply({path: original}, "update", "restore west")
+        return result
+
+    with monkeypatch.context() as patch, pytest.raises(NetworkError, match="version-changed"):
+        patch.setattr(entity_decisions_store, "_hits", switch_after_east)
+        if operation == "register":
+            store.register(net, verdict(a, c))
+        elif operation == "get":
+            store.get(net, a, c)
+        else:
+            store.affected(net, *scope(a))
+    assert store.get(net, a, c) is None
+    with network_db.admin_connect() as conn:
+        rows = conn.execute("SELECT decision, source FROM network_entity_decision").fetchall()
+        assert rows == ([] if operation == "register" else [("same", "user")])

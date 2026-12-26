@@ -1,8 +1,12 @@
 """Network-local decisions for concrete #524 occurrences. Never persist the raw contexts."""
 
 import json
+from contextlib import contextmanager
+from dataclasses import dataclass
+from datetime import date
 from hashlib import sha256
 from operator import itemgetter
+from uuid import UUID
 
 from psycopg.types.json import Jsonb
 
@@ -58,7 +62,30 @@ def _result(row, left, right, reverse=False):
     }
 
 
-def _hits(index, conn, network, ref):
+@dataclass
+class _Snapshot:
+    network: UUID
+    day: date
+    heads: dict[str, str]
+
+
+@contextmanager
+def _snapshot(index, network):
+    """PG locks protect approvals, but each file library can change independently."""
+    with connect_database(index.conninfo) as conn:
+        snapshot = _Snapshot(network, today(), {})
+        yield conn, snapshot
+        # Check all first-seen heads after the last read, still inside the transaction.
+        # A mismatch here also rolls back a registration that waited on a conflicting row.
+        for library_id, head in snapshot.heads.items():
+            library = index.libraries.get(library_id)
+            if library is None or library.git.head() != head:
+                raise NetworkError("version-changed", library_id)
+        if today() != snapshot.day:
+            raise NetworkError("version-changed", "source validity day changed")
+
+
+def _hits(index, conn, snapshot, ref):
     """Lock only this admission and use the build's own raw checks and location rules."""
     library_id = ref.get("library_id")
     name = ref.get("name")
@@ -71,7 +98,7 @@ def _hits(index, conn, network, ref):
     row = conn.execute(
         f"SELECT {MAPPING_COLUMNS} FROM public.network_source "
         "WHERE network_id=%s AND library_id=%s AND source_id=%s AND status='approved' FOR SHARE",
-        (network, library_id, ref["source_id"]),
+        (snapshot.network, library_id, ref["source_id"]),
     ).fetchone()
     if not row:
         return []
@@ -79,6 +106,8 @@ def _hits(index, conn, network, ref):
     library = index.libraries.get(library_id)
     if library is None:
         return []
+    if library_id not in snapshot.heads:
+        snapshot.heads[library_id] = library.git.head()
     revision = library.revision()
     if library.source_versions().get(mapping["path"]) != mapping["version"]:
         return []
@@ -89,7 +118,7 @@ def _hits(index, conn, network, ref):
         len(additions) > 1 and library.history()[-mapping["version"]]["commit"] != additions[0]
     ):
         return []
-    day = today()
+    day = snapshot.day
     items = []
     paths, _, _ = index._collect_library(library, library_id, [mapping], items, [], as_of=day)
     if library.revision() != revision:
@@ -98,14 +127,14 @@ def _hits(index, conn, network, ref):
     return library_mentions(name, paths, raw, {}, revision, day)[0]
 
 
-def _check(index, conn, network, left, right):
+def _check(index, conn, snapshot, left, right):
     if not isinstance(left, dict) or not isinstance(right, dict) or left == right:
         return False
-    hits = _hits(index, conn, network, left)
+    hits = _hits(index, conn, snapshot, left)
     if not _verified(left, hits):
         return False
     if any(left[k] != right.get(k) for k in ("library_id", "source_id", "name")):
-        hits = _hits(index, conn, network, right)
+        hits = _hits(index, conn, snapshot, right)
     return _verified(right, hits) is not None
 
 
@@ -140,8 +169,8 @@ class EntityDecisionStore:
 
     def get(self, network_id, left, right):
         network = network_uuid(network_id)
-        with connect_database(self.index.conninfo) as conn:
-            if not _check(self.index, conn, network, left, right):
+        with _snapshot(self.index, network) as (conn, snapshot):
+            if not _check(self.index, conn, snapshot, left, right):
                 return None
             key, _, reverse = _pair(left, right)
             return _read(conn, network, key, left, right, reverse)
@@ -155,8 +184,8 @@ class EntityDecisionStore:
         if not all(isinstance(s, dict) for s in sides):
             raise NetworkError("invalid-input", "two located mentions required")
         left, right = [s.get("mention") for s in sides]
-        with connect_database(self.index.conninfo) as conn:
-            if not _check(self.index, conn, network, left, right):
+        with _snapshot(self.index, network) as (conn, snapshot):
+            if not _check(self.index, conn, snapshot, left, right):
                 raise NetworkError("invalid-input", "two distinct current mentions required")
             decision, source = _decision(result)
             key, refs, reverse = _pair(left, right)
@@ -181,7 +210,7 @@ class EntityDecisionStore:
         """Read only pairs involving this source version. Reconstruct both sides from current originals."""
         network = network_uuid(network_id)
         params = dict(network=network, library=library_id, source=source_id, version=str(version))
-        with connect_database(self.index.conninfo) as conn:
+        with _snapshot(self.index, network) as (conn, snapshot):
             rows = conn.execute(
                 f"SELECT left_ref, right_ref, {FIELDS} FROM public.network_entity_decision WHERE {AFFECTED}",
                 params,
@@ -193,7 +222,7 @@ class EntityDecisionStore:
                 for ref in (left, right):
                     key = ref["library_id"], ref["source_id"], ref["name"]
                     if key not in cache:
-                        cache[key] = _hits(self.index, conn, network, ref)
+                        cache[key] = _hits(self.index, conn, snapshot, ref)
                     pair.append(next((hit for hit in cache[key] if _ref(hit) == ref), None))
                 if all(pair):
                     results.append(_result(row, *pair))
