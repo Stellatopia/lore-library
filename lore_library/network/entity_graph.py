@@ -14,14 +14,16 @@ def _key(hit):
     return sha256(json.dumps([hit["network_id"], _ref(hit)], sort_keys=True).encode()).hexdigest()
 
 
-def _collect(index, conn, snapshot, names):
+def _collect(index, conn, snapshot, names, *, sources=None, built_at=None):
     """Keep raw documents intact. Only verified, located Wiki relations supply graph edges."""
     documents, skipped, hits, relations = [], [], {}, {}
     for library_id, library, mappings in index._selected_libraries(str(snapshot.network)):
         live = []
         for mapping in mappings:
+            if sources is not None and (library_id, mapping["source_id"]) not in sources:
+                continue
             approved = _approved_source(index, conn, snapshot, mapping)
-            if approved:
+            if approved and (built_at is None or approved[1]["recorded_at"] <= built_at):
                 live.append(approved[1])
         if not live:
             continue
