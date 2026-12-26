@@ -296,7 +296,8 @@
   "tests/files/test_pages_actions.py",
   "tests/files/test_pages_search.py",
   "tests/files/test_startup.py",
-  "tests/files/test_versions_remove.py"
+  "tests/files/test_versions_remove.py",
+  "tests/network/test_wiki_visibility.py",
 ]
 
 "lore_library/wiki_candidates.py" = [
@@ -304,6 +305,7 @@
   "tests/network/test_wiki_votes.py",
   "tests/network/test_wiki_preview.py",
   "tests/network/test_wiki_publish.py",
+  "tests/network/test_wiki_visibility.py",
 ]
 
 "lore_library/files_compile.py" = [
@@ -324,7 +326,8 @@
   "tests/files/test_versions.py",
   "tests/files/test_versions_remove.py",
   "tests/files/test_wiki_generate.py",
-  "tests/files/test_wiki_reads.py"
+  "tests/files/test_wiki_reads.py",
+  "tests/network/test_wiki_visibility.py",
 ]
 
 "lore_library/files_index.py" = [
@@ -358,6 +361,7 @@
   "tests/files/test_versions.py",
   "tests/files/test_versions_remove.py",
   "tests/files/test_wiki_generate.py",
+  "tests/network/test_wiki_visibility.py",
 ]
 
 "lore_library/files_search.py" = [
@@ -370,6 +374,7 @@
   "tests/files/test_pages_actions.py",
   "tests/files/test_pages_search.py",
   "tests/files/test_versions_remove.py",
+  "tests/network/test_wiki_visibility.py",
 ]
 
 "lore_library/files_versions.py" = [
@@ -529,6 +534,7 @@
   "tests/network/test_lightrag_probe.py",
   "tests/network/test_rejection_reupload.py",
   "tests/network/test_upload_library_flow.py",
+  "tests/network/test_wiki_visibility.py",
 ]
 
 "lore_library/network_migrate.py" = [
