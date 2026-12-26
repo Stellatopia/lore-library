@@ -244,6 +244,7 @@ def test_network_page_builds_selects_approves_rebuilds_and_a_new_client_reads_th
         "0006_network_source_approval",
         "0007_network_index_cleanup",
         "0008_network_source_rejection",
+        "0009_incremental_submission",
     ]
     fake = FakeLightRAG().start()
     root, runtime = tmp_path / "libraries", tmp_path / "runtime"
@@ -419,6 +420,7 @@ def test_graph_page_limits_expands_links_back_and_distinguishes_the_states(tmp_p
         "0006_network_source_approval",
         "0007_network_index_cleanup",
         "0008_network_source_rejection",
+        "0009_incremental_submission",
     ]
     fake = FakeLightRAG().start()
     root, runtime = tmp_path / "libraries", tmp_path / "runtime"
@@ -695,6 +697,7 @@ def test_network_pages_refuse_bad_input_and_cross_origin_requests(tmp_path, netw
         "0006_network_source_approval",
         "0007_network_index_cleanup",
         "0008_network_source_rejection",
+        "0009_incremental_submission",
     ]
     fake = FakeLightRAG().start()
     root, runtime = tmp_path / "libraries", tmp_path / "runtime"
@@ -774,6 +777,7 @@ def test_network_page_removes_ordinary_library_protects_default_and_shows_cleanu
         "0006_network_source_approval",
         "0007_network_index_cleanup",
         "0008_network_source_rejection",
+        "0009_incremental_submission",
     ]
     fake = FakeLightRAG().start()
     root, runtime = tmp_path / "libraries", tmp_path / "runtime"
@@ -944,6 +948,7 @@ def test_graph_page_shows_entity_type_instead_of_a_repeated_node_name_label(tmp_
         "0006_network_source_approval",
         "0007_network_index_cleanup",
         "0008_network_source_rejection",
+        "0009_incremental_submission",
     ]
     fake = FakeLightRAG().start()
     root, runtime = tmp_path / "libraries", tmp_path / "runtime"
@@ -1007,6 +1012,7 @@ def test_graph_page_joins_sep_text_and_keeps_sep_source_paths(tmp_path, network_
         "0006_network_source_approval",
         "0007_network_index_cleanup",
         "0008_network_source_rejection",
+        "0009_incremental_submission",
     ]
     fake = FakeLightRAG().start()
     root, runtime = tmp_path / "libraries", tmp_path / "runtime"
@@ -1626,6 +1632,7 @@ def test_graph_page_real_response_hides_mixed_untrusted_segments_and_keeps_valid
         "0006_network_source_approval",
         "0007_network_index_cleanup",
         "0008_network_source_rejection",
+        "0009_incremental_submission",
     ]
     fake = FakeLightRAG().start()
     root, runtime = tmp_path / "libraries", tmp_path / "runtime"
@@ -1882,6 +1889,7 @@ def test_graph_page_hides_expired_source_content_without_rebuild(tmp_path, netwo
         "0006_network_source_approval",
         "0007_network_index_cleanup",
         "0008_network_source_rejection",
+        "0009_incremental_submission",
     ]
     fake = FakeLightRAG().start()
     root, runtime = tmp_path / "libraries", tmp_path / "runtime"
@@ -2003,6 +2011,7 @@ def test_network_page_uploads_directly_shows_pending_and_approves(tmp_path, netw
         "0006_network_source_approval",
         "0007_network_index_cleanup",
         "0008_network_source_rejection",
+        "0009_incremental_submission",
     ]
     fake = FakeLightRAG().start()
     root, runtime = tmp_path / "libraries", tmp_path / "runtime"
@@ -2097,6 +2106,7 @@ def test_network_upload_refuses_bad_input_cancel_unknown_network_and_cross_origi
         "0006_network_source_approval",
         "0007_network_index_cleanup",
         "0008_network_source_rejection",
+        "0009_incremental_submission",
     ]
     fake = FakeLightRAG().start()
     root, runtime = tmp_path / "libraries", tmp_path / "runtime"
@@ -2152,6 +2162,7 @@ def test_network_upload_refuses_unavailable_bound_library_without_creating_anoth
         "0006_network_source_approval",
         "0007_network_index_cleanup",
         "0008_network_source_rejection",
+        "0009_incremental_submission",
     ]
     fake = FakeLightRAG().start()
     root, runtime = tmp_path / "libraries", tmp_path / "runtime"
@@ -2210,6 +2221,7 @@ def test_network_page_distinguishes_direct_upload_and_library_sources(tmp_path, 
         "0006_network_source_approval",
         "0007_network_index_cleanup",
         "0008_network_source_rejection",
+        "0009_incremental_submission",
     ]
     fake = FakeLightRAG().start()
     root, runtime = tmp_path / "libraries", tmp_path / "runtime"
@@ -2374,6 +2386,7 @@ def test_rejected_source_is_not_counted_pending_and_reupload_feedback_names_it(t
         "0006_network_source_approval",
         "0007_network_index_cleanup",
         "0008_network_source_rejection",
+        "0009_incremental_submission",
     ]
     fake = FakeLightRAG().start()
     root, runtime = tmp_path / "libraries", tmp_path / "runtime"
