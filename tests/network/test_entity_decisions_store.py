@@ -94,6 +94,45 @@ def test_one_pending_then_user_wins_in_both_directions_on_rebuild(world, network
         assert "context" not in left and "context" not in right
 
 
+def test_withdrawing_a_user_same_returns_to_pending_and_blocks_the_model(world, network_db):
+    store, net, (a, b, c, _) = world
+    store.register(net, verdict(a, c))
+    withdrawn = store.withdraw(net, a, c)
+    assert withdrawn["decision"] == "pending" and withdrawn["source"] == "user"
+    assert not withdrawn["may_link"] and withdrawn["left"]["mention"] == a
+    # 模型重跑不得改回：重试入口与直接登记都被用户待确认挡住。
+    (auto,) = decide_mentions(store.index, net, [(a, c)], fixed())
+    assert store.register(net, auto)["decision"] == "pending"
+    assert store.register(net, verdict(a, c))["may_link"]  # 用户之后仍可重新判定。
+    assert store.withdraw(net, c, a)["decision"] == "pending"  # 方向无关。
+    assert store.withdraw(net, a, b) is None  # 撤销从未判定过的配对无事发生。
+    # 证据失效后撤销行不再沿用：读取拒判，来源退出仍按 #449 边界清理。
+    with network_db.admin_connect() as conn:
+        conn.execute("UPDATE network_source SET status='pending' WHERE library_id='west'")
+    assert store.get(net, a, c) is None
+    assert not store.affected(net, *scope(c))
+    assert not store.affected(net, *scope(a))  # 撤销行不再沿用为有效依据。
+
+
+def test_withdrawing_a_model_same_also_blocks_the_model_retry(network_db, build, schema):
+    for key in ("east", "west"):
+        path, data = raw_file("company.md", f"{key} 的苹果登记企号Q742".encode(), ingested=date(2026, 1, 1))
+        build.libraries[key].apply({path: data}, "upload", "synthetic identifier")
+    index = NetworkIndexService(network_db.runtime_dsn, build.libraries, build.lightrag)
+    net = index.network.create_network("撤销模型同判")["id"]
+    for key in ("east", "west"):
+        index.network.select_library(net, key)
+    hits, _ = index._prepare_mentions(net, "苹果")
+    a, b = [hit for hit in hits if "企号" in hit["context"]]
+    store = EntityDecisionStore(index)
+    (auto,) = decide_mentions(index, net, [(a, b)], fixed(company))
+    assert store.register(net, auto)["may_link"]
+    withdrawn = store.withdraw(net, a, b)
+    assert withdrawn["decision"] == "pending" and withdrawn["source"] == "user"
+    (again,) = decide_mentions(index, net, [(a, b)], fixed(company))
+    assert store.register(net, again)["decision"] == "pending"
+
+
 def test_manual_split_blocks_even_a_verified_model_match(network_db, build, schema):
     for key in ("east", "west"):
         path, data = raw_file("company.md", f"{key} 的苹果登记企号Q742".encode(), ingested=date(2026, 1, 1))

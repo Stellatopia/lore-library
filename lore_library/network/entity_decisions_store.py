@@ -229,6 +229,25 @@ class EntityDecisionStore:
             )
             return _read(conn, network, key, left, right, reverse)
 
+    def withdraw(self, network_id, left, right):
+        """Return an existing decision to pending on the user's behalf.
+
+        The row keeps user provenance, so neither the retry entry nor a later model
+        registration can restore the withdrawn verdict; only another user decision can.
+        A pair that was never decided has nothing to withdraw.
+        """
+        network = network_uuid(network_id)
+        with _snapshot(self.index, network) as (conn, snapshot):
+            if not _check(self.index, conn, snapshot, left, right):
+                raise NetworkError("invalid-input", "two distinct current mentions required")
+            key, _, reverse = _pair(left, right)
+            changed = conn.execute(
+                "UPDATE public.network_entity_decision SET decision = 'pending', source = 'user' "
+                "WHERE network_id = %s AND pair_key = %s AND (decision, source) <> ('pending', 'user')",
+                (network, key),
+            ).rowcount
+            return _read(conn, network, key, left, right, reverse) if changed else None
+
     def affected(self, network_id, library_id, source_id, version):
         """Read only pairs involving this source version. Reconstruct both sides from current originals."""
         network = network_uuid(network_id)
