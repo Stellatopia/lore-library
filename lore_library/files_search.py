@@ -462,7 +462,9 @@ def _select_citations(article, start_line, end_line, library, cache, rejected):
     return verified, ("mapped" if len(verified) == chosen_count else "partial"), chosen_step
 
 
-def _map_wiki_hit(hit, library, wiki_id, library_name, library_title, revision, records, cache, found, gate):
+def _map_wiki_hit(
+    hit, library, wiki_id, library_name, library_title, revision, records, cache, found, gate, strict
+):
     filename = f"wiki/{hit['filename']}"
     article_dir = posixpath.dirname(filename)
     try:
@@ -487,20 +489,22 @@ def _map_wiki_hit(hit, library, wiki_id, library_name, library_title, revision, 
             )
             article = None
         fields = _article_fields(article, text, filename)
-    source_refs, source_count, status, verified, excluded = [], 0, "missing", [], False
+    source_refs, source_count, status, verified = [], 0, "missing", []
     if article is not None:
         verified, status, _ = _select_citations(
             article, hit["start_line"], hit["end_line"], library, cache, found["rejected"]
         )
         source_count = len(verified)
         found["verified_refs"] += source_count
+        if strict:
+            # In a library the knowledge network answers for, a wiki hit serves only when every
+            # citation names an original the check releases and at least one reference verifies.
+            # Otherwise the whole hit stays out — title and snippet included — so no part of it
+            # stands in for an original the library has not released (#552).
+            if not verified or any(not gate(citation.path) for citation in article.citations):
+                return None
         seen = {}
         for citation, check, source in verified:
-            if not gate(citation.path):
-                # The admission check refused this original, or cannot confirm it: the hit may
-                # not serve it, and counts as excluded only when the check had a say (#552).
-                excluded = True
-                continue
             record = records.get(citation.path)
             if record is None:
                 continue
@@ -512,11 +516,6 @@ def _map_wiki_hit(hit, library, wiki_id, library_name, library_title, revision, 
             excerpt = _excerpt(wiki_id, record, source, citation, check, [cited_by], revision)
             seen[key] = excerpt
             source_refs.append(excerpt)
-    if verified and excluded and not source_refs:
-        # Every reference of the hit names an original the admission check refused; the hit goes
-        # with it, so its own text is not served in place of the excluded original (#552). A hit
-        # whose references merely lost their records keeps the behaviour it had before the check.
-        return None
     return {
         "layer": "wiki",
         "original_rank": hit["original_rank"],
@@ -619,9 +618,11 @@ def search_library(library: DiskLibrary, query: str, top_k: int, call, home, adm
 
     ``admission`` is the knowledge network's effectiveness check as ``source_approval`` answers
     it: ``(library_id, source_id, version)`` to whether this live original may serve a search
-    (#552). A source it refuses is left out of the hits and of the references, however the index
-    or a stale ranking names it. None — a library outside any network — admits everything, as
-    searches answered before #472 provided the check.
+    (#552). With the check, a wiki hit serves only when every citation names a released original
+    and at least one reference verifies; a hit that cannot prove this stays out whole — title and
+    snippet included — however the index or a stale ranking names it, and a raw hit of a refused
+    original stays out too. None — a library outside any network — admits everything, as searches
+    answered before #472 provided the check.
     """
     from lore_library.files_index import built_of, collection_names, qmd_reachable
 
@@ -709,7 +710,17 @@ def _search_built(
         hit
         for hit in (
             _map_wiki_hit(
-                hit, library, wiki_id, library_name, library_title, revision, records, cache, found, gate
+                hit,
+                library,
+                wiki_id,
+                library_name,
+                library_title,
+                revision,
+                records,
+                cache,
+                found,
+                gate,
+                strict=admission is not None,
             )
             for hit in wiki_hits
         )

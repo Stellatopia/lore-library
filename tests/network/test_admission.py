@@ -1671,19 +1671,24 @@ def test_search_excludes_pending_original_and_releases_it_on_the_last_vote(netwo
     wiki_id = str(library_object.config().get("wiki_id"))
     wiki_name, raw_name = f"lib-{wiki_id}", f"raw-{wiki_id}"
     fake.results[(wiki_name, "混编")] = [
-        qmd_hit(wiki_name, "references/mixed.md", line=8, start=8, count=2, body="引用k1。引用k2。")
+        qmd_hit(wiki_name, "references/mixed.md", line=8, start=8, count=2, body="引用k1。zephyr42 摘录。")
     ]
     fake.results[(raw_name, "标记")] = [
         qmd_hit(raw_name, later["path"].removeprefix("raw/"), body="zephyr42 appears later."),
         qmd_hit(raw_name, kept["path"].removeprefix("raw/"), body="alpha1 appears here.", score=1),
     ]
 
-    # The stale wiki index still returns the article; its reference to the pending original is
-    # left out, the approved one stays.
+    # The stale wiki index still returns the article, but one citation names a pending original:
+    # the whole hit stays out, its snippet with the pending marker included.
     wiki = search_for(client, library["id"], "混编")
-    assert len(wiki["hits"]) == 1 and wiki["hits"][0]["layer"] == "wiki"
-    assert [ref["path"] for ref in wiki["hits"][0]["source_refs"]] == [kept["path"]]
-    assert all("zephyr42" not in json.dumps(ref) for ref in wiki["hits"][0]["source_refs"])
+    assert wiki["fallback"] is True and wiki["hits"] == []
+    assert "zephyr42" not in json.dumps(wiki)
+    record = json.loads(
+        (client.app.state.settings.runtime_dir / "runs" / f"search-{wiki['run_id']}.json").read_text(
+            encoding="utf-8"
+        )
+    )
+    assert record["retrieval"]["libraries"][0]["wiki"]["hits"] == 0
 
     # The raw fallback: the pending original is not served, the approved one is.
     raw = search_for(client, library["id"])
@@ -1779,7 +1784,18 @@ def test_wiki_hit_citing_only_a_pending_original_is_dropped_without_failing(netw
     wiki_id = str(library_object.config().get("wiki_id"))
     wiki_name, raw_name = f"lib-{wiki_id}", f"raw-{wiki_id}"
     fake.results[(wiki_name, "只引待审")] = [
-        qmd_hit(wiki_name, "references/only-pending.md", line=7, start=7, count=2, body="引用k1。")
+        qmd_hit(
+            wiki_name, "references/only-pending.md", line=7, start=7, count=2, body="引用k1。zephyr42 摘录。"
+        )
+    ]
+    # A page whose citation cannot verify serves nothing either: with the check, a hit without a
+    # verified reference stays out whole.
+    unverifiable = cited_article([later["path"]], ["这句话不在原文里"], title="引而不验")
+    library_object.apply(
+        {"wiki/references/unverified.md": unverifiable.encode("utf-8")}, "compile", "write unverified"
+    )
+    fake.results[(wiki_name, "引而不验")] = [
+        qmd_hit(wiki_name, "references/unverified.md", line=7, start=7, count=2, body="引用k1。")
     ]
     fake.results[(raw_name, "只引待审")] = [
         qmd_hit(raw_name, later["path"].removeprefix("raw/"), body="zephyr42 appears later."),
@@ -1797,6 +1813,10 @@ def test_wiki_hit_citing_only_a_pending_original_is_dropped_without_failing(netw
         )
     )
     assert record["retrieval"]["libraries"][0]["wiki"]["hits"] == 0
+
+    unverifiable_body = search_for(client, library["id"], "引而不验")
+    assert unverifiable_body["hits"] == []
+    assert "zephyr42" not in json.dumps(unverifiable_body)
 
     # The merged search keeps another library's normal hits while this one contributes only
     # what the check releases.
