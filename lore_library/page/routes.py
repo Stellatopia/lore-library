@@ -1886,6 +1886,30 @@ def wiki_review(request, service, library_id, change_id=None, network_id=None):
     return batch, progress, names
 
 
+def wiki_release_states(runtime, review, library_id):
+    """The released commit and, per network, each batch item's judged index state (issue #544).
+
+    The judgement asks the index service, so it is made against the released texts of this
+    batch: an article still holding an earlier version is waiting, never unchanged (rework).
+    A network whose index is unavailable or paused reports that instead of item states; the
+    other networks still report.
+    """
+    batch, progress, _names = review
+    published = batch.get("published")
+    if not published:
+        return None
+    networks = {}
+    if runtime is not None and runtime.index is not None:
+        for member in progress["selected_at"]:
+            try:
+                report = runtime.index.release_states(member, library_id, batch["items"])
+            except NetworkError as error:
+                networks[member] = [{"state": "unavailable", "error": str(error)}]
+                continue
+            networks[member] = report["items"]
+    return {"published": published, "networks": networks}
+
+
 @pages.get("/page/libraries/{library_id}/wiki-changes/{change_id}")
 @pages.get("/page/networks/{network_id}/libraries/{library_id}/wiki-changes/{change_id}")
 async def wiki_review_page(
@@ -1912,12 +1936,33 @@ async def wiki_review_page(
         and selected_at != review[1]["selected_at"][network_id]
     ):
         raise NetworkError("version-changed", "stale library selection")
+    runtime = await run_in_threadpool(network_runtime, request)
+    release = await run_in_threadpool(wiki_release_states, runtime, review, library_id)
     item = None
     if path is not None:
         item = next((item for item in review[0]["items"] if item["path"] == path), None)
         if item is None:
             raise Problem("wiki-not-found")
-    return html(views.wiki_review_page(review, network_id, item))
+    return html(views.wiki_review_page(review, network_id, item, release))
+
+
+@pages.post("/page/networks/{network_id}/wiki-sync")
+async def wiki_sync_page(request: Request, network_id: str):
+    """Retry the release sync of one network; items that already match are never resubmitted."""
+    runtime = await run_in_threadpool(network_runtime, request)
+    if runtime is None:
+        return network_unavailable()
+    if runtime.index is None:
+        return _lightrag_unavailable()
+    form = await form_text(request)
+    library_id = form.get("library_id") or ""
+    change_id = form.get("change_id") or ""
+    await run_in_threadpool(runtime.service.get_network, network_id)
+    try:
+        await run_in_threadpool(runtime.index.sync_wiki_release, network_id, library_id)
+    except NetworkError as error:
+        return network_problem_response(error)
+    return RedirectResponse(f"/page/libraries/{library_id}/wiki-changes/{change_id}", status_code=303)
 
 
 @pages.get("/page/networks/{network_id}")

@@ -402,6 +402,7 @@
   "tests/network/test_home.py",
   "tests/network/test_pages.py",
   "tests/network/test_wiki_preview.py",
+  "tests/network/test_wiki_sync.py",
 ]
 
 # -- browser scenario -------------------------------------------------------------
@@ -523,6 +524,7 @@
   "tests/network/test_wiki_votes.py",
   "tests/network/test_wiki_preview.py",
   "tests/network/test_wiki_publish.py",
+  "tests/network/test_wiki_sync.py",
   "tests/network/test_membership.py",
   "tests/network/test_admission.py",
   "tests/network/test_concurrent_approval.py",

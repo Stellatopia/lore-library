@@ -36,6 +36,7 @@ that merely selects and maps that library may remove its ordinary association.
 
 from contextlib import ExitStack, contextmanager
 from datetime import UTC
+from logging import getLogger
 from uuid import UUID, uuid4
 
 import psycopg
@@ -46,6 +47,7 @@ from lore_library.config import connect_database
 from lore_library.files_compile import release_changes
 from lore_library.files_relations import RELATIONS_FILE, relations_bytes
 from lore_library.library_disk import LibraryError
+from lore_library.network.lightrag import LightRAGError
 from lore_library.wiki_candidates import WikiCandidates, active_source
 
 MAPPING_COLUMNS = (
@@ -853,7 +855,10 @@ class NetworkService:
         record without publishing again; a failed call can be retried the same way, and one whose
         commit outcome stayed unknown must be settled against the Git history first. Without
         ``selected_at`` the current memberships are the ones judged; the search index and the
-        network rebuilds stay out of this call.
+        manual rebuilds stay out of this call. Once the release commit stands, each network that
+        approved it receives exactly one incremental sync, run after the transaction and isolated
+        per network: a failure is reported on the result under ``sync`` and retried per network,
+        and it never fails the publication itself (issue #544).
         """
         library_id = _library_id(library_id)
         library = self.libraries.get(library_id)
@@ -869,10 +874,11 @@ class NetworkService:
                     )
                 except OSError:
                     pass  # the records stay as they are; the result is still the commit
-                return _published_result(library_id, change_id, batch)
+                # A repeat never syncs again: the first call already did, per network once.
+                return dict(_published_result(library_id, change_id, batch), sync=None)
             repaired = _repair_release_record(store, library, batch, change_id)
             if repaired is not None:
-                return _published_result(library_id, change_id, repaired)
+                return dict(_published_result(library_id, change_id, repaired), sync=None)
             if selected_at is None:
                 selected_at = members
             if not batch or not members or members != selected_at:
@@ -899,7 +905,31 @@ class NetworkService:
             except OSError:
                 # The commit stands on its own; a later call repairs the record from the history.
                 saved = dict(batch, published={"commit": commit, "revision": revision})
-            return _published_result(library_id, change_id, saved)
+            published = _published_result(library_id, change_id, saved)
+        # Past the membership lock and the database transaction, so no remote call can ever run
+        # inside them: the release commit stands on its own, and each network that approved the
+        # release receives exactly one incremental sync, isolated from the others (issue #544).
+        published["sync"] = self._sync_release(saved)
+        return published
+
+    def _sync_release(self, saved):
+        """One incremental sync per approving network; a failure is reported, never raised.
+
+        The sync runs after the publication transaction and outside the membership lock. A
+        network whose index is not configured or whose sync fails is named on the result; the
+        page retry per network resumes exactly what failed.
+        """
+        index = getattr(self, "index", None)
+        if index is None:
+            return None
+        results = {}
+        for network in sorted(saved.get("approvals") or {}):
+            try:
+                results[network] = index.sync_wiki_release(network, saved["library_id"])
+            except (LightRAGError, NetworkError, LibraryError, psycopg.Error) as error:
+                getLogger(__name__).warning("Release sync failed for network %s: %s", network, error)
+                results[network] = {"state": "failed", "error": str(error), "items": []}
+        return results
 
     def reject(self, network_id, library_id, source_id, version, reason):
         """Reject the source ``source_id`` of a selected library at ``version`` with a reason.

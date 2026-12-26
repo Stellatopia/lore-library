@@ -1273,7 +1273,7 @@ def _article_version(item):
     return sha256(item["text"].encode()).hexdigest() if item["text"] is not None else item["base_sha256"]
 
 
-def wiki_batch_section(review, network_id=None):
+def wiki_batch_section(review, network_id=None, release=None):
     batch, progress, names = review
     since = progress["selected_at"].get(network_id)
     url = _wiki_review_url(batch, network_id, since)
@@ -1281,6 +1281,7 @@ def wiki_batch_section(review, network_id=None):
         '<section class="wiki-batch">',
         f"<h3>{_link('Wiki 变更批次 ' + batch['change_id'], url)}</h3>",
         _wiki_progress(progress, names),
+        _wiki_release_states(batch, progress, names, release),
         f"<details><summary>变更清单（{len(batch['items'])} 篇）</summary><ul>",
     ]
     for item in batch["items"]:
@@ -1291,6 +1292,64 @@ def wiki_batch_section(review, network_id=None):
         )
     parts.append("</ul></details>")
     return "".join(parts) + "</section>"
+
+
+def _wiki_release_states(batch, progress, names, release):
+    """Per network: the released commit and, item by item, the network's index state (issue #544).
+
+    The item states come from the index service's judgement against the released texts: an
+    entry that still holds an earlier version reads as waiting, never as indexed (rework).
+    """
+    if not release:
+        return ""
+    states = {
+        "unchanged": "未变化 · 已索引",
+        "waiting": "待同步",
+        "pending": "同步中",
+        "waiting-removal": "待移除",
+        "removed": "已移除",
+        "failed": "同步失败",
+        "missing": "待同步",
+        "unavailable": "索引不可用",
+    }
+    actions = {"create": "新增", "update": "改写", "remove": "移除"}
+    parts = []
+    for member, items in release["networks"].items():
+        parts.append("<div class='wiki-release'>")
+        parts.append(
+            "<p>已发布 · 提交 <code>"
+            + escape(str(release["published"]["commit"]))
+            + "</code> · "
+            + escape(names.get(member, member))
+            + "</p><ul>"
+        )
+        if not items:
+            parts.append("<li>索引未配置，无法呈现同步状态</li>")
+        for entry in items:
+            if entry["state"] == "unavailable":
+                parts.append(f"<li>{escape(entry.get('error') or '索引不可用')}</li>")
+                continue
+            label = escape(entry["path"])
+            if entry["state"] == "failed":
+                text = states["failed"] + "：" + escape(entry.get("error") or "")
+            else:
+                text = states[entry["state"]]
+            parts.append(f"<li>{escape(actions[entry['action']])} · {label}：{text}</li>")
+        parts.append("</ul>")
+        parts.append(
+            "<form method='post' action='"
+            + escape(f"/page/networks/{member}/wiki-sync")
+            + "'>"
+            + "<input type='hidden' name='library_id' value='"
+            + escape(batch["library_id"])
+            + "'>"
+            + "<input type='hidden' name='change_id' value='"
+            + escape(batch["change_id"])
+            + "'>"
+            + "<button type='submit'>重试未完成的同步</button></form>"
+        )
+        parts.append("</div>")
+    return "".join(parts)
 
 
 def _wiki_article_snapshot(path, text):
@@ -1316,10 +1375,10 @@ def _wiki_article_snapshot(path, text):
     )
 
 
-def wiki_review_page(review, network_id, item):
+def wiki_review_page(review, network_id, item, release=None):
     batch, progress, names = review
     if item is None:
-        return document("Wiki 整批预览", wiki_batch_section(review, network_id))
+        return document("Wiki 整批预览", wiki_batch_section(review, network_id, release))
     path = item["path"]
     return document(
         "Wiki 文章预览",
@@ -1331,6 +1390,7 @@ def wiki_review_page(review, network_id, item):
                 ),
                 f"<p>批次版本：{escape(batch['change_id'])} · {_WIKI_ACTION[item['action']]}</p>",
                 _wiki_progress(progress, names),
+                _wiki_release_states(batch, progress, names, release),
                 f"<h2>编译时的已发布版本</h2><code>{escape(item['base_sha256'] or '无')}</code>",
                 _wiki_article_snapshot(path, item["before"]),
                 "<h2>候选版本</h2>",
