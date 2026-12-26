@@ -29,6 +29,8 @@ urn:lorelibrary:problem:<kind>
 | `invalid-source-file` | 422 | 涉及的 raw 文件读不出合法内容（`Invalid source file`） | 文件 front matter 不能解析、记录的 `lore_line_count` 与正文实际行数不符、PDF/HTML 位置映射文件读不出或已过期；`verify` 的路径落在 `raw/` 下但不构成合法文件路径时也属于这一类。`GET .../sources/{source_id}`、`GET .../content`、`PATCH .../sources/{source_id}`、`resolve`、`verify`、`expire`、`reinstate`、`remove` 会因此返回 422。`listSources` 不失败，读不出的文件被跳过并写进 `warnings`。PDF/HTML 原件与记录 sha256 不符属于 500 `source-integrity-failure`，不是这一项。 |
 | `invalid-source-state` | 409 | 来源当前状态不允许这次版本操作（`Invalid source state`） | `expire` 的来源不是 `current`；`expire` 的 `replaced_by` 指向的来源不是 `current`；`reinstate` 的来源已经是 `current`。`detail` 写来源当前的 `status`。 |
 | `remove-blocked` | 409 | 删除来源被引用它的文章阻塞（`Remove blocked`） | `POST .../sources/{source_id}/remove` 时，引用该来源的文章有改写不了或解析不了的，或改写后引用核对比改写前多出失败项；整个删除不提交。`detail` 列出阻塞的文章和原因。 |
+| `library-referenced` | 409 | 库仍被知识网引用，归档被拒（`Library still referenced by a knowledge network`） | `POST .../archive`（JSON 与页面共用入口）在配置了知识网时复核当前引用：仍被普通关联的知识网引用时返回 409，不隐式解绑，`detail` 列出需要先解除关联的知识网。 |
+| `default-upload-library` | 409 | 库是知识网的默认上传库，归档被拒（`Default upload library of a knowledge network`） | 同一归档入口复核到默认上传库绑定时返回 409；所属网存续期间不能解绑或归档，`detail` 写明所在知识网并提示保留原库。所属网删除后按普通规则处理。 |
 | `wiki-not-found` | 404 | 按名字找不到 Wiki 文章（`Wiki article not found`） | `GET /v1/libraries/{id}/wiki/{filename}` 的 `filename`（`.md` 可省）不在三个文章目录里；`postgres` 存储读取单篇文章找不到时也用它。 |
 | `run-not-found` | 404 | 找不到运行记录（`Run not found`） | `GET /v1/runs/{run_id}` 在运行目录下没有该 id 的处理记录：运行未正常结束没有记录，或旧记录已被清理。 |
 | `revision-not-found` | 404 | 历史接口找不到该 revision 或提交（`Revision not found`） | `GET /v1/libraries/{id}/history/{revision}` 的 `revision` 不在该库 revision 范围内，或按十六进制提交 id 解析不到一次提交。`detail` 写明 revision 和路径。 |

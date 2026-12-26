@@ -25,6 +25,18 @@ from lore_library.config import FILES
 NETWORKS = "/v1/networks"
 NETWORK_DATABASE_VARIABLE = "LORE_LIBRARY_NETWORK_DATABASE_URL"
 PROBLEM = "application/problem+json"
+MIGRATIONS = [
+    "0001_network",
+    "0002_network_index",
+    "0003_network_default_upload",
+    "0004_network_source_pending",
+    "0005_network_source_joined_via",
+    "0006_network_source_approval",
+    "0007_network_index_cleanup",
+    "0008_network_source_rejection",
+    "0009_incremental_submission",
+    "0011_reinstated_admission",
+]
 
 
 class TemporaryDatabase:
@@ -120,7 +132,7 @@ def problem(response):
 
 
 def test_create_list_and_get_share_one_network_with_the_page(tmp_path, monkeypatch, network_db):
-    assert network_db.migrate() == ["0001_network", "0002_network_index"]
+    assert network_db.migrate() == MIGRATIONS
     configured(monkeypatch, network_db)
     with service_at(tmp_path / "libraries", tmp_path / "runtime") as client:
         assert not client.cookies  # no page cookie is needed
@@ -146,7 +158,7 @@ def test_create_list_and_get_share_one_network_with_the_page(tmp_path, monkeypat
 
 
 def test_same_name_retry_returns_the_existing_network(tmp_path, monkeypatch, network_db):
-    assert network_db.migrate() == ["0001_network", "0002_network_index"]
+    assert network_db.migrate() == MIGRATIONS
     configured(monkeypatch, network_db)
     with service_at(tmp_path / "libraries", tmp_path / "runtime") as client:
         first = client.post(NETWORKS, json={"name": "  synthetic-net  "})
@@ -159,7 +171,7 @@ def test_same_name_retry_returns_the_existing_network(tmp_path, monkeypatch, net
 
 
 def test_unknown_and_malformed_ids_are_refused_distinctly(tmp_path, monkeypatch, network_db):
-    assert network_db.migrate() == ["0001_network", "0002_network_index"]
+    assert network_db.migrate() == MIGRATIONS
     configured(monkeypatch, network_db)
     missing = uuid4()
     with service_at(tmp_path / "libraries", tmp_path / "runtime") as client:
@@ -176,7 +188,7 @@ def test_unknown_and_malformed_ids_are_refused_distinctly(tmp_path, monkeypatch,
 
 
 def test_invalid_names_and_bodies_create_nothing(tmp_path, monkeypatch, network_db):
-    assert network_db.migrate() == ["0001_network", "0002_network_index"]
+    assert network_db.migrate() == MIGRATIONS
     configured(monkeypatch, network_db)
     with service_at(tmp_path / "libraries", tmp_path / "runtime") as client:
         for body in (
@@ -223,7 +235,7 @@ def test_unconfigured_storage_is_answered_without_configuration_details(tmp_path
 
 
 def test_responses_do_not_leak_paths_configuration_or_database_errors(tmp_path, monkeypatch, network_db):
-    assert network_db.migrate() == ["0001_network", "0002_network_index"]
+    assert network_db.migrate() == MIGRATIONS
     configured(monkeypatch, network_db)
     with service_at(tmp_path / "libraries", tmp_path / "runtime") as client:
         created = client.post(NETWORKS, json={"name": "leak-check"})

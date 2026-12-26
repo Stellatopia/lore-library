@@ -109,19 +109,27 @@ def _sources(documents):
     ]
 
 
-def assemble_graph(documents, mappings, payload):
+def assemble_graph(documents, mappings, payload, verify=None):
     """The displayable nodes, edges and adjacency of one LightRAG graph response.
 
     ``documents`` are the documents of the current build (``NetworkIndexService.status``),
     ``mappings`` the approved source mappings and ``payload`` what ``LightRAGClient.graph_data``
-    returned. Only items with a current, approved provenance survive.
+    returned. Only items with a current, approved provenance survive. ``verify`` is an optional
+    ``file_source -> bool`` live check against the personal library (issue #533): a document the
+    library no longer backs fails like one outside the build, and the whole node or edge naming
+    it is dropped, mixed description included.
     """
     by_file_source, by_document_id = _current_documents(documents)
 
     def provenance(properties):
         documents = _documents_of(properties, by_file_source, by_document_id)
-        if not documents or not all(_approved_source(mappings, document) for document in documents):
+        if not documents:
             return []
+        for document in documents:
+            if not _approved_source(mappings, document):
+                return []
+            if verify is not None and not verify(document["file_source"]):
+                return []
         return documents
 
     nodes = []

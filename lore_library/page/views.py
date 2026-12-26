@@ -697,7 +697,16 @@ def citation_table(rows):
     )
 
 
-def sources_page(library_id, items, warnings=(), unreadable_count=0):
+def rejection_notice(decision):
+    return (
+        '<div class="source-rejection"><strong>已拒绝</strong>'
+        f"<p>拒绝知识网：{escape(decision['network'])}</p>"
+        f"<p>拒绝原因：{escape(decision['reason'])}</p>"
+        "<p>如需提交不同内容，请作为新文件上传。</p></div>"
+    )
+
+
+def sources_page(library_id, items, warnings=(), unreadable_count=0, *, rejections=None):
     """The list of the sources of a library: one row per source, the title linked to its page.
 
     ``items`` are the records of ``library.sources()``. ``warnings`` are the paths the library
@@ -739,9 +748,11 @@ def sources_page(library_id, items, warnings=(), unreadable_count=0):
                     f"/page/libraries/{escape(library_id)}/sources/{escape(record['source_id'])}/original",
                     css="download",
                 )
+            decision = (rejections or {}).get(record.get("source_id"))
+            notice = rejection_notice(decision) if decision else ""
             rows.append(
                 '<tr class="source-row">'
-                f'<td class="source-title">{_link(title, view_url(library_id, path))}</td>'
+                f'<td class="source-title">{_link(title, view_url(library_id, path))}{notice}</td>'
                 f'<td class="source-filename">{escape(filename)}</td>'
                 f'<td class="source-type">{escape(record["type"])}</td>'
                 f'<td class="source-ingested">{escape(record["ingested"])}</td>'
@@ -1534,6 +1545,49 @@ def adopt_confirm_page(name):
 # -- knowledge networks (issue #359) -------------------------------------------------------
 
 
+JOINED_VIA_TEXT = {"direct-upload": "本网直接上传", "library": "从已有库加入"}
+
+
+def _network_source_details(mapping, labels, prefix):
+    """How one source joined this network, which library holds its original, its file and version."""
+    library_id = mapping["library_id"]
+    library_label = labels.get(library_id, library_id)
+    path = mapping["path"]
+    title = mapping.get("title") or path
+    filename = mapping.get("filename") or path.rsplit("/", 1)[-1]
+    via = mapping.get("joined_via")
+    via_css = via if via in JOINED_VIA_TEXT else "unknown"
+    via_text = JOINED_VIA_TEXT.get(via, via or "未知")
+    view_href = view_url(library_id, path)
+    locate = _link("查看原文", view_href, css="source-locate")
+    if isinstance(filename, str) and filename.lower().endswith(".pdf"):
+        original_href = (
+            f"/page/libraries/{escape(library_id)}/sources/{escape(mapping['source_id'])}/original"
+        )
+        locate += "　" + _link("下载原件", original_href, css="download")
+    progress_text = ""
+    if progress := mapping.get("vote_progress"):
+        waiting = progress["waiting"]
+        total = progress["total"]
+        pending_names = "、".join(escape(name) for name in waiting)
+        progress_text = f'<p class="vote-progress">已批准 {total - len(waiting)}/{total}'
+        if waiting:
+            progress_text += f" · 待批知识网 {pending_names}"
+        progress_text += "</p>"
+    return (
+        f"<h3>{_link(title, view_href)}</h3>\n"
+        f'<p class="{prefix}-path source-path">{escape(path)}</p>\n'
+        f'<p class="{prefix}-file source-file">文件：{escape(filename)}</p>\n'
+        f'<p class="{prefix}-library source-library">实际库：'
+        f"{_link(library_label, f'/page/libraries/{escape(library_id)}')}</p>\n"
+        f'<p class="{prefix}-origin source-origin joined-via-{via_css}">'
+        f"加入方式：{escape(via_text)}</p>\n"
+        f'<p class="{prefix}-version source-version">来源版本 {escape(mapping["version"])}</p>\n'
+        f'<p class="{prefix}-locate source-locate">原文定位：{locate}</p>'
+        f"{progress_text}"
+    )
+
+
 def _network_source_links(sources, labels):
     """The links of the provenance of a graph node or relation, back to the original library."""
     links = []
@@ -1635,6 +1689,116 @@ def _network_index_summary(status, index_error=None):
     return "\n".join(lines)
 
 
+def _network_upload_feedback(feedback):
+    if not feedback:
+        return ""
+    link = _link(f"打开个人库：{feedback['label']}", f"/page/libraries/{feedback['library_id']}")
+    if feedback["status"] == "approved":
+        text = f"文件已在库中（未重复写入），且本知识网已批准；本次没有新建待审项。{link}"
+    elif feedback["status"] == "rejected":
+        text = f"文件已在库中（未重复写入），该来源已被知识网拒绝，不再进入待审或索引。{link}"
+    elif feedback["saved"]:
+        text = (
+            "上传成功：文件已保存到上传库并登记为待审，当前尚不可检索；批准后才会计入索引，"
+            f"所有关联知识网批准后自动增量更新。{link}"
+        )
+    else:
+        text = f"文件已在库中（未重复写入），待审项已存在，当前尚不可检索。{link}"
+    return f'<p class="notice network-upload-feedback">{text}</p>'
+
+
+def _network_upload_section(base, feedback):
+    options = "".join(f'<option value="{escape(kind)}">{escape(kind)}</option>' for kind in RAW_TYPES)
+    return (
+        '<section class="network-upload" id="network-upload">\n<h2>上传来源</h2>\n'
+        f"{_network_upload_feedback(feedback)}\n"
+        f'<form method="post" action="{base}/upload" enctype="multipart/form-data" '
+        'data-waiting="#network-upload-waiting">\n'
+        '<input type="file" name="file" required>\n'
+        '<label>目录 <select name="type">\n'
+        '<option value="">按扩展名自动</option>\n'
+        f"{options}\n</select></label>\n"
+        '<label>有效期从 <input type="date" name="valid_from"></label>\n'
+        '<label>有效期到（含当天） <input type="date" name="valid_until"></label>\n'
+        '<label>原因 <input type="text" name="reason" maxlength="500"></label>\n'
+        '<button type="submit">上传</button>\n'
+        '<span id="network-upload-waiting" class="waiting"></span>\n'
+        '<p class="form-note">文件保存到本知识网的上传库（首次有效上传时创建并绑定，不由客户端'
+        "指定库）；上传成功后只登记待审，当前尚不可检索，所有关联知识网批准后才会自动更新索引。"
+        "</p>\n"
+        "</form>\n</section>"
+    )
+
+
+def network_remove_confirm_page(network, library_id, label):
+    """The confirmation of removing one ordinary associated library (issue #465): what happens
+    to the network, the originals and the other networks, the confirm form and the way back."""
+    base = f"/page/networks/{escape(network['id'])}"
+    content = (
+        f"<h1>解除关联：{escape(label)}</h1>\n"
+        f'<p class="network-id">知识网：{_link(network["name"], base)}</p>\n'
+        '<section class="remove-confirm">\n'
+        '<ul class="remove-warning">\n'
+        "<li>这个库不再出现在本知识网，本网索引里它的副本会被逐项清理。</li>\n"
+        "<li>不会删除个人库里的原件，也不影响其他知识网对这个库的关联。</li>\n"
+        "</ul>\n"
+        f'<form method="post" action="{base}/libraries/{escape(library_id)}/remove" class="form" '
+        'data-waiting="#network-remove-waiting">\n'
+        '<label><input type="checkbox" name="confirm" value="yes" required> '
+        "我确认解除这个库与本网的关联</label>\n"
+        '<button type="submit">确认解除关联</button>\n'
+        '<span id="network-remove-waiting" class="waiting"></span>\n'
+        "</form>\n"
+        f'<p class="back-row">{_link("取消，回到知识网", base)}</p>\n'
+        "</section>"
+    )
+    return document(f"解除关联：{label}", content)
+
+
+def _network_removed_section(base, feedback):
+    """The cleanup outcome of a removed library: per-item state, durations and a retry form."""
+    if feedback is None:
+        return ""
+    label = feedback["label"]
+    if feedback.get("outcome") == "none" and not feedback["documents"]:
+        return (
+            '<section class="network-removed">\n<h2>解除关联</h2>\n'
+            f'<p class="empty">{escape(label)} 不在本网络的关联里，没有改动。</p>\n</section>'
+        )
+    documents = feedback["documents"]
+    if not documents:
+        return ""
+    deleted = [one for one in documents if one["deleted_at"] is not None]
+    failed = [one for one in documents if one["deleted_at"] is None and one["cleanup_error"]]
+    waiting = [one for one in documents if one["deleted_at"] is None and not one["cleanup_error"]]
+    elapsed = sum(one["cleanup_ms"] or 0 for one in deleted)
+    lines = [
+        f'<p class="removed-summary">索引副本清理：已清理 {escape(len(deleted))}/'
+        f"{escape(len(documents))}，耗时合计 {escape(elapsed)} ms。</p>"
+    ]
+    for one in failed:
+        lines.append(
+            '<p class="removed-failed">清理失败：'
+            f"{escape(one['path'])}（{escape(one['cleanup_error'])}，"
+            f"{escape(one['cleanup_ms'])} ms）</p>"
+        )
+    if waiting:
+        lines.append(f'<p class="removed-waiting">还有 {escape(len(waiting))} 项待清理。</p>')
+    if failed or waiting:
+        lines.append(
+            f'<form method="post" action="{base}/cleanup" class="form">\n'
+            f'<input type="hidden" name="library_id" value="{escape(feedback["library_id"])}">\n'
+            '<button type="submit">重试未清理的项</button>\n'
+            "</form>"
+        )
+    else:
+        lines.append('<p class="removed-done">清理完成，本网的检索不会再出现它的内容。</p>')
+    return (
+        '<section class="network-removed">\n<h2>已解除关联：'
+        f"{escape(label)}</h2>\n" + "\n".join(lines) + "\n</section>"
+    )
+
+
 def network_page(
     network,
     labels,
@@ -1643,7 +1807,10 @@ def network_page(
     pending,
     status,
     *,
+    approved=(),
     index_error=None,
+    upload_feedback=None,
+    remove_feedback=None,
 ):
     """The management page of one knowledge network: its libraries, pending sources, the index
     state and the form that goes to the home page to search this network."""
@@ -1661,11 +1828,24 @@ def network_page(
     )
     library_rows = []
     for library in selected:
+        if library.get("is_default"):
+            default_badge = (
+                ' <span class="badge default-upload">默认上传库</span>'
+                ' <span class="default-upload-fixed">默认上传库，不能解除关联</span>'
+            )
+            remove_entry = ""
+        else:
+            default_badge = ""
+            remove_entry = (
+                f' <a class="library-remove" href="{base}/libraries/'
+                f'{escape(library["library_id"])}/remove">解除关联</a>'
+            )
         library_rows.append(
             '<li class="network-library">'
             f'<span class="library-title">{escape(library["label"])}</span> '
             f'<span class="badge approved">已批准 {escape(library["approved"])} 篇</span> '
             f'<span class="badge pending">待审 {escape(library["pending"])} 篇</span>'
+            f"{default_badge}{remove_entry}"
             "</li>"
         )
     libraries_listing = (
@@ -1673,6 +1853,15 @@ def network_page(
         if not library_rows
         else '<ul class="network-libraries">\n' + "\n".join(library_rows) + "\n</ul>"
     )
+    default_library = next((library for library in selected if library.get("is_default")), None)
+    if default_library is None:
+        default_line = '<p class="default-upload-library empty">本网络还没有默认上传库。</p>'
+    else:
+        href = f"/page/libraries/{escape(default_library['library_id'])}"
+        default_line = (
+            '<p class="default-upload-library">本网络的默认上传库：'
+            f"{_link(default_library['label'], href)}</p>"
+        )
     if choices:
         options = "\n".join(
             f'<option value="{escape(choice["id"])}">'
@@ -1699,21 +1888,25 @@ def network_page(
     )
     pending_rows = []
     for mapping in pending:
-        pending_rows.append(
-            '<li class="pending-source">'
-            f"<h3>{escape(mapping.get('title') or mapping['path'])}</h3>"
-            f'<p class="pending-path">{escape(mapping["path"])}</p>'
-            '<p class="pending-library">'
-            f"{escape(labels.get(mapping['library_id'], mapping['library_id']))}</p>"
-            f'<p class="pending-summary">{escape(mapping.get("summary") or "（没有摘要）")}</p>'
-            f'<p class="pending-version">来源版本 {escape(mapping["version"])}</p>'
-            f'<form method="post" action="{base}/approve" class="form">\n'
+        fields = (
             f'<input type="hidden" name="library_id" value="{escape(mapping["library_id"])}">\n'
             f'<input type="hidden" name="source_id" value="{escape(mapping["source_id"])}">\n'
             f'<input type="hidden" name="version" value="{escape(mapping["version"])}">\n'
+        )
+        pending_rows.append(
+            '<li class="pending-source">'
+            f"{_network_source_details(mapping, labels, 'pending')}\n"
+            f'<p class="pending-summary">{escape(mapping.get("summary") or "（没有摘要）")}</p>\n'
+            f'<form method="post" action="{base}/approve" class="form">\n'
+            f"{fields}"
             '<button type="submit">批准</button>\n'
             "</form>"
-            "</li>"
+            '<details class="source-reject"><summary>拒绝此资料</summary>'
+            f'<form method="post" action="{base}/reject" class="form">{fields}'
+            '<label>拒绝原因 <textarea name="reason" maxlength="1000" required></textarea></label>'
+            "<p>拒绝后，此资料在所有关联知识网的审批都会结束。个人库保留原件和原因。</p>"
+            f'<button type="submit">确认拒绝</button>　{_link("取消", base)}'
+            "</form></details></li>"
         )
     pending_section = (
         f'<section class="network-pending">\n<h2>待审来源（{len(pending)}）</h2>\n'
@@ -1721,6 +1914,39 @@ def network_page(
             '<p class="empty">没有待审来源。</p>'
             if not pending_rows
             else '<ul class="pending-list">\n' + "\n".join(pending_rows) + "\n</ul>"
+        )
+        + "\n</section>"
+    )
+    update_labels = {
+        "pending_votes": "本网已批准，等待其他知识网批准",
+        "waiting": "全部已批准，待入索引",
+        "processing": "全部已批准，原文索引处理中",
+        "indexed": "原文已入索引，可查询。关联 Wiki 和关系的更新结果尚未单独记录。",
+        "failed": "全部已批准，原文索引更新失败",
+    }
+    approved_rows = []
+    for mapping in approved:
+        details = _network_source_details(mapping, labels, "approved")
+        state = mapping.get("index_update")
+        if state:
+            details += f'<p class="source-index-state">{update_labels[state]}</p>'
+            if state == "failed" and (error := mapping.get("index_error")):
+                details += f'<p class="error source-index-error">失败原因：{escape(error)}</p>'
+            if state in ("waiting", "processing", "failed") and index_error is None:
+                details += (
+                    f'<form method="post" action="{base}/retry-source" class="form">'
+                    f'<input type="hidden" name="library_id" value="{escape(mapping["library_id"])}">'
+                    f'<input type="hidden" name="source_id" value="{escape(mapping["source_id"])}">'
+                    f'<input type="hidden" name="version" value="{escape(mapping["version"])}">'
+                    '<button type="submit">重试此项索引</button></form>'
+                )
+        approved_rows.append(f'<li class="approved-source">{details}</li>')
+    approved_section = (
+        f'<section class="network-approved">\n<h2>已批准来源（{len(approved_rows)}）</h2>\n'
+        + (
+            '<p class="empty">没有已批准来源。</p>'
+            if not approved_rows
+            else '<ul class="approved-list">\n' + "\n".join(approved_rows) + "\n</ul>"
         )
         + "\n</section>"
     )
@@ -1740,8 +1966,11 @@ def network_page(
         f"{_link('查看图谱', f'{base}/graph')}</p>\n"
         f"{search}\n"
         '<section class="network-libraries-section">\n<h2>关联库</h2>\n'
-        f"{libraries_listing}\n{add_library}\n{refresh}\n</section>\n"
+        f"{libraries_listing}\n{default_line}\n{add_library}\n{refresh}\n</section>\n"
+        f"{_network_upload_section(base, upload_feedback)}\n"
+        f"{_network_removed_section(base, remove_feedback)}\n"
         f"{pending_section}\n"
+        f"{approved_section}\n"
         '<section class="network-index">\n<h2>索引更新</h2>\n'
         f"{_network_index_summary(status, index_error)}\n{rebuild}\n</section>"
     )

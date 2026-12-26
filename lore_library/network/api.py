@@ -17,17 +17,16 @@ from lore_library.problems import Problem
 COLLECTION = "/v1/networks"
 ITEM = COLLECTION + "/{network_id}"
 UNAVAILABLE_DETAIL = "knowledge network storage is not configured"
-KINDS = {"invalid-input": "invalid-input", "network-not-found": "network-not-found"}
+KINDS = {"invalid-input", "network-not-found", "default-upload-library", "library-referenced"}
 
 networks_router = APIRouter()
 
 
 async def network_problem(request, error):
     """The public problem for a ``NetworkError`` the three network routes may raise."""
-    kind = KINDS.get(error.reason)
-    if kind is None:
+    if error.reason not in KINDS:
         return Problem("persistence-unavailable").response()
-    return Problem(kind, detail=str(error)).response()
+    return Problem(error.reason, detail=str(error)).response()
 
 
 async def database_problem(request, error):

@@ -29,6 +29,7 @@ from lore_library.network.lightrag import LightRAGClient
 from lore_library.network.page_runtime import NetworkRuntime
 from lore_library.network.rebuild import NetworkIndexService, file_source
 from lore_library.network.service import NetworkService
+from lore_library.sources import MAX_BYTES
 
 COLLECTION = "/v1/libraries"
 OCTET = {"Content-Type": "application/octet-stream"}
@@ -234,12 +235,23 @@ def publish_graph_from_docs(fake):
 
 
 def test_network_page_builds_selects_approves_rebuilds_and_a_new_client_reads_the_same(tmp_path, network_db):
-    assert network_db.migrate() == ["0001_network", "0002_network_index"]
+    assert network_db.migrate() == [
+        "0001_network",
+        "0002_network_index",
+        "0003_network_default_upload",
+        "0004_network_source_pending",
+        "0005_network_source_joined_via",
+        "0006_network_source_approval",
+        "0007_network_index_cleanup",
+        "0008_network_source_rejection",
+        "0009_incremental_submission",
+        "0011_reinstated_admission",
+    ]
     fake = FakeLightRAG().start()
     root, runtime = tmp_path / "libraries", tmp_path / "runtime"
     try:
         with files_service(root, runtime) as client:
-            service, _index = attach_network(client, network_db, fake)
+            service, index = attach_network(client, network_db, fake)
             library_a = create_library(client, "personal-a", "个人库甲")
             library_b = create_library(client, "personal-b", "个人库乙")
             first_a = upload(client, library_a["id"], "alpha.md", "# Alpha\n\nalpha-token-one is here.\n")
@@ -279,17 +291,23 @@ def test_network_page_builds_selects_approves_rebuilds_and_a_new_client_reads_th
                 first_b["id"],
             }
 
-            # Rebuild the first time with the page form.
+            # Both libraries already share the automatically created first generation.
+            assert index.status(network_id)["generation"] == 1
+            assert len(fake.docs) == 2
+            # The explicit form creates the next generation.
             action, _form = form_of(page.text, f"/page/networks/{network_id}/rebuild")
             rebuilt = post(client, action, follow_redirects=False)
             assert rebuilt.status_code == 303, rebuilt.text
             page = client.get(network_url)
             assert "索引已就绪" in page.text
+            assert index.status(network_id)["generation"] == 2
             assert len(fake.docs) == 2
 
             # A later source in a selected library stays pending until approved in the page.
             second_a = upload(client, library_a["id"], "gamma.md", "# Gamma\n\ngamma-token-two is here.\n")
-            assert service.locate(network_id, library_a["id"], source_id=second_a["id"]) is None
+            assert service.locate(network_id, library_a["id"], source_id=second_a["id"])["status"] == (
+                "pending"
+            )
             action, _form = form_of(page.text, f"/page/networks/{network_id}/refresh")
             refreshed = post(client, action, follow_redirects=False)
             assert refreshed.status_code == 303, refreshed.text
@@ -387,7 +405,7 @@ def test_network_page_builds_selects_approves_rebuilds_and_a_new_client_reads_th
                 first_b["id"],
                 second_a["id"],
             }
-            assert index.status(network_id)["generation"] == 3
+            assert index.status(network_id)["generation"] == 4
             graph = client.get(f"{network_url}/graph")
             assert "gamma-token-two" in graph.text and "alpha-token-one" in graph.text
     finally:
@@ -398,7 +416,18 @@ def test_network_page_builds_selects_approves_rebuilds_and_a_new_client_reads_th
 
 
 def test_graph_page_limits_expands_links_back_and_distinguishes_the_states(tmp_path, network_db):
-    assert network_db.migrate() == ["0001_network", "0002_network_index"]
+    assert network_db.migrate() == [
+        "0001_network",
+        "0002_network_index",
+        "0003_network_default_upload",
+        "0004_network_source_pending",
+        "0005_network_source_joined_via",
+        "0006_network_source_approval",
+        "0007_network_index_cleanup",
+        "0008_network_source_rejection",
+        "0009_incremental_submission",
+        "0011_reinstated_admission",
+    ]
     fake = FakeLightRAG().start()
     root, runtime = tmp_path / "libraries", tmp_path / "runtime"
     try:
@@ -665,7 +694,18 @@ def test_graph_page_limits_expands_links_back_and_distinguishes_the_states(tmp_p
 
 
 def test_network_pages_refuse_bad_input_and_cross_origin_requests(tmp_path, network_db):
-    assert network_db.migrate() == ["0001_network", "0002_network_index"]
+    assert network_db.migrate() == [
+        "0001_network",
+        "0002_network_index",
+        "0003_network_default_upload",
+        "0004_network_source_pending",
+        "0005_network_source_joined_via",
+        "0006_network_source_approval",
+        "0007_network_index_cleanup",
+        "0008_network_source_rejection",
+        "0009_incremental_submission",
+        "0011_reinstated_admission",
+    ]
     fake = FakeLightRAG().start()
     root, runtime = tmp_path / "libraries", tmp_path / "runtime"
     try:
@@ -731,11 +771,194 @@ def test_network_pages_refuse_bad_input_and_cross_origin_requests(tmp_path, netw
         fake.close()
 
 
-# -- graph display: entity type labels and LightRAG's <SEP> text -------------------------
+# -- acceptance: removing a whole library from the management page (issue #465) ----------
+
+
+def test_network_page_removes_ordinary_library_protects_default_and_shows_cleanup(tmp_path, network_db):
+    assert network_db.migrate() == [
+        "0001_network",
+        "0002_network_index",
+        "0003_network_default_upload",
+        "0004_network_source_pending",
+        "0005_network_source_joined_via",
+        "0006_network_source_approval",
+        "0007_network_index_cleanup",
+        "0008_network_source_rejection",
+        "0009_incremental_submission",
+        "0011_reinstated_admission",
+    ]
+    fake = FakeLightRAG().start()
+    root, runtime = tmp_path / "libraries", tmp_path / "runtime"
+    try:
+        with files_service(root, runtime) as client:
+            service, index = attach_network(client, network_db, fake)
+            network = service.create_network("remove-net")
+            base = f"/page/networks/{network['id']}"
+            library_a = create_library(client, "removable-a", "解除库甲")
+            library_b = create_library(client, "removable-b", "解除库乙")
+            upload(client, library_a["id"], "a.md", "# A\n\nremove-token-a is here.\n")
+            upload(client, library_b["id"], "b.md", "# B\n\nremove-token-b is here.\n")
+            service.select_library(network["id"], library_a["id"])
+            service.select_library(network["id"], library_b["id"])
+            default = upload_through_page(client, network["id"], "d.md", b"# D\n\ndefault-token.\n")
+            assert default.status_code == 303, default.text
+            default_id = service.default_upload_library(network["id"])["library_id"]
+            action, _form = form_of(client.get(base).text, f"{base}/rebuild")
+            assert post(client, action, follow_redirects=False).status_code == 303
+            page = client.get(base)
+            assert "索引已就绪" in page.text
+            assert 'class="badge default-upload">默认上传库</span>' in page.text
+            assert "默认上传库，不能解除关联" in page.text
+            remove_a = f"{base}/libraries/{library_a['id']}/remove"
+            remove_b = f"{base}/libraries/{library_b['id']}/remove"
+            assert f'href="{remove_a}"' in page.text
+            assert f'href="{remove_b}"' in page.text
+            assert f"{base}/libraries/{default_id}/remove" not in page.text
+
+            # The default upload library is refused as a page and as a direct submission.
+            refused = client.get(f"{base}/libraries/{default_id}/remove")
+            assert refused.status_code == 409, refused.text
+            assert "default-upload-library" in refused.text
+            forged = post(client, f"{base}/libraries/{default_id}/remove")
+            assert forged.status_code == 409, forged.text
+            assert "default-upload-library" in forged.text
+            assert {m["library_id"] for m in service.list_libraries(network["id"])} == {
+                library_a["id"],
+                library_b["id"],
+                default_id,
+            }
+            assert fake.docs and all(doc["file_source"] not in fake.deleted for doc in fake.docs.values())
+
+            # Opening the confirmation and cancelling changes nothing.
+            confirm = client.get(remove_a)
+            assert confirm.status_code == 200, confirm.text
+            assert "不会删除个人库里的原件" in confirm.text
+            assert "不影响其他知识网" in confirm.text
+            assert f'action="{remove_a}"' in confirm.text
+            assert "取消，回到知识网" in confirm.text
+            assert library_a["id"] in [m["library_id"] for m in service.list_libraries(network["id"])]
+
+            # A cross-site form is refused whole.
+            cross = client.post(remove_a, data={"confirm": "yes"}, headers={"Sec-Fetch-Site": "cross-site"})
+            assert cross.status_code == 403 and "cross-origin-request" in cross.text
+            assert library_a["id"] in [m["library_id"] for m in service.list_libraries(network["id"])]
+
+            # A wrong network is refused and removes nothing.
+            wrong = post(
+                client,
+                f"/page/networks/{uuid4()}/libraries/{library_a['id']}/remove",
+                data={"confirm": "yes"},
+            )
+            assert wrong.status_code == 404 and "network-not-found" in wrong.text
+
+            # Removing library A through the confirm form cleans up its index copies.
+            removed = post(client, remove_a, data={"confirm": "yes"}, follow_redirects=False)
+            assert removed.status_code == 303, removed.text
+            location = removed.headers["location"]
+            assert f"removed={library_a['id']}" in location and "outcome=removed" in location
+            assert library_a["id"] not in [m["library_id"] for m in service.list_libraries(network["id"])]
+            assert service.list_mappings(network["id"], library_id=library_a["id"]) == []
+            a_docs = {doc_id for doc_id, doc in fake.docs.items() if "remove-token-a" in doc["text"]}
+            page = client.get(location)
+            assert page.status_code == 200, page.text
+            assert "已解除关联：解除库甲" in page.text
+            assert "清理完成" in page.text
+            assert re.search(r"已清理 \d+/\d+，耗时合计 \d+ ms", page.text)
+            assert set(a_docs) <= set(fake.deleted)
+            assert all(doc_id not in fake.docs for doc_id in a_docs)
+            assert "重试未清理的项" not in page.text
+            # The network without a default-protected change stays usable: the index is not
+            # shown as unavailable while its documents are being cleaned up.
+            assert "索引已就绪" in page.text
+            assert "index-paused" not in page.text
+            # The other ordinary library and the default library keep working.
+            assert "解除库乙" in page.text
+            assert f'href="/page/libraries/{default_id}"' in page.text
+
+            # A library with failing cleanup shows the failed items and a retry form.
+            fake.fail_delete = True
+            removed_b = post(client, remove_b, data={"confirm": "yes"}, follow_redirects=False)
+            assert removed_b.status_code == 303, removed_b.text
+            page = client.get(removed_b.headers["location"])
+            assert page.status_code == 200, page.text
+            assert "清理失败" in page.text and "重试未清理的项" in page.text
+            assert "已解除关联：解除库乙" in page.text
+            assert library_b["id"] not in [m["library_id"] for m in service.list_libraries(network["id"])]
+            failed = index.removed_library_cleanup(network["id"], library_b["id"])
+            assert failed and all(one["deleted_at"] is None for one in failed)
+            assert all(one["cleanup_error"] for one in failed)
+            # A refresh shows the same recorded state, with durations.
+            again = client.get(base, params={"removed": library_b["id"]})
+            assert "清理失败" in again.text
+
+            fake.fail_delete = False
+            retry_action, retry_form = form_of(page.text, f"{base}/cleanup")
+            assert hidden(retry_form, "library_id") == library_b["id"]
+            retried = post(client, retry_action, data={"library_id": library_b["id"]}, follow_redirects=False)
+            assert retried.status_code == 303, retried.text
+            page = client.get(retried.headers["location"])
+            assert "清理完成" in page.text
+            assert "重试未清理的项" not in page.text
+            assert all(
+                one["deleted_at"] is not None
+                for one in index.removed_library_cleanup(network["id"], library_b["id"])
+            )
+
+            # Repeating the removal of an already removed library changes nothing; the page
+            # shows the recorded cleanup state of the earlier removal again.
+            repeat = post(client, remove_a, data={"confirm": "yes"}, follow_redirects=False)
+            assert repeat.status_code == 303, repeat.text
+            assert "outcome=none" in repeat.headers["location"]
+            page = client.get(repeat.headers["location"])
+            assert "已解除关联：解除库甲" in page.text
+            assert "清理完成" in page.text
+            assert {m["library_id"] for m in service.list_libraries(network["id"])} == {default_id}
+
+            # An unknown library id in the query shows no removal section.
+            assert "已解除关联" not in client.get(base, params={"removed": str(uuid4())}).text
+
+        # A network without a default upload library renders an empty network after its last
+        # ordinary library is removed.
+        with files_service(root, runtime) as client:
+            service, index = attach_network(client, network_db, fake)
+            empty_net = service.create_network("empty-after-remove")
+            only = create_library(client, "only", "唯一库")
+            upload(client, only["id"], "only.md", "# Only\n\nonly-token stays.\n")
+            service.select_library(empty_net["id"], only["id"])
+            base = f"/page/networks/{empty_net['id']}"
+            action, _form = form_of(client.get(base).text, f"{base}/rebuild")
+            assert post(client, action, follow_redirects=False).status_code == 303
+            removed = post(
+                client,
+                f"{base}/libraries/{only['id']}/remove",
+                data={"confirm": "yes"},
+                follow_redirects=False,
+            )
+            assert removed.status_code == 303, removed.text
+            page = client.get(removed.headers["location"])
+            assert page.status_code == 200, page.text
+            assert service.list_libraries(empty_net["id"]) == []
+            assert "还没有选库。" in page.text
+            # The empty network is said as empty, not as a failed build or a cleanup error.
+            assert "上次重建失败" not in page.text
+            assert "index-paused" not in page.text
+    finally:
+        fake.close()
 
 
 def test_graph_page_shows_entity_type_instead_of_a_repeated_node_name_label(tmp_path, network_db):
-    assert network_db.migrate() == ["0001_network", "0002_network_index"]
+    assert network_db.migrate() == [
+        "0001_network",
+        "0002_network_index",
+        "0003_network_default_upload",
+        "0004_network_source_pending",
+        "0005_network_source_joined_via",
+        "0006_network_source_approval",
+        "0007_network_index_cleanup",
+        "0008_network_source_rejection",
+        "0009_incremental_submission",
+        "0011_reinstated_admission",
+    ]
     fake = FakeLightRAG().start()
     root, runtime = tmp_path / "libraries", tmp_path / "runtime"
     try:
@@ -789,7 +1012,18 @@ def test_graph_page_shows_entity_type_instead_of_a_repeated_node_name_label(tmp_
 
 
 def test_graph_page_joins_sep_text_and_keeps_sep_source_paths(tmp_path, network_db):
-    assert network_db.migrate() == ["0001_network", "0002_network_index"]
+    assert network_db.migrate() == [
+        "0001_network",
+        "0002_network_index",
+        "0003_network_default_upload",
+        "0004_network_source_pending",
+        "0005_network_source_joined_via",
+        "0006_network_source_approval",
+        "0007_network_index_cleanup",
+        "0008_network_source_rejection",
+        "0009_incremental_submission",
+        "0011_reinstated_admission",
+    ]
     fake = FakeLightRAG().start()
     root, runtime = tmp_path / "libraries", tmp_path / "runtime"
     try:
@@ -1340,8 +1574,77 @@ def test_graph_assembly_rejects_mixed_source_lists_with_any_bad_segment():
     assert [edge["description"] for edge in graph["adjacency"]["ids"]] == ["trusted list relation"]
 
 
+def test_graph_assembly_drops_items_the_library_no_longer_backs():
+    def document(name):
+        return {
+            "status": "processed",
+            "deleted_at": None,
+            "file_source": f"fs-{name}",
+            "document_id": f"doc-{name}",
+            "kind": "raw",
+            "library_id": "lib-1",
+            "source_id": name,
+            "path": f"raw/{name}.md",
+        }
+
+    documents = [document("a"), document("b")]
+    mappings = [
+        {"library_id": "lib-1", "source_id": "a", "path": "raw/a.md", "status": "approved"},
+        {"library_id": "lib-1", "source_id": "b", "path": "raw/b.md", "status": "approved"},
+    ]
+    payload = {
+        "nodes": [
+            {"id": "na", "labels": [], "properties": {"entity_name": "A", "file_path": "fs-a"}},
+            {"id": "nb", "labels": [], "properties": {"entity_name": "B", "file_path": "fs-b"}},
+            {"id": "nc", "labels": [], "properties": {"entity_name": "C", "file_path": "fs-b"}},
+        ],
+        "edges": [
+            # The mixed description is dropped whole, never trimmed to its surviving part.
+            {
+                "source": "na",
+                "target": "nb",
+                "properties": {
+                    "description": "stale mixed edge",
+                    "file_path": "fs-a<SEP>fs-b",
+                },
+            },
+            {"source": "nb", "target": "nc", "properties": {"description": "live edge", "file_path": "fs-b"}},
+        ],
+        "truncated": False,
+    }
+    calls = []
+
+    def verify(file_source):
+        calls.append(file_source)
+        return file_source != "fs-a"
+
+    graph = assemble_graph(documents, mappings, payload, verify=verify)
+    assert {node["id"] for node in graph["nodes"]} == {"nb", "nc"}
+    assert [edge["description"] for edge in graph["adjacency"]["nb"]] == ["live edge"]
+    assert [edge["description"] for edge in graph["adjacency"]["nc"]] == ["live edge"]
+    # Every occurrence is checked; the request-wide reuse lives in the verifier it is given.
+    assert calls == ["fs-a", "fs-b", "fs-b", "fs-b"]
+    # Without a verifier the assembly stays as it was.
+    assert {node["id"] for node in assemble_graph(documents, mappings, payload)["nodes"]} == {
+        "na",
+        "nb",
+        "nc",
+    }
+
+
 def test_graph_page_real_response_hides_mixed_untrusted_segments_and_keeps_valid_ones(tmp_path, network_db):
-    assert network_db.migrate() == ["0001_network", "0002_network_index"]
+    assert network_db.migrate() == [
+        "0001_network",
+        "0002_network_index",
+        "0003_network_default_upload",
+        "0004_network_source_pending",
+        "0005_network_source_joined_via",
+        "0006_network_source_approval",
+        "0007_network_index_cleanup",
+        "0008_network_source_rejection",
+        "0009_incremental_submission",
+        "0011_reinstated_admission",
+    ]
     fake = FakeLightRAG().start()
     root, runtime = tmp_path / "libraries", tmp_path / "runtime"
     try:
@@ -1583,3 +1886,946 @@ def test_graph_page_real_response_hides_mixed_untrusted_segments_and_keeps_valid
             assert "trusted-only-id-node" in by_id and "note-a.md" in by_id
     finally:
         fake.close()
+
+
+def test_graph_page_hides_expired_source_content_without_rebuild(tmp_path, network_db):
+    # Issue #533, on the #466 repro: the remote index still returns the old extraction after
+    # one source is expired; the graph drops what only that source proves and keeps the rest.
+    assert network_db.migrate() == [
+        "0001_network",
+        "0002_network_index",
+        "0003_network_default_upload",
+        "0004_network_source_pending",
+        "0005_network_source_joined_via",
+        "0006_network_source_approval",
+        "0007_network_index_cleanup",
+        "0008_network_source_rejection",
+        "0009_incremental_submission",
+        "0011_reinstated_admission",
+    ]
+    fake = FakeLightRAG().start()
+    root, runtime = tmp_path / "libraries", tmp_path / "runtime"
+    try:
+        with files_service(root, runtime) as client:
+            service, _index = attach_network(client, network_db, fake)
+            library = create_library(client, "stale-graph", "过期图谱库")
+            first = upload(client, library["id"], "note-a.md", "# Note A\n\nalpha-token-one.\n")
+            second = upload(client, library["id"], "note-b.md", "# Note B\n\nbeta-token-two.\n")
+            network = service.create_network("stale-graph-net")
+            service.select_library(network["id"], library["id"])
+            base = f"/page/networks/{network['id']}"
+            page = client.get(base)
+            action, _form = form_of(page.text, f"{base}/rebuild")
+            assert post(client, action, follow_redirects=False).status_code == 303
+            stale_fs = file_source(network["id"], f"raw:{library['id']}:{first['id']}", 1)
+            live_fs = file_source(network["id"], f"raw:{library['id']}:{second['id']}", 1)
+            fake.graph_nodes = [
+                {
+                    "id": "entity-a",
+                    "labels": ["entity"],
+                    "properties": {
+                        "entity_name": "Entity A",
+                        "description": "stale-alpha-node-marker",
+                        "file_path": stale_fs,
+                    },
+                },
+                {
+                    "id": "entity-b",
+                    "labels": ["entity"],
+                    "properties": {
+                        "entity_name": "Entity B",
+                        "description": "fresh-beta-node-marker",
+                        "file_path": live_fs,
+                    },
+                },
+                {
+                    "id": "entity-b2",
+                    "labels": ["entity"],
+                    "properties": {
+                        "entity_name": "Entity B2",
+                        "description": "fresh-beta2-node-marker",
+                        "file_path": live_fs,
+                    },
+                },
+            ]
+            fake.graph_edges = [
+                {
+                    "source": "entity-a",
+                    "target": "entity-b",
+                    "properties": {
+                        "description": "mixed-stale-edge-marker",
+                        "file_path": f"{stale_fs}<SEP>{live_fs}",
+                    },
+                },
+                {
+                    "source": "entity-b",
+                    "target": "entity-b2",
+                    "properties": {
+                        "description": "beta-only-edge-marker",
+                        "file_path": live_fs,
+                    },
+                },
+            ]
+
+            graph = client.get(f"{base}/graph")
+            assert graph.status_code == 200, graph.text
+            for marker in (
+                "stale-alpha-node-marker",
+                "fresh-beta-node-marker",
+                "fresh-beta2-node-marker",
+                "mixed-stale-edge-marker",
+                "beta-only-edge-marker",
+            ):
+                assert marker in graph.text
+
+            expired = client.post(f"{COLLECTION}/{library['id']}/sources/{first['id']}/expire", json={})
+            assert expired.status_code == 200, expired.text
+
+            graph = client.get(f"{base}/graph")
+            assert graph.status_code == 200, graph.text
+            # A's own node and the edge only it and the stale wiki mix prove are gone whole.
+            assert "stale-alpha-node-marker" not in graph.text
+            assert "mixed-stale-edge-marker" not in graph.text
+            assert "alpha-token-one" not in graph.text
+            # B's own content and the edge it proves on its own remain, still traceable.
+            for marker in (
+                "fresh-beta-node-marker",
+                "fresh-beta2-node-marker",
+                "beta-only-edge-marker",
+            ):
+                assert marker in graph.text
+            assert "note-b.md" in node_card(graph.text, "entity-b")
+    finally:
+        fake.close()
+
+
+def test_graph_page_hides_source_without_every_network_approval_until_both_approve(
+    tmp_path, monkeypatch, network_db
+):
+    # Issue #474: while only one of two selected networks has approved a pending source, its raw
+    # document, derived wiki and derived relations must not reach the graph. A stale build can
+    # still hold them after the second network selects the library again, so the graph verifier
+    # must re-check effectiveness. Both networks' approval of the same version restores them.
+    from test_rebuild import (
+        MIXED_PATH,
+        PENDING_NOTES,
+        PENDING_PATH,
+        WIKI_PATH,
+        add_pending_derived_content,
+        prepared_world,
+        unlink_before_479,
+    )
+
+    assert network_db.migrate() == [
+        "0001_network",
+        "0002_network_index",
+        "0003_network_default_upload",
+        "0004_network_source_pending",
+        "0005_network_source_joined_via",
+        "0006_network_source_approval",
+        "0007_network_index_cleanup",
+        "0008_network_source_rejection",
+        "0009_incremental_submission",
+        "0011_reinstated_admission",
+    ]
+    fake = FakeLightRAG().start()
+    try:
+        with prepared_world(tmp_path, monkeypatch) as world:
+            client = world.client
+            service, index = attach_network(client, network_db, fake)
+            library_id = world.libraries["a"]["id"]
+            first = service.create_network("graph-consent-a")
+            second = service.create_network("graph-consent-b")
+            for network in (first, second):
+                assert service.select_library(network["id"], library_id)["first"] is True
+
+            pending = upload(client, library_id, "pending-notes.md", PENDING_NOTES)
+            add_pending_derived_content(client, library_id, world.sources["a"]["shared-notes.md"], pending)
+            mapping = service.locate(first["id"], library_id, source_id=pending["id"])
+            assert mapping["status"] == "pending"
+            assert (
+                service.approve(first["id"], library_id, pending["id"], mapping["version"])["status"]
+                == "approved"
+            )
+            assert service.source_approval(library_id, pending["id"], mapping["version"]) == {
+                "effective": False,
+                "network_ids": [],
+            }
+
+            # With B away, A's next build accepts the locally approved source and its derived
+            # content. B's first selection of the library again is not an explicit vote, so the
+            # already built documents become stale and must stop verifying.
+            unlink_before_479(network_db, second["id"], library_id, pending["id"])
+            report = index.rebuild(first["id"])
+            assert report["status"] == "succeeded", report
+            build = index.status(first["id"])
+            pending_raw = next(
+                document
+                for document in build["documents"]
+                if document["kind"] == "raw" and document["source_id"] == pending["id"]
+            )
+            pending_wiki = next(
+                document
+                for document in build["documents"]
+                if document["kind"] == "wiki" and document["path"] == PENDING_PATH
+            )
+            mixed_wiki = next(
+                document
+                for document in build["documents"]
+                if document["kind"] == "wiki" and document["path"] == MIXED_PATH
+            )
+            relations = next(
+                document
+                for document in build["documents"]
+                if document["kind"] == "relations" and document["library_id"] == library_id
+            )
+            approved_raw = next(
+                document
+                for document in build["documents"]
+                if document["kind"] == "raw"
+                and document["source_id"] == world.sources["a"]["shared-notes.md"]["id"]
+            )
+            shared_wiki = next(
+                document
+                for document in build["documents"]
+                if document["kind"] == "wiki" and document["path"] == WIKI_PATH
+            )
+            assert service.select_library(second["id"], library_id)["first"] is True
+            assert service.locate(second["id"], library_id, source_id=pending["id"])["status"] == "pending"
+            assert (
+                service.source_approval(library_id, pending["id"], mapping["version"])["effective"] is False
+            )
+
+            fake.graph_nodes = [
+                {
+                    "id": "pending-raw-node",
+                    "labels": ["entity"],
+                    "properties": {
+                        "entity_name": "Pending Raw",
+                        "description": "pending-raw-marker",
+                        "file_path": pending_raw["file_source"],
+                    },
+                },
+                {
+                    "id": "pending-wiki-node",
+                    "labels": ["entity"],
+                    "properties": {
+                        "entity_name": "Pending Wiki",
+                        "description": "pending-wiki-marker",
+                        "file_path": pending_wiki["file_source"],
+                    },
+                },
+                {
+                    "id": "mixed-wiki-node",
+                    "labels": ["entity"],
+                    "properties": {
+                        "entity_name": "Mixed Wiki",
+                        "description": "mixed-wiki-marker",
+                        "file_path": mixed_wiki["file_source"],
+                    },
+                },
+                {
+                    "id": "pending-relations-node",
+                    "labels": ["entity"],
+                    "properties": {
+                        "entity_name": "Pending Relations",
+                        "description": "pending-relations-marker",
+                        "file_path": relations["file_source"],
+                    },
+                },
+                {
+                    "id": "approved-a-node",
+                    "labels": ["entity"],
+                    "properties": {
+                        "entity_name": "Approved A",
+                        "description": "approved-node-a-marker",
+                        "file_path": approved_raw["file_source"],
+                    },
+                },
+                {
+                    "id": "approved-b-node",
+                    "labels": ["entity"],
+                    "properties": {
+                        "entity_name": "Approved B",
+                        "description": "approved-node-b-marker",
+                        "file_path": approved_raw["file_source"],
+                    },
+                },
+            ]
+            fake.graph_edges = [
+                {
+                    "source": "approved-a-node",
+                    "target": "approved-b-node",
+                    "properties": {
+                        "description": "mixed-pending-edge-marker",
+                        "file_path": f"{pending_raw['file_source']}<SEP>{approved_raw['file_source']}",
+                    },
+                },
+                {
+                    "source": "approved-a-node",
+                    "target": "approved-b-node",
+                    "properties": {
+                        "description": "approved-only-edge-marker",
+                        "file_path": approved_raw["file_source"],
+                    },
+                },
+            ]
+
+            base = f"http://127.0.0.1/page/networks/{first['id']}/graph"
+            graph = client.get(base)
+            assert graph.status_code == 200, graph.text
+            for marker in (
+                "pending-raw-marker",
+                "pending-wiki-marker",
+                "mixed-wiki-marker",
+                "pending-relations-marker",
+                "mixed-pending-edge-marker",
+                "zephyr42",
+                PENDING_PATH,
+            ):
+                assert marker not in graph.text
+            for marker in (
+                "approved-node-a-marker",
+                "approved-node-b-marker",
+                "approved-only-edge-marker",
+            ):
+                assert marker in graph.text
+            assert graph.text.count('class="graph-node"') == 2
+
+            # Both networks now approve the same version; the ordinary rebuild takes the source,
+            # its wiki and its relations in, and the graph shows them again.
+            assert (
+                service.approve(second["id"], library_id, pending["id"], mapping["version"])["status"]
+                == "approved"
+            )
+            assert service.source_approval(library_id, pending["id"], mapping["version"])["effective"] is True
+            report = index.rebuild(first["id"])
+            assert report["status"] == "succeeded", report
+            assert report["generation"] == 2
+            recovered = index.status(first["id"])["documents"]
+            recovered_pending = next(
+                document
+                for document in recovered
+                if document["kind"] == "raw" and document["source_id"] == pending["id"]
+            )
+            recovered_wiki = next(
+                document
+                for document in recovered
+                if document["kind"] == "wiki" and document["path"] == PENDING_PATH
+            )
+            recovered_relations = next(
+                document
+                for document in recovered
+                if document["kind"] == "relations" and document["library_id"] == library_id
+            )
+            recovered_approved = next(
+                document
+                for document in recovered
+                if document["kind"] == "raw"
+                and document["source_id"] == world.sources["a"]["shared-notes.md"]["id"]
+            )
+            assert shared_wiki["file_source"] != next(
+                document["file_source"]
+                for document in recovered
+                if document["kind"] == "wiki" and document["path"] == WIKI_PATH
+            )
+            fake.graph_nodes = [
+                {
+                    "id": "pending-raw-node",
+                    "labels": ["entity"],
+                    "properties": {
+                        "entity_name": "Recovered Pending Raw",
+                        "description": "recovered-pending-raw-marker",
+                        "file_path": recovered_pending["file_source"],
+                    },
+                },
+                {
+                    "id": "pending-wiki-node",
+                    "labels": ["entity"],
+                    "properties": {
+                        "entity_name": "Recovered Pending Wiki",
+                        "description": "recovered-pending-wiki-marker",
+                        "file_path": recovered_wiki["file_source"],
+                    },
+                },
+                {
+                    "id": "pending-relations-node",
+                    "labels": ["entity"],
+                    "properties": {
+                        "entity_name": "Recovered Relations",
+                        "description": "recovered-relations-marker",
+                        "file_path": recovered_relations["file_source"],
+                    },
+                },
+                {
+                    "id": "approved-node",
+                    "labels": ["entity"],
+                    "properties": {
+                        "entity_name": "Recovered Approved",
+                        "description": "recovered-approved-marker",
+                        "file_path": recovered_approved["file_source"],
+                    },
+                },
+            ]
+            fake.graph_edges = [
+                {
+                    "source": "pending-raw-node",
+                    "target": "approved-node",
+                    "properties": {
+                        "description": "recovered-mixed-edge-marker",
+                        "file_path": (
+                            f"{recovered_pending['file_source']}<SEP>{recovered_approved['file_source']}"
+                        ),
+                    },
+                }
+            ]
+            recovered_graph = client.get(base)
+            assert recovered_graph.status_code == 200, recovered_graph.text
+            for marker in (
+                "recovered-pending-raw-marker",
+                "recovered-pending-wiki-marker",
+                "recovered-relations-marker",
+                "recovered-approved-marker",
+                "recovered-mixed-edge-marker",
+            ):
+                assert marker in recovered_graph.text
+            assert recovered_graph.text.count('class="graph-node"') == 4
+    finally:
+        fake.close()
+
+
+# -- acceptance: direct upload on the network management page (issue #459) ---------------
+
+
+def upload_through_page(client, network_id, filename, data, media="text/markdown", *, headers=None, **fields):
+    return post(
+        client,
+        f"/page/networks/{network_id}/upload",
+        files={"file": (filename, data, media)},
+        data=fields or None,
+        headers=headers or {},
+        follow_redirects=False,
+    )
+
+
+def test_network_page_uploads_directly_shows_pending_and_approves(tmp_path, network_db):
+    assert network_db.migrate() == [
+        "0001_network",
+        "0002_network_index",
+        "0003_network_default_upload",
+        "0004_network_source_pending",
+        "0005_network_source_joined_via",
+        "0006_network_source_approval",
+        "0007_network_index_cleanup",
+        "0008_network_source_rejection",
+        "0009_incremental_submission",
+        "0011_reinstated_admission",
+    ]
+    fake = FakeLightRAG().start()
+    root, runtime = tmp_path / "libraries", tmp_path / "runtime"
+    try:
+        with files_service(root, runtime) as client:
+            service, _index = attach_network(client, network_db, fake)
+            network = service.create_network("direct-upload-net")
+            other = create_library(client, "bystander", "旁观库")
+            upload(client, other["id"], "keep.md", "# Keep\n\nbystander-token stays here.\n")
+            other_before = client.get(f"/v1/libraries/{other['id']}/sources").json()
+
+            # Opening the management page shows the form and creates no library.
+            page = client.get(f"/page/networks/{network['id']}")
+            assert page.status_code == 200, page.text
+            assert "上传来源" in page.text
+            action, upload_form = form_of(page.text, f"/page/networks/{network['id']}/upload")
+            assert 'enctype="multipart/form-data"' in page.text
+            assert 'name="library_id"' not in upload_form
+            assert [item["id"] for item in client.get(COLLECTION).json()["items"]] == [other["id"]]
+            assert service.default_upload_library(network["id"]) is None
+
+            # A client-supplied library id is ignored: the network's upload library is used.
+            first = upload_through_page(
+                client,
+                network["id"],
+                "first.md",
+                "# First\n\ndirect-page-token one.\n",
+                library_id=other["id"],
+            )
+            assert first.status_code == 303, first.text
+            location = first.headers["location"]
+            assert location.startswith(f"/page/networks/{network['id']}?")
+            page = client.get(location)
+            assert page.status_code == 200, page.text
+            assert "上传成功：" in page.text and "当前尚不可检索" in page.text
+            assert 'class="notice network-upload-feedback"' in page.text
+            assert "已可检索" not in page.text
+            pending = service.list_pending(network["id"])
+            assert len(pending) == 1 and pending[0]["status"] == "pending"
+            assert pending[0]["joined_via"] == "direct-upload"
+            library_id = pending[0]["library_id"]
+            assert library_id != other["id"]
+            assert service.default_upload_library(network["id"])["library_id"] == library_id
+            assert f'href="/page/libraries/{library_id}"' in page.text
+            approve_action, approve_form = form_with(page.text, "/approve", pending[0]["source_id"])
+            assert hidden(approve_form, "version") == str(pending[0]["version"])
+            assert client.get(f"/v1/libraries/{other['id']}/sources").json() == other_before
+
+            # A new client opens the same network page without the upload notice.
+            fresh = client.get(f"/page/networks/{network['id']}")
+            assert "network-upload-feedback" not in fresh.text
+            assert approve_action == f"/page/networks/{network['id']}/approve"
+
+            approved = post(
+                client,
+                approve_action,
+                data={
+                    "library_id": hidden(approve_form, "library_id"),
+                    "source_id": hidden(approve_form, "source_id"),
+                    "version": hidden(approve_form, "version"),
+                },
+                follow_redirects=False,
+            )
+            assert approved.status_code == 303, approved.text
+            assert service.list_pending(network["id"]) == []
+
+            # Uploading the approved bytes again reports the real approved state, writes nothing.
+            sources_before = client.get(f"/v1/libraries/{library_id}/sources").json()
+            repeated = upload_through_page(
+                client, network["id"], "first.md", b"# First\n\ndirect-page-token one.\n"
+            )
+            assert repeated.status_code == 303, repeated.text
+            page = client.get(repeated.headers["location"])
+            assert page.status_code == 200, page.text
+            assert "未重复写入" in page.text and "且本知识网已批准" in page.text
+            assert "上传成功：" not in page.text
+            assert service.list_pending(network["id"]) == []
+            assert client.get(f"/v1/libraries/{library_id}/sources").json() == sources_before
+            libraries = client.get(COLLECTION).json()["items"]
+            assert sorted(item["id"] for item in libraries) == sorted([other["id"], library_id])
+    finally:
+        fake.close()
+
+
+def test_network_upload_refuses_bad_input_cancel_unknown_network_and_cross_origin(tmp_path, network_db):
+    assert network_db.migrate() == [
+        "0001_network",
+        "0002_network_index",
+        "0003_network_default_upload",
+        "0004_network_source_pending",
+        "0005_network_source_joined_via",
+        "0006_network_source_approval",
+        "0007_network_index_cleanup",
+        "0008_network_source_rejection",
+        "0009_incremental_submission",
+        "0011_reinstated_admission",
+    ]
+    fake = FakeLightRAG().start()
+    root, runtime = tmp_path / "libraries", tmp_path / "runtime"
+    try:
+        with files_service(root, runtime) as client:
+            service, _index = attach_network(client, network_db, fake)
+            network = service.create_network("refusal-net")
+
+            cross = upload_through_page(
+                client,
+                network["id"],
+                "cross.md",
+                b"# Cross\n",
+                headers={"Sec-Fetch-Site": "cross-site"},
+            )
+            assert cross.status_code == 403 and "cross-origin-request" in cross.text
+
+            unknown = upload_through_page(client, str(uuid4()), "unknown.md", b"# Unknown\n")
+            assert unknown.status_code == 404 and "network-not-found" in unknown.text
+
+            cancel = post(client, f"/page/networks/{network['id']}/upload", data={"type": ""})
+            assert cancel.status_code == 422 and "invalid-input" in cancel.text
+
+            no_name = upload_through_page(client, network["id"], "", b"# Empty name\n")
+            assert no_name.status_code == 422 and "invalid-input" in no_name.text
+
+            bad_kind = upload_through_page(client, network["id"], "kind.md", b"# Kind\n", type="elsewhere")
+            assert bad_kind.status_code == 422 and "invalid-input" in bad_kind.text
+
+            bad_pdf = upload_through_page(
+                client, network["id"], "bad.pdf", b"not a pdf", media="application/pdf"
+            )
+            assert bad_pdf.status_code == 415 and "unsupported-media-type" in bad_pdf.text
+
+            too_big = upload_through_page(client, network["id"], "big.md", b"a" * (MAX_BYTES + 1))
+            assert too_big.status_code == 413 and "source-too-large" in too_big.text
+
+            assert client.get(COLLECTION).json()["items"] == []
+            assert service.default_upload_library(network["id"]) is None
+            assert service.list_mappings(network["id"]) == []
+
+    finally:
+        fake.close()
+
+
+def test_network_upload_refuses_unavailable_bound_library_without_creating_another(tmp_path, network_db):
+    assert network_db.migrate() == [
+        "0001_network",
+        "0002_network_index",
+        "0003_network_default_upload",
+        "0004_network_source_pending",
+        "0005_network_source_joined_via",
+        "0006_network_source_approval",
+        "0007_network_index_cleanup",
+        "0008_network_source_rejection",
+        "0009_incremental_submission",
+        "0011_reinstated_admission",
+    ]
+    fake = FakeLightRAG().start()
+    root, runtime = tmp_path / "libraries", tmp_path / "runtime"
+    try:
+        with files_service(root, runtime) as client:
+            service, _index = attach_network(client, network_db, fake)
+            network = service.create_network("archived-bound-net")
+            library = create_library(client, "bound", "绑定库")
+            service.select_library(network["id"], library["id"])
+            service.register_default_upload_library(network["id"], library["id"])
+            etag = client.get(f"{COLLECTION}/{library['id']}").headers["ETag"]
+            # The archive entrance refuses the default upload library of a living network (#541);
+            # this test keeps checking the upload side of an already archived bound library, so
+            # the archive is made through the library root, as older data could hold it.
+            refused_archive = client.post(f"{COLLECTION}/{library['id']}/archive", headers={"If-Match": etag})
+            assert refused_archive.status_code == 409, refused_archive.text
+            assert "default-upload-library" in refused_archive.text
+            client.app.state.hub.archive(library["id"], expected_revision=int(etag.strip('"')))
+
+            refused = upload_through_page(
+                client, network["id"], "archived.md", b"# Archived\n\narchived-token lost.\n"
+            )
+            assert refused.status_code == 409, refused.text
+            assert "library-archived" in refused.text
+            assert "storage-failure" not in refused.text
+            all_libraries = client.get(COLLECTION, params={"status": "all"}).json()["items"]
+            assert [item["id"] for item in all_libraries] == [library["id"]]
+            assert service.default_upload_library(network["id"])["library_id"] == library["id"]
+            assert service.list_mappings(network["id"]) == []
+    finally:
+        fake.close()
+
+
+# -- acceptance: how each source joined and where its original lives (issue #460) -------
+
+
+def source_items(page, kind):
+    """The list items of one source status kind (``pending`` or ``approved``)."""
+    return re.findall(rf'<li class="{kind}-source">(.*?)</li>', page, re.S)
+
+
+def source_href(item):
+    """The unescaped address of the title link of one source item."""
+    match = re.search(r'<h3><a[^>]* href="([^"]*)"', item)
+    assert match, item
+    return html_lib.unescape(match.group(1))
+
+
+def test_network_page_distinguishes_direct_upload_and_library_sources(tmp_path, network_db):
+    assert network_db.migrate() == [
+        "0001_network",
+        "0002_network_index",
+        "0003_network_default_upload",
+        "0004_network_source_pending",
+        "0005_network_source_joined_via",
+        "0006_network_source_approval",
+        "0007_network_index_cleanup",
+        "0008_network_source_rejection",
+        "0009_incremental_submission",
+        "0011_reinstated_admission",
+    ]
+    fake = FakeLightRAG().start()
+    root, runtime = tmp_path / "libraries", tmp_path / "runtime"
+    try:
+        with files_service(root, runtime) as client:
+            service, _index = attach_network(client, network_db, fake)
+            net_a = service.create_network("origin-a")
+            net_b = service.create_network("origin-b")
+            library = create_library(client, "existing", "已有库")
+            old = upload(client, library["id"], "same.md", "# Old\n\nfrom-library-token.  \n")
+            service.select_library(net_a["id"], library["id"])
+            base_a = f"/page/networks/{net_a['id']}"
+
+            # A direct upload with the same filename goes to A's own default upload library.
+            uploaded = upload_through_page(client, net_a["id"], "same.md", b"# New\n\ndirect-token.\n")
+            assert uploaded.status_code == 303, uploaded.text
+            pending_a = service.list_pending(net_a["id"])
+            assert len(pending_a) == 1
+            direct = pending_a[0]
+            upload_library = direct["library_id"]
+            assert upload_library != library["id"]
+            assert direct["joined_via"] == "direct-upload"
+            assert service.default_upload_library(net_a["id"])["library_id"] == upload_library
+            from_library = service.locate(net_a["id"], library["id"], source_id=old["id"])
+            assert from_library["joined_via"] == "library"
+            assert from_library["path"] == direct["path"]
+            assert from_library["version"] >= 1 and direct["version"] >= 1
+
+            page = client.get(base_a)
+            assert page.status_code == 200, page.text
+            pending_rows = source_items(page.text, "pending")
+            approved_rows = source_items(page.text, "approved")
+            assert len(pending_rows) == 1 and len(approved_rows) == 1
+            direct_row, library_row = pending_rows[0], approved_rows[0]
+            assert "本网直接上传" in direct_row and "从已有库加入" not in direct_row
+            assert "从已有库加入" in library_row and "本网直接上传" not in library_row
+            assert f'href="/page/libraries/{upload_library}"' in direct_row
+            assert f"来源版本 {direct['version']}" in direct_row
+            assert "same.md" in direct_row
+            assert f'href="/page/libraries/{library["id"]}"' in library_row
+            assert f"来源版本 {from_library['version']}" in library_row
+            assert "same.md" in library_row
+            assert f"path={quote(direct['path'], safe='')}" in source_href(direct_row)
+            assert f"path={quote(from_library['path'], safe='')}" in source_href(library_row)
+
+            # Each title opens the source in the library that actually holds the original.
+            direct_page = client.get(source_href(direct_row))
+            assert direct_page.status_code == 200, direct_page.text
+            assert "direct-token." in direct_page.text
+            assert "from-library-token." not in direct_page.text
+            library_page = client.get(source_href(library_row))
+            assert library_page.status_code == 200, library_page.text
+            assert "from-library-token." in library_page.text
+            assert "direct-token." not in library_page.text
+            # The upload library is marked as A's default on the page.
+            assert '<span class="badge default-upload">默认上传库</span>' in page.text
+            assert (
+                '<p class="default-upload-library">本网络的默认上传库：'
+                f'<a href="/page/libraries/{upload_library}">'
+            ) in page.text
+
+            # Approve through the pending row; both sources stay distinguishable.
+            action, approve_form = form_with(page.text, "/approve", direct["source_id"])
+            approved = post(
+                client,
+                action,
+                data={
+                    "library_id": hidden(approve_form, "library_id"),
+                    "source_id": hidden(approve_form, "source_id"),
+                    "version": hidden(approve_form, "version"),
+                },
+                follow_redirects=False,
+            )
+            assert approved.status_code == 303, approved.text
+            page = client.get(base_a)
+            assert source_items(page.text, "pending") == []
+            approved_rows = source_items(page.text, "approved")
+            assert len(approved_rows) == 2
+            direct_rows = [row for row in approved_rows if "本网直接上传" in row]
+            library_rows = [row for row in approved_rows if "从已有库加入" in row]
+            assert len(direct_rows) == 1 and len(library_rows) == 1
+            assert f"path={quote(direct['path'], safe='')}" in source_href(direct_rows[0])
+            assert source_href(direct_rows[0]) != source_href(library_rows[0])
+
+            # Refresh and a library title change keep the origin, both rows and their targets.
+            refresh_action, _refresh = form_of(page.text, f"{base_a}/refresh")
+            assert post(client, refresh_action, follow_redirects=False).status_code == 303
+            detail = client.get(f"{COLLECTION}/{library['id']}").json()
+            renamed = client.patch(
+                f"{COLLECTION}/{library['id']}",
+                json={"title": '改名库<script>alert("x")</script>'},
+                headers={"If-Match": f'"{detail["revision"]}"'},
+            )
+            assert renamed.status_code == 200, renamed.text
+            page = client.get(base_a)
+            assert page.status_code == 200, page.text
+            assert "<script>alert" not in page.text
+            assert "&lt;script&gt;alert" in page.text
+            assert "改名库" in page.text
+            approved_rows = source_items(page.text, "approved")
+            assert len(approved_rows) == 2
+            direct_rows = [row for row in approved_rows if "本网直接上传" in row]
+            library_rows = [row for row in approved_rows if "从已有库加入" in row]
+            assert len(direct_rows) == 1 and len(library_rows) == 1
+            assert "改名库" in library_rows[0] and "&lt;script&gt;" in library_rows[0]
+            assert f'href="/page/libraries/{upload_library}"' in direct_rows[0]
+            assert "direct-token." in client.get(source_href(direct_rows[0])).text
+            assert "from-library-token." in client.get(source_href(library_rows[0])).text
+
+            # B selects A's upload library: its source joined from an existing library, and the
+            # library is neither marked B's default nor B's direct upload.
+            service.select_library(net_b["id"], upload_library)
+            base_b = f"/page/networks/{net_b['id']}"
+            page_b = client.get(base_b)
+            assert page_b.status_code == 200, page_b.text
+            assert service.default_upload_library(net_b["id"]) is None
+            shared_b = service.locate(net_b["id"], upload_library, source_id=direct["source_id"])
+            assert shared_b["joined_via"] == "library"
+            b_approved = source_items(page_b.text, "approved")
+            assert len(b_approved) == 1
+            b_row = b_approved[0]
+            assert "从已有库加入" in b_row and "本网直接上传" not in b_row
+            assert f'href="/page/libraries/{upload_library}"' in b_row
+            assert f"来源版本 {shared_b['version']}" in b_row
+            assert "direct-token." in client.get(source_href(b_row)).text
+            assert '<span class="badge default-upload">默认上传库</span>' not in page_b.text
+            assert "本网络还没有默认上传库" in page_b.text
+
+            # B's own upload creates B's own default library; A's upload library stays shared.
+            own = upload_through_page(client, net_b["id"], "own.md", b"# Own\n\nb-own-token.\n")
+            assert own.status_code == 303, own.text
+            b_default = service.default_upload_library(net_b["id"])
+            assert b_default is not None and b_default["library_id"] != upload_library
+            assert service.default_upload_library(net_a["id"])["library_id"] == upload_library
+            page_b = client.get(base_b)
+            b_pending = source_items(page_b.text, "pending")
+            assert len(b_pending) == 1 and "本网直接上传" in b_pending[0]
+            assert f'href="/page/libraries/{b_default["library_id"]}"' in b_pending[0]
+            b_approved = source_items(page_b.text, "approved")
+            assert len(b_approved) == 1 and "从已有库加入" in b_approved[0]
+            assert f'href="/page/libraries/{upload_library}"' in b_approved[0]
+
+            # A's own sources and default library remain unchanged after B's uploads.
+            page_a = client.get(base_a)
+            assert len(source_items(page_a.text, "approved")) == 2
+            assert f'href="/page/libraries/{upload_library}"' in page_a.text
+            assert service.default_upload_library(net_a["id"])["library_id"] == upload_library
+    finally:
+        fake.close()
+
+
+# -- a rejected source is not counted pending and its re-upload says so (issue #475) -------
+
+
+def test_rejected_source_is_not_counted_pending_and_reupload_feedback_names_it(tmp_path, network_db):
+    assert network_db.migrate() == [
+        "0001_network",
+        "0002_network_index",
+        "0003_network_default_upload",
+        "0004_network_source_pending",
+        "0005_network_source_joined_via",
+        "0006_network_source_approval",
+        "0007_network_index_cleanup",
+        "0008_network_source_rejection",
+        "0009_incremental_submission",
+        "0011_reinstated_admission",
+    ]
+    fake = FakeLightRAG().start()
+    root, runtime = tmp_path / "libraries", tmp_path / "runtime"
+    try:
+        with files_service(root, runtime) as client:
+            service, _index = attach_network(client, network_db, fake)
+            network = service.create_network("reject-page-net")
+            first = upload_through_page(client, network["id"], "first.md", b"# First\n\nfirst-token one.\n")
+            assert first.status_code == 303, first.text
+            upload_library = service.default_upload_library(network["id"])["library_id"]
+            pending = service.list_pending(network["id"])
+            assert len(pending) == 1
+            base = f"/page/networks/{network['id']}"
+            page = client.get(base)
+            assert '<span class="badge pending">待审 1 篇</span>' in page.text
+
+            refused = post(
+                client,
+                f"{base}/reject",
+                data={
+                    "library_id": upload_library,
+                    "source_id": pending[0]["source_id"],
+                    "version": str(pending[0]["version"]),
+                    "reason": "页面拒绝的原因",
+                },
+                follow_redirects=False,
+            )
+            assert refused.status_code == 303, refused.text
+            page = client.get(base)
+            assert "待审 0 篇" in page.text and "待审 1 篇" not in page.text
+            assert "没有待审来源。" in page.text
+            assert (
+                service.source_rejection(upload_library, pending[0]["source_id"])["reason"]
+                == "页面拒绝的原因"
+            )
+
+            # Re-uploading the same bytes reports the rejection, not an existing pending item.
+            repeat = upload_through_page(client, network["id"], "again.md", b"# First\n\nfirst-token one.\n")
+            assert repeat.status_code == 303, repeat.text
+            page = client.get(repeat.headers["location"])
+            assert page.status_code == 200, page.text
+            assert "已被知识网拒绝" in page.text
+            assert "待审项已存在" not in page.text
+            assert "没有待审来源。" in page.text
+    finally:
+        fake.close()
+
+
+def test_page_counts_current_members_and_only_matching_manual_votes(tmp_path, network_db):
+    network_db.migrate()
+    with files_service(tmp_path / "libraries", tmp_path / "runtime") as client:
+        service = NetworkService(network_db.runtime_dsn, client.app.state.libraries)
+        client.app.state.network = NetworkRuntime(service, None, "LightRAG 未配置")
+        library = create_library(client, "samples")["id"]
+        old = upload(client, library, "sample.md", "First observation.")
+        a, b, c = [service.create_network(name)["id"] for name in ("East", "North", "West")]
+        for member in (a, b):
+            service.select_library(member, library)
+        new = upload(client, library, "sample.md", "Second observation.")
+        vote = {"library_id": library, "source_id": new["id"], "version": new["version"]}
+
+        def row(member, status, source):
+            page = client.get(f"/page/networks/{member}")
+            assert page.status_code == 200
+            return next(item for item in source_items(page.text, status) if source["path"] in item)
+
+        assert "已批准 0/2 · 待批知识网 East、North" in row(a, "pending", new)
+        assert (
+            post(client, f"/page/networks/{a}/approve", data=vote, follow_redirects=False).status_code == 303
+        )
+        for member, status in ((a, "approved"), (b, "pending")):
+            item = row(member, status, new)
+            assert "已批准 1/2 · 待批知识网 North" in item and "/retry-source" not in item
+        assert "vote-progress" not in row(a, "approved", old)
+
+        # Page snapshots of the changed electorate. A first-selection grant or a missing row is not a vote.
+        service.select_library(c, library)
+        assert "已批准 1/3 · 待批知识网 North、West" in row(a, "approved", new)
+        with psycopg.connect(network_db.admin_dsn) as conn:
+            conn.execute(
+                "DELETE FROM network_source WHERE network_id=%s AND library_id=%s AND source_id=%s",
+                (c, library, new["id"]),
+            )
+        assert "已批准 1/3 · 待批知识网 North、West" in row(a, "approved", new)
+        assert service.remove_library(b, library)["removed"]
+        assert "已批准 1/2 · 待批知识网 West" in row(a, "approved", new)
+
+
+def test_rejected_source_shows_saved_reason_on_management_list_and_original(tmp_path, network_db):
+    network_db.migrate()
+    with files_service(tmp_path / "libraries", tmp_path / "runtime") as client:
+        service = NetworkService(network_db.runtime_dsn, client.app.state.libraries)
+        client.app.state.network = NetworkRuntime(service, None, None)
+        library = create_library(client, "field-notes")["id"]
+        a, b = [service.create_network(name)["id"] for name in ("East", "North & West")]
+        for net in (a, b):
+            service.select_library(net, library)
+        source = upload(client, library, "field.md", "Original field notes for human review.")
+        data = {"library_id": library, "source_id": source["id"], "version": source["version"]}
+        url = f"/page/networks/{b}"
+        pending = source_items(client.get(url).text, "pending")[0]
+        assert f'action="{url}/reject"' in pending and "取消" in pending
+        assert (
+            post(client, f"/page/networks/{a}/approve", data=data, follow_redirects=False).status_code == 303
+        )
+        empty = post(client, url + "/reject", data={**data, "reason": "  "})
+        assert empty.status_code == 422 and "请填写拒绝原因" in empty.text
+        assert service.source_rejection(library, source["id"]) is None
+        reason = '请补充 <b>观察条件</b> & "附件"'
+        assert (
+            post(client, url + "/reject", data={**data, "reason": reason}, follow_redirects=False).status_code
+            == 303
+        )
+        stale = post(client, f"/page/networks/{a}/approve", data=data)
+        assert stale.status_code == 409
+        for net in (a, b):
+            page = client.get(f"/page/networks/{net}").text
+            assert f"/networks/{net}/approve" not in page and f"/networks/{net}/retry-source" not in page
+        # A decision belongs to the original even after its rejecting network unlinks the library.
+        assert service.remove_library(b, library)["removed"]
+        pages = [
+            client.get(f"/page/libraries/{library}/sources"),
+            client.get(f"/page/libraries/{library}/view", params={"path": source["path"]}),
+        ]
+        for page in pages:
+            assert page.status_code == 200
+            assert "已拒绝" in page.text and "North &amp; West" in page.text
+            assert "&lt;b&gt;观察条件&lt;/b&gt; &amp;" in page.text and reason not in page.text
+            assert "新文件" in page.text and "/retry-source" not in page.text
+        assert "Original field notes for human review." in pages[1].text

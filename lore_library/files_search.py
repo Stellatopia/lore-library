@@ -22,7 +22,7 @@ from fastapi import APIRouter, Depends, Request
 
 from lore_library import frontmatter
 from lore_library.citations import CitationError, check_citation, parse_article, split_lines
-from lore_library.files_api import opened_library
+from lore_library.files_api import opened_library, search_admission
 from lore_library.frontmatter import FrontmatterError
 from lore_library.library_disk import DiskLibrary, valid_name
 from lore_library.library_git import LibraryError
@@ -462,7 +462,9 @@ def _select_citations(article, start_line, end_line, library, cache, rejected):
     return verified, ("mapped" if len(verified) == chosen_count else "partial"), chosen_step
 
 
-def _map_wiki_hit(hit, library, wiki_id, library_name, library_title, revision, records, cache, found):
+def _map_wiki_hit(
+    hit, library, wiki_id, library_name, library_title, revision, records, cache, found, gate, strict
+):
     filename = f"wiki/{hit['filename']}"
     article_dir = posixpath.dirname(filename)
     try:
@@ -487,13 +489,20 @@ def _map_wiki_hit(hit, library, wiki_id, library_name, library_title, revision, 
             )
             article = None
         fields = _article_fields(article, text, filename)
-    source_refs, source_count, status = [], 0, "missing"
+    source_refs, source_count, status, verified = [], 0, "missing", []
     if article is not None:
         verified, status, _ = _select_citations(
             article, hit["start_line"], hit["end_line"], library, cache, found["rejected"]
         )
         source_count = len(verified)
         found["verified_refs"] += source_count
+        if strict:
+            # In a library the knowledge network answers for, a wiki hit serves only when every
+            # citation names an original the check releases and at least one reference verifies.
+            # Otherwise the whole hit stays out — title and snippet included — so no part of it
+            # stands in for an original the library has not released (#552).
+            if not verified or any(not gate(citation.path) for citation in article.citations):
+                return None
         seen = {}
         for citation, check, source in verified:
             record = records.get(citation.path)
@@ -507,6 +516,11 @@ def _map_wiki_hit(hit, library, wiki_id, library_name, library_title, revision, 
             excerpt = _excerpt(wiki_id, record, source, citation, check, [cited_by], revision)
             seen[key] = excerpt
             source_refs.append(excerpt)
+    elif strict:
+        # A hit whose page cannot be read or parsed names no verifiable reference at all; under
+        # the check it stays out whole — title and snippet included — however the old index
+        # replays it (#552). Without the check it keeps the behaviour it had.
+        return None
     return {
         "layer": "wiki",
         "original_rank": hit["original_rank"],
@@ -532,12 +546,18 @@ def _map_wiki_hit(hit, library, wiki_id, library_name, library_title, revision, 
 # -- the original of a raw hit -----------------------------------------------------------------
 
 
-def _map_raw_hit(hit, library, wiki_id, library_name, library_title, revision, records, warnings):
+def _map_raw_hit(hit, library, wiki_id, library_name, library_title, revision, records, warnings, gate):
     filename = f"raw/{hit['filename']}"
     try:
         source = library.read_source(filename)
     except (LibraryError, OSError, ValueError, SourceFileError):
         warnings.append(f"{filename}: 文件头读不了，跳过")
+        return None
+    record = records.get(filename)
+    if record is None:
+        warnings.append(f"{filename}: 文件头读不了，跳过")
+        return None
+    if not gate(filename):
         return None
     total = len(split_lines(source.body))
     match_line = hit["match_line"]
@@ -550,10 +570,6 @@ def _map_raw_hit(hit, library, wiki_id, library_name, library_title, revision, r
     if start > end:
         start, end = 1, 0
     lines = read_lines(source, start, end) if start <= end else []
-    record = records.get(filename)
-    if record is None:
-        warnings.append(f"{filename}: 文件头读不了，跳过")
-        return None
     title = source.title or Path(filename).stem
     text = "\n".join(line.text for line in lines)
     excerpt = {
@@ -599,11 +615,20 @@ def _map_raw_hit(hit, library, wiki_id, library_name, library_title, revision, r
 # -- the search of one library -----------------------------------------------------------------
 
 
-def search_library(library: DiskLibrary, query: str, top_k: int, call, home) -> SearchOutcome:
+def search_library(library: DiskLibrary, query: str, top_k: int, call, home, admission=None) -> SearchOutcome:
     """Search the Wiki of ``library`` for ``query``; when there is no hit or none of its hits has
     a verified reference, search ``raw/`` as well. Every read sees the work tree as it is. When
     QMD is unavailable or fails, the request falls back instead of raising; when the index had
-    not been built for the library, ``index_missing`` says so and it is built on demand."""
+    not been built for the library, ``index_missing`` says so and it is built on demand.
+
+    ``admission`` is the knowledge network's effectiveness check as ``source_approval`` answers
+    it: ``(library_id, source_id, version)`` to whether this live original may serve a search
+    (#552). With the check, a wiki hit serves only when every citation names a released original
+    and at least one reference verifies; a hit that cannot prove this stays out whole — title and
+    snippet included — however the index or a stale ranking names it, and a raw hit of a refused
+    original stays out too. None — a library outside any network — admits everything, as searches
+    answered before #472 provided the check.
+    """
     from lore_library.files_index import built_of, collection_names, qmd_reachable
 
     wiki_id = str(library.config().get("wiki_id"))
@@ -627,11 +652,35 @@ def search_library(library: DiskLibrary, query: str, top_k: int, call, home) -> 
             library_name,
             library_title,
             index_missing,
+            admission,
         )
     except Problem as error:
         if error.kind != "runtime-unavailable":
             raise
         return _unavailable_outcome(query, library, error.detail)
+
+
+def _admission_gate(admission, library, wiki_id, revision, records):
+    """The check of one path, asked once per source: is the original there now an effective one
+    the search may return? None — no network on this service — admits every path. Versions come
+    from the adding commits of the files, the library revision standing in for a file whose
+    adding commit cannot be told, as ``_mapped_source`` reads them. Errors of the admission
+    check propagate: without an answer the search fails rather than serving an unapproved
+    original."""
+    if admission is None:
+        return lambda path: True
+    source_versions = library.source_versions()
+    checked = {}
+
+    def gate(path):
+        if path not in checked:
+            record = records.get(path)
+            checked[path] = record is not None and bool(
+                admission(wiki_id, record["source_id"], source_versions.get(path) or revision)["effective"]
+            )
+        return checked[path]
+
+    return gate
 
 
 def _search_built(
@@ -646,6 +695,7 @@ def _search_built(
     library_name,
     library_title,
     index_missing,
+    admission,
 ) -> SearchOutcome:
     """``search_library`` once QMD answered its probe; any QMD failure still propagates here."""
     from lore_library.files_index import ensure_current
@@ -656,11 +706,30 @@ def _search_built(
         wiki_hits, wiki_queries = _layer_hits(call, query, wiki_name, top_k, library, "wiki")
     records = _records_of(library)
     revision = library.revision()
+    gate = _admission_gate(admission, library, wiki_id, revision, records)
     found = {"rejected": [], "article_errors": [], "warnings": [], "verified_refs": 0}
     cache = {}
+    # A hit the admission check excluded outright comes back as None and is not served at all;
+    # the counts of the record take the hits that remain.
     mapped_wiki = [
-        _map_wiki_hit(hit, library, wiki_id, library_name, library_title, revision, records, cache, found)
-        for hit in wiki_hits
+        hit
+        for hit in (
+            _map_wiki_hit(
+                hit,
+                library,
+                wiki_id,
+                library_name,
+                library_title,
+                revision,
+                records,
+                cache,
+                found,
+                gate,
+                strict=admission is not None,
+            )
+            for hit in wiki_hits
+        )
+        if hit is not None
     ]
     fallback = not mapped_wiki or all(not hit["source_refs"] for hit in mapped_wiki)
     raw_mapped, raw_queries = [], []
@@ -669,7 +738,15 @@ def _search_built(
             raw_raw, raw_queries = _layer_hits(call, query, raw_name, top_k, library, "raw")
             for hit in raw_raw:
                 mapped = _map_raw_hit(
-                    hit, library, wiki_id, library_name, library_title, revision, records, found["warnings"]
+                    hit,
+                    library,
+                    wiki_id,
+                    library_name,
+                    library_title,
+                    revision,
+                    records,
+                    found["warnings"],
+                    gate,
                 )
                 if mapped is not None:
                     raw_mapped.append(mapped)
@@ -719,10 +796,12 @@ def merge_by_rank(outcomes) -> list:
         depth += 1
 
 
-def search_libraries(libraries, query, top_k, call, home) -> SearchOutcome:
+def search_libraries(libraries, query, top_k, call, home, admission=None) -> SearchOutcome:
     """Search every library on its own, as ``search_library`` does, and merge the hits by rank.
-    ``top_k`` is the most hits of each layer of each library, not of the answer."""
-    outcomes = [search_library(library, query, top_k, call, home) for library in libraries]
+    ``top_k`` is the most hits of each layer of each library, not of the answer. ``admission``
+    is the effectiveness check ``search_library`` takes: every merged hit of every library
+    passes it against its own library first."""
+    outcomes = [search_library(library, query, top_k, call, home, admission) for library in libraries]
     retrieval = {"libraries": [], "rejected": [], "article_errors": [], "warnings": []}
     for outcome in outcomes:
         one = outcome.retrieval
@@ -894,6 +973,7 @@ async def search_route(
         values["top_k"],
         request.app.state.qmd,
         request.app.state.qmd_home,
+        search_admission(request),
     )
     return _answer_search(request, values["query"], outcome, str(library.config().get("wiki_id")))
 
@@ -913,6 +993,7 @@ async def search_libraries_route(
         values["top_k"],
         request.app.state.qmd,
         request.app.state.qmd_home,
+        search_admission(request),
     )
     first_id = str(libraries[0].config().get("wiki_id")) if libraries else ""
     return _answer_search(request, values["query"], outcome, first_id)
