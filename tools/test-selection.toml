@@ -514,6 +514,7 @@
   "tests/network/test_pages.py",
   "tests/network/test_home.py",
   "tests/network/test_lightrag_probe.py",
+  "tests/network/test_rejection_reupload.py",
 ]
 
 "lore_library/network_migrate.py" = [
@@ -527,6 +528,7 @@
   "tests/network/test_query.py",
   "tests/network/test_pages.py",
   "tests/network/test_home.py",
+  "tests/network/test_rejection_reupload.py",
 ]
 
 "e2e/test_network.py" = [
