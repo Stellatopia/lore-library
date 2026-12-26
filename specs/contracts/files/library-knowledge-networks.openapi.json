@@ -231,6 +231,265 @@
         }
       }
     },
+    "/v1/networks/{network_id}/libraries": {
+      "parameters": [
+        {
+          "name": "network_id",
+          "in": "path",
+          "required": true,
+          "schema": {
+            "type": "string",
+            "description": "The stable UUID of the knowledge network. Text that is not a UUID is 422 invalid-input; a UUID that names no network is 404 network-not-found."
+          },
+          "example": "95c4f9df-1fbe-49d9-8275-f330287cc956"
+        }
+      ],
+      "get": {
+        "operationId": "listNetworkLibraries",
+        "summary": "List the libraries associated with one network",
+        "description": "Memberships in selection order, including the default upload library if present. Index availability is independent of membership.",
+        "responses": {
+          "200": {
+            "description": "Libraries selected in this network",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/NetworkLibraryList"
+                },
+                "example": {
+                  "items": [
+                    {
+                      "network_id": "95c4f9df-1fbe-49d9-8275-f330287cc956",
+                      "library_id": "8a64d7c6-8bbf-4d8e-9c76-de61f9ddd6c7",
+                      "selected_at": "2026-12-22T01:06:04.000000Z",
+                      "is_default": false
+                    }
+                  ]
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "No knowledge network has this UUID",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                },
+                "example": {
+                  "type": "urn:lorelibrary:problem:network-not-found",
+                  "title": "Network not found",
+                  "status": 404,
+                  "detail": "network-not-found: 3f2504e0-4f89-41d3-9a0c-0305e82c3301"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "The path id is not a UUID",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                },
+                "example": {
+                  "type": "urn:lorelibrary:problem:invalid-input",
+                  "title": "Invalid input",
+                  "status": 422,
+                  "detail": "invalid-input: network_id is not a UUID"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "Unexpected internal failure",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                },
+                "example": {
+                  "type": "urn:lorelibrary:problem:internal-error",
+                  "title": "Unexpected internal failure",
+                  "status": 500
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "The knowledge network storage is not configured or cannot be reached",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                },
+                "examples": {
+                  "unconfigured": {
+                    "value": {
+                      "type": "urn:lorelibrary:problem:persistence-unavailable",
+                      "title": "Persistence unavailable",
+                      "status": 503,
+                      "detail": "knowledge network storage is not configured"
+                    }
+                  },
+                  "unreachable": {
+                    "value": {
+                      "type": "urn:lorelibrary:problem:persistence-unavailable",
+                      "title": "Persistence unavailable",
+                      "status": 503
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
+      },
+      "post": {
+        "operationId": "selectNetworkLibrary",
+        "summary": "Associate a whole personal library with a network",
+        "description": "Send only library_id in the JSON body, with no query parameters. A new member joins open approval rounds. Rejections and existing votes stand. First selection schedules incremental indexing of effective sources when configured. Success confirms membership only. Repeating the request returns first=false.",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/SelectNetworkLibrary"
+              },
+              "example": {
+                "library_id": "8a64d7c6-8bbf-4d8e-9c76-de61f9ddd6c7"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "The association and whether it was just established",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/NetworkLibrarySelection"
+                },
+                "example": {
+                  "network_id": "95c4f9df-1fbe-49d9-8275-f330287cc956",
+                  "library_id": "8a64d7c6-8bbf-4d8e-9c76-de61f9ddd6c7",
+                  "first": true
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "The body is not JSON in UTF-8",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                },
+                "example": {
+                  "type": "urn:lorelibrary:problem:malformed-json",
+                  "title": "Malformed JSON",
+                  "status": 400
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "No such network (network-not-found) or personal library (library-not-found)",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                },
+                "example": {
+                  "type": "urn:lorelibrary:problem:library-not-found",
+                  "title": "Library not found",
+                  "status": 404
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "The personal library is archived",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                },
+                "example": {
+                  "type": "urn:lorelibrary:problem:library-archived",
+                  "title": "Archived library metadata conflict",
+                  "status": 409
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Invalid network ID, library ID, unexpected fields or query parameters",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                },
+                "example": {
+                  "type": "urn:lorelibrary:problem:invalid-input",
+                  "title": "Invalid input",
+                  "status": 422
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "Unexpected internal failure",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                },
+                "example": {
+                  "type": "urn:lorelibrary:problem:internal-error",
+                  "title": "Unexpected internal failure",
+                  "status": 500
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Knowledge network or personal library storage is unavailable",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                },
+                "examples": {
+                  "unconfigured": {
+                    "value": {
+                      "type": "urn:lorelibrary:problem:persistence-unavailable",
+                      "title": "Persistence unavailable",
+                      "status": 503,
+                      "detail": "knowledge network storage is not configured"
+                    }
+                  },
+                  "unreachable": {
+                    "value": {
+                      "type": "urn:lorelibrary:problem:persistence-unavailable",
+                      "title": "Persistence unavailable",
+                      "status": 503
+                    }
+                  },
+                  "library": {
+                    "value": {
+                      "type": "urn:lorelibrary:problem:storage-failure",
+                      "title": "Storage failure",
+                      "status": 503
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/v1/networks/{network_id}": {
       "parameters": [
         {
@@ -344,6 +603,80 @@
   },
   "components": {
     "schemas": {
+      "SelectNetworkLibrary": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "library_id"
+        ],
+        "properties": {
+          "library_id": {
+            "type": "string",
+            "minLength": 1
+          }
+        }
+      },
+      "NetworkLibrarySelection": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "network_id",
+          "library_id",
+          "first"
+        ],
+        "properties": {
+          "network_id": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "library_id": {
+            "type": "string",
+            "minLength": 1
+          },
+          "first": {
+            "type": "boolean"
+          }
+        }
+      },
+      "NetworkLibraryList": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "items"
+        ],
+        "properties": {
+          "items": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": [
+                "network_id",
+                "library_id",
+                "selected_at",
+                "is_default"
+              ],
+              "properties": {
+                "network_id": {
+                  "type": "string",
+                  "format": "uuid"
+                },
+                "library_id": {
+                  "type": "string",
+                  "minLength": 1
+                },
+                "selected_at": {
+                  "type": "string",
+                  "format": "date-time"
+                },
+                "is_default": {
+                  "type": "boolean"
+                }
+              }
+            }
+          }
+        }
+      },
       "Problem": {
         "type": "object",
         "required": [

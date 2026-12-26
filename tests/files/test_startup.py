@@ -37,6 +37,7 @@ LIBRARY_PATHS = {  # the libraries (LL-L2d-1b) and the sources (LL-L2d-1c); cont
     "/v1/networks/{network_id}/pending",
     "/v1/libraries/{library_id}/sources/{source_id}/admission",
     "/v1/networks",
+    "/v1/networks/{network_id}/libraries",
     "/v1/networks/{network_id}",
     "/v1/libraries",
     "/v1/libraries/adopt",
