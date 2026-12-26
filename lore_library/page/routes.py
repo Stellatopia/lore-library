@@ -1654,7 +1654,10 @@ def network_page_data(runtime, hub, network_id):
     labels = library_labels(hub, [item["library_id"] for item in selected_records])
     approved_counts, pending_counts = {}, {}
     for mapping in mappings:
-        counts = approved_counts if mapping["status"] == "approved" else pending_counts
+        # Only pending mappings are still awaiting consent; a rejected one is a final decision.
+        counts = {"approved": approved_counts, "pending": pending_counts}.get(mapping["status"])
+        if counts is None:
+            continue
         counts[mapping["library_id"]] = counts.get(mapping["library_id"], 0) + 1
     selected = [
         {
@@ -1945,6 +1948,30 @@ async def network_approve_page(request: Request, network_id: str):
         form.get("library_id") or "",
         form.get("source_id") or "",
         int(raw_version),
+    )
+    return RedirectResponse(f"/page/networks/{network_id}", status_code=303)
+
+
+@pages.post("/page/networks/{network_id}/reject")
+async def network_reject_page(request: Request, network_id: str):
+    """Reject one pending source with a reason (issue #475); the reason is required."""
+    runtime = await run_in_threadpool(network_runtime, request)
+    if runtime is None:
+        return network_unavailable()
+    form = await form_text(request)
+    raw_version = (form.get("version") or "").strip()
+    if not raw_version.isdigit():
+        raise Problem("invalid-input")
+    reason = (form.get("reason") or "").strip()
+    if not reason:
+        raise Problem("invalid-input")
+    await run_in_threadpool(
+        runtime.service.reject,
+        network_id,
+        form.get("library_id") or "",
+        form.get("source_id") or "",
+        int(raw_version),
+        reason,
     )
     return RedirectResponse(f"/page/networks/{network_id}", status_code=303)
 

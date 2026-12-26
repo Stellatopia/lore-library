@@ -39,6 +39,7 @@ SOURCE_ITEM = SOURCES + "/{source_id}"
 SOURCE_EXPIRE = SOURCE_ITEM + "/expire"
 SOURCE_REMOVE = SOURCE_ITEM + "/remove"
 OCTET = {"Content-Type": "application/octet-stream"}
+SAME = {"Sec-Fetch-Site": "same-origin"}
 SAMPLE_DATE = date(2026, 12, 24)
 
 
@@ -211,6 +212,7 @@ def test_later_upload_stays_pending_until_consented_and_is_approved_once(files, 
         "0005_network_source_joined_via",
         "0006_network_source_approval",
         "0007_network_index_cleanup",
+        "0008_network_source_rejection",
     ]
     service = service_for(files, network_db)
     network = service.create_network("admission-net")
@@ -317,6 +319,7 @@ def test_approval_refuses_stale_version_and_admits_only_confirmed_version(files,
         "0005_network_source_joined_via",
         "0006_network_source_approval",
         "0007_network_index_cleanup",
+        "0008_network_source_rejection",
     ]
     service = service_for(files, network_db)
     network = service.create_network("stale-net")
@@ -393,6 +396,7 @@ def test_approval_refuses_content_changed_under_the_same_version(files, network_
         "0005_network_source_joined_via",
         "0006_network_source_approval",
         "0007_network_index_cleanup",
+        "0008_network_source_rejection",
     ]
     service = service_for(files, network_db)
     network = service.create_network("content-net")
@@ -429,6 +433,7 @@ def test_removed_and_expired_sources_are_refused(files, network_db):
         "0005_network_source_joined_via",
         "0006_network_source_approval",
         "0007_network_index_cleanup",
+        "0008_network_source_rejection",
     ]
     service = service_for(files, network_db)
     network = service.create_network("gone-net")
@@ -469,6 +474,7 @@ def test_moved_and_unreachable_sources_are_refused(files, network_db):
         "0005_network_source_joined_via",
         "0006_network_source_approval",
         "0007_network_index_cleanup",
+        "0008_network_source_rejection",
     ]
     service = service_for(files, network_db)
     network = service.create_network("moved-net")
@@ -530,6 +536,7 @@ def test_approval_validates_inputs_and_unknown_mappings(files, network_db):
         "0005_network_source_joined_via",
         "0006_network_source_approval",
         "0007_network_index_cleanup",
+        "0008_network_source_rejection",
     ]
     service = service_for(files, network_db)
     network = service.create_network("input-net")
@@ -584,6 +591,7 @@ def test_upload_registers_pending_once_for_zero_one_and_two_networks(files, netw
         "0005_network_source_joined_via",
         "0006_network_source_approval",
         "0007_network_index_cleanup",
+        "0008_network_source_rejection",
     ]
     service = attach_network(files, network_db)
     network_a = service.create_network("upload-net-a")
@@ -674,6 +682,7 @@ def test_missing_network_mapping_is_backfilled_pending_without_reopening_decisio
         "0005_network_source_joined_via",
         "0006_network_source_approval",
         "0007_network_index_cleanup",
+        "0008_network_source_rejection",
     ]
     service = attach_network(files, network_db)
     network_a = service.create_network("backfill-net-a")
@@ -731,6 +740,7 @@ def test_failed_registration_rolls_back_and_retry_fills_all_networks(files, netw
         "0005_network_source_joined_via",
         "0006_network_source_approval",
         "0007_network_index_cleanup",
+        "0008_network_source_rejection",
     ]
     service = attach_network(files, network_db)
     network_a = service.create_network("rollback-net-a")
@@ -806,6 +816,7 @@ def test_identical_content_in_different_libraries_is_approved_separately(files, 
         "0005_network_source_joined_via",
         "0006_network_source_approval",
         "0007_network_index_cleanup",
+        "0008_network_source_rejection",
     ]
     service = attach_network(files, network_db)
     network = service.create_network("separate-net")
@@ -857,6 +868,7 @@ def test_first_selection_still_approves_existing_sources_after_successful_upload
         "0005_network_source_joined_via",
         "0006_network_source_approval",
         "0007_network_index_cleanup",
+        "0008_network_source_rejection",
     ]
     service = attach_network(files, network_db)
     network_a = service.create_network("normal-net-a")
@@ -900,6 +912,7 @@ def test_direct_upload_writes_default_library_and_keeps_first_and_later_pending(
         "0005_network_source_joined_via",
         "0006_network_source_approval",
         "0007_network_index_cleanup",
+        "0008_network_source_rejection",
     ]
     service = attach_network(files, network_db)
     network = service.create_network("direct-net")
@@ -949,6 +962,7 @@ def test_direct_upload_same_name_in_existing_library_is_distinct_by_library_and_
         "0005_network_source_joined_via",
         "0006_network_source_approval",
         "0007_network_index_cleanup",
+        "0008_network_source_rejection",
     ]
     service = attach_network(files, network_db)
     network = service.create_network("same-name-net")
@@ -989,6 +1003,7 @@ def test_direct_upload_duplicate_keeps_pending_and_approved_versions(files, netw
         "0005_network_source_joined_via",
         "0006_network_source_approval",
         "0007_network_index_cleanup",
+        "0008_network_source_rejection",
     ]
     service = attach_network(files, network_db)
     network = service.create_network("duplicate-direct-net")
@@ -1028,6 +1043,7 @@ def test_direct_upload_two_networks_stay_pending_and_approval_is_per_network(fil
         "0005_network_source_joined_via",
         "0006_network_source_approval",
         "0007_network_index_cleanup",
+        "0008_network_source_rejection",
     ]
     service = attach_network(files, network_db)
     network_a = service.create_network("shared-direct-a")
@@ -1074,6 +1090,7 @@ def test_personal_page_upload_in_shared_library_does_not_claim_direct_upload(fil
         "0005_network_source_joined_via",
         "0006_network_source_approval",
         "0007_network_index_cleanup",
+        "0008_network_source_rejection",
     ]
     service = attach_network(files, network_db)
     network_a = service.create_network("personal-page-a")
@@ -1107,6 +1124,7 @@ def test_direct_upload_registration_failure_reports_state_and_retry_recovers(fil
         "0005_network_source_joined_via",
         "0006_network_source_approval",
         "0007_network_index_cleanup",
+        "0008_network_source_rejection",
     ]
     service = attach_network(files, network_db)
     network_a = service.create_network("fail-direct-a")
@@ -1192,6 +1210,7 @@ def test_direct_upload_bad_html_or_pdf_content_creates_no_library(files, network
         "0005_network_source_joined_via",
         "0006_network_source_approval",
         "0007_network_index_cleanup",
+        "0008_network_source_rejection",
     ]
     service = attach_network(files, network_db)
     network = service.create_network("bad-content-direct-net")
@@ -1244,6 +1263,7 @@ def test_direct_upload_precheck_refuses_invalid_or_unknown_before_creating_libra
         "0005_network_source_joined_via",
         "0006_network_source_approval",
         "0007_network_index_cleanup",
+        "0008_network_source_rejection",
     ]
     service = attach_network(files, network_db)
     network = service.create_network("precheck-direct-net")
@@ -1492,7 +1512,11 @@ def test_migration_preserves_historical_sources_and_a_prior_manual_vote(
     initial_b = service.locate(b, library, source_id=mixed["id"])
     assert (initial_a["status"], initial_a["joined_via"]) == ("approved", "direct-upload")
     assert (initial_b["status"], initial_b["joined_via"]) == ("approved", "library")
-    assert network_db.migrate() == ["0006_network_source_approval", "0007_network_index_cleanup"]
+    assert network_db.migrate() == [
+        "0006_network_source_approval",
+        "0007_network_index_cleanup",
+        "0008_network_source_rejection",
+    ]
     ambiguous = (library, mixed["id"], mixed["version"])
     assert service.source_approval(*ambiguous) == {"effective": False, "network_ids": []}
     assert service.locate(a, library, source_id=mixed["id"]) == initial_a
@@ -1971,6 +1995,7 @@ def test_wiki_compile_excludes_pending_sources_until_approved(network_db, tmp_pa
         "0005_network_source_joined_via",
         "0006_network_source_approval",
         "0007_network_index_cleanup",
+        "0008_network_source_rejection",
     ]
     monkeypatch.setattr(files_api, "today", lambda: SAMPLE_DATE)
     (tmp_path / "libraries").mkdir(exist_ok=True)
@@ -2181,3 +2206,189 @@ def test_personal_ask_and_citation_wait_for_the_final_vote(network_search):
             assert "text" not in resolved and "lines" not in resolved
             assert verified["ok"] is False and verified["code"] == "source_not_found"
             assert verified["title"] is None and verified["file_line_start"] is None
+
+
+# -- the rejection of one network ends the approval of the whole source (issue #475) -------
+
+
+@pytest.mark.parametrize("first", [0, 1])
+def test_one_rejection_ends_the_whole_approval_in_either_order(files, network_db, first):
+    service, networks, source = shared_submission(files, network_db)
+    a, b = networks[first], networks[1 - first]
+    vote = service.approve_with_result(a, *source)
+    assert vote["effective"] is False
+
+    rejected = service.reject(b, *source[:2], source[2], "内容与该网无关")
+    assert rejected == {
+        "library_id": source[0],
+        "source_id": source[1],
+        "version": source[2],
+        "network_id": b,
+        "reason": "内容与该网无关",
+        "decided_at": rejected["decided_at"],
+    }
+    # The whole material is refused: no operative todo is left and no incremental update exists.
+    assert service.source_approval(*source) == {"effective": False, "network_ids": []}
+    assert service.list_pending(a) == []
+    assert service.list_pending(b) == []
+    assert [mapping["status"] for mapping in service.list_mappings(a)] == ["rejected"]
+    assert [mapping["status"] for mapping in service.list_mappings(b)] == ["rejected"]
+    with network_db.admin_connect() as conn:
+        assert conn.execute(
+            "SELECT count(*) FROM public.network_source_activation WHERE snapshot IS NOT NULL"
+        ).fetchone() == (0,)
+    assert vote["activated_network_ids"] == []
+
+    # A late consent of the other network changes nothing, and a restart reads the same state.
+    restarted = service_for(files, network_db)
+    with pytest.raises(NetworkError) as late:
+        restarted.approve_with_result(a, *source)
+    assert late.value.reason == "source-rejected"
+    assert restarted.source_rejection(source[0], source[1]) == rejected
+    assert restarted.reject(b, *source[:2], source[2], "另写的原因") == rejected
+
+
+def test_rejection_refuses_the_first_consent_and_starts_from_the_rejection(files, network_db):
+    service, (a, b), source = shared_submission(files, network_db)
+    rejected = service.reject(a, *source[:2], source[2], "来源不可信")
+    assert rejected["network_id"] == a
+    with pytest.raises(NetworkError) as late:
+        service.approve_with_result(b, *source)
+    assert late.value.reason == "source-rejected"
+    assert service.source_approval(*source) == {"effective": False, "network_ids": []}
+    assert service.list_pending(b) == []
+    assert service.source_rejection(source[0], source[1]) == rejected
+
+
+def test_rejection_requires_a_reason_and_a_valid_identity(files, network_db):
+    service, (a, b), source = shared_submission(files, network_db)
+    for bad in ("", "   ", None, 5):
+        with pytest.raises(NetworkError) as missing:
+            service.reject(a, *source[:2], source[2], bad)
+        assert missing.value.reason == "invalid-input"
+    assert service.source_rejection(source[0], source[1]) is None
+    assert service.list_pending(a) and service.list_pending(b)
+
+    with pytest.raises(NetworkError) as unknown_network:
+        service.reject(str(uuid4()), *source[:2], source[2], "原因")
+    assert unknown_network.value.reason == "network-not-found"
+    with pytest.raises(NetworkError) as absent:
+        service.reject(a, source[0], "0" * 64, source[2], "原因")
+    assert absent.value.reason == "mapping-not-found"
+    with pytest.raises(NetworkError) as wrong_version:
+        service.reject(a, *source[:2], source[2] + 1, "原因")
+    assert wrong_version.value.reason == "version-changed"
+    assert service.source_rejection(source[0], source[1]) is None
+    # Nothing was refused yet: both networks still hold their pending round untouched.
+    assert [mapping["status"] for mapping in service.list_mappings(a)] == ["pending"]
+
+
+def test_rejected_source_keeps_its_original_and_cannot_be_reset_by_uploads(files, network_db):
+    service, (a, b), source = shared_submission(files, network_db)
+    rejected = service.reject(a, *source[:2], source[2], "重复内容")
+    saved_at = rejected["decided_at"]
+
+    # Repeating the rejection from either network keeps the first reason and decision.
+    assert service.reject(b, *source[:2], source[2], "第二条原因") == rejected
+    assert service.reject(a, *source[:2], source[2], "第三条原因")["reason"] == "重复内容"
+
+    # Renaming the file and re-uploading the same bytes reuses the source; approval is not reset.
+    renamed = upload_attempt(files, source[0], "renamed.md", b"# Sample\n\nA synthetic observation.\n")
+    assert renamed.status_code == 200, renamed.text
+    assert renamed.json()["id"] == source[1]
+    assert len(original_files(files, {"path": files.get(f"{COLLECTION}/{source[0]}").json()["path"]})) == 1
+    assert service.refresh(a) == [] and service.refresh(b) == []
+    assert service.list_pending(a) == [] and service.list_pending(b) == []
+    assert service.source_rejection(source[0], source[1]) == rejected
+    assert service.source_rejection(source[0], source[1])["decided_at"] == saved_at
+    assert files.get(SOURCE_ITEM.format(library_id=source[0], source_id=source[1])).status_code == 200
+
+
+def test_rejection_survives_the_removal_of_the_rejecting_network(files, network_db):
+    service, (a, b), source = shared_submission(files, network_db)
+    rejected = service.reject(a, *source[:2], source[2], "该网不收录此来源")
+    assert service.remove_library(a, source[0])["removed"]
+
+    # The record and the reason persist without the rejecting association, across a restart.
+    restarted = service_for(files, network_db)
+    assert restarted.source_rejection(source[0], source[1]) == rejected
+    assert restarted.source_approval(*source) == {"effective": False, "network_ids": []}
+    assert restarted.list_pending(b) == []
+    assert [mapping["status"] for mapping in restarted.list_mappings(b)] == ["rejected"]
+    # A first selection again cannot reopen the approval: the rejection still stands.
+    service.select_library(a, source[0])
+    assert service.locate(a, source[0], source_id=source[1])["status"] == "rejected"
+    assert service.source_approval(*source) == {"effective": False, "network_ids": []}
+    with pytest.raises(NetworkError) as late:
+        service.approve_with_result(a, *source)
+    assert late.value.reason == "source-rejected"
+
+
+def test_concurrent_reject_and_consent_end_in_the_rejection(files, network_db):
+    service, (a, b), source = shared_submission(files, network_db)
+    barrier = threading.Barrier(2, timeout=10)
+
+    def worker(call):
+        libraries = files_api.OpenLibraries(service.hub)
+        try:
+            worker_service = NetworkService(network_db.runtime_dsn, libraries)
+            libraries.get(source[0])
+            barrier.wait()
+            return call(worker_service)
+        finally:
+            libraries.close()
+
+    def consent(one):
+        try:
+            one.approve_with_result(b, *source)
+            return "voted"
+        except NetworkError as refused:
+            return refused.reason
+
+    def refuse(one):
+        return one.reject(a, *source[:2], source[2], "并发拒绝")
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        futures = [pool.submit(worker, call) for call in (consent, refuse)]
+        results = [future.result(timeout=15) for future in futures]
+    assert results[0] in ("voted", "source-rejected")
+    saved = service.source_rejection(source[0], source[1])
+    assert saved is not None and saved["reason"] == "并发拒绝" and saved["network_id"] == a
+    assert service.source_approval(*source) == {"effective": False, "network_ids": []}
+    with network_db.admin_connect() as conn:
+        assert conn.execute(
+            "SELECT count(*) FROM public.network_source_activation WHERE snapshot IS NOT NULL"
+        ).fetchone() == (0,)
+
+
+def test_reject_page_takes_the_reason_from_the_form(files, network_db):
+    network_db.migrate()
+    service = attach_network(files, network_db)
+    a = service.create_network("page-reject-net")["id"]
+    library = created_library(files, "page-reject")["id"]
+    service.select_library(a, library)
+    original = uploaded(files, library, "sample.md", b"# Sample\n\nA page rejection case.\n")
+
+    missing = files.post(
+        f"/page/networks/{a}/reject",
+        data={"library_id": library, "source_id": original["id"], "version": str(original["version"])},
+        headers={"Host": "127.0.0.1", **SAME},
+    )
+    assert missing.status_code == 422
+    assert service.source_rejection(library, original["id"]) is None
+
+    refused = files.post(
+        f"/page/networks/{a}/reject",
+        data={
+            "library_id": library,
+            "source_id": original["id"],
+            "version": str(original["version"]),
+            "reason": "页面拒绝的原因",
+        },
+        headers={"Host": "127.0.0.1", **SAME},
+        follow_redirects=False,
+    )
+    assert refused.status_code == 303, refused.text
+    saved = service.source_rejection(library, original["id"])
+    assert saved["reason"] == "页面拒绝的原因" and saved["network_id"] == a
+    assert service.list_pending(a) == []
