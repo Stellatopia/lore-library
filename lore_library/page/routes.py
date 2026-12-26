@@ -132,6 +132,7 @@ NETWORK_STATUS = {
     "mapping-not-found": 404,
     "library-not-selected": 409,
     "default-upload-library": 409,
+    "library-referenced": 409,
     "version-changed": 409,
     "source-changed": 409,
     "source-moved": 409,

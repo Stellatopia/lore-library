@@ -26,7 +26,7 @@ import os
 import re
 import sys
 import threading
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from datetime import UTC, date, datetime
 from typing import Annotated
 
@@ -590,12 +590,35 @@ def archive_library_at(request: Request, library_id: str, seen: int, reason: str
         return unopened(record_of(hub, "archived", library_id), hub.archived_revision(name))
     library = libraries.get(library_id)
     title = title_of(library)  # read while the library is open: it is not opened once it is archived
-    revision, _ = hub.archive(library_id, expected_revision=seen, reason=reason)
-    libraries.forget(library_id)  # the directory was moved: the object is stale
-    # Said from what the root gave and from the entry as it wrote it, not from a new listing: the
-    # step succeeded, and a library beside it that cannot be listed is no reason to say otherwise.
-    name, entry = registered(hub, library_id)
-    return library_response(unopened(record_registered(name, entry, title), revision))
+    # The knowledge networks that select the library are re-checked here, at the one entrance the
+    # JSON route and the page routes share (issue #541): a still-referenced library is refused
+    # with the networks to disassociate it from first, and no membership is dropped in passing.
+    # Without a configured network the archive runs as it always did.
+    from lore_library.network.service import NetworkError  # noqa: PLC0415 - avoids a cycle
+
+    network = network_service(request)
+    guard = network.archive_reference_guard(library_id) if network is not None else nullcontext([])
+    with guard as referencing:
+        if network is not None:
+            default = next((row for row in referencing if row["is_default"]), None)
+            if default is not None:
+                raise NetworkError(
+                    "default-upload-library",
+                    f"库 {library_id} 是知识网“{default['network_name']}”的默认上传库；"
+                    "该网存续期间不能解绑或归档，请保留原库。",
+                )
+            if referencing:
+                names = "、".join(f"“{row['network_name']}”" for row in referencing)
+                raise NetworkError(
+                    "library-referenced",
+                    f"库 {library_id} 仍被知识网引用：{names}。先在这些知识网解除关联，再归档。",
+                )
+        revision, _ = hub.archive(library_id, expected_revision=seen, reason=reason)
+        libraries.forget(library_id)  # the directory was moved: the object is stale
+        # Said from what the root gave and from the entry as it wrote it, not from a new listing: the
+        # step succeeded, and a library beside it that cannot be listed is no reason to say otherwise.
+        name, entry = registered(hub, library_id)
+        return library_response(unopened(record_registered(name, entry, title), revision))
 
 
 @libraries.post(ITEM + "/restore", operation_id="restoreLibrary")
@@ -1604,6 +1627,16 @@ def register(app):
     The routes of the ``postgres`` storage are not hung here: the knowledge pipeline and ``/runtime``
     join when their Issues do."""
     app.add_exception_handler(LibraryError, library_problem)
+
+    from lore_library.network.service import NetworkError  # noqa: PLC0415 - avoids a cycle
+
+    async def network_problem(request, error):  # the archive guard says 409 on the JSON route too
+        from lore_library.problems import PROBLEMS  # noqa: PLC0415 - keeps the import beside its use
+
+        kind = error.reason if error.reason in PROBLEMS else "storage-failure"
+        return Problem(kind, detail=str(error)).response()
+
+    app.add_exception_handler(NetworkError, network_problem)
     app.include_router(libraries)
     app.include_router(sources)
     from lore_library.files_ask import ask_router  # the ask hangs here, one line

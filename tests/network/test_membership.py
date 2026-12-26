@@ -30,6 +30,7 @@ from lore_library.config import FILES, connect_database
 from lore_library.files_relations import relations_bytes
 from lore_library.library_disk import raw_file
 from lore_library.library_git import LibraryError
+from lore_library.network import service as network_service_module
 from lore_library.network.service import NetworkError, NetworkService
 from lore_library.problems import Problem
 from lore_library.repository import Repository
@@ -1798,3 +1799,179 @@ def test_removing_network_a_record_at_database_layer_clears_only_its_rows(world,
             ).fetchone()[0],
         )
     assert b_counts == (5, 1)
+
+
+# -- archiving a library the knowledge networks still reference (issue #541) ------------------
+
+
+def attach_network(world, database):
+    """The network service the archive guard of the shared entrance reads, as the pages have it."""
+    from lore_library.network.page_runtime import NetworkRuntime  # noqa: PLC0415 - test-only import
+
+    service = world.service(database)
+    world.client.app.state.network = NetworkRuntime(service, None)
+    return service
+
+
+def archive_attempt(client, library_id, revision):
+    return client.post(f"{COLLECTION}/{library_id}/archive", headers={"If-Match": f'"{revision}"'})
+
+
+def test_archiving_a_still_referenced_library_is_refused_with_the_networks(world, network_db):
+    """A library selected by two networks is refused with both names; removing it from one is
+    not enough, and the refused attempts change no network row and no revision of the library."""
+    network_db.migrate()
+    service = attach_network(world, network_db)
+    network_a = service.create_network("archive-ref-a")
+    network_b = service.create_network("archive-ref-b")
+    library_id = world.libraries["a"]["id"]
+    service.select_library(network_a["id"], library_id)
+    service.select_library(network_b["id"], library_id)
+    revision = revision_of(world.client, library_id)
+
+    refused = archive_attempt(world.client, library_id, revision)
+    assert refused.status_code == 409, refused.text
+    body = refused.json()
+    assert body["type"] == "urn:lorelibrary:problem:library-referenced"
+    assert network_a["name"] in body["detail"] and network_b["name"] in body["detail"]
+
+    assert service.remove_library(network_a["id"], library_id)["removed"] is True
+    still = archive_attempt(world.client, library_id, revision)
+    assert still.status_code == 409, still.text
+    assert network_b["name"] in still.json()["detail"]
+    assert network_a["name"] not in still.json()["detail"]
+
+    # nothing was dropped in passing: the remaining network holds its rows and the library its revision
+    members = service.list_libraries(network_b["id"])
+    assert [(row["library_id"], row["is_default"]) for row in members] == [(library_id, False)]
+    assert len(service.list_mappings(network_b["id"])) == 2
+    assert revision_of(world.client, library_id) == revision
+
+
+def test_archiving_after_the_last_removal_then_restoring_keeps_no_membership(world, network_db):
+    """Without a reference the ordinary archive and restore run unchanged; restoring does not
+    re-associate the library, and a later selection is a whole-library first join again."""
+    network_db.migrate()
+    service = attach_network(world, network_db)
+    network = service.create_network("archive-then-restore")
+    library_id = world.libraries["a"]["id"]
+    service.select_library(network["id"], library_id)
+    service.remove_library(network["id"], library_id)
+    revision = revision_of(world.client, library_id)
+
+    archived = archive_attempt(world.client, library_id, revision)
+    assert archived.status_code == 200, archived.text
+    listed = world.client.get(COLLECTION, params={"status": "archived"}).json()["items"]
+    assert [item["id"] for item in listed] == [library_id]
+    with pytest.raises(LibraryError):  # an archived library takes no first association
+        service.select_library(network["id"], library_id)
+
+    entry = next(item for item in listed if item["id"] == library_id)
+    restored = world.client.post(
+        f"{COLLECTION}/{library_id}/restore", headers={"If-Match": f'"{entry["revision"]}"'}
+    )
+    assert restored.status_code == 200, restored.text
+    assert service.list_libraries(network["id"]) == []
+    rejoined = service.select_library(network["id"], library_id)
+    assert rejoined["first"] is True
+    assert {mapping["status"] for mapping in rejoined["added"]} == {"approved"}
+
+
+def test_archiving_the_default_upload_library_is_refused_until_its_network_is_gone(world, network_db):
+    """The default upload library of a living network is refused with ``default-upload-library``
+    and keeps its ordinary association; once the network row is gone the ordinary rules apply."""
+    network_db.migrate()
+    service = attach_network(world, network_db)
+    network = service.create_network("archive-default-net")
+    library_id = world.libraries["a"]["id"]
+    service.select_library(network["id"], library_id)
+    service.register_default_upload_library(network["id"], library_id)
+    revision = revision_of(world.client, library_id)
+
+    refused = archive_attempt(world.client, library_id, revision)
+    assert refused.status_code == 409, refused.text
+    body = refused.json()
+    assert body["type"] == "urn:lorelibrary:problem:default-upload-library"
+    assert network["name"] in body["detail"]
+    assert service.list_libraries(network["id"])[0]["is_default"] is True
+
+    with network_db.admin_connect() as conn:  # no delete-network route exists (see #482)
+        conn.execute("DELETE FROM public.network WHERE id = %s", (network["id"],))
+    archived = archive_attempt(world.client, library_id, revision)
+    assert archived.status_code == 200, archived.text
+    entry = next(
+        item
+        for item in world.client.get(COLLECTION, params={"status": "archived"}).json()["items"]
+        if item["id"] == library_id
+    )
+    restored = world.client.post(
+        f"{COLLECTION}/{library_id}/restore", headers={"If-Match": f'"{entry["revision"]}"'}
+    )
+    assert restored.status_code == 200, restored.text
+
+
+def test_archiving_contends_with_the_membership_lock_and_reports_the_failure(world, network_db):
+    """While a first association holds the membership lock the archive is refused as busy, and
+    nothing is archived; once the lock is free the archive succeeds."""
+    network_db.migrate()
+    service = attach_network(world, network_db)
+    service.create_network("archive-contend-net")
+    library_id = world.libraries["b"]["id"]
+    revision = revision_of(world.client, library_id)
+    with psycopg.connect(network_db.runtime_dsn) as conn:
+        conn.execute("SELECT pg_advisory_lock(hashtextextended(%s, 472))", (library_id,))
+        busy = archive_attempt(world.client, library_id, revision)
+        assert busy.status_code == 503, busy.text
+        conn.execute("SELECT pg_advisory_unlock(hashtextextended(%s, 472))", (library_id,))
+    assert world.client.get(f"{COLLECTION}/{library_id}").status_code == 200
+    assert archive_attempt(world.client, library_id, revision).status_code == 200
+
+
+def test_a_failing_network_check_is_never_read_as_no_references(world, network_db, monkeypatch):
+    """A network query that fails stops the archive instead of passing it: the library stays
+    active, and the same archive succeeds once the check works again."""
+    network_db.migrate()
+    service = attach_network(world, network_db)
+    service.create_network("archive-fail-net")
+    library_id = world.libraries["a"]["id"]  # selected by no network: the passing check would archive
+    revision = revision_of(world.client, library_id)
+
+    def failing(self, library_id):
+        raise psycopg.OperationalError("the network schema cannot be read")
+
+    monkeypatch.setattr(NetworkService, "archive_reference_guard", failing)
+    failed = archive_attempt(world.client, library_id, revision)
+    assert failed.status_code == 500, failed.text
+    assert failed.json()["type"] == "urn:lorelibrary:problem:internal-error"
+    assert world.client.get(f"{COLLECTION}/{library_id}").status_code == 200
+
+    monkeypatch.undo()
+    assert archive_attempt(world.client, library_id, revision).status_code == 200
+
+
+def test_selecting_while_an_archive_slips_in_writes_no_relation(world, network_db, monkeypatch):
+    """An archive that reads zero references and completes while a first association waits for
+    the membership lock leaves no relation: the lock taken, the library is opened again and an
+    archived one refuses the selection (issue #541). The archive is injected between the source
+    read and the lock, the same window a real contender uses."""
+    network_db.migrate()
+    service = attach_network(world, network_db)
+    network = service.create_network("select-archive-race")
+    library_id = world.libraries["a"]["id"]
+    revision = revision_of(world.client, library_id)
+    original_lock = network_service_module._lock_library_membership
+
+    def archive_then_lock(conn, locked_library_id):
+        archived = archive_attempt(world.client, library_id, revision)
+        assert archived.status_code == 200, archived.text
+        original_lock(conn, locked_library_id)
+
+    monkeypatch.setattr(network_service_module, "_lock_library_membership", archive_then_lock)
+    with pytest.raises(LibraryError):
+        service.select_library(network["id"], library_id)
+    monkeypatch.undo()
+
+    assert service.list_libraries(network["id"]) == []
+    assert service.list_mappings(network["id"]) == []
+    listed = world.client.get(COLLECTION, params={"status": "archived"}).json()["items"]
+    assert [item["id"] for item in listed] == [library_id]

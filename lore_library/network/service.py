@@ -29,7 +29,7 @@ default upload library cannot be removed from it (``default-upload-library``); a
 that merely selects and maps that library may remove its ordinary association.
 """
 
-from contextlib import ExitStack
+from contextlib import ExitStack, contextmanager
 from datetime import UTC
 from uuid import UUID, uuid4
 
@@ -239,6 +239,11 @@ class NetworkService:
         sources = self._current_sources(library_id)
         with connect_database(self.conninfo) as conn, conn.transaction():
             _lock_library_membership(conn, library_id)
+            # The sources above were read before this lock. An archive that read zero references
+            # may have run while this call waited for it (issue #541): the library is opened
+            # again here, so an archived one refuses the selection instead of leaving the
+            # network a membership and mappings that point at it.
+            self.libraries.get(library_id)
             inserted = conn.execute(
                 "INSERT INTO public.network_library (network_id, library_id) VALUES (%s, %s) "
                 "ON CONFLICT (network_id, library_id) DO NOTHING RETURNING selected_at",
@@ -756,6 +761,10 @@ class NetworkService:
                             library.close()
                         created = (library_id, name)
                         _lock_library_membership(conn, library_id)
+                        # The library was created before this lock; an archive that read zero
+                        # references may have run meanwhile (issue #541). Opened again here, an
+                        # archived one is refused before a default membership can point at it.
+                        self.libraries.get(library_id)
                         inserted = conn.execute(
                             "INSERT INTO public.network_library "
                             "(network_id, library_id, is_default) VALUES (%s, %s, true) "
@@ -768,7 +777,7 @@ class NetworkService:
                             "selected_at": _instant(inserted[2]),
                             "created": True,
                         }
-            except psycopg.Error as error:
+            except (psycopg.Error, LibraryError) as error:
                 if created is None:
                     raise
                 raise NetworkError(
@@ -778,6 +787,41 @@ class NetworkService:
                 ) from error
         self.libraries.get(result["library_id"])
         return result
+
+    @contextmanager
+    def archive_reference_guard(self, library_id):
+        """Hold the membership lock of ``library_id`` and report the networks selecting it.
+
+        The archive caller of the ``files`` storage uses this to check the current references and
+        to archive while no new membership can be recorded (issue #541): the session-level
+        advisory lock is the one ``select_library`` takes for its transaction, so a first
+        association either commits before the reported read and is reported, or waits and then
+        finds the library archived. The reported rows are ``{network_id, network_name,
+        is_default}``. The caller decides what the references mean; the guard itself changes
+        nothing. A failure of the network query raises: a check that could not be read is never
+        read as no references. Contention longer than the connection's lock timeout raises
+        ``library-unavailable``.
+        """
+        library_id = _library_id(library_id)
+        with connect_database(self.conninfo) as conn:
+            try:
+                conn.execute("SELECT pg_advisory_lock(hashtextextended(%s, 472))", (library_id,))
+            except (psycopg.errors.LockNotAvailable, psycopg.errors.QueryCanceled):
+                # The wait hit the lock or the statement timeout: another membership write of
+                # this library holds the lock. Said as busy, never read as no references.
+                raise NetworkError("library-unavailable", f"library {library_id} is busy") from None
+            try:
+                rows = conn.execute(
+                    "SELECT l.network_id::text, n.name, l.is_default FROM public.network_library l "
+                    "JOIN public.network n ON n.id = l.network_id "
+                    "WHERE l.library_id = %s ORDER BY n.created_at, n.name",
+                    (library_id,),
+                ).fetchall()
+                yield [{"network_id": row[0], "network_name": row[1], "is_default": row[2]} for row in rows]
+            finally:
+                # The read may have failed mid-transaction; the rollback lets the unlock run.
+                conn.rollback()
+                conn.execute("SELECT pg_advisory_unlock(hashtextextended(%s, 472))", (library_id,))
 
     def list_libraries(self, network_id):
         """The libraries selected in the network, ordered by selection time and then library."""
