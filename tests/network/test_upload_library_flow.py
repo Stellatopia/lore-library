@@ -5,8 +5,10 @@ PostgreSQL (a temporary database and least-privilege login per test), real ``fil
 a temporary directory and the local HTTP stand-in for the LightRAG public API. Synthetic text
 only; no real LightRAG, model, Docker service or production data. The default upload library is
 driven through its public page routes so the automatic incremental update after the last
-approval is the production one. Queries are answered by scripted responses restricted to the
-queried network's own documents, as the two networks share one LightRAG namespace in the stand-in.
+approval is the production one. The two networks share one LightRAG namespace in the stand-in,
+so each scripted query answer names only documents of the queried network's own build — and the
+queries are fed for real: a pending, expired or foreign answer is served and must be refused by
+the product, never assumed away with an empty response.
 """
 
 from __future__ import annotations
@@ -114,14 +116,12 @@ def upload_library_id(service, network_id):
     return library_id, pending[0]
 
 
-def scripted_query(fake, file_source=None):
-    """Script one query answer: exactly this ``file_source``'s chunk, or nothing at all."""
-    if file_source is None:
-        data = {"chunks": [], "references": [], "entities": [], "relationships": []}
-    else:
-        doc = next(one for one in fake.docs.values() if one["file_source"] == file_source)
-        content = doc["text"][:-1] if doc["text"].endswith("\n") else doc["text"]
-        data = {
+def scripted_query(fake, file_source):
+    """Script one query answer that names exactly this one document of the stand-in."""
+    doc = next(one for one in fake.docs.values() if one["file_source"] == file_source)
+    content = doc["text"][:-1] if doc["text"].endswith("\n") else doc["text"]
+    fake.script_query(
+        {
             "chunks": [
                 {
                     "chunk_id": f"{doc['id']}-chunk-000",
@@ -134,7 +134,7 @@ def scripted_query(fake, file_source=None):
             "entities": [],
             "relationships": [],
         }
-    fake.script_query(data)
+    )
 
 
 def indexed_file_source(index, network_id, source_id):
@@ -143,28 +143,28 @@ def indexed_file_source(index, network_id, source_id):
     return next(doc["file_source"] for doc in documents if doc["source_id"] == source_id)
 
 
-def documents_of(index, fake, network_id, file_source=None):
-    """``index.query`` answered by the scripted response for ``file_source`` (``None``: empty)."""
+def served_document_of(index, fake, network_id, file_source):
+    """``index.query`` answered by a real answer naming ``file_source`` of this network."""
     scripted_query(fake, file_source)
-    result = index.query(network_id, REPLACEMENT_MARKER)
-    return result["documents"]
+    return index.query(network_id, REPLACEMENT_MARKER)
 
 
-def evidence_of(query, fake, network_id, file_source=None):
-    """``materials`` answered by the scripted response; returns cited source ids and rejection."""
+def materials_of(query, fake, network_id, file_source):
+    """``materials`` answered by a real answer naming ``file_source`` of this network."""
     scripted_query(fake, file_source)
     materials = query.materials(network_id, REPLACEMENT_MARKER)
-    return [excerpt["source_id"] for _, entry in materials["evidence"] for excerpt in (entry.excerpt,)], (
-        materials
-    )
+    cited = [entry.excerpt["source_id"] for _, entry in materials["evidence"]]
+    return cited, [item["reason"] for item in materials["rejected"]]
 
 
 # -- acceptance: the upload library is an ordinary personal library, released unanimously ----
 
 
-def test_upload_library_is_ordinary_and_releases_only_after_every_network_approves(upload_world):
+@pytest.mark.parametrize("last_voter", ["b", "a"], ids=["a-first", "b-first"])
+def test_upload_library_is_ordinary_and_releases_only_after_every_network_approves(upload_world, last_voter):
     files, index, service, a, fake = upload_world
     query = NetworkQueryService(index.conninfo, index.libraries, index.lightrag)
+    first_voter = "b" if last_voter == "a" else "a"
 
     # A's first direct upload creates the default upload library and one pending source.
     page_upload(files, a, "first.md", ORIGINAL_BODY.encode())
@@ -187,17 +187,26 @@ def test_upload_library_is_ordinary_and_releases_only_after_every_network_approv
     assert [mapping["status"] for mapping in joined["added"]] == ["pending"]
     first_b = joined["added"][0]
     assert first_b["source_id"] == first["source_id"]
+    mappings = {"a": first, "b": first_b}
 
-    # A's approval alone releases nothing: the unanimous rule holds the source for B.
-    approve_through_page(files, a, first)
-    assert service.list_pending(a) == []
-    assert index.status(a)["latest_build"] is None  # nothing is indexed before the release
+    voter = {"a": a, "b": b}
+    # The first voter's approval alone releases nothing: the unanimous rule holds the source
+    # for the other network, nothing is indexed anywhere and nothing reached the stand-in.
+    approve_through_page(files, voter[first_voter], mappings[first_voter])
+    assert service.list_pending(voter[first_voter]) == []
+    pending = service.list_pending(voter[last_voter])
+    assert [mapping["source_id"] for mapping in pending] == [first["source_id"]]
+    assert index.status(a)["latest_build"] is None and index.status(b)["latest_build"] is None
+    assert fake.inserted == []
 
-    # B's approval releases the original for both networks through the automatic update.
-    approve_through_page(files, b, first_b)
-    assert service.list_pending(b) == []
+    # The last approval releases the original for both networks through the automatic update.
+    approve_through_page(files, voter[last_voter], mappings[last_voter])
+    assert service.list_pending(a) == [] and service.list_pending(b) == []
+    assert len(fake.inserted) == 2  # exactly one document per network, for the released source
     for network in (a, b):
-        docs = documents_of(index, fake, network, indexed_file_source(index, network, first["source_id"]))
+        docs = served_document_of(
+            index, fake, network, indexed_file_source(index, network, first["source_id"])
+        )["documents"]
         assert len(docs) == 1 and docs[0]["source_id"] == first["source_id"]
 
     # A second direct upload lands in the same library and goes pending on each network alone.
@@ -217,37 +226,39 @@ def test_upload_library_is_ordinary_and_releases_only_after_every_network_approv
         files.get(SOURCE_ITEM.format(library_id=library_id, source_id=target["source_id"])).status_code == 200
     )
 
-    # While any approval is missing, neither network admits or cites it anywhere, and the
-    # released original keeps serving.
+    # While any approval is missing, neither build holds the source, nothing else is fed to
+    # the stand-in, and the released original keeps serving each network under its own name.
+    fed_before = len(fake.inserted)
     for network in (a, b):
         approval = service.source_approval(library_id, target["source_id"], target["version"])
         assert approval["effective"] is False
-        assert documents_of(index, fake, network) == []
-        sources_cited, _ = evidence_of(query, fake, network)
-        assert sources_cited == []
+        assert all(doc["source_id"] != target["source_id"] for doc in index.status(network)["documents"])
         released = indexed_file_source(index, network, first["source_id"])
-        docs = documents_of(index, fake, network, released)
+        docs = served_document_of(index, fake, network, released)["documents"]
         assert len(docs) == 1 and docs[0]["source_id"] == first["source_id"]
+        cited, rejected = materials_of(query, fake, network, released)
+        assert cited == [first["source_id"]] and rejected == []
+    assert len(fake.inserted) == fed_before
 
-    # A approves first; B still holds it back, and only B's page can now release it.
-    approve_through_page(files, a, target)
-    assert service.list_pending(a) == []
-    assert [mapping["source_id"] for mapping in service.list_pending(b)] == [target["source_id"]]
+    # The first voter approves the target; the other network still holds it back, so neither
+    # build gains it and nothing new is uploaded.
+    approve_through_page(files, voter[first_voter], target)
+    assert service.list_pending(voter[first_voter]) == []
+    held = service.list_pending(voter[last_voter])
+    assert [mapping["source_id"] for mapping in held] == [target["source_id"]]
     assert service.source_approval(library_id, target["source_id"], target["version"])["effective"] is False
-    assert documents_of(index, fake, b) == []
-    sources_cited, _ = evidence_of(query, fake, b)
-    assert sources_cited == []
-    # A's lone approval releases nothing and indexes nothing new for A either.
-    assert all(doc["source_id"] != target["source_id"] for doc in index.status(a)["documents"])
+    for network in (a, b):
+        assert all(doc["source_id"] != target["source_id"] for doc in index.status(network)["documents"])
+    assert len(fake.inserted) == fed_before
 
     # The last approval releases it everywhere, and both networks reach the same original.
-    approve_through_page(files, b, pending_b[0])
+    approve_through_page(files, voter[last_voter], {"a": pending_a[0], "b": pending_b[0]}[last_voter])
     assert service.list_pending(a) == [] and service.list_pending(b) == []
     for network in (a, b):
         approval = service.source_approval(library_id, target["source_id"], target["version"])
         assert approval["effective"] is True
         file_source = indexed_file_source(index, network, target["source_id"])
-        docs = documents_of(index, fake, network, file_source)
+        docs = served_document_of(index, fake, network, file_source)["documents"]
         assert len(docs) == 1
         # Both networks reach the same original: same library, source, path and content.
         identity = (docs[0]["library_id"], docs[0]["source_id"], docs[0]["path"], docs[0]["content_sha256"])
@@ -257,12 +268,16 @@ def test_upload_library_is_ordinary_and_releases_only_after_every_network_approv
             target["path"],
             target["content_sha256"],
         )
-    # Each network names the original under its own network-unique file_source of generation 1.
-    for network in (a, b):
-        assert indexed_file_source(index, network, target["source_id"]).endswith("-g1")
-    sources_cited, materials = evidence_of(query, fake, b, indexed_file_source(index, b, target["source_id"]))
-    assert sources_cited == [target["source_id"]]
-    assert materials["rejected"] == []
+        # Each network names the original under its own network-unique file_source of
+        # generation 1, and a real answer citing it is accepted for that network alone.
+        assert file_source.endswith("-g1")
+    cited, rejected = materials_of(query, fake, b, indexed_file_source(index, b, target["source_id"]))
+    assert cited == [target["source_id"]] and rejected == []
+    # The other network's copy stays outside this build: feeding it is refused wholesale.
+    other_copy = indexed_file_source(index, a, target["source_id"])
+    scripted_query(fake, other_copy)
+    with pytest.raises(NetworkError, match="index-untrusted"):
+        index.query(b, REPLACEMENT_MARKER)
 
 
 # -- acceptance: same name with other bytes replaces nothing; expired content is not cited ---
@@ -279,7 +294,9 @@ def test_same_name_other_bytes_stays_independent_and_expired_content_is_not_cite
     approve_through_page(files, a, first)
     approve_through_page(files, b, first_b)
     original = first
-    original_file_source = indexed_file_source(index, a, original["source_id"])
+    own_file_source = {
+        network: indexed_file_source(index, network, original["source_id"]) for network in (a, b)
+    }
 
     # The same filename with other bytes enters the library as its own source: nothing is
     # replaced, the original mapping keeps its identity, content and approval.
@@ -302,11 +319,14 @@ def test_same_name_other_bytes_stays_independent_and_expired_content_is_not_cite
     assert {mapping["status"] for mapping in pending_a + pending_b} == {"pending"}
     assert {mapping["joined_via"] for mapping in pending_a + pending_b} == {"library"}
 
-    # Nothing is expired: the original stays effective and keeps serving the old content, and
+    # Nothing is expired: each network serves and cites the original under its own name, and
     # the two raw files on disk carry the two unique markers.
     assert service.source_approval(library_id, original["source_id"], original["version"])["effective"]
-    docs = documents_of(index, fake, a, original_file_source)
-    assert len(docs) == 1 and docs[0]["source_id"] == original["source_id"]
+    for network in (a, b):
+        docs = served_document_of(index, fake, network, own_file_source[network])["documents"]
+        assert len(docs) == 1 and docs[0]["source_id"] == original["source_id"]
+        cited, rejected = materials_of(query, fake, network, own_file_source[network])
+        assert cited == [original["source_id"]] and rejected == []
     raw_paths = original_files(files, files.get(f"{COLLECTION}/{library_id}").json())
     raw_bodies = [path.read_bytes().decode() for path in raw_paths]
     assert any(ORIGINAL_MARKER in body for body in raw_bodies)
@@ -321,18 +341,23 @@ def test_same_name_other_bytes_stays_independent_and_expired_content_is_not_cite
     approval = service.source_approval(library_id, original["source_id"], original["version"])
     assert approval["effective"] is False
     for network in (a, b):
-        # Whether the expired document has already left the build or the verifier refuses it,
-        # nothing may be served or cited for it; the pending replacement stays out too.
-        scripted_query(fake, original_file_source)
-        try:
-            served = index.query(network, REPLACEMENT_MARKER)
-        except NetworkError as untrusted:
-            assert "index-untrusted" in str(untrusted)  # the answer itself is refused wholesale
+        # Feeding each network its own copy of the expired document for real: whether the
+        # build has already dropped it or the verifier reads the expiry, nothing is served.
+        if any(doc["source_id"] == original["source_id"] for doc in index.status(network)["documents"]):
+            served = served_document_of(index, fake, network, own_file_source[network])
+            assert served["documents"] == []
+            assert {item["reason"] for item in served["rejected"]} == {"document-unverified"}
+            cited, rejected = materials_of(query, fake, network, own_file_source[network])
+            assert cited == [] and set(rejected) == {"source-not-current"}
         else:
-            assert served["documents"] == [] and served["rejected"]
-        assert documents_of(index, fake, network) == []
-        sources_cited, _ = evidence_of(query, fake, network)
-        assert sources_cited == []
+            scripted_query(fake, own_file_source[network])
+            with pytest.raises(NetworkError, match="index-untrusted"):
+                index.query(network, REPLACEMENT_MARKER)
+            scripted_query(fake, own_file_source[network])
+            cited, rejected = materials_of(query, fake, network, own_file_source[network])
+            assert cited == [] and set(rejected) == {"mapping-missing"}
+        # The pending replacement has no build document anywhere: the builds cannot serve it.
+        assert all(doc["source_id"] != replacement["id"] for doc in index.status(network)["documents"])
     # The original raw file itself is untouched by the expiry.
     assert any(ORIGINAL_MARKER in path.read_bytes().decode() for path in raw_paths)
 
@@ -342,7 +367,6 @@ def test_same_name_other_bytes_stays_independent_and_expired_content_is_not_cite
 
 def test_blocked_write_keeps_effective_document_and_retry_needs_no_full_rebuild(upload_world):
     files, index, service, a, fake = upload_world
-    b = service.create_network("beta")["id"]
     query = NetworkQueryService(index.conninfo, index.libraries, index.lightrag)
 
     page_upload(files, a, "first.md", ORIGINAL_BODY.encode())
@@ -377,13 +401,25 @@ def test_blocked_write_keeps_effective_document_and_retry_needs_no_full_rebuild(
             writing = workers.submit(index.index_source, b, library_id, new_id, snapshot_b)
             try:
                 assert fake.track_entered.wait(5)
-                # The other effective document stays answerable; the unfinished one stays out.
+                # The write is genuinely in flight: its document already reached the stand-in.
+                in_flight = next(
+                    one["file_source"]
+                    for one in fake.docs.values()
+                    if one["file_source"] not in {indexed_file_source(index, a, old_id), old_b_file_source}
+                )
                 assert index.status(b)["state"] == "ready"
-                docs = documents_of(index, fake, b, old_b_file_source)
+                # The other effective document stays answerable and citable.
+                docs = served_document_of(index, fake, b, old_b_file_source)["documents"]
                 assert [d["source_id"] for d in docs] == [old_id]
-                assert documents_of(index, fake, b) == []
-                sources_cited, _ = evidence_of(query, fake, b)
-                assert sources_cited == []
+                cited, rejected = materials_of(query, fake, b, old_b_file_source)
+                assert cited == [old_id] and rejected == []
+                # Feeding the in-flight document for real: the build refuses it as pending and
+                # the citation layer refuses it as outside the processed build.
+                served = served_document_of(index, fake, b, in_flight)
+                assert served["documents"] == []
+                assert {item["reason"] for item in served["rejected"]} == {"document-pending"}
+                cited, rejected = materials_of(query, fake, b, in_flight)
+                assert cited == [] and set(rejected) == {"mapping-missing"}
             finally:
                 fake.release_track.set()
             writing.result(timeout=10)
@@ -391,7 +427,7 @@ def test_blocked_write_keeps_effective_document_and_retry_needs_no_full_rebuild(
         fake.block_track = None
         fake.release_track.set()
     new_b_file_source = indexed_file_source(index, b, new_id)
-    assert len(documents_of(index, fake, b, new_b_file_source)) == 1
+    assert len(served_document_of(index, fake, b, new_b_file_source)["documents"]) == 1
 
     # A single lost insert response is retried on its own: no full rebuild and no unrelated
     # upload. The injection answers the insert successfully but loses the response, as the
@@ -455,10 +491,13 @@ def test_unbind_refused_and_simulated_deletion_of_a_keeps_library_original_and_b
     raw_paths = original_files(files, library)
     assert any(ORIGINAL_MARKER in path.read_bytes().decode() for path in raw_paths)
 
-    # B keeps its approval, its effective gate and its citation of the same original.
+    # B keeps its approval rows, its effective gate and its citation of the same original.
     assert service.list_pending(b) == []
+    approved = service.list_mappings(b, status="approved")
+    assert [mapping["source_id"] for mapping in approved] == [first["source_id"]]
+    assert service.locate(b, library_id, source_id=first["source_id"]) == approved[0]
     assert service.source_approval(library_id, first["source_id"], first["version"])["effective"]
-    docs = documents_of(index, fake, b, b_file_source)
+    docs = served_document_of(index, fake, b, b_file_source)["documents"]
     assert len(docs) == 1 and docs[0]["source_id"] == first["source_id"]
     # Calling on the deleted network fails instead of resolving to B's data.
     with pytest.raises(NetworkError, match="network-not-found"):

@@ -19,9 +19,9 @@
 
 | 命令（隔离环境变量已设） | 结果 |
 |---|---|
-| `LORELIBRARY_TEST_ADMIN_URL='postgresql://postgres@127.0.0.1:5434/postgres' uv run pytest -q -n 0 tests/network/test_upload_library_flow.py` | 4 passed（约 14s） |
-| 同上 `tests/network/test_admission.py tests/network/test_pages.py`（工单命令） | 80 passed（约 139s） |
-| `uv run ruff check .` / `uv run ruff format --check .` | 无问题 / 215 files already formatted |
+| `LORELIBRARY_TEST_ADMIN_URL='postgresql://postgres@127.0.0.1:5434/postgres' uv run pytest -q -n 0 tests/network/test_upload_library_flow.py`（含 a-first / b-first 参数化，共 5 例） | 5 passed（约 18s） |
+| 同上 `tests/network/test_admission.py tests/network/test_pages.py`（工单命令） | 80 passed（约 128s） |
+| `uv run ruff check .` / `uv run ruff format --check .` | 无问题 / 216 files already formatted |
 | 真 实 LightRAG 关键路径临时用例（运行后已删除，不入库） | 1 passed（约 107s） |
 
 迁移断言：每个用例开头断言 `network_db.migrate()` 依次为
@@ -69,7 +69,10 @@
 - 浏览器（Playwright）实测未跑：页面行为经 `TestClient` 页面路由覆盖（列表进入、查看、
   上传、批准的 303 与后台自动更新）。
 - 真实 LightRAG 只核了「审批到自动可检索」关键路径的单文档场景；多文档、长文与编译/问答
-  模型路径不在本卡范围（既有 #437/#150 记录覆盖）。
+  模型路径不在本卡范围（既有 #437/#150 记录覆盖）。注意边界：共用同一 LightRAG 命名空间
+  时，原始服务对独有标记的响应能同时查到两网的文档，这不等于产品层逐网可查——产品查询按
+  各网构建核对 `file_source`，喂入对方网文档会整答拒收（`index-untrusted`）；本卡在替身与
+  真服务两侧都以每网自己的 `file_source` 核对，不代表跨网检索可用。
 - 两网共用同一 LightRAG 服务命名空间时，查询会因对方网文档而触发 `index-untrusted` 拒答；
   这是既有守卫的既有行为，非本卡引入，未在本卡处理。
 
