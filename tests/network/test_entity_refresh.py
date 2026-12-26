@@ -18,6 +18,7 @@ from lore_library import frontmatter
 from lore_library.files_versions import expire_source_with
 from lore_library.library_disk import raw_file
 from lore_library.network.entity_refresh import read_entity_graph
+from lore_library.network.rebuild import file_source
 from lore_library.network.service import NetworkError
 
 
@@ -228,6 +229,69 @@ def test_invalid_change_during_read_cannot_mix_originals(graph, monkeypatch):
     with pytest.raises(NetworkError, match="version-changed"):
         read_entity_graph(index, net, old, index.store, generation=1, pairs=[(a, c)])
     assert index.lightrag.graph_data() == old
+    index.model.complete.assert_not_called()
+
+
+def overrule(index, net, a, b, decision):
+    """Model the store's upsert on the in-memory double: a later user verdict replaces the row."""
+    index.store.rows = [
+        (n, row)
+        for n, row in index.store.rows
+        if n != net or (row["left"]["mention"], row["right"]["mention"]) not in ((a, b), (b, a))
+    ]
+    remember(index, net, a, b, "改判之后", decision)
+
+
+def test_new_same_name_source_does_not_inherit_old_links(graph):
+    index, net, (a, _, c, _) = graph
+    remember(index, net, a, c, "旧连接依据")
+    old = index.publish(net, 1)
+    assert node_for(old, a) == node_for(old, c)
+    east = index.libraries["east"]
+    path, data = raw_file("extra.md", "苹果生长在南边果园".encode(), ingested=date(2026, 1, 2))
+    east.apply({path: data}, "upload", "same-name material")
+    (pending,) = index.network.refresh(net, "east")
+    index.network.approve(net, "east", pending["source_id"], pending["version"])
+    (new,) = [hit for hit in index._prepare_mentions(net, "苹果")[0] if hit["path"] == path]
+    index.pairs = [(a, c)]
+    rebuilt = index.publish(net, 2)
+    joined = node_for(rebuilt, a)
+    assert node_for(rebuilt, c) == joined and joined["labels"] == ["旧连接依据"]
+    fresh = node_for(rebuilt, new)
+    assert fresh["id"] != joined["id"] and fresh["labels"] == ["苹果"]
+    assert not fresh["properties"]["links"]
+    assert len(rebuilt["edges"]) == 4
+    assert not any(
+        new in (edge["properties"]["subject"]["mention"], edge["properties"]["object"]["mention"])
+        for edge in rebuilt["edges"]
+    )
+    kept = read_entity_graph(index, net, old, index.store, generation=1, pairs=[(a, c), (new, a)])
+    assert kept["decisions"][0] == {"decision": "same", "may_link": True, "may_infer": False}
+    assert kept["decisions"][1] == INVALID
+    assert node_for(kept, a) == node_for(kept, c)
+    index.model.complete.assert_not_called()
+
+
+def test_redecision_and_failed_rebuild_never_restore_the_old_link(graph):
+    index, net, (a, _, c, _) = graph
+    remember(index, net, a, c, "改前合并")
+    old = index.publish(net, 1)
+    assert node_for(old, a) == node_for(old, c)
+    overrule(index, net, a, c, "different")
+    docs = index.status(net)["documents"]
+    index.backend.fail_insert.add(file_source(net, docs[0]["item_key"], 2))
+    assert index.rebuild(net)["status"] == "failed"
+    assert index.lightrag.graph_data() == old
+    stale = read_entity_graph(index, net, old, index.store, generation=1, pairs=[(a, c)])
+    assert stale["decisions"] == [{"decision": "different", "may_link": False, "may_infer": False}]
+    assert node_for(stale, a)["id"] != node_for(stale, c)["id"]
+    assert not node_for(stale, a)["properties"]["links"] and not node_for(stale, c)["properties"]["links"]
+    index.backend.fail_insert.clear()
+    rebuilt = index.publish(net, 3)
+    assert node_for(rebuilt, a)["id"] != node_for(rebuilt, c)["id"]
+    assert not node_for(rebuilt, a)["properties"]["links"]
+    index.pairs = [(a, c)]
+    assert index.publish(net, 4) == rebuilt
     index.model.complete.assert_not_called()
 
 

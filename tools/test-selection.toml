@@ -508,11 +508,6 @@
 # -- knowledge network (phase 2) ------------------------------------------------------
 
 "lore_library/network/" = [
-  "tests/network/test_entity_mentions.py",
-  "tests/network/test_entity_decision.py",
-  "tests/network/test_entity_decisions_store.py",
-  "tests/network/test_entity_graph.py",
-  "tests/network/test_entity_refresh.py",
   "tests/network/test_membership.py",
   "tests/network/test_admission.py",
   "tests/network/test_rebuild.py",
@@ -521,6 +516,11 @@
   "tests/network/test_entity_review_page.py",
   "tests/network/test_home.py",
   "tests/network/test_lightrag_probe.py",
+  "tests/network/test_entity_mentions.py",
+  "tests/network/test_entity_decision.py",
+  "tests/network/test_entity_decisions_store.py",
+  "tests/network/test_entity_graph.py",
+  "tests/network/test_entity_refresh.py",
 ]
 
 "lore_library/network_migrate.py" = [

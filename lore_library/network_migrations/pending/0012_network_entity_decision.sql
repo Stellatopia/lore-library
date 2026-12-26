@@ -16,7 +16,6 @@ CREATE TABLE public.network_entity_decision (
     source text NOT NULL CHECK (source IN ('model', 'user')),
     PRIMARY KEY (network_id, pair_key),
     CHECK (left_ref <> right_ref),
-    CHECK (source <> 'user' OR decision <> 'pending'),
     FOREIGN KEY (network_id, left_library, left_source)
         REFERENCES public.network_source (network_id, library_id, source_id) ON DELETE CASCADE,
     FOREIGN KEY (network_id, right_library, right_source)
