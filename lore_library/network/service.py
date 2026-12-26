@@ -523,7 +523,8 @@ class NetworkService:
         matches the file keep their decision, so the call never changes a decision and never
         duplicates a row. With ``replace`` — the upload wrote the original anew, as after the
         path was removed — a mapping at that path restarts its admission with the current
-        snapshot, without the stale votes. A mapping
+        snapshot, without the stale votes. A retry after a failed registration (the marker of
+        the interrupted attempt is still there) replaces in the same way. A mapping
         for ``direct_network_id`` records that this network uploaded the source directly; every
         other mapping records that the source came from the library.
         """
@@ -541,6 +542,18 @@ class NetworkService:
             )
         added = []
         with connect_database(self.conninfo) as conn, conn.transaction():
+            if not replace:
+                # An unremoved marker means an earlier registration of this source started but
+                # did not commit: the current snapshot at the path still needs its registration,
+                # so the retry replaces the mappings at the path just like the upload did.
+                replace = (
+                    conn.execute(
+                        "SELECT 1 FROM public.network_source_pending "
+                        "WHERE library_id = %s AND source_id = %s",
+                        (library_id, source_id),
+                    ).fetchone()
+                    is not None
+                )
             networks = conn.execute(
                 "SELECT network_id FROM public.network_library "
                 "WHERE library_id = %s ORDER BY network_id FOR SHARE",

@@ -3,11 +3,18 @@
 from uuid import uuid4
 
 import pytest
-from test_admission import created_library, rewritten_source, shared_submission, uploaded
+from test_admission import (
+    created_library,
+    revision_of,
+    rewritten_source,
+    shared_submission,
+    upload_attempt,
+    uploaded,
+)
 from test_admission import files as files
 from test_admission import network_db as network_db
 
-from lore_library.network.service import NetworkError
+from lore_library.network.service import NetworkError, NetworkService
 
 
 def admission_path(source):
@@ -229,3 +236,41 @@ def test_reupload_after_a_rejection_keeps_the_refusal_and_its_record(files, netw
     other = uploaded(files, source[0], "sample.md", b"# Sample\n\nA different body entirely.\n")
     fresh_state = admission(files, (source[0], other["id"], other["version"]))
     assert fresh_state["decision"] == "pending" and fresh_state["rejection"] is None
+
+
+def test_retry_after_a_failed_registration_still_restarts_admission(files, network_db, monkeypatch):
+    service, (a, b), source = approved_both_ways(files, network_db)
+    removed(files, source)
+    original = NetworkService._record_sources
+    registered = []
+
+    def fail_on_second_network(conn, network_id, *args, **kwargs):
+        registered.append(network_id)
+        if len(registered) == 2:
+            raise RuntimeError("injected second-network registration failure")
+        return original(conn, network_id, *args, **kwargs)
+
+    data = b"# Sample\n\nA replacement body after removal.\n"
+    with monkeypatch.context() as injected:
+        injected.setattr(NetworkService, "_record_sources", staticmethod(fail_on_second_network))
+        failed = upload_attempt(files, source[0], "sample.md", data)
+    assert failed.status_code == 500, failed.text
+    assert failed.json()["type"] == "urn:lorelibrary:problem:internal-error"
+    assert revision_of(files, source[0]) > source[2]  # the file committed despite the 500
+    retried_response = upload_attempt(files, source[0], "sample.md", data)
+    assert retried_response.status_code == 200, retried_response.text  # the same bytes answer 200
+    retried = retried_response.json()
+    assert retried["version"] != source[2]
+    fresh_key = (source[0], retried["id"], retried["version"])
+    expected = [
+        {
+            "library_id": source[0],
+            "source_id": retried["id"],
+            "version": retried["version"],
+            "filename": "sample.md",
+        }
+    ]
+    assert pending(files, a) == pending(files, b) == expected
+    state = admission(files, fresh_key)
+    assert state["decision"] == "pending" and state["pending_network_ids"] == sorted([a, b])
+    assert service.approve(a, *fresh_key)["status"] == "approved"
