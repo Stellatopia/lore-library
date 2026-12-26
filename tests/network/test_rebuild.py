@@ -780,6 +780,7 @@ def test_rebuild_indexes_approved_content_skips_unapproved_and_does_not_duplicat
         "0005_network_source_joined_via",
         "0006_network_source_approval",
         "0007_network_index_cleanup",
+        "0008_network_source_rejection",
     ]
     with prepared_world(tmp_path, monkeypatch) as world:
         service, network, index, pending, _marker = prepare_network(world, network_db, fake_lightrag)
@@ -981,6 +982,7 @@ def test_identical_content_across_libraries_and_generations_is_marked_unique(
         "0005_network_source_joined_via",
         "0006_network_source_approval",
         "0007_network_index_cleanup",
+        "0008_network_source_rejection",
     ]
     with prepared_world(tmp_path, monkeypatch) as world:
         _service, network, index, _pending, _marker = prepare_network(world, network_db, fake_lightrag)
@@ -1040,6 +1042,7 @@ def test_mid_build_failure_reports_failed_cleans_partial_and_pauses_queries(
         "0005_network_source_joined_via",
         "0006_network_source_approval",
         "0007_network_index_cleanup",
+        "0008_network_source_rejection",
     ]
     with prepared_world(tmp_path, monkeypatch) as world:
         _service, network, index, _pending, _marker = prepare_network(world, network_db, fake_lightrag)
@@ -1104,6 +1107,7 @@ def test_failed_cleanup_keeps_index_paused_and_next_rebuild_removes_leftovers(
         "0005_network_source_joined_via",
         "0006_network_source_approval",
         "0007_network_index_cleanup",
+        "0008_network_source_rejection",
     ]
     with prepared_world(tmp_path, monkeypatch) as world:
         _service, network, index, _pending, _marker = prepare_network(world, network_db, fake_lightrag)
@@ -1141,6 +1145,7 @@ def test_source_supersedes_lists_and_see_also_are_filtered(tmp_path, monkeypatch
         "0005_network_source_joined_via",
         "0006_network_source_approval",
         "0007_network_index_cleanup",
+        "0008_network_source_rejection",
     ]
     with prepared_world(tmp_path, monkeypatch) as world:
         _service, network, index, pending, _marker = prepare_network(world, network_db, fake_lightrag)
@@ -1271,6 +1276,7 @@ def test_unverified_approved_sources_are_skipped_with_derived_content(
         "0005_network_source_joined_via",
         "0006_network_source_approval",
         "0007_network_index_cleanup",
+        "0008_network_source_rejection",
     ]
     with prepared_world(tmp_path, monkeypatch) as world:
         _service, network, index, pending, _marker = prepare_network(world, network_db, fake_lightrag)
@@ -1344,6 +1350,7 @@ def test_query_without_build_and_insert_failure_are_reported_and_paused(
         "0005_network_source_joined_via",
         "0006_network_source_approval",
         "0007_network_index_cleanup",
+        "0008_network_source_rejection",
     ]
     with prepared_world(tmp_path, monkeypatch) as world:
         _service, network, index, _pending, _marker = prepare_network(world, network_db, fake_lightrag)
@@ -1394,6 +1401,7 @@ def test_removing_library_excludes_its_documents_and_keeps_cleanup_identity(
         "0005_network_source_joined_via",
         "0006_network_source_approval",
         "0007_network_index_cleanup",
+        "0008_network_source_rejection",
     ]
     with prepared_world(tmp_path, monkeypatch) as world:
         service, network, index, _pending, _marker = prepare_network(world, network_db, fake_lightrag)
@@ -1499,6 +1507,7 @@ def test_query_during_cleanup_keeps_kept_items_and_rejects_removed_and_mixed_one
         "0005_network_source_joined_via",
         "0006_network_source_approval",
         "0007_network_index_cleanup",
+        "0008_network_source_rejection",
     ]
     with prepared_world(tmp_path, monkeypatch) as world:
         service, network, index, _pending, _marker = prepare_network(world, network_db, fake_lightrag)
@@ -1599,6 +1608,7 @@ def test_query_discards_material_removed_while_the_remote_call_was_in_flight(
         "0005_network_source_joined_via",
         "0006_network_source_approval",
         "0007_network_index_cleanup",
+        "0008_network_source_rejection",
     ]
     with prepared_world(tmp_path, monkeypatch) as world:
         service, network, index, _pending, _marker = prepare_network(world, network_db, fake_lightrag)
@@ -1685,6 +1695,7 @@ def test_removing_own_default_upload_library_is_refused_with_index_unchanged(
         "0005_network_source_joined_via",
         "0006_network_source_approval",
         "0007_network_index_cleanup",
+        "0008_network_source_rejection",
     ]
     with prepared_world(tmp_path, monkeypatch) as world:
         service, network, index, _pending, _marker = prepare_network(world, network_db, fake_lightrag)
@@ -1761,6 +1772,7 @@ def test_removing_library_is_refused_while_rebuild_is_running(
         "0005_network_source_joined_via",
         "0006_network_source_approval",
         "0007_network_index_cleanup",
+        "0008_network_source_rejection",
     ]
     with prepared_world(tmp_path, monkeypatch) as world:
         service, network, index, _pending, _marker = prepare_network(world, network_db, fake_lightrag)
@@ -1815,6 +1827,7 @@ def test_rebuild_collected_before_removal_drops_removed_library(
         "0005_network_source_joined_via",
         "0006_network_source_approval",
         "0007_network_index_cleanup",
+        "0008_network_source_rejection",
     ]
     with prepared_world(tmp_path, monkeypatch) as world:
         service, network, index, _pending, _marker = prepare_network(world, network_db, fake_lightrag)
@@ -1879,6 +1892,7 @@ def test_archived_selected_library_refuses_rebuild(tmp_path, monkeypatch, networ
         "0005_network_source_joined_via",
         "0006_network_source_approval",
         "0007_network_index_cleanup",
+        "0008_network_source_rejection",
     ]
     with prepared_world(tmp_path, monkeypatch) as world:
         _service, network, index, _pending, _marker = prepare_network(world, network_db, fake_lightrag)
@@ -1912,6 +1926,7 @@ MIGRATIONS = [
     "0005_network_source_joined_via",
     "0006_network_source_approval",
     "0007_network_index_cleanup",
+    "0008_network_source_rejection",
 ]
 
 

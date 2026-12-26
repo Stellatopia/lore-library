@@ -1949,6 +1949,30 @@ async def network_approve_page(request: Request, network_id: str):
     return RedirectResponse(f"/page/networks/{network_id}", status_code=303)
 
 
+@pages.post("/page/networks/{network_id}/reject")
+async def network_reject_page(request: Request, network_id: str):
+    """Reject one pending source with a reason (issue #475); the reason is required."""
+    runtime = await run_in_threadpool(network_runtime, request)
+    if runtime is None:
+        return network_unavailable()
+    form = await form_text(request)
+    raw_version = (form.get("version") or "").strip()
+    if not raw_version.isdigit():
+        raise Problem("invalid-input")
+    reason = (form.get("reason") or "").strip()
+    if not reason:
+        raise Problem("invalid-input")
+    await run_in_threadpool(
+        runtime.service.reject,
+        network_id,
+        form.get("library_id") or "",
+        form.get("source_id") or "",
+        int(raw_version),
+        reason,
+    )
+    return RedirectResponse(f"/page/networks/{network_id}", status_code=303)
+
+
 @pages.post("/page/networks/{network_id}/rebuild")
 async def network_rebuild_page(request: Request, network_id: str):
     runtime = await run_in_threadpool(network_runtime, request)
