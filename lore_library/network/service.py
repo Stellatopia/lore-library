@@ -32,6 +32,10 @@ personal library itself are untouched. A network whose index is rebuilding refus
 until the build ends, and repeating the removal changes nothing. While the network exists its
 default upload library cannot be removed from it (``default-upload-library``); another network
 that merely selects and maps that library may remove its ordinary association.
+
+An empty network can also be deleted by its stable id (issue #483): the service refuses a
+network that still selects a library, still holds uncleaned index documents or has a build
+running, and the deletion is durable across a restart.
 """
 
 from contextlib import ExitStack, contextmanager
@@ -199,19 +203,26 @@ class NetworkService:
     # -- networks -------------------------------------------------------------------------
 
     def create_network(self, name):
-        """Create a network, or return the one already named ``name``."""
+        """Create a network, or return the one already named ``name``.
+
+        A concurrent delete can remove the same-named network after the insert saw the name
+        conflict; the insert then runs again, so the call always returns one live network.
+        """
         name = _network_name(name)
+        insert = (
+            "INSERT INTO public.network (id, name) VALUES (%s, %s) "
+            "ON CONFLICT (name) DO NOTHING RETURNING id::text, name, created_at"
+        )
         with connect_database(self.conninfo) as conn, conn.transaction():
-            row = conn.execute(
-                "INSERT INTO public.network (id, name) VALUES (%s, %s) "
-                "ON CONFLICT (name) DO NOTHING RETURNING id::text, name, created_at",
-                (uuid4(), name),
-            ).fetchone()
-            if row is None:
+            row = conn.execute(insert, (uuid4(), name)).fetchone()
+            while row is None:
                 row = conn.execute(
                     "SELECT id::text, name, created_at FROM public.network WHERE name = %s",
                     (name,),
                 ).fetchone()
+                if row is None:
+                    # The same-named network was deleted between the conflict and this read.
+                    row = conn.execute(insert, (uuid4(), name)).fetchone()
         return {"id": row[0], "name": row[1], "created_at": _instant(row[2])}
 
     @staticmethod
@@ -237,6 +248,51 @@ class NetworkService:
         if row is None:
             raise NetworkError("network-not-found", str(network))
         return {"id": row[0], "name": row[1], "created_at": _instant(row[2])}
+
+    def delete_network(self, network_id):
+        """Delete the empty network with this stable id (issue #483).
+
+        Empty means no selected library and no uncleaned index residue: every recorded index
+        document of the network was removed from LightRAG (``deleted_at`` set, no
+        ``cleanup_error``). Any still running build refuses with ``build-in-progress`` like a
+        removal, whichever generation it is: an older running build can recover and publish
+        after a newer one succeeded, so the newest build's status alone is never sufficient.
+        The network row is locked ``FOR UPDATE`` first, the same write mutex as a removal or a
+        rebuild publication, so a concurrent selection waits on the row and then finds the
+        network gone. Every refusal happens before any deletion and changes nothing. An unknown
+        id raises ``network-not-found``, so repeating the call or using a stale id after the
+        user recreated the same-named network cannot touch the new network or any other one.
+        """
+        network = _network_uuid(network_id)
+        with connect_database(self.conninfo) as conn, conn.transaction():
+            locked = conn.execute(
+                "SELECT 1 FROM public.network WHERE id = %s FOR UPDATE", (network,)
+            ).fetchone()
+            if locked is None:
+                raise NetworkError("network-not-found", str(network))
+            running = conn.execute(
+                "SELECT 1 FROM public.network_index_build "
+                "WHERE network_id = %s AND status = 'running' LIMIT 1",
+                (network,),
+            ).fetchone()
+            if running is not None:
+                raise NetworkError("build-in-progress", str(network))
+            residue = conn.execute(
+                "SELECT 1 FROM public.network_index_document WHERE network_id = %s "
+                "AND (deleted_at IS NULL OR cleanup_error IS NOT NULL) LIMIT 1",
+                (network,),
+            ).fetchone()
+            if residue is not None:
+                raise NetworkError("network-index-residue", str(network))
+            if (
+                conn.execute(
+                    "SELECT 1 FROM public.network_library WHERE network_id = %s LIMIT 1", (network,)
+                ).fetchone()
+                is not None
+            ):
+                raise NetworkError("network-has-libraries", str(network))
+            conn.execute("DELETE FROM public.network WHERE id = %s", (network,))
+        return {"network_id": str(network), "deleted": True}
 
     # -- selecting libraries and mapping sources ------------------------------------------
 
