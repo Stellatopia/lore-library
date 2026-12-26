@@ -301,6 +301,7 @@
 
 "lore_library/wiki_candidates.py" = [
   "tests/files/test_wiki_candidates.py",
+  "tests/network/test_wiki_votes.py",
 ]
 
 "lore_library/files_compile.py" = [
@@ -511,6 +512,7 @@
 # -- knowledge network (phase 2) ------------------------------------------------------
 
 "lore_library/network/" = [
+  "tests/network/test_wiki_votes.py",
   "tests/network/test_membership.py",
   "tests/network/test_admission.py",
   "tests/network/test_rebuild.py",
