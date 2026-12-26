@@ -295,7 +295,7 @@ class NetworkService:
                         "FROM public.network_source_activation a WHERE s.network_id = %s "
                         "AND s.library_id = %s AND (s.library_id, s.source_id, s.version) = "
                         "(a.library_id, a.source_id, a.version) AND a.snapshot IS NULL "
-                        "AND s.status = 'approved' AND NOT s.explicit_vote",
+                        "AND s.status = 'approved' AND NOT (s.explicit_vote OR s.reinstated_grant)",
                         (network, library_id),
                     )
             added = []
@@ -405,7 +405,8 @@ class NetworkService:
         rows = conn.execute(
             f"SELECT DISTINCT ON (s.source_id, s.version) {MAPPING_SELECT} FROM public.network_source s "
             "JOIN public.network_source_activation a USING (library_id, source_id, version) "
-            "WHERE s.library_id = %s AND a.snapshot IS NULL AND s.explicit_vote AND s.status = 'approved' "
+            "WHERE s.library_id = %s AND a.snapshot IS NULL AND (s.explicit_vote OR s.reinstated_grant) "
+            "AND s.status = 'approved' "
             "AND NOT EXISTS (SELECT 1 FROM public.network_source_rejection r "
             "WHERE (r.library_id, r.source_id) = (s.library_id, s.source_id)) "
             "ORDER BY s.source_id, s.version, s.network_id",
@@ -548,6 +549,99 @@ class NetworkService:
                 (library_id, source_id),
             )
         return added
+
+    def prepare_reinstatement(self, library_id, library, record):
+        """Reconcile the prospective current snapshot before the original is made readable.
+
+        The caller holds the original's lock. A failed DB commit leaves the file expired.
+        A failed file commit leaves an expired source whose decisions can be checked again.
+        """
+        source_id = record["source_id"]
+        with connect_database(self.conninfo) as conn, conn.transaction():
+            _lock_library_membership(conn, library_id)
+            if self._saved_rejection(conn, library_id, source_id) is not None:
+                raise NetworkError("invalid-source-state", "此原件已被拒绝。")
+            members = conn.execute(
+                f"SELECT l.network_id::text, {MAPPING_SELECT}, s.explicit_vote, s.reinstated_grant "
+                "FROM public.network_library l LEFT JOIN public.network_source s "
+                "ON (s.network_id, s.library_id) = (l.network_id, l.library_id) AND s.source_id = %s "
+                "WHERE l.library_id = %s ORDER BY l.network_id FOR SHARE OF l",
+                (source_id, library_id),
+            ).fetchall()
+            if not members:
+                return None
+            if conn.execute(
+                "SELECT 1 FROM public.network_source_pending WHERE library_id = %s AND source_id = %s",
+                (library_id, source_id),
+            ).fetchone():
+                raise NetworkError("source-registration-pending", source_id)
+            if not library.original_matches_ingest(record):
+                raise NetworkError("invalid-source-state", "无法核验原件或引用位置，请作为新文件上传。")
+            version = library.source_versions().get(record["path"])
+            # For an unversioned file the API uses the revision after the reinstatement commit.
+            live = _mapped_source(record, version if version is not None else library.revision() + 1)
+            identity = (library_id, source_id, live["version"])
+            old_round = conn.execute(
+                "SELECT version, snapshot FROM public.network_source_activation "
+                "WHERE library_id = %s AND source_id = %s ORDER BY (version = %s) DESC, version DESC LIMIT 1",
+                identity,
+            ).fetchone()
+            verified = [live]
+            if version is not None:
+                prior = library.current_before_expiry(record["path"])
+                if prior is not None:
+                    earlier = _mapped_source(prior, version)
+                    if dict(earlier, line_offset=live["line_offset"]) == live:
+                        verified.append(earlier)
+            admitted = []
+            for member, *row, manual, carried in members:
+                if row[0] is None:
+                    self._record_sources(conn, member, library_id, [live], "pending")
+                    continue
+                previous = _mapping(row)
+                matches = (
+                    version is not None
+                    and previous["status"] == "approved"
+                    and any(_same_snapshot(previous, evidence) for evidence in verified)
+                )
+                # A matching released snapshot or an ordinary first-selection grant is evidence.
+                # An open round requires a real vote or a grant already verified in this round.
+                if old_round is None:
+                    basis = not manual and not carried
+                elif old_round[0] != version:
+                    basis = False
+                elif old_round[1] is None:
+                    basis = manual or carried
+                else:
+                    basis = old_round[1] in verified
+                if matches and basis:
+                    admitted.append(member)
+                    conn.execute(
+                        "UPDATE public.network_source SET line_offset = %s, reinstated_grant = %s "
+                        "WHERE network_id = %s AND library_id = %s AND source_id = %s",
+                        (live["line_offset"], not manual, member, library_id, source_id),
+                    )
+                    continue
+                conn.execute(
+                    "UPDATE public.network_source SET path = %s, version = %s, content_sha256 = %s, "
+                    "title = %s, filename = %s, line_count = %s, line_offset = %s, summary = %s, "
+                    "status = 'pending', "
+                    "explicit_vote = false, reinstated_grant = false "
+                    "WHERE network_id = %s AND library_id = %s AND source_id = %s",
+                    (*(live[field] for field in SNAPSHOT_FIELDS), member, library_id, source_id),
+                )
+            complete = len(admitted) == len(members)
+            conn.execute(
+                "INSERT INTO public.network_source_activation (library_id, source_id, version, snapshot) "
+                "VALUES (%s, %s, %s, %s) ON CONFLICT (library_id, source_id, version) "
+                "DO UPDATE SET snapshot = EXCLUDED.snapshot",
+                (*identity, Jsonb(live) if complete else None),
+            )
+        return (
+            {"mapping": dict(live, library_id=library_id), "activated_network_ids": admitted}
+            if complete
+            else None
+        )
 
     def list_pending(self, network_id, *, library_id=None):
         """The mappings of selected libraries that wait for the user's consent."""
@@ -785,7 +879,7 @@ class NetworkService:
             "SELECT 1 FROM public.network_source_activation history "
             "WHERE history.library_id = %s AND history.source_id = %s)), a.snapshot, "
             "l.network_id::text, "
-            f"{MAPPING_SELECT}, s.explicit_vote "
+            f"{MAPPING_SELECT}, (s.explicit_vote OR s.reinstated_grant) "
             "FROM (SELECT EXISTS(SELECT 1 FROM public.network_source_pending "
             "WHERE library_id = %s AND source_id = %s) AS unregistered) p "
             "LEFT JOIN public.network_source_rejection r ON r.library_id = %s AND r.source_id = %s "
@@ -1119,10 +1213,10 @@ class NetworkService:
         return [_mapping(row) for row in rows]
 
     def voted_mappings(self, network_id, *, library_id=None, source_id=None, include_selected=False):
-        """Manual votes, optionally including ordinary grants from first selection for index progress."""
+        """Votes and verified reinstatement grants; index progress also includes ordinary initial grants."""
         clauses = ["s.network_id = %s", "s.status = 'approved'"]
         if not include_selected:
-            clauses.extend(["s.explicit_vote", "a.version IS NOT NULL"])
+            clauses.extend(["(s.explicit_vote OR s.reinstated_grant)", "a.version IS NOT NULL"])
         params = [_network_uuid(network_id)]
         if library_id is not None:
             clauses.append("s.library_id = %s")
@@ -1159,7 +1253,7 @@ class NetworkService:
                 "JOIN public.network n ON n.id = member.network_id "
                 "LEFT JOIN public.network_source v ON v.network_id = member.network_id "
                 "AND v.library_id = m.library_id AND v.source_id = m.source_id "
-                f"AND v.status = 'approved' AND v.explicit_vote AND {matches} "
+                f"AND v.status = 'approved' AND (v.explicit_vote OR v.reinstated_grant) AND {matches} "
                 "WHERE m.network_id = %s AND m.status IN ('approved', 'pending') AND a.snapshot IS NULL "
                 "GROUP BY m.library_id, m.source_id, m.version",
                 (_network_uuid(network_id),),

@@ -30,7 +30,7 @@ from lore_library.citations import (
     verify_article,
 )
 from lore_library.clock import today
-from lore_library.files_api import integer, invalid, opened_library, said
+from lore_library.files_api import integer, invalid, network_service, opened_library, said
 from lore_library.files_compile import remove_links_to_deleted
 from lore_library.files_relations import RELATIONS_FILE
 from lore_library.frontmatter import FrontmatterError
@@ -604,7 +604,7 @@ async def reinstate_source(
 
 def reinstate_source_with(request, library_id, source_id, library) -> dict:
     """Bring the source back to current, from values that are already checked."""
-    with _locked_source(library, source_id) as (record, data, fields):
+    with library.locked(), _locked_source(library, source_id) as (record, data, fields):
         path = record["path"]
         status = record["status"]
         if status == "current":
@@ -635,10 +635,17 @@ def reinstate_source_with(request, library_id, source_id, library) -> dict:
         marked, affected, article_warnings = _mark_articles(library, path)
         changes.update(marked)
         warnings += article_warnings
-        library.apply(_with_relations(request, library, changes, warnings), "reinstate", f"{path} reinstated")
-        return _answer(
-            library, library_id, library.record_from_bytes(path, changes[path]), affected, warnings
-        )
+        restored = library.record_from_bytes(path, changes[path])
+        service = network_service(request)
+        changes = _with_relations(request, library, changes, warnings)
+        release = service.prepare_reinstatement(library_id, library, restored) if service else None
+        library.apply(changes, "reinstate", f"{path} reinstated")
+        result = _answer(library, library_id, restored, affected, warnings)
+    if release:
+        from lore_library.network.page_runtime import network_runtime
+
+        network_runtime(request).update_activated(release)
+    return result
 
 
 @versions_router.patch(SOURCE_ITEM, operation_id="updateSourceValidity")

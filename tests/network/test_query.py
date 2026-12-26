@@ -633,6 +633,7 @@ def test_cross_library_same_named_sources_are_verified_and_answered_with_provena
         "0007_network_index_cleanup",
         "0008_network_source_rejection",
         "0009_incremental_submission",
+        "0011_reinstated_admission",
     ]
     http_model, marker = model
     with prepared_world(tmp_path, monkeypatch) as world:
@@ -729,6 +730,7 @@ def test_invalid_material_is_rejected_and_no_answer_is_fabricated(
         "0007_network_index_cleanup",
         "0008_network_source_rejection",
         "0009_incremental_submission",
+        "0011_reinstated_admission",
     ]
     http_model, _marker = model
     with prepared_world(tmp_path, monkeypatch) as world:
@@ -811,6 +813,7 @@ def test_one_valid_material_survives_while_an_unknown_item_is_rejected(
         "0007_network_index_cleanup",
         "0008_network_source_rejection",
         "0009_incremental_submission",
+        "0011_reinstated_admission",
     ]
     http_model, _marker = model
     with prepared_world(tmp_path, monkeypatch) as world:
@@ -866,6 +869,7 @@ def test_ask_during_cleanup_answers_from_kept_library_only(
         "0007_network_index_cleanup",
         "0008_network_source_rejection",
         "0009_incremental_submission",
+        "0011_reinstated_admission",
     ]
     http_model, _marker = model
     with prepared_world(tmp_path, monkeypatch) as world:
@@ -931,6 +935,7 @@ def test_ask_discards_answers_overtaken_by_removal(
         "0007_network_index_cleanup",
         "0008_network_source_rejection",
         "0009_incremental_submission",
+        "0011_reinstated_admission",
     ]
     http_model, _marker = model
     with prepared_world(tmp_path, monkeypatch) as world:
@@ -983,6 +988,7 @@ def test_sep_joined_documents_need_every_segment_trusted_and_return_all_sources(
         "0007_network_index_cleanup",
         "0008_network_source_rejection",
         "0009_incremental_submission",
+        "0011_reinstated_admission",
     ]
     with prepared_world(tmp_path, monkeypatch) as world:
         setup = build_network(world, network_db, fake_lightrag)
@@ -1076,6 +1082,7 @@ def test_wiki_material_is_traced_to_the_verified_original_and_rejected_when_stal
         "0007_network_index_cleanup",
         "0008_network_source_rejection",
         "0009_incremental_submission",
+        "0011_reinstated_admission",
     ]
     http_model, _marker = model
     with prepared_world(tmp_path, monkeypatch) as world:
@@ -1131,6 +1138,7 @@ def test_unknown_citation_marker_is_never_shown_as_an_answer(
         "0007_network_index_cleanup",
         "0008_network_source_rejection",
         "0009_incremental_submission",
+        "0011_reinstated_admission",
     ]
     http_model, _marker = model
     with prepared_world(tmp_path, monkeypatch) as world:
@@ -1165,6 +1173,7 @@ def test_lightrag_outage_leaves_the_personal_library_and_its_ask_usable(
         "0007_network_index_cleanup",
         "0008_network_source_rejection",
         "0009_incremental_submission",
+        "0011_reinstated_admission",
     ]
     http_model, _marker = model
     qmd = FakeQmd()
@@ -1233,6 +1242,7 @@ def test_graph_verifier_drops_expired_source_with_its_wiki_and_relations(
         "0007_network_index_cleanup",
         "0008_network_source_rejection",
         "0009_incremental_submission",
+        "0011_reinstated_admission",
     ]
     with prepared_world(tmp_path, monkeypatch) as world:
         add_shared_topic(world.client, world.libraries["a"]["id"], world.sources["a"]["shared-notes.md"], "a")
@@ -1297,6 +1307,7 @@ def test_stale_build_with_locally_approved_source_stays_out_of_query_and_graph(
         "0007_network_index_cleanup",
         "0008_network_source_rejection",
         "0009_incremental_submission",
+        "0011_reinstated_admission",
     ]
     http_model, _marker = model
     with prepared_world(tmp_path, monkeypatch) as world:
