@@ -879,8 +879,20 @@ def test_first_selection_still_approves_existing_sources_after_successful_upload
     later = uploaded(files, library["id"], "later.md", b"# Later\n\nnorm-token two.\n")
     assert [m["source_id"] for m in service.list_pending(network_a["id"])] == [later["id"]]
 
-    # A successful registration removed its marker, so first selection keeps the historical rule:
-    # both sources already in the library enter the new network as approved.
+    # Registration is complete, but no one has voted. A member joining now gets only the
+    # ordinary source immediately; it has a real pending task for the new submission.
+    during = service.create_network("normal-net-during-review")["id"]
+    joined = service.select_library(during, library["id"])
+    assert {m["source_id"]: m["status"] for m in joined["added"]} == {
+        first["id"]: "approved",
+        later["id"]: "pending",
+    }
+    assert [m["source_id"] for m in service.list_pending(during)] == [later["id"]]
+    key = (library["id"], later["id"], later["version"])
+    assert not service.approve_with_result(during, *key)["effective"]
+    assert service.approve_with_result(network_a["id"], *key)["effective"]
+
+    # Once the pending round has actually completed, first selection admits both sources.
     selected = service.select_library(network_b["id"], library["id"])
     assert selected["first"] is True
     assert {m["source_id"] for m in selected["added"]} == {first["id"], later["id"]}
