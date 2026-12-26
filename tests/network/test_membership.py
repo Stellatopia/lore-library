@@ -2344,6 +2344,96 @@ def test_a_failing_library_rolls_the_whole_delete_back(world, network_db):
     assert service.source_rejection(shared, source["id"]) is None
 
 
+def test_a_membership_added_during_the_delete_refuses_and_the_retry_settles_it(world, network_db):
+    """A selection that commits while the delete holds its originals' locks but not the
+    network row must not be settled by a stale list: the delete refuses with
+    ``network-changed`` and zero side effects, and a retry that sees the whole membership
+    settles it — the still pending file takes effect in the personal library (#481) and the
+    remaining network that voted receives the release once."""
+    assert network_db.migrate() == [
+        "0001_network",
+        "0002_network_index",
+        "0003_network_default_upload",
+        "0004_network_source_pending",
+        "0005_network_source_joined_via",
+        "0006_network_source_approval",
+        "0007_network_index_cleanup",
+        "0008_network_source_rejection",
+        "0009_incremental_submission",
+        "0011_reinstated_admission",
+    ]
+    service = attach_network(world, network_db)
+    shared, late = world.libraries["a"]["id"], world.libraries["b"]["id"]
+    doomed = service.create_network("race-delete-net")
+    kept = service.create_network("race-kept-net")
+    service.select_library(doomed["id"], shared)
+    service.select_library(kept["id"], late)
+    late_source = uploaded(world.client, late, "late-note.md", b"# Late\n\nvelvet17 arrives.\n")
+    # The late library joins with an outstanding approval task, as a marked upload would.
+    service.mark_pending_source(late, late_source["id"])
+
+    # The concurrent selection slips in while the delete acquires the originals' locks,
+    # the same window between the membership read and the network row lock.
+    real_get = service.libraries.get
+    slipped = []
+
+    def get_with_race(library_id):
+        if not slipped:
+            slipped.append(library_id)
+            service.libraries.get = real_get
+            service.select_library(doomed["id"], late)
+        return real_get(library_id)
+
+    service.libraries.get = get_with_race
+    releases = []
+    with pytest.raises(NetworkError) as raced:
+        service.delete_network(doomed["id"], on_activated=releases.append)
+    assert raced.value.reason == "network-changed"
+    assert releases == []
+
+    # Nothing moved: both memberships, the pending task and the other network's claim remain.
+    assert [row["library_id"] for row in service.list_libraries(doomed["id"])] == [shared, late]
+    assert [row["library_id"] for row in service.list_libraries(kept["id"])] == [late]
+    with network_db.admin_connect() as conn:
+        assert (
+            conn.execute(
+                "SELECT 1 FROM public.network_source_activation WHERE snapshot IS NOT NULL"
+            ).fetchone()
+            is None
+        )
+    assert service.source_approval(late, late_source["id"], late_source["version"]) == {
+        "effective": False,
+        "network_ids": [],
+    }
+
+    # The late registration has concluded by now: the outstanding marker is gone, and the
+    # other network claims its vote; the retry sees the whole membership and settles it.
+    with network_db.admin_connect() as conn:
+        conn.execute(
+            "DELETE FROM public.network_source_pending WHERE library_id = %s AND source_id = %s",
+            (late, late_source["id"]),
+        )
+    service.approve(kept["id"], late, late_source["id"], late_source["version"])
+    assert service.delete_network(doomed["id"], on_activated=releases.append) == {
+        "network_id": doomed["id"],
+        "deleted": True,
+    }
+    assert len(releases) == 1
+    assert releases[0]["activated_network_ids"] == [kept["id"]]
+    assert releases[0]["mapping"]["source_id"] == late_source["id"]
+    with pytest.raises(NetworkError) as missing:
+        service.get_network(doomed["id"])
+    assert missing.value.reason == "network-not-found"
+    assert service.source_approval(late, late_source["id"], late_source["version"]) == {
+        "effective": True,
+        "network_ids": [kept["id"]],
+    }
+    with network_db.admin_connect() as conn:
+        assert conn.execute(
+            "SELECT count(*) FROM public.network_source_activation WHERE snapshot IS NOT NULL"
+        ).fetchone() == (1,)
+
+
 def test_deleting_a_network_with_unclean_index_residue_is_refused_until_cleaned(world, network_db):
     assert network_db.migrate() == [
         "0001_network",

@@ -272,9 +272,13 @@ class NetworkService:
         (``_unlink_membership``) — the default upload library included, which then stays an
         ordinary personal library — before the network row itself is deleted, so a failure of
         any library leaves every library associated and nothing released (no half-success).
-        Rejection records and every other network's memberships and decisions are untouched.
-        The releases of surviving votes are reported through ``on_activated`` after the
-        transaction commits, so a refused or failed delete never announces an update.
+        A selection that committed between the membership read and the network row lock
+        refuses the delete with ``network-changed``, also without any side effect, so the
+        caller retries against the whole membership instead of settling a library it never
+        locked. Rejection records and every other network's memberships and decisions are
+        untouched. The releases of surviving votes are reported through ``on_activated``
+        after the transaction commits, so a refused or failed delete never announces an
+        update.
         """
         network = _network_uuid(network_id)
         with connect_database(self.conninfo) as conn:
@@ -304,6 +308,20 @@ class NetworkService:
             ).fetchone()
             if locked is None:
                 raise NetworkError("network-not-found", str(network))
+            # The membership list was read before the originals' locks; a selection that
+            # committed in between must not be settled by a stale list. Under the network
+            # row lock no membership can appear (a select's foreign key takes a key share
+            # on this row) and none can be settled twice, so any difference refuses the
+            # whole delete with no side effects; the caller can simply retry.
+            current = {
+                row[0]
+                for row in conn.execute(
+                    "SELECT library_id FROM public.network_library WHERE network_id = %s",
+                    (network,),
+                ).fetchall()
+            }
+            if current != set(selected):
+                raise NetworkError("network-changed", str(network))
             running = conn.execute(
                 "SELECT 1 FROM public.network_index_build "
                 "WHERE network_id = %s AND status = 'running' LIMIT 1",
