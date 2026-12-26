@@ -3014,4 +3014,3 @@ def test_a_source_that_loses_approval_while_compiling_is_not_published(compiled)
     assert report["published"] is False
     assert {"slug": SLUG, "code": "source-not-effective", "path": paths[1]} in report["skipped"]
     assert report["status"] == "failed"  # nothing else was planned, so nothing is published
-
