@@ -599,6 +599,254 @@
           }
         }
       }
+    },
+    "/v1/networks/{network_id}/index": {
+      "parameters": [
+        {
+          "name": "network_id",
+          "in": "path",
+          "required": true,
+          "schema": {
+            "type": "string",
+            "description": "The stable UUID of the knowledge network. Text that is not a UUID is 422 invalid-input; a UUID that names no network is 404 network-not-found."
+          },
+          "example": "95c4f9df-1fbe-49d9-8275-f330287cc956"
+        },
+        {
+          "in": "query",
+          "name": "library_id",
+          "required": false,
+          "description": "Supply both library_id and source_id to request the network-local source state.",
+          "schema": {
+            "type": "string",
+            "minLength": 1
+          }
+        },
+        {
+          "in": "query",
+          "name": "source_id",
+          "required": false,
+          "description": "Supply both library_id and source_id to request the network-local source state.",
+          "schema": {
+            "type": "string",
+            "minLength": 1
+          }
+        }
+      ],
+      "get": {
+        "operationId": "getNetworkIndex",
+        "summary": "Read network and optional source index status",
+        "description": "Reads the latest network generation without submitting work. A missing build, a running rebuild or a failed rebuild pauses the network. A ready network can still have unavailable incremental items. Source version is the current file version. Only an indexed, current and admitted source is available. A failed state is public and contains no raw worker error.",
+        "responses": {
+          "200": {
+            "description": "Latest network build and optionally the specified raw source in this network",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "required": [
+                    "network_id",
+                    "state",
+                    "available",
+                    "generation",
+                    "build_status"
+                  ],
+                  "properties": {
+                    "network_id": {
+                      "type": "string",
+                      "format": "uuid"
+                    },
+                    "state": {
+                      "type": "string",
+                      "enum": [
+                        "paused",
+                        "ready"
+                      ]
+                    },
+                    "available": {
+                      "type": "boolean"
+                    },
+                    "generation": {
+                      "type": [
+                        "integer",
+                        "null"
+                      ]
+                    },
+                    "build_status": {
+                      "enum": [
+                        null,
+                        "running",
+                        "succeeded",
+                        "failed"
+                      ]
+                    },
+                    "source": {
+                      "type": "object",
+                      "additionalProperties": false,
+                      "required": [
+                        "library_id",
+                        "source_id",
+                        "version",
+                        "state",
+                        "available"
+                      ],
+                      "properties": {
+                        "library_id": {
+                          "type": "string"
+                        },
+                        "source_id": {
+                          "type": "string"
+                        },
+                        "version": {
+                          "type": "integer",
+                          "minimum": 1
+                        },
+                        "state": {
+                          "type": "string",
+                          "enum": [
+                            "not_current",
+                            "pending",
+                            "rejected",
+                            "pending_votes",
+                            "waiting",
+                            "processing",
+                            "failed",
+                            "indexed"
+                          ]
+                        },
+                        "available": {
+                          "type": "boolean"
+                        }
+                      }
+                    }
+                  }
+                },
+                "examples": {
+                  "noBuild": {
+                    "value": {
+                      "network_id": "95c4f9df-1fbe-49d9-8275-f330287cc956",
+                      "state": "paused",
+                      "available": false,
+                      "generation": null,
+                      "build_status": null
+                    }
+                  },
+                  "incremental": {
+                    "value": {
+                      "network_id": "95c4f9df-1fbe-49d9-8275-f330287cc956",
+                      "state": "ready",
+                      "available": true,
+                      "generation": 1,
+                      "build_status": "succeeded",
+                      "source": {
+                        "library_id": "observations",
+                        "source_id": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                        "version": 2,
+                        "state": "processing",
+                        "available": false
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Unknown network or source outside its selected mappings",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                },
+                "examples": {
+                  "network-not-found": {
+                    "value": {
+                      "type": "urn:lorelibrary:problem:network-not-found",
+                      "title": "Network not found",
+                      "status": 404
+                    }
+                  },
+                  "source-not-found": {
+                    "value": {
+                      "type": "urn:lorelibrary:problem:source-not-found",
+                      "title": "Source not found",
+                      "status": 404
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Invalid network ID or incomplete or empty source locator",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                },
+                "examples": {
+                  "invalid-input": {
+                    "value": {
+                      "type": "urn:lorelibrary:problem:invalid-input",
+                      "title": "Invalid input",
+                      "status": 422
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Network storage, index configuration or source storage unavailable",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                },
+                "examples": {
+                  "runtime-unavailable": {
+                    "value": {
+                      "type": "urn:lorelibrary:problem:runtime-unavailable",
+                      "title": "Runtime unavailable",
+                      "status": 503
+                    }
+                  },
+                  "persistence-unavailable": {
+                    "value": {
+                      "type": "urn:lorelibrary:problem:persistence-unavailable",
+                      "title": "Persistence unavailable",
+                      "status": 503
+                    }
+                  },
+                  "storage-failure": {
+                    "value": {
+                      "type": "urn:lorelibrary:problem:storage-failure",
+                      "title": "Storage failure",
+                      "status": 503
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "Unexpected internal failure",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                },
+                "example": {
+                  "type": "urn:lorelibrary:problem:internal-error",
+                  "title": "Unexpected internal failure",
+                  "status": 500
+                }
+              }
+            }
+          }
+        }
+      }
     }
   },
   "components": {

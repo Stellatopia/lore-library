@@ -35,6 +35,7 @@ HELD = "another process holds the library root"
 LIBRARY_PATHS = {  # the libraries (LL-L2d-1b) and the sources (LL-L2d-1c); content, resolve and
     # citations/verify are LL-L2d-2's; the reads of the Wiki and the run records are LL-L4b-1's
     "/v1/networks/{network_id}/pending",
+    "/v1/networks/{network_id}/index",
     "/v1/libraries/{library_id}/sources/{source_id}/admission",
     "/v1/networks",
     "/v1/networks/{network_id}/libraries",

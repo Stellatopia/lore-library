@@ -243,9 +243,13 @@ def test_every_operation_answers_the_fields_its_contract_declares(tmp_path, monk
             def get_network(self, network_id):
                 return dict(self.network)
 
+        class Index:
+            def status(self, network_id):
+                return {"network_id": network_id, "state": "paused", "generation": None, "latest_build": None}
+
         with monkeypatch.context() as network_context:
             network_context.setattr(
-                client.app.state, "network", NetworkRuntime(Networks(), None), raising=False
+                client.app.state, "network", NetworkRuntime(Networks(), Index()), raising=False
             )
             network = call("createNetwork", "POST", "/v1/networks", json={"name": "attendance"})
             call("listNetworks", "GET", "/v1/networks")
@@ -253,6 +257,7 @@ def test_every_operation_answers_the_fields_its_contract_declares(tmp_path, monk
             call("selectNetworkLibrary", "POST", memberships, json={"library_id": library_id})
             call("listNetworkLibraries", "GET", memberships)
             call("getNetwork", "GET", f"/v1/networks/{network['id']}")
+            call("getNetworkIndex", "GET", f"/v1/networks/{network['id']}/index")
             call("listNetworkPending", "GET", f"/v1/networks/{network['id']}/pending")
             call("getSourceAdmission", "GET", f"/v1/libraries/{library_id}/sources/example/admission")
         from test_library_hub_adopt import wiki  # noqa: PLC0415 - the llm-wiki layout helper

@@ -1,0 +1,146 @@
+"""Read-only network index status against isolated PostgreSQL and the existing LightRAG fake."""
+
+# ruff: noqa: F811 - pytest injects the imported fixtures by name.
+
+from concurrent.futures import ThreadPoolExecutor
+from uuid import uuid4
+
+import jsonschema
+import pytest
+from test_rebuild import (
+    fake_lightrag,  # noqa: F401
+    incremental,  # noqa: F401
+    network_db,  # noqa: F401
+    submit_source,
+    uploaded,
+)
+
+from lore_library.network.lightrag import LightRAGError
+from lore_library.network.page_runtime import NetworkRuntime
+
+
+def read(files, net, **locator):
+    response = files.get(f"/v1/networks/{net}/index", params=locator)
+    assert response.status_code == 200, response.text
+    operation = files.app.openapi()["paths"]["/v1/networks/{network_id}/index"]["get"]
+    schema = operation["responses"]["200"]["content"]["application/json"]["schema"]
+    jsonschema.validate(response.json(), schema)
+    return response.json()
+
+
+def test_admission_and_network_local_receipts(incremental):
+    files, index, a, b, lib = incremental
+    item = uploaded(files, lib, "draft.md", b"A private observation")
+    locator = {"library_id": lib, "source_id": item["id"]}
+    assert read(files, a) == {
+        "network_id": a,
+        "state": "paused",
+        "available": False,
+        "generation": None,
+        "build_status": None,
+    }
+    assert read(files, a, **locator)["source"] == {
+        **locator,
+        "version": item["version"],
+        "state": "pending",
+        "available": False,
+    }
+    key = lib, item["id"], item["version"]
+    snapshot = index.network.approve(a, *key)
+    assert read(files, a, **locator)["source"]["state"] == "pending_votes"
+    assert read(files, b, **locator)["source"]["state"] == "pending"
+    index.network.approve(b, *key)
+    index.index_source(a, lib, item["id"], snapshot)
+    state = read(files, a, **locator)
+    assert state["available"] and state["source"]["available"] and state["source"]["state"] == "indexed"
+    other = read(files, b, **locator)["source"]
+    assert other["state"] == "waiting" and not other["available"]
+    denied = uploaded(files, lib, "denied.md", b"Private body")
+    index.network.reject(b, lib, denied["id"], denied["version"], "/private/diagnostics")
+    for member in (a, b):
+        result = read(files, member, library_id=lib, source_id=denied["id"])["source"]
+        assert result == {
+            "library_id": lib,
+            "source_id": denied["id"],
+            "version": denied["version"],
+            "state": "rejected",
+            "available": False,
+        }
+    url = f"/v1/libraries/{lib}/sources/{item['id']}"
+    assert files.post(url + "/expire", json={}).status_code == 200
+    expired = read(files, a, **locator)["source"]
+    assert expired["state"] == "not_current" and not expired["available"]
+    assert expired["version"] == files.get(url).json()["version"]
+    index.network.remove_library(a, lib)
+    assert files.get(f"/v1/networks/{a}/index", params=locator).status_code == 404
+
+
+def test_blocked_and_failed_increment_leave_previous_source_available(incremental, fake_lightrag):
+    files, index, a, b, lib = incremental
+    old = submit_source(files, index, a, b, lib, "older")
+    index.index_source(*old)
+    new = submit_source(files, index, a, b, lib, "newer")
+    fake_lightrag.block_track = "insert_0002"
+    fake_lightrag.fail_processing_if_text_contains = "Measure newer rainwater."
+    with ThreadPoolExecutor(1) as pool:
+        job = pool.submit(index.index_source, *new)
+        try:
+            assert fake_lightrag.track_entered.wait(5)
+            blocked = read(files, a, library_id=lib, source_id=new[2])
+            assert blocked["available"] and blocked["source"]["state"] == "processing"
+            assert not blocked["source"]["available"]
+            assert read(files, a, library_id=lib, source_id=old[2])["source"]["available"]
+        finally:
+            fake_lightrag.release_track.set()
+        with pytest.raises(LightRAGError):
+            job.result(timeout=10)
+    before = index.status(a)
+    failed = read(files, a, library_id=lib, source_id=new[2])
+    assert failed["available"] and failed["source"]["state"] == "failed" and not failed["source"]["available"]
+    assert read(files, a, library_id=lib, source_id=old[2])["source"]["available"]
+    assert index.status(a) == before and len(fake_lightrag.inserted) == 2
+
+
+def test_rebuild_pauses_previous_generation(incremental, fake_lightrag):
+    files, index, a, b, lib = incremental
+    old = submit_source(files, index, a, b, lib, "older")
+    index.index_source(*old)
+    fake_lightrag.block_track = "insert_0002"
+    fake_lightrag.fail_processing_if_text_contains = "Measure older rainwater."
+    with ThreadPoolExecutor(1) as pool:
+        job = pool.submit(index.rebuild, a)
+        try:
+            assert fake_lightrag.track_entered.wait(5)
+            running = read(files, a, library_id=lib, source_id=old[2])
+            assert running["build_status"] == "running" and running["generation"] is None
+            assert not running["available"] and not running["source"]["available"]
+        finally:
+            fake_lightrag.release_track.set()
+        assert job.result(timeout=10)["status"] == "failed"
+    failed = read(files, a, library_id=lib, source_id=old[2])
+    assert failed["build_status"] == "failed" and failed["generation"] is None
+    assert (
+        not failed["available"]
+        and failed["source"]["state"] == "failed"
+        and not failed["source"]["available"]
+    )
+
+
+def test_locator_errors_and_unconfigured_runtime(incremental, monkeypatch):
+    files, index, a, _, lib = incremental
+    path = f"/v1/networks/{a}/index"
+    for locator in ({"library_id": lib}, {"source_id": "x"}, {"library_id": "", "source_id": "x"}):
+        response = files.get(path, params=locator)
+        assert response.status_code == 422 and response.json()["type"].endswith(":invalid-input")
+    missing = files.get(path, params={"library_id": "/private/unknown", "source_id": "x"})
+    assert missing.status_code == 404 and missing.json()["type"].endswith(":source-not-found")
+    assert "/private/" not in missing.text
+    assert files.get(f"/v1/networks/{uuid4()}/index").status_code == 404
+    assert files.get("/v1/networks/not-a-uuid/index").status_code == 422
+    files.app.state.network = NetworkRuntime(index.network, None, "/private/lightrag/config")
+    unavailable = files.get(path)
+    assert unavailable.status_code == 503 and unavailable.json()["type"].endswith(":runtime-unavailable")
+    assert "/private/" not in unavailable.text
+    del files.app.state.network
+    monkeypatch.delenv("LORE_LIBRARY_NETWORK_DATABASE_URL", raising=False)
+    assert files.get(path).json()["type"].endswith(":persistence-unavailable")
