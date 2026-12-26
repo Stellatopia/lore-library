@@ -1674,6 +1674,8 @@ def _network_upload_feedback(feedback):
     link = _link(f"打开个人库：{feedback['label']}", f"/page/libraries/{feedback['library_id']}")
     if feedback["status"] == "approved":
         text = f"文件已在库中（未重复写入），且本知识网已批准；本次没有新建待审项。{link}"
+    elif feedback["status"] == "rejected":
+        text = f"文件已在库中（未重复写入），该来源已被知识网拒绝，不再进入待审或索引。{link}"
     elif feedback["saved"]:
         text = (
             "上传成功：文件已保存到上传库并登记为待审，当前尚不可检索；批准后才会计入索引，"

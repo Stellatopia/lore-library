@@ -797,6 +797,77 @@ def prepare_network(world, database, fake):
     return service, network, index, pending, marker
 
 
+# -- a rejected source never re-enters selection, reselection or the index (issue #475) ----
+
+REFUSED_NOTES = b"# Refused\n\nrefused-token omega9 appears here.\n"
+
+
+def test_rejection_keeps_a_source_out_of_reselection_and_later_networks(
+    tmp_path, monkeypatch, network_db, fake_lightrag
+):
+    assert network_db.migrate() == [
+        "0001_network",
+        "0002_network_index",
+        "0003_network_default_upload",
+        "0004_network_source_pending",
+        "0005_network_source_joined_via",
+        "0006_network_source_approval",
+        "0007_network_index_cleanup",
+        "0008_network_source_rejection",
+        "0009_incremental_submission",
+    ]
+    with prepared_world(tmp_path, monkeypatch) as world:
+        service, network, index, _pending, _marker = prepare_network(world, network_db, fake_lightrag)
+        first = index.rebuild(network["id"])
+        assert first["status"] == "succeeded", first
+        healthy = len(fake_lightrag.inserted)
+
+        refused = uploaded(world.client, world.libraries["a"]["id"], "refused.md", REFUSED_NOTES)
+        added = service.refresh(network["id"])
+        assert [entry["source_id"] for entry in added] == [refused["id"]]
+        saved = service.reject(
+            network["id"], world.libraries["a"]["id"], refused["id"], refused["version"], "重建前拒绝"
+        )
+        assert saved["network_id"] == network["id"]
+
+        # Rebuilding again neither feeds the refused body nor grows the documents.
+        report = index.rebuild(network["id"])
+        assert report["status"] == "succeeded", report
+        fed = "\n".join(entry["text"] for entry in fake_lightrag.inserted)
+        assert "refused-token omega9" not in fed and "velunara7" in fed
+
+        # Removing and re-selecting the library cannot reopen the rejection.
+        assert service.remove_library(network["id"], world.libraries["a"]["id"])["removed"]
+        assert service.select_library(network["id"], world.libraries["a"]["id"])["first"] is True
+        mapping = service.locate(network["id"], world.libraries["a"]["id"], source_id=refused["id"])
+        assert mapping["status"] == "rejected"
+        assert refused["id"] not in {
+            entry["source_id"] for entry in service.list_mappings(network["id"], status="approved")
+        }
+
+        # A future network selecting the same library records the source as rejected, too.
+        later = service.create_network("later-admission-net")["id"]
+        assert service.select_library(later, world.libraries["a"]["id"])["first"] is True
+        late = service.locate(later, world.libraries["a"]["id"], source_id=refused["id"])
+        assert late["status"] == "rejected"
+        assert refused["id"] not in {
+            entry["source_id"] for entry in service.list_mappings(later, status="approved")
+        }
+        assert service.list_pending(later) == []
+        assert service.source_approval(world.libraries["a"]["id"], refused["id"], refused["version"]) == {
+            "effective": False,
+            "network_ids": [],
+        }
+        with pytest.raises(NetworkError, match="source-rejected"):
+            service.approve_with_result(later, world.libraries["a"]["id"], refused["id"], refused["version"])
+
+        report = index.rebuild(network["id"])
+        assert report["status"] == "succeeded", report
+        assert report["documents_total"] >= first["documents_total"]
+        assert all("refused-token omega9" not in entry["text"] for entry in fake_lightrag.inserted)
+        assert len(fake_lightrag.inserted) > healthy  # the effective sources still feed the index
+
+
 # -- acceptance: build, rebuild, scoping and mapping back ---------------------------------
 
 
@@ -811,6 +882,7 @@ def test_rebuild_indexes_approved_content_skips_unapproved_and_does_not_duplicat
         "0005_network_source_joined_via",
         "0006_network_source_approval",
         "0007_network_index_cleanup",
+        "0008_network_source_rejection",
         "0009_incremental_submission",
     ]
     with prepared_world(tmp_path, monkeypatch) as world:
@@ -1013,6 +1085,7 @@ def test_identical_content_across_libraries_and_generations_is_marked_unique(
         "0005_network_source_joined_via",
         "0006_network_source_approval",
         "0007_network_index_cleanup",
+        "0008_network_source_rejection",
         "0009_incremental_submission",
     ]
     with prepared_world(tmp_path, monkeypatch) as world:
@@ -1073,6 +1146,7 @@ def test_mid_build_failure_reports_failed_cleans_partial_and_pauses_queries(
         "0005_network_source_joined_via",
         "0006_network_source_approval",
         "0007_network_index_cleanup",
+        "0008_network_source_rejection",
         "0009_incremental_submission",
     ]
     with prepared_world(tmp_path, monkeypatch) as world:
@@ -1138,6 +1212,7 @@ def test_failed_cleanup_keeps_index_paused_and_next_rebuild_removes_leftovers(
         "0005_network_source_joined_via",
         "0006_network_source_approval",
         "0007_network_index_cleanup",
+        "0008_network_source_rejection",
         "0009_incremental_submission",
     ]
     with prepared_world(tmp_path, monkeypatch) as world:
@@ -1176,6 +1251,7 @@ def test_source_supersedes_lists_and_see_also_are_filtered(tmp_path, monkeypatch
         "0005_network_source_joined_via",
         "0006_network_source_approval",
         "0007_network_index_cleanup",
+        "0008_network_source_rejection",
         "0009_incremental_submission",
     ]
     with prepared_world(tmp_path, monkeypatch) as world:
@@ -1307,6 +1383,7 @@ def test_unverified_approved_sources_are_skipped_with_derived_content(
         "0005_network_source_joined_via",
         "0006_network_source_approval",
         "0007_network_index_cleanup",
+        "0008_network_source_rejection",
         "0009_incremental_submission",
     ]
     with prepared_world(tmp_path, monkeypatch) as world:
@@ -1381,6 +1458,7 @@ def test_query_without_build_and_insert_failure_are_reported_and_paused(
         "0005_network_source_joined_via",
         "0006_network_source_approval",
         "0007_network_index_cleanup",
+        "0008_network_source_rejection",
         "0009_incremental_submission",
     ]
     with prepared_world(tmp_path, monkeypatch) as world:
@@ -1432,6 +1510,7 @@ def test_removing_library_excludes_its_documents_and_keeps_cleanup_identity(
         "0005_network_source_joined_via",
         "0006_network_source_approval",
         "0007_network_index_cleanup",
+        "0008_network_source_rejection",
         "0009_incremental_submission",
     ]
     with prepared_world(tmp_path, monkeypatch) as world:
@@ -1538,6 +1617,7 @@ def test_query_during_cleanup_keeps_kept_items_and_rejects_removed_and_mixed_one
         "0005_network_source_joined_via",
         "0006_network_source_approval",
         "0007_network_index_cleanup",
+        "0008_network_source_rejection",
         "0009_incremental_submission",
     ]
     with prepared_world(tmp_path, monkeypatch) as world:
@@ -1639,6 +1719,7 @@ def test_query_discards_material_removed_while_the_remote_call_was_in_flight(
         "0005_network_source_joined_via",
         "0006_network_source_approval",
         "0007_network_index_cleanup",
+        "0008_network_source_rejection",
         "0009_incremental_submission",
     ]
     with prepared_world(tmp_path, monkeypatch) as world:
@@ -1726,6 +1807,7 @@ def test_removing_own_default_upload_library_is_refused_with_index_unchanged(
         "0005_network_source_joined_via",
         "0006_network_source_approval",
         "0007_network_index_cleanup",
+        "0008_network_source_rejection",
         "0009_incremental_submission",
     ]
     with prepared_world(tmp_path, monkeypatch) as world:
@@ -1803,6 +1885,7 @@ def test_removing_library_is_refused_while_rebuild_is_running(
         "0005_network_source_joined_via",
         "0006_network_source_approval",
         "0007_network_index_cleanup",
+        "0008_network_source_rejection",
         "0009_incremental_submission",
     ]
     with prepared_world(tmp_path, monkeypatch) as world:
@@ -1858,6 +1941,7 @@ def test_rebuild_collected_before_removal_drops_removed_library(
         "0005_network_source_joined_via",
         "0006_network_source_approval",
         "0007_network_index_cleanup",
+        "0008_network_source_rejection",
         "0009_incremental_submission",
     ]
     with prepared_world(tmp_path, monkeypatch) as world:
@@ -1923,6 +2007,7 @@ def test_archived_selected_library_refuses_rebuild(tmp_path, monkeypatch, networ
         "0005_network_source_joined_via",
         "0006_network_source_approval",
         "0007_network_index_cleanup",
+        "0008_network_source_rejection",
         "0009_incremental_submission",
     ]
     with prepared_world(tmp_path, monkeypatch) as world:
@@ -1957,6 +2042,7 @@ MIGRATIONS = [
     "0005_network_source_joined_via",
     "0006_network_source_approval",
     "0007_network_index_cleanup",
+    "0008_network_source_rejection",
     "0009_incremental_submission",
 ]
 

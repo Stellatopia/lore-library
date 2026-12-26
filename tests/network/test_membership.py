@@ -295,6 +295,7 @@ def test_selecting_two_libraries_maps_existing_sources_once_and_scopes_same_name
         "0005_network_source_joined_via",
         "0006_network_source_approval",
         "0007_network_index_cleanup",
+        "0008_network_source_rejection",
         "0009_incremental_submission",
     ]
     service = world.service(network_db)
@@ -419,6 +420,7 @@ def test_mapping_survives_restart_and_new_sources_stay_pending(world, network_db
         "0005_network_source_joined_via",
         "0006_network_source_approval",
         "0007_network_index_cleanup",
+        "0008_network_source_rejection",
         "0009_incremental_submission",
     ]
     service = world.service(network_db)
@@ -516,6 +518,7 @@ def test_invalid_and_archived_libraries_are_refused_and_expired_sources_are_excl
         "0005_network_source_joined_via",
         "0006_network_source_approval",
         "0007_network_index_cleanup",
+        "0008_network_source_rejection",
         "0009_incremental_submission",
     ]
     service = world.service(network_db)
@@ -593,6 +596,7 @@ def test_network_migration_is_isolated_from_phase_one_storage_and_startup(networ
         "0005_network_source_joined_via",
         "0006_network_source_approval",
         "0007_network_index_cleanup",
+        "0008_network_source_rejection",
         "0009_incremental_submission",
     ]
     assert migrate.applied(network_db.admin_dsn) == phase_versions
@@ -619,6 +623,7 @@ def test_network_migration_is_isolated_from_phase_one_storage_and_startup(networ
         "0005_network_source_joined_via",
         "0006_network_source_approval",
         "0007_network_index_cleanup",
+        "0008_network_source_rejection",
         "0009_incremental_submission",
     ]
     assert {
@@ -735,6 +740,7 @@ def test_upgrade_from_existing_network_schema_keeps_data_and_has_no_default(worl
         "0005_network_source_joined_via",
         "0006_network_source_approval",
         "0007_network_index_cleanup",
+        "0008_network_source_rejection",
         "0009_incremental_submission",
     ]
     assert network_migrate.apply(network_db.admin_dsn) == []
@@ -812,6 +818,7 @@ def test_source_pending_marker_migration_upgrades_default_upload_schema(world, n
         "0005_network_source_joined_via",
         "0006_network_source_approval",
         "0007_network_index_cleanup",
+        "0008_network_source_rejection",
         "0009_incremental_submission",
     ]
     assert network_migrate.apply(network_db.admin_dsn) == []
@@ -836,6 +843,7 @@ def test_default_upload_library_is_one_by_stable_id_across_restarts_renames_and_
         "0005_network_source_joined_via",
         "0006_network_source_approval",
         "0007_network_index_cleanup",
+        "0008_network_source_rejection",
         "0009_incremental_submission",
     ]
     service = world.service(network_db)
@@ -915,6 +923,7 @@ def test_concurrent_default_registration_leaves_exactly_one_library(world, netwo
         "0005_network_source_joined_via",
         "0006_network_source_approval",
         "0007_network_index_cleanup",
+        "0008_network_source_rejection",
         "0009_incremental_submission",
     ]
     service = world.service(network_db)
@@ -974,6 +983,7 @@ def test_first_upload_creates_one_ordinary_library_and_reuses_it(world, network_
         "0005_network_source_joined_via",
         "0006_network_source_approval",
         "0007_network_index_cleanup",
+        "0008_network_source_rejection",
         "0009_incremental_submission",
     ]
     service = world.service(network_db)
@@ -1046,6 +1056,7 @@ def test_browsing_selection_and_invalid_requests_do_not_create_a_library(world, 
         "0005_network_source_joined_via",
         "0006_network_source_approval",
         "0007_network_index_cleanup",
+        "0008_network_source_rejection",
         "0009_incremental_submission",
     ]
     service = world.service(network_db)
@@ -1106,6 +1117,7 @@ def test_concurrent_first_uploads_create_and_reuse_one_library(world, network_db
         "0005_network_source_joined_via",
         "0006_network_source_approval",
         "0007_network_index_cleanup",
+        "0008_network_source_rejection",
         "0009_incremental_submission",
     ]
     service = world.service(network_db)
@@ -1149,6 +1161,7 @@ def test_archived_default_upload_library_is_refused_and_restored_by_same_id(worl
         "0005_network_source_joined_via",
         "0006_network_source_approval",
         "0007_network_index_cleanup",
+        "0008_network_source_rejection",
         "0009_incremental_submission",
     ]
     service = world.service(network_db)
@@ -1185,6 +1198,7 @@ def test_a_stale_default_binding_is_refused_without_creating_or_redirecting(worl
         "0005_network_source_joined_via",
         "0006_network_source_approval",
         "0007_network_index_cleanup",
+        "0008_network_source_rejection",
         "0009_incremental_submission",
     ]
     service = world.service(network_db)
@@ -1213,6 +1227,7 @@ def test_failed_registration_names_the_created_library_and_records_no_default(wo
         "0005_network_source_joined_via",
         "0006_network_source_approval",
         "0007_network_index_cleanup",
+        "0008_network_source_rejection",
         "0009_incremental_submission",
     ]
     service = world.service(network_db)
@@ -1261,6 +1276,7 @@ def test_removing_own_default_upload_library_is_refused_with_zero_changes(world,
         "0005_network_source_joined_via",
         "0006_network_source_approval",
         "0007_network_index_cleanup",
+        "0008_network_source_rejection",
         "0009_incremental_submission",
     ]
     service = world.service(network_db)
@@ -1392,6 +1408,7 @@ def test_removing_one_library_membership_clears_only_its_mapping(world, network_
         "0005_network_source_joined_via",
         "0006_network_source_approval",
         "0007_network_index_cleanup",
+        "0008_network_source_rejection",
         "0009_incremental_submission",
     ]
     service = world.service(network_db)
@@ -1476,6 +1493,7 @@ def test_remove_library_clears_only_this_network_mappings_and_keeps_default(worl
         "0005_network_source_joined_via",
         "0006_network_source_approval",
         "0007_network_index_cleanup",
+        "0008_network_source_rejection",
         "0009_incremental_submission",
     ]
     service = world.service(network_db)
@@ -1642,6 +1660,7 @@ def test_removing_last_non_default_library_leaves_empty_network(world, network_d
         "0005_network_source_joined_via",
         "0006_network_source_approval",
         "0007_network_index_cleanup",
+        "0008_network_source_rejection",
         "0009_incremental_submission",
     ]
     service = world.service(network_db)
@@ -1697,6 +1716,7 @@ def test_removing_network_a_record_at_database_layer_clears_only_its_rows(world,
         "0005_network_source_joined_via",
         "0006_network_source_approval",
         "0007_network_index_cleanup",
+        "0008_network_source_rejection",
         "0009_incremental_submission",
     ]
     service = world.service(network_db)

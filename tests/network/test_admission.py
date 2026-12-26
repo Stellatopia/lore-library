@@ -39,6 +39,7 @@ SOURCE_ITEM = SOURCES + "/{source_id}"
 SOURCE_EXPIRE = SOURCE_ITEM + "/expire"
 SOURCE_REMOVE = SOURCE_ITEM + "/remove"
 OCTET = {"Content-Type": "application/octet-stream"}
+SAME = {"Sec-Fetch-Site": "same-origin"}
 SAMPLE_DATE = date(2026, 12, 24)
 
 
@@ -159,7 +160,7 @@ def rewritten_source(library, path, body):
     head, _ = frontmatter.split(original)
     fields = frontmatter.load(head)
     assert "lore_sha256" in fields
-    data = body.encode("utf-8")
+    data = body.encode()
     fields["lore_body_sha256"] = hashlib.sha256(data).hexdigest()
     fields["lore_line_count"] = count_lines(data)
     summary = next(
@@ -167,7 +168,7 @@ def rewritten_source(library, path, body):
         "untitled",
     )
     fields["summary"] = summary[:200]
-    return ("---\n" + frontmatter.dump(fields) + "\n---\n\n" + body).encode("utf-8")
+    return ("---\n" + frontmatter.dump(fields) + "\n---\n\n" + body).encode()
 
 
 @contextmanager
@@ -211,6 +212,7 @@ def test_later_upload_stays_pending_until_consented_and_is_approved_once(files, 
         "0005_network_source_joined_via",
         "0006_network_source_approval",
         "0007_network_index_cleanup",
+        "0008_network_source_rejection",
         "0009_incremental_submission",
     ]
     service = service_for(files, network_db)
@@ -318,6 +320,7 @@ def test_approval_refuses_stale_version_and_admits_only_confirmed_version(files,
         "0005_network_source_joined_via",
         "0006_network_source_approval",
         "0007_network_index_cleanup",
+        "0008_network_source_rejection",
         "0009_incremental_submission",
     ]
     service = service_for(files, network_db)
@@ -372,7 +375,7 @@ def test_approval_refuses_stale_version_and_admits_only_confirmed_version(files,
     admitted = service.approve(network["id"], library["id"], old["source_id"], live_version)
     assert admitted["status"] == "approved"
     assert admitted["version"] == live_version
-    assert admitted["content_sha256"] == hashlib.sha256(new_body.encode("utf-8")).hexdigest()
+    assert admitted["content_sha256"] == hashlib.sha256(new_body.encode()).hexdigest()
     assert admitted["summary"] == "second version token cobalt22."
     assert admitted["path"] == old["path"]
     assert service.list_pending(network["id"]) == []
@@ -395,6 +398,7 @@ def test_approval_refuses_content_changed_under_the_same_version(files, network_
         "0005_network_source_joined_via",
         "0006_network_source_approval",
         "0007_network_index_cleanup",
+        "0008_network_source_rejection",
         "0009_incremental_submission",
     ]
     service = service_for(files, network_db)
@@ -432,6 +436,7 @@ def test_removed_and_expired_sources_are_refused(files, network_db):
         "0005_network_source_joined_via",
         "0006_network_source_approval",
         "0007_network_index_cleanup",
+        "0008_network_source_rejection",
         "0009_incremental_submission",
     ]
     service = service_for(files, network_db)
@@ -473,6 +478,7 @@ def test_moved_and_unreachable_sources_are_refused(files, network_db):
         "0005_network_source_joined_via",
         "0006_network_source_approval",
         "0007_network_index_cleanup",
+        "0008_network_source_rejection",
         "0009_incremental_submission",
     ]
     service = service_for(files, network_db)
@@ -535,6 +541,7 @@ def test_approval_validates_inputs_and_unknown_mappings(files, network_db):
         "0005_network_source_joined_via",
         "0006_network_source_approval",
         "0007_network_index_cleanup",
+        "0008_network_source_rejection",
         "0009_incremental_submission",
     ]
     service = service_for(files, network_db)
@@ -590,6 +597,7 @@ def test_upload_registers_pending_once_for_zero_one_and_two_networks(files, netw
         "0005_network_source_joined_via",
         "0006_network_source_approval",
         "0007_network_index_cleanup",
+        "0008_network_source_rejection",
         "0009_incremental_submission",
     ]
     service = attach_network(files, network_db)
@@ -681,6 +689,7 @@ def test_missing_network_mapping_is_backfilled_pending_without_reopening_decisio
         "0005_network_source_joined_via",
         "0006_network_source_approval",
         "0007_network_index_cleanup",
+        "0008_network_source_rejection",
         "0009_incremental_submission",
     ]
     service = attach_network(files, network_db)
@@ -739,6 +748,7 @@ def test_failed_registration_rolls_back_and_retry_fills_all_networks(files, netw
         "0005_network_source_joined_via",
         "0006_network_source_approval",
         "0007_network_index_cleanup",
+        "0008_network_source_rejection",
         "0009_incremental_submission",
     ]
     service = attach_network(files, network_db)
@@ -815,6 +825,7 @@ def test_identical_content_in_different_libraries_is_approved_separately(files, 
         "0005_network_source_joined_via",
         "0006_network_source_approval",
         "0007_network_index_cleanup",
+        "0008_network_source_rejection",
         "0009_incremental_submission",
     ]
     service = attach_network(files, network_db)
@@ -867,6 +878,7 @@ def test_first_selection_still_approves_existing_sources_after_successful_upload
         "0005_network_source_joined_via",
         "0006_network_source_approval",
         "0007_network_index_cleanup",
+        "0008_network_source_rejection",
         "0009_incremental_submission",
     ]
     service = attach_network(files, network_db)
@@ -911,6 +923,7 @@ def test_direct_upload_writes_default_library_and_keeps_first_and_later_pending(
         "0005_network_source_joined_via",
         "0006_network_source_approval",
         "0007_network_index_cleanup",
+        "0008_network_source_rejection",
         "0009_incremental_submission",
     ]
     service = attach_network(files, network_db)
@@ -961,6 +974,7 @@ def test_direct_upload_same_name_in_existing_library_is_distinct_by_library_and_
         "0005_network_source_joined_via",
         "0006_network_source_approval",
         "0007_network_index_cleanup",
+        "0008_network_source_rejection",
         "0009_incremental_submission",
     ]
     service = attach_network(files, network_db)
@@ -1002,6 +1016,7 @@ def test_direct_upload_duplicate_keeps_pending_and_approved_versions(files, netw
         "0005_network_source_joined_via",
         "0006_network_source_approval",
         "0007_network_index_cleanup",
+        "0008_network_source_rejection",
         "0009_incremental_submission",
     ]
     service = attach_network(files, network_db)
@@ -1042,6 +1057,7 @@ def test_direct_upload_two_networks_stay_pending_and_approval_is_per_network(fil
         "0005_network_source_joined_via",
         "0006_network_source_approval",
         "0007_network_index_cleanup",
+        "0008_network_source_rejection",
         "0009_incremental_submission",
     ]
     service = attach_network(files, network_db)
@@ -1089,6 +1105,7 @@ def test_personal_page_upload_in_shared_library_does_not_claim_direct_upload(fil
         "0005_network_source_joined_via",
         "0006_network_source_approval",
         "0007_network_index_cleanup",
+        "0008_network_source_rejection",
         "0009_incremental_submission",
     ]
     service = attach_network(files, network_db)
@@ -1123,6 +1140,7 @@ def test_direct_upload_registration_failure_reports_state_and_retry_recovers(fil
         "0005_network_source_joined_via",
         "0006_network_source_approval",
         "0007_network_index_cleanup",
+        "0008_network_source_rejection",
         "0009_incremental_submission",
     ]
     service = attach_network(files, network_db)
@@ -1209,6 +1227,7 @@ def test_direct_upload_bad_html_or_pdf_content_creates_no_library(files, network
         "0005_network_source_joined_via",
         "0006_network_source_approval",
         "0007_network_index_cleanup",
+        "0008_network_source_rejection",
         "0009_incremental_submission",
     ]
     service = attach_network(files, network_db)
@@ -1262,6 +1281,7 @@ def test_direct_upload_precheck_refuses_invalid_or_unknown_before_creating_libra
         "0005_network_source_joined_via",
         "0006_network_source_approval",
         "0007_network_index_cleanup",
+        "0008_network_source_rejection",
         "0009_incremental_submission",
     ]
     service = attach_network(files, network_db)
@@ -1514,6 +1534,7 @@ def test_migration_preserves_historical_sources_and_a_prior_manual_vote(
     assert network_db.migrate() == [
         "0006_network_source_approval",
         "0007_network_index_cleanup",
+        "0008_network_source_rejection",
         "0009_incremental_submission",
     ]
     ambiguous = (library, mixed["id"], mixed["version"])
@@ -1584,6 +1605,331 @@ def test_direct_upload_activates_both_origins_only_on_final_vote(files, network_
     assert service.source_approval(*source) == {"effective": True, "network_ids": sorted([a, b])}
     assert service.approve_with_result(b, *source)["activated_network_ids"] == []
     assert service.approve_with_result(a, *source)["activated_network_ids"] == []
+
+
+# -- search excludes originals whose approval round has not released them (#552) ---------------
+
+
+class SearchQmd:
+    """QMD of the test: the collection, update and search calls a search makes, answered from a
+    table of results by (collection, query). Same shape as the one in ``tests/files``."""
+
+    def __init__(self):
+        self.registered = {}
+        self.results = {}
+
+    def __call__(self, *args):
+        if args[:2] == ("collection", "show"):
+            if args[2] in self.registered:
+                return 0, f"collection {args[2]}\n  Path: {self.registered[args[2]]}\n"
+            return 1, "no such collection"
+        if args[:2] == ("collection", "add"):
+            self.registered[args[4]] = args[2]
+            return 0, ""
+        if args[:2] == ("collection", "remove"):
+            self.registered.pop(args[2], None)
+            return 0, ""
+        if args[0] == "update":
+            return 0, ""
+        if args[0] == "search":
+            value = self.results.get((args[2], args[8]), [])
+            return 0, json.dumps(value[: int(args[4])])
+        return 0, ""
+
+
+def qmd_hit(collection, filename, *, line=1, start=1, count=1, body="正文", score=0, title="qmd title"):
+    return {
+        "file": f"qmd://{collection}/{filename}",
+        "line": line,
+        "score": score,
+        "title": title,
+        "snippet": f"@@ -{start},{count} @@ (0 before, 0 after)\n{body}",
+    }
+
+
+def cited_article(paths, quoted, *, title="混编"):
+    """One wiki article citing every path of ``paths`` once, in the shape of the compile output."""
+    keys = [f"k{index}" for index in range(1, len(paths) + 1)]
+    body_lines = [f"引用{key}。[^{key}]" for key in keys]
+    footnotes = [
+        f'[^{key}]: "{line}" — [源](<{path}#L1>)' for key, path, line in zip(keys, paths, quoted, strict=True)
+    ]
+    return (
+        "---\n"
+        f'title: "{title}"\n'
+        'category: "reference"\n'
+        f"sources: [{', '.join(f'"{path}"' for path in paths)}]\n"
+        'updated: "2026-12-26"\n'
+        "---\n"
+        "\n"
+        f"# {title}\n"
+        "\n" + "\n\n".join(body_lines) + "\n\n" + "\n".join(footnotes) + "\n"
+    )
+
+
+def search_for(client, library_id, query="标记", **extra):
+    response = client.post(f"/v1/libraries/{library_id}/search", json={"query": query, **extra})
+    assert response.status_code == 200, response.text
+    return response.json()
+
+
+@pytest.fixture
+def network_search(tmp_path, monkeypatch, network_db):
+    """A started files service with a fake QMD and the knowledge network of the test attached."""
+    monkeypatch.setattr(files_api, "today", lambda: SAMPLE_DATE)
+    fake = SearchQmd()
+    network_db.migrate()
+    root, runtime = tmp_path / "libraries", tmp_path / "runtime"
+    root.mkdir(exist_ok=True)
+    opened = []
+
+    def open_service():
+        """One started service over the root: a restart takes a new one and closes the last."""
+        client = TestClient(create_app(storage=FILES, library_root=root, runtime_dir=runtime, qmd=fake))
+        client.__enter__()
+        opened.append(client)
+        return client
+
+    try:
+        client = open_service()
+        yield client, attach_network(client, network_db), fake, open_service
+    finally:
+        for holder in opened:
+            holder.close()
+
+
+def test_search_excludes_pending_original_and_releases_it_on_the_last_vote(network_search, network_db):
+    client, service, fake, open_service = network_search
+    network, second = [service.create_network(name)["id"] for name in ("first", "later-voter")]
+    library = created_library(client, "personal", "个人库")
+    kept = uploaded(client, library["id"], "kept.md", b"alpha1 appears here.\n")
+    # The first selection admits what the library holds now; the later upload stays pending.
+    assert service.select_library(network, library["id"])["first"] is True
+    assert service.select_library(second, library["id"])["first"] is True
+    later = uploaded(client, library["id"], "later.md", b"zephyr42 appears later.\n")
+    assert {mapping["source_id"] for mapping in service.list_pending(network)} == {later["id"]}
+
+    article = cited_article([kept["path"], later["path"]], ["alpha1", "zephyr42"])
+    library_object = client.app.state.libraries.get(library["id"])
+    library_object.apply({"wiki/references/mixed.md": article.encode()}, "compile", "write mixed")
+    wiki_id = str(library_object.config().get("wiki_id"))
+    wiki_name, raw_name = f"lib-{wiki_id}", f"raw-{wiki_id}"
+    fake.results[(wiki_name, "混编")] = [
+        qmd_hit(wiki_name, "references/mixed.md", line=8, start=8, count=2, body="引用k1。zephyr42 摘录。")
+    ]
+    fake.results[(raw_name, "标记")] = [
+        qmd_hit(raw_name, later["path"].removeprefix("raw/"), body="zephyr42 appears later."),
+        qmd_hit(raw_name, kept["path"].removeprefix("raw/"), body="alpha1 appears here.", score=1),
+    ]
+
+    # The stale wiki index still returns the article, but one citation names a pending original:
+    # the whole hit stays out, its snippet with the pending marker included.
+    wiki = search_for(client, library["id"], "混编")
+    assert wiki["fallback"] is True and wiki["hits"] == []
+    assert "zephyr42" not in json.dumps(wiki)
+    record = json.loads(
+        (client.app.state.settings.runtime_dir / "runs" / f"search-{wiki['run_id']}.json").read_text(
+            encoding="utf-8"
+        )
+    )
+    assert record["retrieval"]["libraries"][0]["wiki"]["hits"] == 0
+
+    # The raw fallback: the pending original is not served, the approved one is.
+    raw = search_for(client, library["id"])
+    assert [hit["document"]["filename"] for hit in raw["hits"]] == [kept["path"]]
+
+    # The personal library still lists the pending source: management preview is unchanged.
+    listed = client.get(SOURCES.format(library_id=library["id"])).json()["items"]
+    assert {item["id"] for item in listed} >= {kept["id"], later["id"]}
+    client.__exit__(None, None, None)  # the restarted services need the library root
+
+    # A restart holds no memory of an old pass: the pending source stays out.
+    fresh = open_service()
+    attach_network(fresh, network_db)
+    assert [hit["document"]["filename"] for hit in search_for(fresh, library["id"])["hits"]] == [kept["path"]]
+
+    fresh.__exit__(None, None, None)
+
+    # One vote is not enough while the second network has not consented. The vote goes through
+    # the restarted service: nothing of the first one is used any more.
+    fresh = open_service()
+    live_service = attach_network(fresh, network_db)
+    live_service.approve(network, library["id"], later["id"], later["version"])
+    assert [hit["document"]["filename"] for hit in search_for(fresh, library["id"])["hits"]] == [kept["path"]]
+    assert service_for(fresh, network_db).source_approval(library["id"], later["id"], later["version"]) == {
+        "effective": False,
+        "network_ids": [],
+    }
+
+    fresh.__exit__(None, None, None)
+
+    # The last vote releases the original; a search finds it, marker and all.
+    fresh = open_service()
+    attach_network(fresh, network_db).approve(second, library["id"], later["id"], later["version"])
+    released = search_for(fresh, library["id"])
+    assert [hit["document"]["filename"] for hit in released["hits"]] == [later["path"], kept["path"]]
+    assert "zephyr42 appears later." in released["hits"][0]["source_refs"][0]["text"]
+    wiki = search_for(fresh, library["id"], "混编")
+    assert [ref["path"] for ref in wiki["hits"][0]["source_refs"]] == [kept["path"], later["path"]]
+
+
+def test_same_named_pending_source_in_another_library_stays_out_of_merged_hits(network_search):
+    client, service, fake, _open_service = network_search
+    network = service.create_network("shared")["id"]
+    first = created_library(client, "one", "一库")
+    other = created_library(client, "two", "二库")
+    same = b"gamma7 appears once.\n"
+    approved = uploaded(client, first["id"], "same.md", same)
+    assert service.select_library(network, first["id"])["first"] is True
+    assert service.select_library(network, other["id"])["first"] is True
+    uploaded(client, other["id"], "same.md", same)
+    assert service.approve(network, first["id"], approved["id"], approved["version"])
+
+    collections = {}
+    for library in (first, other):
+        library_object = client.app.state.libraries.get(library["id"])
+        wiki_id = str(library_object.config().get("wiki_id"))
+        collections[library["id"]] = f"raw-{wiki_id}"
+        fake.results[(f"raw-{wiki_id}", "标记")] = [
+            qmd_hit(
+                f"raw-{wiki_id}",
+                client.app.state.libraries.get(library["id"]).sources()[0]["path"].removeprefix("raw/"),
+                body="gamma7 appears once.",
+            )
+        ]
+
+    alone = search_for(client, other["id"])
+    assert alone["hits"] == []  # the same name in the other library does not release this one
+    fine = search_for(client, first["id"])
+    assert len(fine["hits"]) == 1 and fine["hits"][0]["library_id"] == first["id"]
+
+    merged = client.post("/v1/search", json={"query": "标记", "library_ids": [first["id"], other["id"]]})
+    assert merged.status_code == 200, merged.text
+    hits = merged.json()["hits"]
+    assert [hit["library_id"] for hit in hits] == [first["id"]]
+    assert hits[0]["source_refs"][0]["source_id"] == approved["id"]
+
+
+def test_wiki_hit_citing_only_a_pending_original_is_dropped_without_failing(network_search, network_db):
+    """A wiki page whose only citation names a pending original: the request still answers 200,
+    serves no wiki hit, leaks none of the pending marker, and the raw fallback keeps only the
+    approved original — also in the merged search with another library."""
+    client, service, fake, _open_service = network_search
+    network = service.create_network("only-pending")["id"]
+    library = created_library(client, "personal", "个人库")
+    kept = uploaded(client, library["id"], "kept.md", b"alpha1 appears here.\n")
+    assert service.select_library(network, library["id"])["first"] is True
+    later = uploaded(client, library["id"], "later.md", b"zephyr42 appears later.\n")
+    article = cited_article([later["path"]], ["zephyr42"], title="只引待审")
+    library_object = client.app.state.libraries.get(library["id"])
+    library_object.apply(
+        {"wiki/references/only-pending.md": article.encode()}, "compile", "write only-pending"
+    )
+    wiki_id = str(library_object.config().get("wiki_id"))
+    wiki_name, raw_name = f"lib-{wiki_id}", f"raw-{wiki_id}"
+    fake.results[(wiki_name, "只引待审")] = [
+        qmd_hit(
+            wiki_name, "references/only-pending.md", line=7, start=7, count=2, body="引用k1。zephyr42 摘录。"
+        )
+    ]
+    # A page whose citation cannot verify serves nothing either: with the check, a hit without a
+    # verified reference stays out whole.
+    unverifiable = cited_article([later["path"]], ["这句话不在原文里"], title="引而不验")
+    library_object.apply(
+        {"wiki/references/unverified.md": unverifiable.encode()}, "compile", "write unverified"
+    )
+    fake.results[(wiki_name, "引而不验")] = [
+        qmd_hit(wiki_name, "references/unverified.md", line=7, start=7, count=2, body="引用k1。")
+    ]
+    fake.results[(raw_name, "只引待审")] = [
+        qmd_hit(raw_name, later["path"].removeprefix("raw/"), body="zephyr42 appears later."),
+        qmd_hit(raw_name, kept["path"].removeprefix("raw/"), body="alpha1 appears here.", score=1),
+    ]
+
+    body = search_for(client, library["id"], "只引待审")
+    assert body["fallback"] is True and body["hits"] != []
+    assert [hit["document"]["filename"] for hit in body["hits"]] == [kept["path"]]
+    assert all(hit["layer"] == "raw" for hit in body["hits"])
+    assert "zephyr42" not in json.dumps(body)
+    record = json.loads(
+        (client.app.state.settings.runtime_dir / "runs" / f"search-{body['run_id']}.json").read_text(
+            encoding="utf-8"
+        )
+    )
+    assert record["retrieval"]["libraries"][0]["wiki"]["hits"] == 0
+
+    unverifiable_body = search_for(client, library["id"], "引而不验")
+    assert unverifiable_body["hits"] == []
+    assert "zephyr42" not in json.dumps(unverifiable_body)
+
+    # The merged search keeps another library's normal hits while this one contributes only
+    # what the check releases.
+    other = created_library(client, "clean", "净库")
+    clean = uploaded(client, other["id"], "clean.md", b"omega8 appears here.\n")
+    other_library = client.app.state.libraries.get(other["id"])
+    fake.results[(f"raw-{other_library.config().get('wiki_id')}", "只引待审")] = [
+        qmd_hit(
+            f"raw-{other_library.config().get('wiki_id')}",
+            clean["path"].removeprefix("raw/"),
+            body="omega8 appears here.",
+        )
+    ]
+    merged = client.post(
+        "/v1/search", json={"query": "只引待审", "library_ids": [library["id"], other["id"]]}
+    )
+    assert merged.status_code == 200, merged.text
+    hits = merged.json()["hits"]
+    assert {hit["library_id"] for hit in hits} == {library["id"], other["id"]}
+    assert [hit["document"]["filename"] for hit in hits if hit["library_id"] == library["id"]] == [
+        kept["path"]
+    ]
+    assert all("zephyr42" not in json.dumps(hit) for hit in hits)
+
+
+def test_wiki_hit_whose_reference_loses_its_record_keeps_the_library_behaviour(
+    network_search, tmp_path, monkeypatch
+):
+    """A verified citation whose record is missing must not break the search and must not be
+    released: without any network the hit stays as it always did; where a network answers, it
+    cannot confirm the original and the hit it alone supports is not served."""
+    from lore_library import files_search
+
+    client, service, fake, _open_service = network_search
+
+    def prepare(target, fake_results):
+        made_library = created_library(target, "plain", "普通库")
+        kept = uploaded(target, made_library["id"], "kept.md", b"alpha1 appears here.\n")
+        article = cited_article([kept["path"]], ["alpha1"], title="失引")
+        library_object = target.app.state.libraries.get(made_library["id"])
+        library_object.apply({"wiki/references/lost.md": article.encode()}, "compile", "write lost")
+        name = f"lib-{library_object.config().get('wiki_id')}"
+        fake_results[(name, "失引")] = [
+            qmd_hit(name, "references/lost.md", line=7, start=7, count=2, body="引用k1。")
+        ]
+        return made_library, library_object
+
+    # Without a network configured at all the admission gate is None: the record-less reference
+    # keeps the behaviour it had before the check, and the request does not fail.
+    plain_root, plain_runtime = tmp_path / "plain-libraries", tmp_path / "plain-runtime"
+    plain_root.mkdir(exist_ok=True)
+    with TestClient(
+        create_app(storage=FILES, library_root=plain_root, runtime_dir=plain_runtime, qmd=fake)
+    ) as plain_client:
+        library, _object = prepare(plain_client, fake.results)
+        monkeypatch.setattr(files_search, "_records_of", lambda own: {})
+        plain = search_for(plain_client, library["id"], "失引")
+        assert plain["fallback"] is True
+        assert len(plain["hits"]) == 1 and plain["hits"][0]["layer"] == "wiki"
+        assert plain["hits"][0]["source_refs"] == []
+
+    # Where a network answers, it cannot confirm the original, so the hit is not served.
+    monkeypatch.undo()
+    library, _object = prepare(client, fake.results)
+    network = service.create_network("with-net")["id"]
+    service.select_library(network, library["id"])
+    monkeypatch.setattr(files_search, "_records_of", lambda own: {})
+    guarded = search_for(client, library["id"], "失引")
+    assert guarded["hits"] == []
 
 
 # -- the compile of the Wiki takes only effective sources (issue #557) ------------------------
@@ -1669,6 +2015,7 @@ def test_wiki_compile_excludes_pending_sources_until_approved(network_db, tmp_pa
         "0005_network_source_joined_via",
         "0006_network_source_approval",
         "0007_network_index_cleanup",
+        "0008_network_source_rejection",
         "0009_incremental_submission",
     ]
     monkeypatch.setattr(files_api, "today", lambda: SAMPLE_DATE)
@@ -1692,7 +2039,7 @@ def test_wiki_compile_excludes_pending_sources_until_approved(network_db, tmp_pa
         fields = frontmatter.load(head)
         fields["lore_supersedes"] = first["path"]
         holding.apply(
-            {later["path"]: ("---\n" + frontmatter.dump(fields) + "\n---\n\n" + body).encode("utf-8")},
+            {later["path"]: ("---\n" + frontmatter.dump(fields) + "\n---\n\n" + body).encode()},
             "ingest",
             "fixture: the pending source supersedes the effective one",
         )
@@ -1752,3 +2099,317 @@ def test_wiki_compile_excludes_pending_sources_until_approved(network_db, tmp_pa
         }
         relation = next(row for row in rows if row["kind"] == "concept-relation")
         assert {entry["path"] for entry in relation["evidence"]} == {first["path"], later["path"]}
+
+
+def test_unparsable_wiki_pages_stay_out_where_the_check_answers(network_search, tmp_path):
+    """A wiki hit whose page cannot be read, parsed or cited names no verifiable reference; where
+    the knowledge network answers, the whole hit stays out — title and snippet included — even
+    when a stale index replays it. Without a network these hits keep the behaviour they had."""
+    client, service, fake, _open_service = network_search
+    network = service.create_network("broken-pages")["id"]
+    library = created_library(client, "personal", "个人库")
+    uploaded(client, library["id"], "kept.md", b"alpha1 appears here.\n")
+    assert service.select_library(network, library["id"])["first"] is True
+    uploaded(client, library["id"], "later.md", b"zephyr42 appears later.\n")
+    library_object = client.app.state.libraries.get(library["id"])
+    wiki_id = str(library_object.config().get("wiki_id"))
+    wiki_name, _raw_name = f"lib-{wiki_id}", f"raw-{wiki_id}"
+    library_object.apply(
+        {
+            "wiki/references/bad-head.md": (
+                "---\ntitle: 坏头\nsources: [未闭合\n---\n\n正文。[^k1]\n\n"
+                '[^k1]: "x" — [源](<raw/articles/kept.md#L1>)\n'.encode()
+            ),
+            "wiki/references/bad-cite.md": (
+                '---\ntitle: "坏引"\ncategory: "reference"\nsources: ["raw/articles/kept.md"]\n---\n\n'
+                "正文。[^k1]\n\n[^k1]: 这条脚注不是可核验的引文\n"
+            ).encode(),
+        },
+        "compile",
+        "write broken pages",
+    )
+    # references/deleted.md is never written: only the stale index still names it.
+    for _index, (query, filename) in enumerate(
+        [
+            ("坏头", "references/bad-head.md"),
+            ("坏引", "references/bad-cite.md"),
+            ("已删页", "references/deleted.md"),
+        ]
+    ):
+        fake.results[(wiki_name, query)] = [
+            qmd_hit(wiki_name, filename, line=1, start=1, count=1, body="zephyr42 摘录。")
+        ]
+        body = search_for(client, library["id"], query)
+        assert body["hits"] == []
+        assert "zephyr42" not in json.dumps(body)
+
+    # Without a network configured the same pages keep the behaviour they had: the hit is
+    # answered (mapped as missing), the request does not fail.
+    plain_root, plain_runtime = tmp_path / "plain-libraries", tmp_path / "plain-runtime"
+    plain_root.mkdir(exist_ok=True)
+    with TestClient(
+        create_app(storage=FILES, library_root=plain_root, runtime_dir=plain_runtime, qmd=fake)
+    ) as plain:
+        plain_library = created_library(plain, "plain", "普通库")
+        plain_object = plain.app.state.libraries.get(plain_library["id"])
+        plain_object.apply(
+            {
+                "wiki/references/bad-head.md": (
+                    "---\ntitle: 坏头\nsources: [未闭合\n---\n\n正文。[^k1]\n\n"
+                    '[^k1]: "x" — [源](<raw/articles/kept.md#L1>)\n'.encode()
+                ),
+                "wiki/references/bad-cite.md": (
+                    '---\ntitle: "坏引"\ncategory: "reference"\nsources: ["raw/articles/kept.md"]\n---\n\n'
+                    "正文。[^k1]\n\n[^k1]: 这条脚注不是可核验的引文\n"
+                ).encode(),
+            },
+            "compile",
+            "write broken pages",
+        )
+        plain_name = f"lib-{plain_object.config().get('wiki_id')}"
+        for query, filename in [
+            ("坏头", "references/bad-head.md"),
+            ("坏引", "references/bad-cite.md"),
+            ("已删页", "references/deleted.md"),
+        ]:
+            fake.results[(plain_name, query)] = [
+                qmd_hit(plain_name, filename, line=1, start=1, count=1, body="正文。")
+            ]
+            baseline = search_for(plain, plain_library["id"], query)
+            assert len(baseline["hits"]) == 1 and baseline["hits"][0]["layer"] == "wiki"
+            assert baseline["hits"][0]["mapping_status"] == "missing"
+            assert baseline["hits"][0]["source_refs"] == []
+
+
+def test_personal_ask_and_citation_wait_for_the_final_vote(network_search):
+    client, network, qmd, _ = network_search
+    library = created_library(client, "observations")["id"]
+    base = f"/v1/libraries/{library}"
+    kept = uploaded(client, library, "first.md", b"Amber observation.\n")
+    a, b = [network.create_network(name)["id"] for name in ("east", "west")]
+    for member in (a, b):
+        network.select_library(member, library)
+    pending = uploaded(client, library, "later.md", b"Violet observation.\n")
+    identity = (library, pending["id"], pending["version"])
+    collection = f"raw-{library}"
+    qmd.results[collection, "observation"] = [
+        qmd_hit(collection, item["path"].removeprefix("raw/")) for item in (pending, kept)
+    ]
+    model = CompileScript(
+        {"ask": json.dumps({"status": "answered", "answer": "Observation [E1].", "missing": None})}
+    )
+    client.app.state.model = model
+
+    for voter, effective in ((a, False), (b, True)):
+        assert network.approve_with_result(voter, *identity)["effective"] is effective
+        assert client.get(f"{base}/sources/{pending['id']}/content").content == b"Violet observation.\n"
+        model.prompts.clear()
+        answer = client.post(f"{base}/ask", json={"question": "observation"}).json()
+        assert answer["grounding_status"] == "grounded"
+        assert "Amber observation." in model.prompts["ask"]
+        assert ("Violet observation." in model.prompts["ask"]) is effective
+        expected = pending if effective else kept
+        assert [ref["source_id"] for ref in answer["references"]] == [expected["id"]]
+
+        lines = {"start_line": 1, "end_line": 1}
+        resolved = client.post(
+            f"{base}/sources/resolve", json={"source_ref": {"source_id": pending["id"], **lines}}
+        ).json()
+        verified = client.post(
+            f"{base}/citations/verify",
+            json={"path": pending["path"], "quote": "Violet observation.", **lines},
+        ).json()
+        if effective:
+            assert resolved["status"] == "resolved" and resolved["text"] == "Violet observation."
+            assert verified["ok"] is True
+        else:
+            assert resolved["status"] == "failed" and resolved["error"] == "source_not_found"
+            assert "text" not in resolved and "lines" not in resolved
+            assert verified["ok"] is False and verified["code"] == "source_not_found"
+            assert verified["title"] is None and verified["file_line_start"] is None
+
+
+# -- the rejection of one network ends the approval of the whole source (issue #475) -------
+
+
+@pytest.mark.parametrize("first", [0, 1])
+def test_one_rejection_ends_the_whole_approval_in_either_order(files, network_db, first):
+    service, networks, source = shared_submission(files, network_db)
+    a, b = networks[first], networks[1 - first]
+    vote = service.approve_with_result(a, *source)
+    assert vote["effective"] is False
+
+    rejected = service.reject(b, *source[:2], source[2], "内容与该网无关")
+    assert rejected == {
+        "library_id": source[0],
+        "source_id": source[1],
+        "version": source[2],
+        "network_id": b,
+        "reason": "内容与该网无关",
+        "decided_at": rejected["decided_at"],
+    }
+    # The whole material is refused: no operative todo is left and no incremental update exists.
+    assert service.source_approval(*source) == {"effective": False, "network_ids": []}
+    assert service.list_pending(a) == []
+    assert service.list_pending(b) == []
+    assert [mapping["status"] for mapping in service.list_mappings(a)] == ["rejected"]
+    assert [mapping["status"] for mapping in service.list_mappings(b)] == ["rejected"]
+    with network_db.admin_connect() as conn:
+        assert conn.execute(
+            "SELECT count(*) FROM public.network_source_activation WHERE snapshot IS NOT NULL"
+        ).fetchone() == (0,)
+    assert vote["activated_network_ids"] == []
+
+    # A late consent of the other network changes nothing, and a restart reads the same state.
+    restarted = service_for(files, network_db)
+    with pytest.raises(NetworkError) as late:
+        restarted.approve_with_result(a, *source)
+    assert late.value.reason == "source-rejected"
+    assert restarted.source_rejection(source[0], source[1]) == rejected
+    assert restarted.reject(b, *source[:2], source[2], "另写的原因") == rejected
+
+
+def test_rejection_refuses_the_first_consent_and_starts_from_the_rejection(files, network_db):
+    service, (a, b), source = shared_submission(files, network_db)
+    rejected = service.reject(a, *source[:2], source[2], "来源不可信")
+    assert rejected["network_id"] == a
+    with pytest.raises(NetworkError) as late:
+        service.approve_with_result(b, *source)
+    assert late.value.reason == "source-rejected"
+    assert service.source_approval(*source) == {"effective": False, "network_ids": []}
+    assert service.list_pending(b) == []
+    assert service.source_rejection(source[0], source[1]) == rejected
+
+
+def test_rejection_requires_a_reason_and_a_valid_identity(files, network_db):
+    service, (a, b), source = shared_submission(files, network_db)
+    for bad in ("", "   ", None, 5):
+        with pytest.raises(NetworkError) as missing:
+            service.reject(a, *source[:2], source[2], bad)
+        assert missing.value.reason == "invalid-input"
+    assert service.source_rejection(source[0], source[1]) is None
+    assert service.list_pending(a) and service.list_pending(b)
+
+    with pytest.raises(NetworkError) as unknown_network:
+        service.reject(str(uuid4()), *source[:2], source[2], "原因")
+    assert unknown_network.value.reason == "network-not-found"
+    with pytest.raises(NetworkError) as absent:
+        service.reject(a, source[0], "0" * 64, source[2], "原因")
+    assert absent.value.reason == "mapping-not-found"
+    with pytest.raises(NetworkError) as wrong_version:
+        service.reject(a, *source[:2], source[2] + 1, "原因")
+    assert wrong_version.value.reason == "version-changed"
+    assert service.source_rejection(source[0], source[1]) is None
+    # Nothing was refused yet: both networks still hold their pending round untouched.
+    assert [mapping["status"] for mapping in service.list_mappings(a)] == ["pending"]
+
+
+def test_rejected_source_keeps_its_original_and_cannot_be_reset_by_uploads(files, network_db):
+    service, (a, b), source = shared_submission(files, network_db)
+    rejected = service.reject(a, *source[:2], source[2], "重复内容")
+    saved_at = rejected["decided_at"]
+
+    # Repeating the rejection from either network keeps the first reason and decision.
+    assert service.reject(b, *source[:2], source[2], "第二条原因") == rejected
+    assert service.reject(a, *source[:2], source[2], "第三条原因")["reason"] == "重复内容"
+
+    # Renaming the file and re-uploading the same bytes reuses the source; approval is not reset.
+    renamed = upload_attempt(files, source[0], "renamed.md", b"# Sample\n\nA synthetic observation.\n")
+    assert renamed.status_code == 200, renamed.text
+    assert renamed.json()["id"] == source[1]
+    assert len(original_files(files, {"path": files.get(f"{COLLECTION}/{source[0]}").json()["path"]})) == 1
+    assert service.refresh(a) == [] and service.refresh(b) == []
+    assert service.list_pending(a) == [] and service.list_pending(b) == []
+    assert service.source_rejection(source[0], source[1]) == rejected
+    assert service.source_rejection(source[0], source[1])["decided_at"] == saved_at
+    assert files.get(SOURCE_ITEM.format(library_id=source[0], source_id=source[1])).status_code == 200
+
+
+def test_rejection_survives_the_removal_of_the_rejecting_network(files, network_db):
+    service, (a, b), source = shared_submission(files, network_db)
+    rejected = service.reject(a, *source[:2], source[2], "该网不收录此来源")
+    assert service.remove_library(a, source[0])["removed"]
+
+    # The record and the reason persist without the rejecting association, across a restart.
+    restarted = service_for(files, network_db)
+    assert restarted.source_rejection(source[0], source[1]) == rejected
+    assert restarted.source_approval(*source) == {"effective": False, "network_ids": []}
+    assert restarted.list_pending(b) == []
+    assert [mapping["status"] for mapping in restarted.list_mappings(b)] == ["rejected"]
+    # A first selection again cannot reopen the approval: the rejection still stands.
+    service.select_library(a, source[0])
+    assert service.locate(a, source[0], source_id=source[1])["status"] == "rejected"
+    assert service.source_approval(*source) == {"effective": False, "network_ids": []}
+    with pytest.raises(NetworkError) as late:
+        service.approve_with_result(a, *source)
+    assert late.value.reason == "source-rejected"
+
+
+def test_concurrent_reject_and_consent_end_in_the_rejection(files, network_db):
+    service, (a, b), source = shared_submission(files, network_db)
+    barrier = threading.Barrier(2, timeout=10)
+
+    def worker(call):
+        libraries = files_api.OpenLibraries(service.hub)
+        try:
+            worker_service = NetworkService(network_db.runtime_dsn, libraries)
+            libraries.get(source[0])
+            barrier.wait()
+            return call(worker_service)
+        finally:
+            libraries.close()
+
+    def consent(one):
+        try:
+            one.approve_with_result(b, *source)
+            return "voted"
+        except NetworkError as refused:
+            return refused.reason
+
+    def refuse(one):
+        return one.reject(a, *source[:2], source[2], "并发拒绝")
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        futures = [pool.submit(worker, call) for call in (consent, refuse)]
+        results = [future.result(timeout=15) for future in futures]
+    assert results[0] in ("voted", "source-rejected")
+    saved = service.source_rejection(source[0], source[1])
+    assert saved is not None and saved["reason"] == "并发拒绝" and saved["network_id"] == a
+    assert service.source_approval(*source) == {"effective": False, "network_ids": []}
+    with network_db.admin_connect() as conn:
+        assert conn.execute(
+            "SELECT count(*) FROM public.network_source_activation WHERE snapshot IS NOT NULL"
+        ).fetchone() == (0,)
+
+
+def test_reject_page_takes_the_reason_from_the_form(files, network_db):
+    network_db.migrate()
+    service = attach_network(files, network_db)
+    a = service.create_network("page-reject-net")["id"]
+    library = created_library(files, "page-reject")["id"]
+    service.select_library(a, library)
+    original = uploaded(files, library, "sample.md", b"# Sample\n\nA page rejection case.\n")
+
+    missing = files.post(
+        f"/page/networks/{a}/reject",
+        data={"library_id": library, "source_id": original["id"], "version": str(original["version"])},
+        headers={"Host": "127.0.0.1", **SAME},
+    )
+    assert missing.status_code == 422
+    assert service.source_rejection(library, original["id"]) is None
+
+    refused = files.post(
+        f"/page/networks/{a}/reject",
+        data={
+            "library_id": library,
+            "source_id": original["id"],
+            "version": str(original["version"]),
+            "reason": "页面拒绝的原因",
+        },
+        headers={"Host": "127.0.0.1", **SAME},
+        follow_redirects=False,
+    )
+    assert refused.status_code == 303, refused.text
+    saved = service.source_rejection(library, original["id"])
+    assert saved["reason"] == "页面拒绝的原因" and saved["network_id"] == a
+    assert service.list_pending(a) == []
