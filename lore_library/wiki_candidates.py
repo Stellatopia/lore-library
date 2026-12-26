@@ -1,0 +1,205 @@
+"""Fixed, whole-compile Wiki changes. Only the current batch can be pending.
+
+The private runtime directory is outside the library and QMD collections. Unlike run
+traces these files are not pruned. As with apply(), the hub owns one open DiskLibrary
+per library. Callers checking a version before a write must hold library.locked()
+through that write. A pending snapshot says nothing about votes or source admission.
+"""
+
+import json
+import os
+import posixpath
+from collections.abc import Mapping
+from contextlib import contextmanager
+from hashlib import sha256
+from pathlib import Path
+from uuid import UUID, uuid4
+
+from lore_library import frontmatter, source_store
+from lore_library.citations import parse_article
+from lore_library.library_disk import (
+    ARTICLE_CATEGORIES,
+    INDEX,
+    WIKI,
+    DiskLibrary,
+    LibraryError,
+    _chain,
+    _load,
+    _write,
+)
+
+CURRENT = "current.json"
+
+
+def _content(text):
+    """Compile dates and YAML formatting alone do not make a new proposal."""
+    head, body = frontmatter.split(text)
+    fields = frontmatter.load(head)
+    fields.pop("created", None)
+    fields.pop("updated", None)
+    return fields, body
+
+
+def _checked_bytes(library, path, baseline):
+    try:
+        data = library.read_bytes(path)
+    except LibraryError as error:
+        if error.reason == "invalid-source-file" and path not in baseline:
+            return None
+        raise
+    if sha256(data).hexdigest() != baseline.get(path):
+        raise ValueError(f"changed during compile: {path}")
+    return data
+
+
+def _manifest(library, changes, baseline):
+    items, cited = [], set()
+    for path, data in sorted(changes.items()):
+        parts = path.split("/")
+        if (
+            len(parts) != 3
+            or parts[0] != WIKI
+            or parts[1] not in ARTICLE_CATEGORIES
+            or parts[2] == INDEX
+            or not parts[2].endswith(".md")
+            or "\\" in path
+        ):
+            raise ValueError(f"not a Wiki article: {path}")
+        old = _checked_bytes(library, path, baseline)
+        before = old.decode() if old is not None else None
+        text = data.decode() if data is not None else None
+        if text == before or (text is not None and before is not None and _content(text) == _content(before)):
+            continue
+        action = "remove" if text is None else "create" if before is None else "update"
+        items.append(dict(path=path, action=action, base_sha256=baseline.get(path), before=before, text=text))
+        if text is None:
+            continue
+        article = parse_article(text, posixpath.dirname(path))
+        cited.update(citation.path for citation in article.citations)
+    return items, _source_snapshot(library, cited, baseline)
+
+
+def _source_snapshot(library, cited, baseline):
+    sources = {}
+    versions = library.source_versions() if cited else {}
+    for path in sorted(cited):
+        source = _checked_bytes(library, path, baseline)
+        if source is None:
+            raise ValueError(f"missing source: {path}")
+        record = library.record_from_bytes(path, source)
+        sources[path] = dict(
+            source_id=record["source_id"],
+            version=versions.get(path) or library.revision(),
+            content_sha256=record["content_sha256"],
+            file_sha256=baseline[path],
+        )
+    return sources
+
+
+def _checksum(batch):
+    """Detect a damaged but still parseable file before using the saved change ID."""
+    return sha256(json.dumps(batch, sort_keys=True, ensure_ascii=False).encode()).hexdigest()
+
+
+def _save(directory, name, batch):
+    data = {**batch, "checksum": _checksum(batch)}
+    _write(directory, name, json.dumps(data, ensure_ascii=False).encode())
+
+
+def _same_changes(batch, items, sources):
+    def key(item):
+        text = item["text"]
+        return item["path"], item["base_sha256"], _content(text) if text is not None else None
+
+    return batch["sources"] == sources and list(map(key, batch["items"])) == list(map(key, items))
+
+
+class WikiCandidates:
+    def __init__(self, runtime_dir: Path, library: DiskLibrary):
+        if runtime_dir.resolve().is_relative_to(library.path.resolve()):
+            raise ValueError("Wiki candidate storage must be outside the library")
+        self.runtime_dir = runtime_dir
+        self.library = library
+
+    @contextmanager
+    def _directory(self):
+        with self.library.locked():
+            self.runtime_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+            root = os.open(self.runtime_dir, source_store.DIR_FLAGS)
+            key = sha256(self.library.wiki_id.encode()).hexdigest()
+            directory = _chain(root, "wiki-candidates", key, create=True)
+            try:
+                yield directory
+            finally:
+                os.close(directory)
+
+    def _read(self, directory, name=CURRENT):
+        data = _load(directory, name)
+        if data is None:
+            return None
+        batch = json.loads(data)
+        if batch.pop("checksum", None) != _checksum(batch):
+            raise ValueError("damaged Wiki candidate")
+        if batch["library_id"] != self.library.wiki_id:
+            raise ValueError("wrong library for Wiki candidate")
+        return batch
+
+    def register(self, changes: Mapping[str, bytes | None], baseline: Mapping[str, str]):
+        """Register validated article files and drops together, before backlink/index generation.
+
+        Use the survey's file digests. A retry returns the original snapshot, even if rejected.
+        A new version always gets a fresh ID, including when content reverts to an older version.
+        """
+        with self._directory() as directory:
+            items, sources = _manifest(self.library, changes, baseline)
+            current = self._read(directory)
+            if current and _same_changes(current, items, sources):
+                return current if items else None
+            if not items and (not current or current["reason"]):
+                return None
+            last = current["last_rejection"] if current else None
+            if current and current["reason"]:
+                last = {"change_id": current["change_id"], "reason": current["reason"]}
+                _save(directory, f"{UUID(current['change_id'])}.json", current)
+            batch = dict(
+                library_id=self.library.wiki_id,
+                change_id=str(uuid4()) if items else None,
+                items=items,
+                sources=sources,
+                reason=None,
+                last_rejection=last,
+            )
+            _save(directory, CURRENT, batch)
+            return batch if items else None
+
+    def pending(self, change_id=None):
+        """Management lookup only. A stale or rejected version never resolves as pending."""
+        with self._directory() as directory:
+            batch = self._read(directory)
+            if not batch or not batch["change_id"] or batch["reason"]:
+                return None
+            return batch if change_id is None or batch["change_id"] == change_id else None
+
+    def preview(self, change_id: str):
+        """Read the current proposal or a retained refusal, never as a publication grant."""
+        with self._directory() as directory:
+            current = self._read(directory)
+            if current and current["change_id"] == change_id:
+                return current
+            return self._read(directory, f"{UUID(change_id)}.json")
+
+    def record_rejection(self, change_id: str, reason: str):
+        """Persist the terminal result supplied by the approval owner. Do not tally votes."""
+        if not isinstance(reason, str) or not reason.strip():
+            raise ValueError("a rejection reason is required")
+        with self._directory() as directory:
+            batch = self._read(directory)
+            if not change_id or not batch or batch["change_id"] != change_id:
+                raise ValueError("stale Wiki candidate")
+            if batch["reason"] is not None:
+                if batch["reason"] != reason:
+                    raise ValueError("Wiki candidate already rejected")
+                return batch
+            batch["reason"] = reason
+            _save(directory, CURRENT, batch)
+            return batch
