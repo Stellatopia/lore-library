@@ -487,7 +487,7 @@ def _map_wiki_hit(hit, library, wiki_id, library_name, library_title, revision, 
             )
             article = None
         fields = _article_fields(article, text, filename)
-    source_refs, source_count, status, verified = [], 0, "missing", []
+    source_refs, source_count, status, verified, excluded = [], 0, "missing", [], False
     if article is not None:
         verified, status, _ = _select_citations(
             article, hit["start_line"], hit["end_line"], library, cache, found["rejected"]
@@ -496,12 +496,15 @@ def _map_wiki_hit(hit, library, wiki_id, library_name, library_title, revision, 
         found["verified_refs"] += source_count
         seen = {}
         for citation, check, source in verified:
+            if not gate(citation.path):
+                # The admission check refused this original, or cannot confirm it: the hit may
+                # not serve it, and counts as excluded only when the check had a say (#552).
+                excluded = True
+                continue
             record = records.get(citation.path)
             if record is None:
                 continue
             key = (record["source_id"], citation.start_line, citation.end_line)
-            if not gate(citation.path):
-                continue
             cited_by = {"path": filename, "key": citation.key}
             if key in seen:
                 seen[key]["cited_by"].append(cited_by)
@@ -509,9 +512,10 @@ def _map_wiki_hit(hit, library, wiki_id, library_name, library_title, revision, 
             excerpt = _excerpt(wiki_id, record, source, citation, check, [cited_by], revision)
             seen[key] = excerpt
             source_refs.append(excerpt)
-    if verified and not source_refs:
-        # Every reference of the hit names an original the search must not return; the hit goes
-        # with it, so its own text is not served in place of the excluded original (#552).
+    if verified and excluded and not source_refs:
+        # Every reference of the hit names an original the admission check refused; the hit goes
+        # with it, so its own text is not served in place of the excluded original (#552). A hit
+        # whose references merely lost their records keeps the behaviour it had before the check.
         return None
     return {
         "layer": "wiki",
@@ -699,11 +703,17 @@ def _search_built(
     gate = _admission_gate(admission, library, wiki_id, revision, records)
     found = {"rejected": [], "article_errors": [], "warnings": [], "verified_refs": 0}
     cache = {}
+    # A hit the admission check excluded outright comes back as None and is not served at all;
+    # the counts of the record take the hits that remain.
     mapped_wiki = [
-        _map_wiki_hit(
-            hit, library, wiki_id, library_name, library_title, revision, records, cache, found, gate
+        hit
+        for hit in (
+            _map_wiki_hit(
+                hit, library, wiki_id, library_name, library_title, revision, records, cache, found, gate
+            )
+            for hit in wiki_hits
         )
-        for hit in wiki_hits
+        if hit is not None
     ]
     fallback = not mapped_wiki or all(not hit["source_refs"] for hit in mapped_wiki)
     raw_mapped, raw_queries = [], []

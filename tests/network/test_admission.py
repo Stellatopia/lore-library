@@ -1759,3 +1759,110 @@ def test_same_named_pending_source_in_another_library_stays_out_of_merged_hits(n
     hits = merged.json()["hits"]
     assert [hit["library_id"] for hit in hits] == [first["id"]]
     assert hits[0]["source_refs"][0]["source_id"] == approved["id"]
+
+
+def test_wiki_hit_citing_only_a_pending_original_is_dropped_without_failing(network_search, network_db):
+    """A wiki page whose only citation names a pending original: the request still answers 200,
+    serves no wiki hit, leaks none of the pending marker, and the raw fallback keeps only the
+    approved original — also in the merged search with another library."""
+    client, service, fake, _open_service = network_search
+    network = service.create_network("only-pending")["id"]
+    library = created_library(client, "personal", "个人库")
+    kept = uploaded(client, library["id"], "kept.md", b"alpha1 appears here.\n")
+    assert service.select_library(network, library["id"])["first"] is True
+    later = uploaded(client, library["id"], "later.md", b"zephyr42 appears later.\n")
+    article = cited_article([later["path"]], ["zephyr42"], title="只引待审")
+    library_object = client.app.state.libraries.get(library["id"])
+    library_object.apply(
+        {"wiki/references/only-pending.md": article.encode("utf-8")}, "compile", "write only-pending"
+    )
+    wiki_id = str(library_object.config().get("wiki_id"))
+    wiki_name, raw_name = f"lib-{wiki_id}", f"raw-{wiki_id}"
+    fake.results[(wiki_name, "只引待审")] = [
+        qmd_hit(wiki_name, "references/only-pending.md", line=7, start=7, count=2, body="引用k1。")
+    ]
+    fake.results[(raw_name, "只引待审")] = [
+        qmd_hit(raw_name, later["path"].removeprefix("raw/"), body="zephyr42 appears later."),
+        qmd_hit(raw_name, kept["path"].removeprefix("raw/"), body="alpha1 appears here.", score=1),
+    ]
+
+    body = search_for(client, library["id"], "只引待审")
+    assert body["fallback"] is True and body["hits"] != []
+    assert [hit["document"]["filename"] for hit in body["hits"]] == [kept["path"]]
+    assert all(hit["layer"] == "raw" for hit in body["hits"])
+    assert "zephyr42" not in json.dumps(body)
+    record = json.loads(
+        (client.app.state.settings.runtime_dir / "runs" / f"search-{body['run_id']}.json").read_text(
+            encoding="utf-8"
+        )
+    )
+    assert record["retrieval"]["libraries"][0]["wiki"]["hits"] == 0
+
+    # The merged search keeps another library's normal hits while this one contributes only
+    # what the check releases.
+    other = created_library(client, "clean", "净库")
+    clean = uploaded(client, other["id"], "clean.md", b"omega8 appears here.\n")
+    other_library = client.app.state.libraries.get(other["id"])
+    fake.results[(f"raw-{other_library.config().get('wiki_id')}", "只引待审")] = [
+        qmd_hit(
+            f"raw-{other_library.config().get('wiki_id')}",
+            clean["path"].removeprefix("raw/"),
+            body="omega8 appears here.",
+        )
+    ]
+    merged = client.post(
+        "/v1/search", json={"query": "只引待审", "library_ids": [library["id"], other["id"]]}
+    )
+    assert merged.status_code == 200, merged.text
+    hits = merged.json()["hits"]
+    assert {hit["library_id"] for hit in hits} == {library["id"], other["id"]}
+    assert [hit["document"]["filename"] for hit in hits if hit["library_id"] == library["id"]] == [
+        kept["path"]
+    ]
+    assert all("zephyr42" not in json.dumps(hit) for hit in hits)
+
+
+def test_wiki_hit_whose_reference_loses_its_record_keeps_the_library_behaviour(
+    network_search, tmp_path, monkeypatch
+):
+    """A verified citation whose record is missing must not break the search and must not be
+    released: without any network the hit stays as it always did; where a network answers, it
+    cannot confirm the original and the hit it alone supports is not served."""
+    from lore_library import files_search
+
+    client, service, fake, _open_service = network_search
+
+    def prepare(target, fake_results):
+        made_library = created_library(target, "plain", "普通库")
+        kept = uploaded(target, made_library["id"], "kept.md", b"alpha1 appears here.\n")
+        article = cited_article([kept["path"]], ["alpha1"], title="失引")
+        library_object = target.app.state.libraries.get(made_library["id"])
+        library_object.apply({"wiki/references/lost.md": article.encode("utf-8")}, "compile", "write lost")
+        name = f"lib-{library_object.config().get('wiki_id')}"
+        fake_results[(name, "失引")] = [
+            qmd_hit(name, "references/lost.md", line=7, start=7, count=2, body="引用k1。")
+        ]
+        return made_library, library_object
+
+    # Without a network configured at all the admission gate is None: the record-less reference
+    # keeps the behaviour it had before the check, and the request does not fail.
+    plain_root, plain_runtime = tmp_path / "plain-libraries", tmp_path / "plain-runtime"
+    plain_root.mkdir(exist_ok=True)
+    with TestClient(
+        create_app(storage=FILES, library_root=plain_root, runtime_dir=plain_runtime, qmd=fake)
+    ) as plain_client:
+        library, _object = prepare(plain_client, fake.results)
+        monkeypatch.setattr(files_search, "_records_of", lambda own: {})
+        plain = search_for(plain_client, library["id"], "失引")
+        assert plain["fallback"] is True
+        assert len(plain["hits"]) == 1 and plain["hits"][0]["layer"] == "wiki"
+        assert plain["hits"][0]["source_refs"] == []
+
+    # Where a network answers, it cannot confirm the original, so the hit is not served.
+    monkeypatch.undo()
+    library, _object = prepare(client, fake.results)
+    network = service.create_network("with-net")["id"]
+    service.select_library(network, library["id"])
+    monkeypatch.setattr(files_search, "_records_of", lambda own: {})
+    guarded = search_for(client, library["id"], "失引")
+    assert guarded["hits"] == []
