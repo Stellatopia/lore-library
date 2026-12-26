@@ -617,7 +617,7 @@ def model_prompt(server):
 def test_cross_library_same_named_sources_are_verified_and_answered_with_provenance(
     tmp_path, monkeypatch, network_db, fake_lightrag, model_server, model
 ):
-    assert network_db.migrate() == ["0001_network", "0002_network_index"]
+    assert network_db.migrate() == ["0001_network", "0002_network_index", "0010_network_wiki_file_sha256"]
     http_model, marker = model
     with prepared_world(tmp_path, monkeypatch) as world:
         setup = build_network(world, network_db, fake_lightrag)
@@ -703,7 +703,7 @@ def test_cross_library_same_named_sources_are_verified_and_answered_with_provena
 def test_invalid_material_is_rejected_and_no_answer_is_fabricated(
     tmp_path, monkeypatch, network_db, fake_lightrag, model_server, model, scenario, expected
 ):
-    assert network_db.migrate() == ["0001_network", "0002_network_index"]
+    assert network_db.migrate() == ["0001_network", "0002_network_index", "0010_network_wiki_file_sha256"]
     http_model, _marker = model
     with prepared_world(tmp_path, monkeypatch) as world:
         setup = build_network(world, network_db, fake_lightrag)
@@ -775,7 +775,7 @@ def test_invalid_material_is_rejected_and_no_answer_is_fabricated(
 def test_one_valid_material_survives_while_an_unknown_item_is_rejected(
     tmp_path, monkeypatch, network_db, fake_lightrag, model_server, model
 ):
-    assert network_db.migrate() == ["0001_network", "0002_network_index"]
+    assert network_db.migrate() == ["0001_network", "0002_network_index", "0010_network_wiki_file_sha256"]
     http_model, _marker = model
     with prepared_world(tmp_path, monkeypatch) as world:
         setup = build_network(world, network_db, fake_lightrag)
@@ -817,7 +817,7 @@ def test_one_valid_material_survives_while_an_unknown_item_is_rejected(
 def test_sep_joined_documents_need_every_segment_trusted_and_return_all_sources(
     tmp_path, monkeypatch, network_db, fake_lightrag
 ):
-    assert network_db.migrate() == ["0001_network", "0002_network_index"]
+    assert network_db.migrate() == ["0001_network", "0002_network_index", "0010_network_wiki_file_sha256"]
     with prepared_world(tmp_path, monkeypatch) as world:
         setup = build_network(world, network_db, fake_lightrag)
         notes_a = document_of(world, setup, "a", "shared-notes.md")
@@ -900,7 +900,7 @@ def test_sep_joined_documents_need_every_segment_trusted_and_return_all_sources(
 def test_wiki_material_is_traced_to_the_verified_original_and_rejected_when_stale(
     tmp_path, monkeypatch, network_db, fake_lightrag, model_server, model
 ):
-    assert network_db.migrate() == ["0001_network", "0002_network_index"]
+    assert network_db.migrate() == ["0001_network", "0002_network_index", "0010_network_wiki_file_sha256"]
     http_model, _marker = model
     with prepared_world(tmp_path, monkeypatch) as world:
         quote = write_wiki_article(world, "a")
@@ -945,7 +945,7 @@ def test_wiki_material_is_traced_to_the_verified_original_and_rejected_when_stal
 def test_unknown_citation_marker_is_never_shown_as_an_answer(
     tmp_path, monkeypatch, network_db, fake_lightrag, model_server, model
 ):
-    assert network_db.migrate() == ["0001_network", "0002_network_index"]
+    assert network_db.migrate() == ["0001_network", "0002_network_index", "0010_network_wiki_file_sha256"]
     http_model, _marker = model
     with prepared_world(tmp_path, monkeypatch) as world:
         setup = build_network(world, network_db, fake_lightrag)
@@ -969,7 +969,7 @@ def test_unknown_citation_marker_is_never_shown_as_an_answer(
 def test_lightrag_outage_leaves_the_personal_library_and_its_ask_usable(
     tmp_path, monkeypatch, network_db, fake_lightrag, model_server, model
 ):
-    assert network_db.migrate() == ["0001_network", "0002_network_index"]
+    assert network_db.migrate() == ["0001_network", "0002_network_index", "0010_network_wiki_file_sha256"]
     http_model, _marker = model
     qmd = FakeQmd()
     with prepared_world(tmp_path, monkeypatch, qmd=qmd, model=http_model) as world:
@@ -1152,7 +1152,7 @@ def relation_query(network_db, world, setup):
 def test_relation_evidence_returns_the_original_lines_and_citation_of_every_required_key(
     tmp_path, monkeypatch, network_db, fake_lightrag
 ):
-    assert network_db.migrate() == ["0001_network", "0002_network_index"]
+    assert network_db.migrate() == ["0001_network", "0002_network_index", "0010_network_wiki_file_sha256"]
     with prepared_world(tmp_path, monkeypatch) as world:
         setup = relation_world(world, network_db, fake_lightrag)
         network_id = setup["network"]["id"]
@@ -1233,7 +1233,7 @@ def test_relation_evidence_returns_the_original_lines_and_citation_of_every_requ
 def test_unusable_relation_is_rejected_and_the_other_valid_edge_stays_usable(
     tmp_path, monkeypatch, network_db, fake_lightrag, scenario, expected
 ):
-    assert network_db.migrate() == ["0001_network", "0002_network_index"]
+    assert network_db.migrate() == ["0001_network", "0002_network_index", "0010_network_wiki_file_sha256"]
     with prepared_world(tmp_path, monkeypatch) as world:
         setup = relation_world(world, network_db, fake_lightrag)
         network_id = setup["network"]["id"]
@@ -1329,7 +1329,7 @@ def test_unusable_relation_is_rejected_and_the_other_valid_edge_stays_usable(
 def test_relation_evidence_rejects_tampered_rows_and_keeps_valid_edges_usable(
     tmp_path, monkeypatch, network_db, fake_lightrag
 ):
-    assert network_db.migrate() == ["0001_network", "0002_network_index"]
+    assert network_db.migrate() == ["0001_network", "0002_network_index", "0010_network_wiki_file_sha256"]
     with prepared_world(tmp_path, monkeypatch) as world:
         setup = relation_world(world, network_db, fake_lightrag)
         network_id = setup["network"]["id"]

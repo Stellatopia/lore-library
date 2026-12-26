@@ -747,7 +747,7 @@ def prepare_network(world, database, fake):
 def test_rebuild_indexes_approved_content_skips_unapproved_and_does_not_duplicate(
     tmp_path, monkeypatch, network_db, fake_lightrag
 ):
-    assert network_db.migrate() == ["0001_network", "0002_network_index"]
+    assert network_db.migrate() == ["0001_network", "0002_network_index", "0010_network_wiki_file_sha256"]
     with prepared_world(tmp_path, monkeypatch) as world:
         service, network, index, pending, _marker = prepare_network(world, network_db, fake_lightrag)
         report = index.rebuild(network["id"])
@@ -940,7 +940,7 @@ def test_rebuild_indexes_approved_content_skips_unapproved_and_does_not_duplicat
 def test_identical_content_across_libraries_and_generations_is_marked_unique(
     tmp_path, monkeypatch, network_db, fake_lightrag
 ):
-    assert network_db.migrate() == ["0001_network", "0002_network_index"]
+    assert network_db.migrate() == ["0001_network", "0002_network_index", "0010_network_wiki_file_sha256"]
     with prepared_world(tmp_path, monkeypatch) as world:
         _service, network, index, _pending, _marker = prepare_network(world, network_db, fake_lightrag)
         first = index.rebuild(network["id"])
@@ -991,7 +991,7 @@ def test_identical_content_across_libraries_and_generations_is_marked_unique(
 def test_mid_build_failure_reports_failed_cleans_partial_and_pauses_queries(
     tmp_path, monkeypatch, network_db, fake_lightrag
 ):
-    assert network_db.migrate() == ["0001_network", "0002_network_index"]
+    assert network_db.migrate() == ["0001_network", "0002_network_index", "0010_network_wiki_file_sha256"]
     with prepared_world(tmp_path, monkeypatch) as world:
         _service, network, index, _pending, _marker = prepare_network(world, network_db, fake_lightrag)
         first = index.rebuild(network["id"])
@@ -1047,7 +1047,7 @@ def test_mid_build_failure_reports_failed_cleans_partial_and_pauses_queries(
 def test_failed_cleanup_keeps_index_paused_and_next_rebuild_removes_leftovers(
     tmp_path, monkeypatch, network_db, fake_lightrag
 ):
-    assert network_db.migrate() == ["0001_network", "0002_network_index"]
+    assert network_db.migrate() == ["0001_network", "0002_network_index", "0010_network_wiki_file_sha256"]
     with prepared_world(tmp_path, monkeypatch) as world:
         _service, network, index, _pending, _marker = prepare_network(world, network_db, fake_lightrag)
         assert index.rebuild(network["id"])["status"] == "succeeded"
@@ -1076,7 +1076,7 @@ def test_failed_cleanup_keeps_index_paused_and_next_rebuild_removes_leftovers(
 
 
 def test_source_supersedes_lists_and_see_also_are_filtered(tmp_path, monkeypatch, network_db, fake_lightrag):
-    assert network_db.migrate() == ["0001_network", "0002_network_index"]
+    assert network_db.migrate() == ["0001_network", "0002_network_index", "0010_network_wiki_file_sha256"]
     with prepared_world(tmp_path, monkeypatch) as world:
         _service, network, index, pending, _marker = prepare_network(world, network_db, fake_lightrag)
         library_a = world.client.app.state.libraries.get(world.libraries["a"]["id"])
@@ -1198,7 +1198,7 @@ def test_source_supersedes_lists_and_see_also_are_filtered(tmp_path, monkeypatch
 def test_unverified_approved_sources_are_skipped_with_derived_content(
     tmp_path, monkeypatch, network_db, fake_lightrag
 ):
-    assert network_db.migrate() == ["0001_network", "0002_network_index"]
+    assert network_db.migrate() == ["0001_network", "0002_network_index", "0010_network_wiki_file_sha256"]
     with prepared_world(tmp_path, monkeypatch) as world:
         _service, network, index, pending, _marker = prepare_network(world, network_db, fake_lightrag)
         library_a = world.client.app.state.libraries.get(world.libraries["a"]["id"])
@@ -1263,7 +1263,7 @@ def test_unverified_approved_sources_are_skipped_with_derived_content(
 def test_query_without_build_and_insert_failure_are_reported_and_paused(
     tmp_path, monkeypatch, network_db, fake_lightrag
 ):
-    assert network_db.migrate() == ["0001_network", "0002_network_index"]
+    assert network_db.migrate() == ["0001_network", "0002_network_index", "0010_network_wiki_file_sha256"]
     with prepared_world(tmp_path, monkeypatch) as world:
         _service, network, index, _pending, _marker = prepare_network(world, network_db, fake_lightrag)
         status = index.status(network["id"])
@@ -1303,7 +1303,7 @@ def test_query_without_build_and_insert_failure_are_reported_and_paused(
 
 
 def test_archived_selected_library_refuses_rebuild(tmp_path, monkeypatch, network_db, fake_lightrag):
-    assert network_db.migrate() == ["0001_network", "0002_network_index"]
+    assert network_db.migrate() == ["0001_network", "0002_network_index", "0010_network_wiki_file_sha256"]
     with prepared_world(tmp_path, monkeypatch) as world:
         _service, network, index, _pending, _marker = prepare_network(world, network_db, fake_lightrag)
         library_b = world.libraries["b"]["id"]

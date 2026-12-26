@@ -1,5 +1,6 @@
 """Request-scoped mention positions from actual file/PG builds and bounded HTTP retrieval."""
 
+import hashlib
 import json
 from datetime import date
 
@@ -274,3 +275,41 @@ def test_prepare_consumes_only_supplied_current_build_without_remote_calls(menti
     for changed in [{"network_id": "other"}, {"build_id": "older"}]:
         with pytest.raises(NetworkError, match="index-changed"):
             service.mention_candidates(network, "苹果", dict(materials, **changed), **options)
+
+
+@pytest.mark.parametrize("drift", ["legacy", "subject_type", "object_type"])
+def test_typed_endpoints_require_the_built_wiki_file(mentions, network_db, drift):
+    world, setup, _, run, _ = mentions
+    library_id = world.libraries["a"]["id"]
+    library = world.client.app.state.libraries.get(library_id)
+    network = setup["network"]["id"]
+    article = library.read_bytes(ARTICLE)
+    with psycopg.connect(network_db.runtime_dsn) as conn:
+        row = conn.execute(
+            "SELECT wiki_file_sha256 FROM network_index_document "
+            "WHERE network_id=%s AND library_id=%s AND path=%s",
+            (network, library_id, ARTICLE),
+        ).fetchone()
+        assert row == (hashlib.sha256(article).hexdigest(),)
+        if drift == "legacy":
+            conn.execute(
+                "UPDATE network_index_document SET wiki_file_sha256=NULL "
+                "WHERE network_id=%s AND library_id=%s AND path=%s",
+                (network, library_id, ARTICLE),
+            )
+    if drift != "legacy":
+        original = article.decode()
+        changed = original.replace(f'{drift}: "thing"', f'{drift}: "company"', 1)
+        assert changed != original
+        apply_relation_article(world, "a", ARTICLE, changed)
+    result = run()
+    assert len(result["candidates"]) == 4 and all(c["endpoint"] is None for c in result["candidates"])
+    assert run(wiki=True, fragment="企业[^k2]")["candidates"] == []
+    assert setup["index"].rebuild(network)["status"] == "succeeded"
+    docs = setup["index"].status(network)["documents"]
+    setup["by_path"] = {(d["library_id"], d["path"]): d for d in docs}
+    endpoints = [c["endpoint"] for c in run()["candidates"] if c["endpoint"]]
+    expected = hashlib.sha256(library.read_bytes(ARTICLE)).hexdigest()
+    assert endpoints and all(e["article_sha256"] == expected for e in endpoints)
+    if drift != "legacy":
+        assert any(e["role"] == drift.removesuffix("_type") and e["type"] == "company" for e in endpoints)

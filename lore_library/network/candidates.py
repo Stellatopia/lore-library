@@ -22,6 +22,8 @@ def _current_source(source, day, build):
         return False
     fields = [source.fields]
     if source.kind == "wiki":
+        if not source.wiki_file_sha256 or source.wiki_file_sha256 != source.document["wiki_file_sha256"]:
+            return False
         if str(source.fields.get("lore_needs_recompile", "")).lower() == "true":
             return False
         declared = source.fields.get("sources", [])
@@ -110,8 +112,6 @@ def _relation_mentions(service, build, cache, library_id, row, document, raw_hit
     if set(recorded[n].get("evidence", [])) != {entry["key"] for entry in evidence}:
         return
 
-    # Include front matter in the revision fingerprint: changing a relation need not change the Wiki body.
-    article_hash = hashlib.sha256(article.library.read_bytes(article.path)).hexdigest()
     endpoints = []
     for role in ("subject", "object"):
         name, kind = row.get(role), row.get(role + "_type")
@@ -149,7 +149,7 @@ def _relation_mentions(service, build, cache, library_id, row, document, raw_hit
                     {
                         "article": article.path,
                         "article_version": article.version,
-                        "article_sha256": article_hash,
+                        "article_sha256": article.wiki_file_sha256,
                         "position": n,
                         "role": role,
                         "type": kind,

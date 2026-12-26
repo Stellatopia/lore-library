@@ -77,6 +77,7 @@ class _Source:
     record: dict | None
     mapping: dict | None
     body: str
+    wiki_file_sha256: str | None = None
     article: object | None = None
     citations: list = field(default_factory=list)
 
@@ -212,10 +213,11 @@ class NetworkQueryService:
                     "path": one[4],
                     "content_sha256": one[5],
                     "file_source": one[6],
+                    "wiki_file_sha256": one[7],
                 }
                 for one in conn.execute(
-                    "SELECT item_key, kind, library_id, source_id, path, content_sha256, file_source "
-                    "FROM public.network_index_document "
+                    "SELECT item_key, kind, library_id, source_id, path, content_sha256, "
+                    "file_source, wiki_file_sha256 FROM public.network_index_document "
                     "WHERE build_id = %s AND status = 'processed' AND deleted_at IS NULL "
                     "ORDER BY item_key",
                     (row[0],),
@@ -330,7 +332,8 @@ class NetworkQueryService:
     def _verify_wiki(self, document, library, name, title, build):
         path = document["path"]
         try:
-            full_text = library.read_bytes(path).decode("utf-8")
+            file_bytes = library.read_bytes(path)
+            full_text = file_bytes.decode("utf-8")
             head, _ = frontmatter.split(full_text)
             fields = frontmatter.load(head)
             article = parse_article(full_text, posixpath.dirname(path))
@@ -374,6 +377,7 @@ class NetworkQueryService:
             record=None,
             mapping=None,
             body=article.body,
+            wiki_file_sha256=hashlib.sha256(file_bytes).hexdigest(),
             article=article,
             citations=citations,
         )
