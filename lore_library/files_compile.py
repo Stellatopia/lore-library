@@ -247,6 +247,18 @@ def _stale_of(article, records):
     }
 
 
+def _inactive_sources(records):
+    """Validity days are inclusive. A raw file can still say current after its last day."""
+    day = today().isoformat()
+    inactive = set()
+    for path, record in records.items():
+        fields = record["frontmatter"]
+        start, end = fields.get("lore_valid_from"), fields.get("lore_valid_until")
+        if record["status"] not in ("current", "") or (start and day < start) or (end and day > end):
+            inactive.add(path)
+    return inactive
+
+
 def _blocked_sources(library, records, admission):
     """The paths whose live source the admission does not let a compile use (#557): a source still
     waiting for approval, changed after its approval, or unregistered. The compile reads it like a
@@ -1231,22 +1243,28 @@ def _compile(library, hooks, scope, report, call, env, admission, candidate_guar
     # shown to the model, and no basis for a citation or a relation. Articles citing one are
     # stale, so the rewrite drops the citation.
     blocked = _blocked_sources(library, records, admission)
-    # Plain libraries may compile historical material. A linked library must not use
-    # that exception to admit an expired or superseded source.
-    historical = {path for path, record in records.items() if record["status"] not in ("current", "")}
-    if historical and candidate_guard:
+    # Check the scope for model input now and again under the release lock after generation.
+    linked = False
+    if candidate_guard:
         with candidate_guard(library) as candidates:
-            if candidates is not None:
-                blocked.update(historical)
-    if blocked:
+            linked = candidates is not None
+    if linked:
+        blocked.update(_inactive_sources(records))
+    if blocked or linked:
         records = {path: record for path, record in records.items() if path not in blocked}
         uncovered = [path for path in uncovered if path not in blocked]
         for slug, held in readable.items():
             header = held["fields"].get("sources")
-            cited = set(held["article"].sources_section)
+            article = held["article"]
+            cited = set(article.sources_section)
+            cited.update(citation.path for citation in article.citations)
             if isinstance(header, list):
                 cited.update(header)
-            if cited & blocked:
+            # Removal strips the old path and footnotes, but flags the surviving article
+            # for a rewrite. Its summary may still quote the deleted source.
+            if cited & blocked or (
+                linked and (needs_recompile(held["fields"]) or any(path not in records for path in cited))
+            ):
                 stale.add(slug)
                 # Withhold the old prose and metadata from prompts, but retain its path
                 # and the original file for the update and the management comparison.
@@ -1631,9 +1649,7 @@ def _publish(
     # ran, or the approval itself may have been undone (#557): such a citation is not published.
     blocked_now = _blocked_sources(library, records, admission)
     if candidates is not None:
-        blocked_now.update(
-            path for path, record in records.items() if record["status"] not in ("current", "")
-        )
+        blocked_now.update(_inactive_sources(records))
 
     # -- what moved during the compile is left out ---------------------------------------------
     kept = []

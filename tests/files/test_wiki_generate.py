@@ -3149,3 +3149,67 @@ def test_linked_rewrite_cannot_reuse_withheld_text_from_a_published_article(comp
     model.replies["plan"] = json.dumps(plan)
     report = generate(client, library_id, "all").json()
     assert report["failure_reason"] == "compile-plan-invalid"
+
+
+@pytest.mark.parametrize("loss", ["remove", "missing"])
+def test_linked_rewrite_excludes_old_summary_after_losing_a_source(compiled, loss):
+    client, library_id, model, paths = compiled
+    library = compile_single_article(client, library_id, model, paths)
+    ids = source_ids(client, library_id)
+    client.app.state.network = SimpleNamespace(service=StubNetwork(ids.values(), members=["a", "b"]))
+    if loss == "remove":
+        result = client.post(f"/v1/libraries/{library_id}/sources/{ids[paths[0]]}/remove", json={})
+        assert result.status_code == 200
+    else:
+        (library.path / paths[0]).unlink()
+        library.sync()
+    before = library.git.head()
+    assert "全职员工的工作时间" in library.read_bytes(f"wiki/references/{SLUG}.md").decode()
+    plan = json.loads(plan_reply(paths[1:]))
+    plan["articles"][0]["action"] = "update"
+    model.prompts.clear()
+    model.replies = {
+        "plan": json.dumps(plan),
+        f"write:{SLUG}": one_article_reply(paths[1], "加班需要部门负责人批准。"),
+    }
+    report = generate(client, library_id, "incremental" if loss == "remove" else "all").json()
+    for marker in ("全职员工的工作时间", "全职员工每天工作八小时", "全职员工每个工作日工作八小时"):
+        assert marker not in str(model.prompts)
+    assert "加班需要部门负责人批准。" in model.prompts[f"write:{SLUG}"]
+    batch = WikiCandidates(client.app.state.runtime_dir, library).pending(report["change_id"])
+    assert list(batch["sources"]) == paths[1:] and library.git.head() == before
+
+
+@pytest.mark.parametrize(
+    "day, linked, allowed", [(1, True, False), (2, True, True), (3, True, False), (3, False, True)]
+)
+def test_linked_compile_observes_inclusive_source_dates(compiled, monkeypatch, day, linked, allowed):
+    from datetime import date
+
+    client, library_id, model, paths = compiled
+    library = library_of(client, library_id)
+    path = paths[0]
+    text = frontmatter.replace(
+        library.read_bytes(path).decode(), {"lore_valid_from": "2026-06-02", "lore_valid_until": "2026-06-02"}
+    )
+    library.apply({path: text.encode()}, "validity", "Single valid day")
+    monkeypatch.setattr("lore_library.files_compile.today", lambda: date(2026, 6, 2))
+    compile_single_article(client, library_id, model, paths)
+    stub = StubNetwork(source_ids(client, library_id).values(), members=["a"] if linked else [])
+    client.app.state.network = SimpleNamespace(service=stub)
+    monkeypatch.setattr("lore_library.files_compile.today", lambda: date(2026, 6, day))
+    plan = json.loads(plan_reply(paths))
+    plan["articles"][0]["action"] = "update"
+    model.prompts.clear()
+    model.replies = {
+        "plan": json.dumps(plan),
+        f"write:{SLUG}": write_reply(paths).replace("全职员工每天", "修改后每天"),
+    }
+    report = generate(client, library_id, "all").json()
+    assert ("全职员工的工作时间" in model.prompts["plan"]) is allowed
+    assert ("全职员工每天工作八小时" in model.prompts.get(f"write:{SLUG}", "")) is allowed
+    assert report["published"] is (not linked)
+    batch = WikiCandidates(client.app.state.runtime_dir, library).pending()
+    assert bool(batch) == (linked and allowed)
+    if not allowed:
+        assert report["failure_reason"] == "compile-plan-invalid"
