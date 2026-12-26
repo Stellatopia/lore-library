@@ -253,7 +253,7 @@ def _blocked_sources(library, records, admission):
     versions = None
     blocked = set()
     for path, record in records.items():
-        if record["status"] != "current":
+        if record["status"] not in ("current", ""):
             continue
         if versions is None:
             versions = library.source_versions()
@@ -1328,6 +1328,7 @@ def _compile(library, hooks, scope, report, call, env, admission=None):
         categories_of,
         baseline,
         admission,
+        blocked,
     )
 
 
@@ -1562,6 +1563,7 @@ def _publish(
     categories_of,
     baseline,
     admission=None,
+    blocked=(),
 ):
     """One commit with everything that passed, one ``apply``. What changed while the compile ran
     is not touched: it is said in ``skipped``, and the rest is published all the same. ``baseline``
@@ -1680,7 +1682,7 @@ def _publish(
                 }
             )
     if relations is not None:
-        relations = _without_blocked_rows(relations, blocked_now)
+        relations = _without_blocked_rows(relations, blocked | blocked_now)
         changes["lore/relations.jsonl"] = relations
 
     sources = {citation.path for result in kept for citation in result["article"].citations}

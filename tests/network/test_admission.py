@@ -1661,6 +1661,18 @@ def test_wiki_compile_excludes_pending_sources_until_approved(network_db, tmp_pa
         first = uploaded(client, library["id"], "first.md", b"# First\n\nalpha1 appears here.\n")
         assert service.select_library(network["id"], library["id"])["first"] is True
         later = uploaded(client, library["id"], "later.md", b"# Later\n\nzephyr42 appears later.\n")
+        # B supersedes the effective A — a row the relations rebuild would say of it. The edit
+        # happens before the pending mapping is recorded, so the vote can name the live version.
+        holding = client.app.state.libraries.get(library["id"])
+        head, body = frontmatter.split(holding.read_bytes(later["path"]).decode("utf-8"))
+        fields = frontmatter.load(head)
+        fields["lore_supersedes"] = first["path"]
+        holding.apply(
+            {later["path"]: ("---\n" + frontmatter.dump(fields) + "\n---\n\n" + body).encode("utf-8")},
+            "ingest",
+            "fixture: the pending source supersedes the effective one",
+        )
+        later_version = holding.source_versions().get(later["path"], holding.revision())
         assert [m["source_id"] for m in service.refresh(network["id"])] == [later["id"]]
         client.app.state.network = NetworkRuntime(service, None)  # the compile reads the admission
 
@@ -1673,20 +1685,37 @@ def test_wiki_compile_excludes_pending_sources_until_approved(network_db, tmp_pa
         assert report["published"] is True
         for prompt in model.prompts.values():
             assert "zephyr42" not in prompt
+        backlog = client.get(f"/v1/libraries/{library['id']}/wiki/backlog").json()
+        assert later["path"] in [item["path"] for item in backlog["uncovered"]]  # preview still says B
         article = client.get(f"/v1/libraries/{library['id']}/wiki/first-note.md")
         assert article.status_code == 200
         said = article.json()
         assert [check["path"] for check in said["checks"]] == [first["path"]]
         rows = client.get(f"/v1/libraries/{library['id']}/relations").json()["relations"]
-        assert rows and all(row.get("path") != later["path"] for row in rows)
+        assert rows and all(row.get("path") != later["path"] for row in rows)  # no supersede row of B
 
-        # Every network approves B: the next compile may take it.
-        service.approve(network["id"], library["id"], later["id"], later["version"])
+        # Every network approves B: the next compile may take it, relations included.
+        service.approve(network["id"], library["id"], later["id"], later_version)
         plan = json.loads(compile_plan(list((first["path"], later["path"]))))
         plan["articles"][0]["action"] = "update"
+        written = json.loads(compile_write([first["path"], later["path"]]))
+        written["relations"] = [
+            {
+                "subject": "第一条",
+                "subject_type": "policy",
+                "verb": "applies-to",
+                "object": "全体员工",
+                "object_type": "employee",
+                "value": None,
+                "unit": None,
+                "qualifiers": {},
+                "note": None,
+                "evidence": ["k1", "k2"],
+            }
+        ]
         model.replies = {
             "plan": json.dumps(plan, ensure_ascii=False),
-            "write:first-note": compile_write([first["path"], later["path"]]),
+            "write:first-note": json.dumps(written, ensure_ascii=False),
         }
         report = client.post(f"/v1/libraries/{library['id']}/wiki/generate", json={}).json()
         assert report["published"] is True
@@ -1697,3 +1726,5 @@ def test_wiki_compile_excludes_pending_sources_until_approved(network_db, tmp_pa
             first["path"],
             later["path"],
         }
+        relation = next(row for row in rows if row["kind"] == "concept-relation")
+        assert {entry["path"] for entry in relation["evidence"]} == {first["path"], later["path"]}
