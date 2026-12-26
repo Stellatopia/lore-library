@@ -123,7 +123,6 @@ def fake_lightrag():
         fake.close()
 
 
-SAMPLE_DATE = date(2026, 12, 24)
 TODAY = date(2026, 12, 25)
 MIGRATIONS = [
     "0001_network",
@@ -173,7 +172,7 @@ def world(tmp_path, request):
     library, and the index and query services over the isolated runtime database."""
     database = request.getfixturevalue("network_db")
     light = request.getfixturevalue("fake_lightrag")
-    database.migrate()
+    assert database.migrate() == MIGRATIONS
     root, runtime = tmp_path / "libraries", tmp_path / "runtime"
     root.mkdir()
     fake_qmd = SearchQmd()
