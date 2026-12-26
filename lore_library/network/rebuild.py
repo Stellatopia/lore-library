@@ -561,6 +561,23 @@ class NetworkIndexService:
                 (build[0], kind, library_id, path, digest),
             ).fetchone()
             key = stored[0] if stored else f"{item.item_key}:{uuid4()}"
+        else:
+            # Keep earlier receipts for ownership checks. A new membership may start a fresh
+            # remote identity only after cleanup confirms deletion of every previous raw copy.
+            previous = conn.execute(
+                "SELECT item_key, deleted_at, recorded_at < %s FROM public.network_index_document "
+                "WHERE build_id = %s AND kind = 'raw' AND library_id = %s AND source_id = %s "
+                "ORDER BY deleted_at NULLS FIRST LIMIT 1",
+                (snapshot["recorded_at"], build[0], library_id, source_id),
+            ).fetchone()
+            if previous:
+                previous_key, deleted_at, predates_mapping = previous
+                if deleted_at is not None:
+                    key = f"{key}:{uuid4()}"
+                elif predates_mapping:
+                    raise NetworkError("index-document-changed", source_id)
+                else:
+                    key = previous_key
         name = file_source(network, f"{key}:{version}:{digest}", build[1])
         fresh = conn.execute(
             "INSERT INTO public.network_index_document "

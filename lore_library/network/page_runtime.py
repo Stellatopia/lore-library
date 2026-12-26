@@ -51,6 +51,8 @@ class NetworkRuntime:
                 or doc["path"] != mapping["path"]
             ):
                 state = "waiting"
+            elif doc.get("cleanup_error"):
+                state = "failed"
             elif doc["status"] == "processed" and status["state"] == "ready":
                 state = "indexed"
             elif doc["status"] == "failed" or doc["error"]:

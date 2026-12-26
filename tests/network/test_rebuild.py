@@ -3707,3 +3707,47 @@ def test_first_selection_is_committed_and_retries_individual_items(
     final = {d["source_id"]: d for d in index.status(target)["documents"]}
     assert final[good["id"]]["document_id"] == docs[good["id"]]["document_id"]
     assert all(d["status"] == "processed" for d in final.values())
+
+
+@pytest.mark.parametrize("cleanup_confirmed", [True, False])
+def test_reselect_uses_a_new_receipt_only_after_confirmed_cleanup(
+    incremental, fake_lightrag, cleanup_confirmed
+):
+    files, index, net, second, existing = incremental
+    keep = submit_source(files, index, net, second, existing, "preserved")
+    kept_doc = index.index_source(*keep)
+    lib = created_library(files, "returning")["id"]
+    raw = uploaded(files, lib, "return.md", b"Synthetic returning gauge.")
+    select = {"library_id": lib}
+    assert approval_post(files, net, select, "libraries").status_code == 303
+    first = next(d for d in index.status(net)["documents"] if d["library_id"] == lib)
+    retry = {**select, "source_id": raw["id"], "version": raw["version"]}
+    for _ in range(2):
+        fake_lightrag.fail_delete = not cleanup_confirmed
+        removal = index.remove_library(net, lib)
+        assert [d["status"] for d in removal["cleanup"]] == ["deleted" if cleanup_confirmed else "failed"]
+        attempts = len(fake_lightrag.inserted)
+        assert approval_post(files, net, select, "libraries").status_code == 303
+        assert approval_post(files, net, select, "libraries").status_code == 303
+        all_docs = index.status(net)["documents"]
+        assert [d["document_id"] for d in all_docs if d["library_id"] == existing] == [
+            kept_doc["document_id"]
+        ]
+        assert sum(d["file_source"] == kept_doc["file_source"] for d in fake_lightrag.inserted) == 1
+        docs = [d for d in all_docs if d["library_id"] == lib]
+        if not cleanup_confirmed:
+            assert len(fake_lightrag.inserted) == attempts
+            assert len(docs) == 1 and docs[0]["cleanup_error"] and not docs[0]["deleted_at"]
+            assert docs[0]["document_id"] == first["document_id"]
+            assert approval_post(files, net, retry, "retry-source").status_code >= 400
+            assert len(fake_lightrag.inserted) == attempts
+            return
+        assert approval_post(files, net, retry, "retry-source").status_code == 303
+        assert len(fake_lightrag.inserted) == attempts + 1
+        active = [d for d in docs if not d["deleted_at"]]
+        assert len(active) == 1 and active[0]["document_id"] != first["document_id"]
+        assert len({d["document_id"] for d in docs}) == len(docs) == attempts
+        assert {d["document_id"] for d in docs if d["deleted_at"]} == set(fake_lightrag.deleted)
+        assert [d["file_source"] for d in index.query(net, "returning")["documents"]] == [
+            active[0]["file_source"]
+        ]

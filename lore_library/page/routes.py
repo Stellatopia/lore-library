@@ -1682,9 +1682,9 @@ def network_page_data(runtime, hub, network_id):
     status = runtime.index.status(network_id) if runtime.index is not None else empty_status
     updates = runtime.update_states(runtime.service.voted_mappings(network_id, include_selected=True), status)
     errors = {
-        (doc["library_id"], doc["source_id"], doc["path"], doc["content_sha256"]): doc["error"]
+        (doc["library_id"], doc["source_id"], doc["path"], doc["content_sha256"]): reason
         for doc in status["documents"]
-        if doc["kind"] == "raw" and not doc["deleted_at"] and doc["error"]
+        if doc["kind"] == "raw" and not doc["deleted_at"] and (reason := doc["error"] or doc["cleanup_error"])
     }
     for mapping in mappings:
         key = (mapping["library_id"], mapping["source_id"])

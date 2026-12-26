@@ -250,7 +250,7 @@ def test_network_page_builds_selects_approves_rebuilds_and_a_new_client_reads_th
     root, runtime = tmp_path / "libraries", tmp_path / "runtime"
     try:
         with files_service(root, runtime) as client:
-            service, _index = attach_network(client, network_db, fake)
+            service, index = attach_network(client, network_db, fake)
             library_a = create_library(client, "personal-a", "个人库甲")
             library_b = create_library(client, "personal-b", "个人库乙")
             first_a = upload(client, library_a["id"], "alpha.md", "# Alpha\n\nalpha-token-one is here.\n")
@@ -290,12 +290,16 @@ def test_network_page_builds_selects_approves_rebuilds_and_a_new_client_reads_th
                 first_b["id"],
             }
 
-            # Rebuild the first time with the page form.
+            # Both libraries already share the automatically created first generation.
+            assert index.status(network_id)["generation"] == 1
+            assert len(fake.docs) == 2
+            # The explicit form creates the next generation.
             action, _form = form_of(page.text, f"/page/networks/{network_id}/rebuild")
             rebuilt = post(client, action, follow_redirects=False)
             assert rebuilt.status_code == 303, rebuilt.text
             page = client.get(network_url)
             assert "索引已就绪" in page.text
+            assert index.status(network_id)["generation"] == 2
             assert len(fake.docs) == 2
 
             # A later source in a selected library stays pending until approved in the page.
@@ -400,7 +404,7 @@ def test_network_page_builds_selects_approves_rebuilds_and_a_new_client_reads_th
                 first_b["id"],
                 second_a["id"],
             }
-            assert index.status(network_id)["generation"] == 3
+            assert index.status(network_id)["generation"] == 4
             graph = client.get(f"{network_url}/graph")
             assert "gamma-token-two" in graph.text and "alpha-token-one" in graph.text
     finally:
