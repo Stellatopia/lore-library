@@ -510,6 +510,7 @@
   "tests/network/test_api.py",
   "tests/network/test_membership.py",
   "tests/network/test_admission.py",
+  "tests/network/test_admission_api.py",
   "tests/network/test_concurrent_approval.py",
   "tests/network/test_rebuild.py",
   "tests/network/test_rebuild_558.py",
@@ -528,6 +529,7 @@
 "lore_library/network_migrations/" = [
   "tests/network/test_membership.py",
   "tests/network/test_admission.py",
+  "tests/network/test_admission_api.py",
   "tests/network/test_concurrent_approval.py",
   "tests/network/test_rebuild.py",
   "tests/network/test_rebuild_558.py",

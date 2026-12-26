@@ -1102,7 +1102,7 @@ def create_source(
     network = network_service(request)
     created, record = write_upload(library, library_id, filename, kind, data, lore, network)
     if network is not None:
-        network.register_source(library_id, record["source_id"])
+        network.register_source(library_id, record["source_id"], replace=created)
     location = {"Location": f"{SOURCE_COLLECTION.format(library_id=library_id)}/{digest}"} if created else {}
     return JSONResponse(
         said(library, library_id, record), status_code=201 if created else 200, headers=location
@@ -1188,7 +1188,9 @@ def direct_upload(network, network_id, filename, kind, data, lore=None, *, max_u
     )
     view = said(library, library_id, record)
     try:
-        added = network.register_source(library_id, record["source_id"], direct_network_id=network_id)
+        added = network.register_source(
+            library_id, record["source_id"], direct_network_id=network_id, replace=created
+        )
     except (psycopg.Error, LibraryError, NetworkError) as error:
         raise NetworkError(
             "source-registration-failed",
