@@ -2035,3 +2035,154 @@ def test_selecting_while_an_archive_slips_in_writes_no_relation(world, network_d
     assert service.list_mappings(network["id"]) == []
     listed = world.client.get(COLLECTION, params={"status": "archived"}).json()["items"]
     assert [item["id"] for item in listed] == [library_id]
+
+
+# -- acceptance: deleting an empty network by stable id (issue #483) ----------------------
+
+
+def seed_index_rows(admin_dsn, network_id, *, running=False, cleaned=False, cleanup_error=None):
+    """Synthetic index rows for one network: one build and one document."""
+    build_status = "running" if running else "succeeded"
+    with psycopg.connect(admin_dsn, autocommit=True) as conn:
+        build_id = conn.execute(
+            "INSERT INTO public.network_index_build (id, network_id, generation, status) "
+            "VALUES (%s, %s, 1, %s) RETURNING id",
+            (uuid4(), network_id, build_status),
+        ).fetchone()[0]
+        conn.execute(
+            "INSERT INTO public.network_index_document "
+            "(build_id, network_id, generation, item_key, kind, library_id, path, "
+            "content_sha256, file_source, status, deleted_at, cleanup_error) "
+            "VALUES (%s, %s, 1, %s, 'raw', %s, 'notes/shared-notes.md', %s, %s, 'processed', "
+            "%s, %s)",
+            (
+                build_id,
+                network_id,
+                f"raw:seed:{network_id}",
+                f"seed-library-{network_id}",
+                "0" * 64,
+                f"seed-{network_id}/notes/shared-notes.md",
+                (conn.execute("SELECT now()").fetchone()[0] if cleaned else None),
+                cleanup_error,
+            ),
+        )
+
+
+def test_deleting_an_empty_network_removes_it_durable_and_recreate_gets_new_id(world, network_db):
+    assert network_db.migrate() == [
+        "0001_network",
+        "0002_network_index",
+        "0003_network_default_upload",
+        "0004_network_source_pending",
+        "0005_network_source_joined_via",
+        "0006_network_source_approval",
+        "0007_network_index_cleanup",
+        "0008_network_source_rejection",
+        "0009_incremental_submission",
+        "0011_reinstated_admission",
+    ]
+    service = world.service(network_db)
+    network = service.create_network("empty-delete-net")
+    other = service.create_network("kept-net")
+    kept_library = world.libraries["a"]["id"]
+    service.select_library(other["id"], kept_library)
+
+    assert service.delete_network(network["id"]) == {"network_id": network["id"], "deleted": True}
+    assert [row["id"] for row in service.list_networks()] == [other["id"]]
+    with pytest.raises(NetworkError) as missing:
+        service.get_network(network["id"])
+    assert missing.value.reason == "network-not-found"
+    kept = service.get_network(other["id"])
+    assert kept["name"] == "kept-net"
+    assert [row["library_id"] for row in service.list_libraries(other["id"])] == [kept_library]
+
+    # The deletion is durable across a restart of the service and the files storage.
+    world.restart()
+    service = world.service(network_db)
+    assert [row["id"] for row in service.list_networks()] == [other["id"]]
+
+    # A same-named recreation gets a new stable id; the stale id cannot touch it.
+    recreated = service.create_network("empty-delete-net")
+    assert recreated["id"] != network["id"]
+    assert [row["id"] for row in service.list_networks()] == [other["id"], recreated["id"]]
+    with pytest.raises(NetworkError) as stale:
+        service.delete_network(network["id"])
+    assert stale.value.reason == "network-not-found"
+    assert [row["id"] for row in service.list_networks()] == [other["id"], recreated["id"]]
+    # Deleting the recreated network and repeating the same id: the repeat reports gone.
+    assert service.delete_network(recreated["id"]) == {"network_id": recreated["id"], "deleted": True}
+    with pytest.raises(NetworkError) as repeat:
+        service.delete_network(recreated["id"])
+    assert repeat.value.reason == "network-not-found"
+    assert service.get_network(other["id"])["name"] == "kept-net"
+
+
+def test_deleting_a_network_with_memberships_or_writes_is_refused_before_any_change(world, network_db):
+    assert network_db.migrate() == [
+        "0001_network",
+        "0002_network_index",
+        "0003_network_default_upload",
+        "0004_network_source_pending",
+        "0005_network_source_joined_via",
+        "0006_network_source_approval",
+        "0007_network_index_cleanup",
+        "0008_network_source_rejection",
+        "0009_incremental_submission",
+        "0011_reinstated_admission",
+    ]
+    service = world.service(network_db)
+    network = service.create_network("guarded-delete-net")
+    library_id = world.libraries["a"]["id"]
+
+    service.select_library(network["id"], library_id)
+    with pytest.raises(NetworkError) as associated:
+        service.delete_network(network["id"])
+    assert associated.value.reason == "network-has-libraries"
+    assert service.get_network(network["id"])["name"] == "guarded-delete-net"
+
+    service.remove_library(network["id"], library_id)
+    seed_index_rows(network_db.admin_dsn, network["id"], running=True)
+    with pytest.raises(NetworkError) as building:
+        service.delete_network(network["id"])
+    assert building.value.reason == "build-in-progress"
+    assert service.get_network(network["id"])["name"] == "guarded-delete-net"
+
+
+def test_deleting_a_network_with_unclean_index_residue_is_refused_until_cleaned(world, network_db):
+    assert network_db.migrate() == [
+        "0001_network",
+        "0002_network_index",
+        "0003_network_default_upload",
+        "0004_network_source_pending",
+        "0005_network_source_joined_via",
+        "0006_network_source_approval",
+        "0007_network_index_cleanup",
+        "0008_network_source_rejection",
+        "0009_incremental_submission",
+        "0011_reinstated_admission",
+    ]
+    service = world.service(network_db)
+    network = service.create_network("residue-delete-net")
+    seed_index_rows(network_db.admin_dsn, network["id"])
+    with pytest.raises(NetworkError) as residue:
+        service.delete_network(network["id"])
+    assert residue.value.reason == "network-index-residue"
+    assert service.get_network(network["id"])["name"] == "residue-delete-net"
+
+    # A failed remote cleanup is residue too, even though ``deleted_at`` is set.
+    failed = service.create_network("failed-cleanup-delete-net")
+    seed_index_rows(network_db.admin_dsn, failed["id"], cleaned=True, cleanup_error="remote timeout")
+    with pytest.raises(NetworkError) as failed_cleanup:
+        service.delete_network(failed["id"])
+    assert failed_cleanup.value.reason == "network-index-residue"
+    assert service.get_network(failed["id"])["name"] == "failed-cleanup-delete-net"
+
+    # Once the recorded residue is fully cleaned the empty network deletes.
+    with psycopg.connect(network_db.admin_dsn, autocommit=True) as conn:
+        conn.execute(
+            "UPDATE public.network_index_document SET deleted_at = now(), cleanup_error = NULL "
+            "WHERE network_id = %s",
+            (network["id"],),
+        )
+    assert service.delete_network(network["id"]) == {"network_id": network["id"], "deleted": True}
+    assert [row["name"] for row in service.list_networks()] == ["failed-cleanup-delete-net"]
