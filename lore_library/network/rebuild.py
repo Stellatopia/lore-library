@@ -348,8 +348,12 @@ class NetworkIndexService:
                     remaining = self.lightrag.track_status(
                         attempt["deleting"], file_source=name, header=header
                     )
-                    if listed or remaining:
-                        raise LightRAGError("the previous LightRAG deletion has not finished")
+                    if listed and not remaining:
+                        raise LightRAGError("LightRAG lists the document but its deletion track is empty")
+                    if remaining:
+                        # The acknowledged deletion stalled. Finish the identity-checked cleanup
+                        # before submitting anything else under this filename.
+                        self._delete_remote(dict(doc, track_id=attempt["deleting"]))
                     track, attempt = None, None
                 if not track:
                     if attempt is not None:

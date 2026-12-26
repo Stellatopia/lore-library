@@ -2940,3 +2940,28 @@ def test_401_while_recovering_cannot_clear_an_earlier_unknown_post(incremental, 
     fake_lightrag.docs[doc_id] = hidden
     assert restarted.index_source(*args)["document_id"] == doc_id
     assert attempts == [200] and not fake_lightrag.deleted
+
+
+def test_failed_incremental_retry_finishes_a_stalled_delete_before_resubmission(
+    incremental, fake_lightrag, monkeypatch
+):
+    files, service, a, b, lib = incremental
+    args = submit_source(files, service, a, b, lib, "stalled-delete")
+    service.lightrag.poll_timeout = 0.15
+
+    def defer(request):
+        ids = fake_lightrag._body(request)["doc_ids"]
+        fake_lightrag._send(request, 200, {"status": "deletion_started", "doc_id": ids[0]})
+
+    with monkeypatch.context() as fault:
+        fault.setattr(fake_lightrag, "fail_processing_if_text_contains", "rainwater")
+        fault.setattr(fake_lightrag, "_delete", defer)
+        with pytest.raises(LightRAGError, match="deletion timed out"):
+            service.index_source(*args)
+    assert len(fake_lightrag.inserted) == 1 and not fake_lightrag.deleted
+    restarted = NetworkIndexService(service.conninfo, service.libraries, service.lightrag)
+    doc = restarted.index_source(*args)
+    assert doc["status"] == "processed" and restarted.index_source(*args) == doc
+    assert len(fake_lightrag.inserted) == 2
+    assert fake_lightrag.deleted == [doc["document_id"]]
+    assert fake_lightrag.docs[doc["document_id"]]["track_id"] == doc["track_id"]
