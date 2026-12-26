@@ -41,9 +41,10 @@ from uuid import UUID, uuid4
 import psycopg
 from psycopg.types.json import Jsonb
 
+from lore_library.clock import today
 from lore_library.config import connect_database
 from lore_library.library_disk import LibraryError
-from lore_library.wiki_candidates import WikiCandidates
+from lore_library.wiki_candidates import WikiCandidates, active_source
 
 MAPPING_COLUMNS = (
     "network_id::text, library_id, source_id, path, version, content_sha256, "
@@ -145,6 +146,11 @@ def _vote_members(conn, library_id):
         (library_id,),
     ).fetchall()
     return {network: _instant(selected) for network, selected in rows}
+
+
+def _wiki_approvals(batch, members):
+    votes = batch.get("approvals", {})
+    return {member for member, since in members.items() if votes.get(member) == since}
 
 
 def _mapping(row):
@@ -605,8 +611,7 @@ class NetworkService:
             if not batch:
                 raise NetworkError("version-changed", "stale Wiki candidate")
             # A network leaving and selecting the same library again needs a fresh vote.
-            votes = batch.get("approvals", {})
-            approved = {member for member, since in members.items() if votes.get(member) == since}
+            approved = _wiki_approvals(batch, members)
             if batch["reason"] and network is not None and reason is None:
                 raise NetworkError("wiki-rejected", change_id)
             if network in approved and reason is not None:
@@ -636,6 +641,38 @@ class NetworkService:
                 "rejected_by": batch.get("rejected_by"),
                 "ready": added and status == "approved",
             }
+
+    @contextmanager
+    def wiki_publish_guard(self, library_id, change_id, *, runtime_dir, selected_at):
+        """Use the full selected_at from the vote or progress read. Commit only inside this block.
+
+        Each entry reads the exact batch and its live evidence afresh. No grant is persisted.
+        """
+        library = self.libraries.get(_library_id(library_id))
+        store = WikiCandidates(runtime_dir, library)
+        with library.locked(), connect_database(self.conninfo) as conn, conn.transaction():
+            members = _vote_members(conn, library_id)
+            batch = store.current(change_id)
+            if not batch or not members or members != selected_at:
+                raise NetworkError("version-changed", "stale Wiki candidate or membership")
+            if batch["reason"]:
+                raise NetworkError("wiki-rejected", change_id)
+            if _wiki_approvals(batch, members) != members.keys():
+                raise NetworkError("wiki-votes-pending", change_id)
+            try:
+                store.verify_evidence(batch)
+                day = today().isoformat()
+                for path, source in batch["sources"].items():
+                    record = library.record(source["source_id"])
+                    if record["path"] != path or not active_source(record, day):
+                        raise NetworkError("version-changed", path)
+                    live = _mapped_source(record, source["version"])
+                    state = self._approval_state(conn, library_id, live)
+                    if not state["effective"] or set(state["network_ids"]) != members.keys():
+                        raise NetworkError("version-changed", path)
+            except (ValueError, LibraryError) as error:
+                raise NetworkError("version-changed", "invalid Wiki evidence") from error
+            yield batch
 
     def reject(self, network_id, library_id, source_id, version, reason):
         """Reject the source ``source_id`` of a selected library at ``version`` with a reason.
