@@ -1,11 +1,12 @@
 """Manual build and rebuild of a knowledge network's LightRAG index (issue #150).
 
 A rebuild reads only the selected libraries and the ``approved`` source mappings of one network
-from the phase-2 schema and the ``files`` storage. An approved raw source is fed from its parsed
-body, a Wiki article only when every cited source is approved and verifies against the library,
-and relations only when their article and every evidence source are approved and current. An
-approved source that is no longer current, changed or unreadable is skipped with its derived
-content. Derived content that mixes a non-approved source is skipped; every skip is named with its
+from the phase-2 schema and the ``files`` storage. Only a source that is also effective for this
+live version (every current network has approved it, issue #472) is fed (issue #474); a raw source
+is fed from its parsed body, a Wiki article only when every cited source is effective and verifies
+against the library, and relations only when their article and every evidence source are effective
+and current. A source that is no longer current, changed or unreadable is skipped with its derived
+content. Derived content that mixes a non-effective source is skipped; every skip is named with its
 reason in the build report.
 
 Each rebuild uses a new generation and flat, network-unique ``file_source`` names
@@ -628,6 +629,22 @@ class NetworkIndexService:
                 continue
             if not text.strip():
                 skip_unverified(mapping, "source body is empty")
+                continue
+            # A local approval is not enough: until every current network has approved this
+            # exact live version the source stays out of the index and its derived content
+            # (issue #474, using the admission of #472).
+            if not self.network.source_approval(
+                library_id, mapping["source_id"], mapping["version"]
+            )["effective"]:
+                skipped.append(
+                    {
+                        "library_id": library_id,
+                        "kind": "raw",
+                        "source_id": mapping["source_id"],
+                        "path": mapping["path"],
+                        "reason": "source-not-effective",
+                    }
+                )
                 continue
             approved_by_path[mapping["path"]] = mapping
             approved_by_source[mapping["source_id"]] = mapping

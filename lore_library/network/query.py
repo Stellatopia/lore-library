@@ -3,8 +3,9 @@
 LightRAG finds candidate materials through ``POST /query/data``. This module maps every returned
 ``file_source`` back to a document of the current build (issue #150), resolves that document
 through the approved source mappings of the selected network (issue #149), reads the live
-original from its library and checks identity, version, digest, content and line range. Only
-material that passes these checks is shown to the model. Unapproved, removed, unmapped or
+original from its library and checks identity, version, digest, content, line range and that the
+source version is effective for every current network (#472, #474). Only material that passes
+these checks is shown to the model. Unapproved, ineffective, removed, unmapped or
 version-mismatched material is rejected and named; when no material remains, the answer says so
 and no model is called.
 
@@ -264,6 +265,12 @@ class NetworkQueryService:
             body = body_bytes.decode("utf-8")
         except UnicodeDecodeError:
             raise _Rejection("content-mismatch", f"{mapping['path']}: body is not UTF-8") from None
+        # Local approval does not make a source usable while another current network has not
+        # approved this version (issue #474, reusing the admission of #472).
+        if not self.network.source_approval(
+            mapping["library_id"], source_id, mapping["version"]
+        )["effective"]:
+            raise _Rejection("source-not-effective", f"{mapping['path']}: not effective")
         return record, body, digest
 
     def _verified_document(self, file_source, build, cache):
