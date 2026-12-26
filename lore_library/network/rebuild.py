@@ -53,6 +53,9 @@ whose remote identity cannot be proven is refused without a delete request, one 
 deletion removes its pending row and one failure keeps the row with the recorded reason, and a
 rerun processes only what is still pending — across restarts, and even though the deleted
 network itself no longer exists. A fully cleaned list reports nothing and sends no request.
+``NetworkIndexService.delete_network`` runs that cleanup once after the deleting transaction
+committed: a refusal or a rollback issues no remote request, and a failed cleanup cannot
+revive the deleted network.
 """
 
 import hashlib
@@ -1154,16 +1157,18 @@ class NetworkIndexService:
         The network row must already be gone: the pending list exists for a deleted network,
         and refusing a live one keeps a running index from losing its remote copies. Every
         still pending copy is processed one by one, each under its own cross-process lock.
-        Before any remote request the copy's claimant is checked: a copy that a live
-        network's record still claims, or one with no recorded remote identity at all, is
-        refused and no delete request is sent. A proven copy is deleted through the same
-        identity-checked remote path as every other cleanup (``_delete_remote`` with the
-        receipt state preserved by the pending row). One deletion removes the pending row;
-        one failure keeps the row with the recorded reason and the actual duration in the
-        result, so the item stays listed for the next run and a restart changes nothing. A
-        rerun processes only the rows that are still pending, and a fully cleaned list
-        reports no items and sends no remote request. The deleted network itself does not
-        need to exist for any of this.
+        Before any remote request the copy's binding and claimant are checked: a name not
+        derived from this network's own item, a copy that a live network's record still
+        claims, or one with no recorded remote identity at all is refused and no delete
+        request is sent. A proven copy is deleted through the same identity-checked remote
+        path as every other cleanup (``_delete_remote`` with the receipt state preserved by
+        the pending row); an acknowledged deletion is remembered on the row itself, so a
+        retry that finds the remote clean finalizes without repeating the request. One
+        deletion removes the pending row; one failure keeps the row with the recorded
+        reason and the actual duration in the result, so the item stays listed for the next
+        run and a restart changes nothing. A rerun processes only the rows that are still
+        pending, and a fully cleaned list reports no items and sends no remote request.
+        The deleted network itself does not need to exist for any of this.
         """
         network = network_uuid(network_id)
         with connect_database(self.conninfo) as conn:
@@ -1179,6 +1184,21 @@ class NetworkIndexService:
             "items": [self._cleanup_pending_item(network, row) for row in rows],
         }
 
+    def delete_network(self, network_id, *, on_activated=None):
+        """Delete the network, then run its recorded cleanup once (issue #486).
+
+        The deletion itself is the one transaction of ``NetworkService.delete_network`` and
+        never issues a remote request: only after that transaction has committed does this
+        run ``cleanup_deleted_network``. A refusal or a rollback therefore triggers no
+        remote call, and a failed cleanup cannot revive the deleted network — its copies
+        stay listed in the pending record for the next run and are reported per item in
+        the result's ``cleanup`` list.
+        """
+        network = network_uuid(network_id)
+        result = self.network.delete_network(str(network), on_activated=on_activated)
+        result["cleanup"] = self.cleanup_deleted_network(network)["items"]
+        return result
+
     def _cleanup_pending_item(self, network, row):
         document = self._cleanup_document(row)
         started = time.monotonic()
@@ -1192,6 +1212,7 @@ class NetworkIndexService:
             )
             error = None
             try:
+                self._check_cleanup_binding(network, document)
                 self._check_cleanup_claimant(network, document)
                 attempt = document["incremental_attempt"] or {}
                 if (
@@ -1203,7 +1224,12 @@ class NetworkIndexService:
                     raise LightRAGError(
                         "no recorded remote identity; the copy cannot be proven and no deletion is requested"
                     )
-                self._delete_remote(document, verify_named=True, attempt=document["incremental_attempt"])
+                self._delete_remote(
+                    document,
+                    verify_named=True,
+                    attempt=document["incremental_attempt"],
+                    remember_started=lambda track: self._remember_pending_deletion(network, document, track),
+                )
             except (LightRAGError, NetworkError) as failure:
                 error = str(failure)
             elapsed = round((time.monotonic() - started) * 1000)
@@ -1221,6 +1247,29 @@ class NetworkIndexService:
             "elapsed_ms": elapsed,
             "error": error,
         }
+
+    def _check_cleanup_binding(self, network, document):
+        """The recorded ``file_source`` must be a name this network's recorder derives.
+
+        A full rebuild copy derives its flat name from the network, the item key and the
+        generation; a derived incremental copy from the item key, the literal ``derived``
+        version basis and the content digest. A raw incremental copy mixes its version
+        into the derivation and the version is not part of the preserved row, so only the
+        recorder's name shape can be checked here; its identity is then proven remotely by
+        the header and recorded identities in ``_delete_remote``. Recomputing that form
+        would need a preserved version column (reported for planning, no migration added).
+        A name derived from another network or another generation is never this item's.
+        """
+        name = document["file_source"]
+        generation = document["generation"]
+        if name == file_source(network, document["item_key"], generation):
+            return
+        if name == file_source(
+            network, f"{document['item_key']}:derived:{document['content_sha256']}", generation
+        ):
+            return
+        if not name.startswith(ITEM_PREFIX) or not name.endswith(f"-g{generation}"):
+            raise LightRAGError("the recorded file_source is not derived from this network's cleanup item")
 
     def _check_cleanup_claimant(self, network, document):
         """Refuse a pending copy whose remote identity a live network's record still claims.
@@ -1241,6 +1290,26 @@ class NetworkIndexService:
             ).fetchone()
         if claimed is not None:
             raise LightRAGError("a live network still records this remote identity; attribution is unclear")
+
+    def _remember_pending_deletion(self, network, document, track_id):
+        """Persist an identity-checked deletion acknowledgement on the pending row itself.
+
+        The acknowledged ``deleting`` marker is what lets a later run tell a confirmed
+        in-flight deletion from an unconfirmed submission when the remote no longer lists
+        the document. It is provenance for the retry, never a success by itself.
+        """
+        with connect_database(self.conninfo) as conn, conn.transaction():
+            conn.execute(
+                "UPDATE public.network_index_cleanup SET incremental_attempt = "
+                "COALESCE(incremental_attempt, '{}'::jsonb) || %s::jsonb "
+                "WHERE network_id = %s AND generation = %s AND item_key = %s",
+                (
+                    Jsonb({"receipt": track_id, "deleting": track_id}),
+                    network,
+                    document["generation"],
+                    document["item_key"],
+                ),
+            )
 
     def _record_pending_cleanup_failure(self, network, document, error):
         with connect_database(self.conninfo) as conn, conn.transaction():
@@ -1348,7 +1417,16 @@ class NetworkIndexService:
                 raise LightRAGError("two LightRAG tracks claim the same filename")
         return listed or saved, listed is not None
 
-    def _delete_remote(self, document, *, verify_named=False, revision=None, running=False, attempt=UNSET):
+    def _delete_remote(
+        self,
+        document,
+        *,
+        verify_named=False,
+        revision=None,
+        running=False,
+        attempt=UNSET,
+        remember_started=None,
+    ):
         track_id = document["track_id"]
         name = document["file_source"]
         incremental = verify_named or name != file_source(
@@ -1392,11 +1470,16 @@ class NetworkIndexService:
             if incremental:
 
                 def remember_delete():
-                    self._mark_document(
-                        document["build_id"],
-                        document["item_key"],
-                        incremental_attempt=Jsonb({"receipt": track_id, "deleting": track_id}),
-                    )
+                    if remember_started is not None:
+                        # The deleted network's document row is gone; the acknowledged
+                        # deletion belongs on the pending cleanup row itself (issue #486).
+                        remember_started(track_id)
+                    else:
+                        self._mark_document(
+                            document["build_id"],
+                            document["item_key"],
+                            incremental_attempt=Jsonb({"receipt": track_id, "deleting": track_id}),
+                        )
 
                 expected["on_started"] = remember_delete
             # Track lookup can take long enough for a reinstatement or a re-selection.

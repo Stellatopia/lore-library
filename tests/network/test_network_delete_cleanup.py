@@ -20,7 +20,7 @@ from test_membership import network_db, world  # noqa: F401, F811 - pytest fixtu
 from test_rebuild import TEST_KEY, fake_lightrag  # noqa: F401 - pytest fixtures
 
 from lore_library.network.lightrag import LightRAGClient
-from lore_library.network.rebuild import NetworkIndexService, index_header
+from lore_library.network.rebuild import NetworkIndexService, file_source, index_header
 from lore_library.network.service import NetworkError, NetworkService
 
 SHA = "0" * 64
@@ -289,3 +289,268 @@ def test_a_copy_a_live_network_still_records_is_refused_without_a_delete(world, 
             "SELECT count(*) FROM public.network_index_document WHERE network_id = %s::uuid",
             (kept["id"],),
         ).fetchone() == (1,)
+
+
+# -- rework: binding, acknowledged deletions and the post-commit entry --------------------
+
+
+def count_remote_deletes(fake):
+    """Count DELETE requests the stand-in receives, without changing its answers."""
+    counter = {"deletes": 0}
+    original = fake.handle
+
+    def counting(request, method):
+        if method == "DELETE" and request.path.split("?")[0] == "/documents/delete_document":
+            counter["deletes"] += 1
+        return original(request, method)
+
+    fake.handle = counting
+    return counter
+
+
+def seed_network_and_copy(database, storage, fake, name, *, item_key="raw:seed", generation=1):
+    """One network whose build holds one undeleted recorded copy of ``name``."""
+    service = NetworkService(database.runtime_dsn, storage.client.app.state.libraries)
+    doomed = service.create_network(f"cleanup-{uuid4().hex[:8]}")
+    service.select_library(doomed["id"], storage.libraries["a"]["id"])
+    track, doc_id = seed_remote_copy(fake, name)
+    build = uuid4()
+    with database.admin_connect() as conn:
+        conn.execute(
+            "INSERT INTO public.network_index_build (id, network_id, generation, status, finished_at) "
+            "VALUES (%s, %s, %s, 'succeeded', now())",
+            (build, doomed["id"], generation),
+        )
+        seed_document(
+            conn,
+            build,
+            doomed["id"],
+            generation,
+            item_key,
+            file_source=name,
+            track=track,
+            doc=doc_id,
+        )
+    return service, doomed, track, doc_id
+
+
+def test_incremental_named_copies_delete_but_foreign_names_are_refused(world, network_db, fake_lightrag):  # noqa: F811
+    """A copy whose flat name is the incremental derivation of this network's own item key
+    and content digest still gets its delete request. A name derived from another network
+    and another generation is refused: it is not bound to this cleanup item."""
+    assert network_db.migrate()[-1] == "0013_network_delete_cleanup"
+    service = NetworkService(network_db.runtime_dsn, world.client.app.state.libraries)
+    doomed = service.create_network("cleanup-binding-net")
+    service.select_library(doomed["id"], world.libraries["a"]["id"])
+
+    shifted = file_source(doomed["id"], f"raw:seed:7:{SHA}", 1)
+    foreign = file_source(uuid4(), "raw:foreign", 2)
+    shifted_track, shifted_doc = seed_remote_copy(fake_lightrag, shifted)
+    foreign_track, foreign_doc = seed_remote_copy(fake_lightrag, foreign)
+    build = uuid4()
+    with network_db.admin_connect() as conn:
+        conn.execute(
+            "INSERT INTO public.network_index_build (id, network_id, generation, status, finished_at) "
+            "VALUES (%s, %s, 1, 'succeeded', now())",
+            (build, doomed["id"]),
+        )
+        seed_document(
+            conn,
+            build,
+            doomed["id"],
+            1,
+            "raw:shifted",
+            file_source=shifted,
+            track=shifted_track,
+            doc=shifted_doc,
+        )
+        seed_document(
+            conn,
+            build,
+            doomed["id"],
+            1,
+            "raw:foreign",
+            file_source=foreign,
+            track=foreign_track,
+            doc=foreign_doc,
+        )
+    assert service.delete_network(doomed["id"]) == {"network_id": doomed["id"], "deleted": True}
+
+    index = make_index(network_db, world, fake_lightrag)
+    result = index.cleanup_deleted_network(doomed["id"])
+    by_key = {item["item_key"]: item for item in result["items"]}
+    # The incrementally named copy of this item is proven and deleted.
+    assert by_key["raw:shifted"]["status"] == "deleted"
+    assert fake_lightrag.deleted == [shifted_doc]
+    # The foreign name is not bound to this item: refused, no delete request, still remote.
+    assert by_key["raw:foreign"]["status"] == "failed"
+    assert "not derived" in by_key["raw:foreign"]["error"]
+    assert foreign_doc in fake_lightrag.docs
+    remaining = dict(cleanup_rows(network_db, doomed["id"]))
+    assert set(remaining) == {"raw:foreign"}
+
+
+def test_an_acknowledged_deletion_is_remembered_and_the_retry_finalizes_without_repeating(
+    world,  # noqa: F811 - pytest fixtures
+    network_db,  # noqa: F811 - pytest fixtures
+    fake_lightrag,  # noqa: F811 - pytest fixtures
+):
+    """A delete that LightRAG acknowledged and then kept listing past the deadline is a
+    recorded failure, and the acknowledgement is persisted on the pending row itself. A
+    restarted retry verifies the remote is clean and finalizes the row without issuing a
+    second delete request."""
+    assert network_db.migrate()[-1] == "0013_network_delete_cleanup"
+    name = "stellatopia-item-ackcopy00000000000000000-g1"
+    service, doomed, track, doc_id = seed_network_and_copy(network_db, world, fake_lightrag, name)
+    assert service.delete_network(doomed["id"]) == {"network_id": doomed["id"], "deleted": True}
+
+    # The remote acknowledges the deletion but keeps listing the document: the poll times out.
+    sticky = {"on": True}
+    original_delete = fake_lightrag._delete
+    doc_row = dict(fake_lightrag.docs[doc_id])
+
+    def sticky_delete(request):
+        original_delete(request)
+        if sticky["on"]:
+            with fake_lightrag.lock:
+                fake_lightrag.docs[doc_id] = dict(doc_row, polls=99, processed=True)
+                fake_lightrag.tracks[track] = doc_id
+
+    fake_lightrag._delete = sticky_delete
+    counter = count_remote_deletes(fake_lightrag)
+    index = make_index(network_db, world, fake_lightrag, poll_timeout=0.4)
+    result = index.cleanup_deleted_network(doomed["id"])
+    assert [item["status"] for item in result["items"]] == ["failed"]
+    assert "timed out" in result["items"][0]["error"]
+    assert counter["deletes"] == 1
+    assert fake_lightrag.deleted == [doc_id]
+
+    # The acknowledgement is durable on the pending row, not only in the vanished document.
+    with network_db.admin_connect() as conn:
+        attempt = conn.execute(
+            "SELECT incremental_attempt FROM public.network_index_cleanup WHERE network_id = %s::uuid",
+            (doomed["id"],),
+        ).fetchone()[0]
+    assert attempt == {"receipt": track, "deleting": track}
+
+    # The restarted retry finds the remote clean and finalizes without repeating the delete.
+    sticky["on"] = False
+    with fake_lightrag.lock:
+        fake_lightrag.docs.pop(doc_id)
+        fake_lightrag.tracks.pop(track, None)
+    world.restart()
+    index = make_index(network_db, world, fake_lightrag)
+    result = index.cleanup_deleted_network(doomed["id"])
+    assert [item["status"] for item in result["items"]] == ["deleted"]
+    assert counter["deletes"] == 1
+    assert cleanup_rows(network_db, doomed["id"]) == []
+    assert index.pending_cleanup(doomed["id"]) == []
+
+
+def test_delete_network_runs_the_cleanup_once_after_the_commit(world, network_db, fake_lightrag):  # noqa: F811
+    """The service entry deletes the network and then runs its recorded cleanup once. A
+    refused delete is rolled back and issues no remote request at all; a failed cleanup
+    never revives the deleted network, and its items stay listed for the retry."""
+    assert network_db.migrate()[-1] == "0013_network_delete_cleanup"
+    service = NetworkService(network_db.runtime_dsn, world.client.app.state.libraries)
+    doomed = service.create_network("cleanup-entry-net")
+    library_id = world.libraries["a"]["id"]
+    service.select_library(doomed["id"], library_id)
+
+    clean = "stellatopia-item-entryclean000000000000000-g1"
+    busy = "stellatopia-item-entrybusy0000000000000000-g1"
+    clean_track, clean_doc = seed_remote_copy(fake_lightrag, clean)
+    busy_track, busy_doc = seed_remote_copy(fake_lightrag, busy)
+    build = uuid4()
+    with network_db.admin_connect() as conn:
+        conn.execute(
+            "INSERT INTO public.network_index_build (id, network_id, generation, status) "
+            "VALUES (%s, %s, 1, 'running')",
+            (build, doomed["id"]),
+        )
+        seed_document(
+            conn,
+            build,
+            doomed["id"],
+            1,
+            "raw:entry-clean",
+            file_source=clean,
+            track=clean_track,
+            doc=clean_doc,
+        )
+        seed_document(
+            conn,
+            build,
+            doomed["id"],
+            1,
+            "raw:entry-busy",
+            file_source=busy,
+            track=busy_track,
+            doc=busy_doc,
+        )
+
+    counter = count_remote_deletes(fake_lightrag)
+    index = make_index(network_db, world, fake_lightrag, poll_timeout=0.3)
+    # A still running build refuses the delete: rolled back, no remote request, no record.
+    with pytest.raises(NetworkError) as running:
+        index.delete_network(doomed["id"])
+    assert running.value.reason == "build-in-progress"
+    assert counter["deletes"] == 0
+    assert cleanup_rows(network_db, doomed["id"]) == []
+    assert service.get_network(doomed["id"])["id"] == doomed["id"]
+
+    # The committed delete runs the cleanup once: the provable copy is deleted remotely,
+    # the busy one fails into its pending row, and the network stays deleted either way.
+    busy_state = {"on": True}
+    counted_handle = fake_lightrag.handle
+    original_body = fake_lightrag._body
+
+    def caching_body(request):
+        # The busy gate reads the body before the handler does; cache it per request.
+        cached = getattr(request, "_cached_payload", None)
+        if cached is None:
+            cached = original_body(request)
+            request._cached_payload = cached
+        return cached
+
+    fake_lightrag._body = caching_body
+
+    def busy_only(request, method):
+        if (
+            busy_state["on"]
+            and method == "DELETE"
+            and request.path.split("?")[0] == "/documents/delete_document"
+        ):
+            if fake_lightrag._body(request).get("doc_ids") == [busy_doc]:
+                fake_lightrag._send(request, 200, {"status": "busy", "message": "busy", "doc_id": busy_doc})
+                return
+        return counted_handle(request, method)
+
+    fake_lightrag.handle = busy_only
+    with network_db.admin_connect() as conn:
+        conn.execute(
+            "UPDATE public.network_index_build SET status = 'succeeded', finished_at = now() WHERE id = %s",
+            (build,),
+        )
+    result = index.delete_network(doomed["id"])
+    assert result["network_id"] == doomed["id"] and result["deleted"] is True
+    assert {item["item_key"]: item["status"] for item in result["cleanup"]} == {
+        "raw:entry-clean": "deleted",
+        "raw:entry-busy": "failed",
+    }
+    assert fake_lightrag.deleted == [clean_doc]
+    with pytest.raises(NetworkError) as gone:
+        service.get_network(doomed["id"])
+    assert gone.value.reason == "network-not-found"
+    remaining = dict(cleanup_rows(network_db, doomed["id"]))
+    assert set(remaining) == {"raw:entry-busy"}
+    assert "busy" in remaining["raw:entry-busy"]
+
+    # The retry finishes the remaining item; the deleted network itself is never revived.
+    busy_state["on"] = False
+    retry = index.cleanup_deleted_network(doomed["id"])
+    assert [item["status"] for item in retry["items"]] == ["deleted"]
+    assert cleanup_rows(network_db, doomed["id"]) == []
+    with pytest.raises(NetworkError) as still_gone:
+        service.get_network(doomed["id"])
+    assert still_gone.value.reason == "network-not-found"
