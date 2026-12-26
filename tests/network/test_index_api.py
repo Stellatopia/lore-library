@@ -202,3 +202,74 @@ def test_reinstated_source_keeps_its_verified_processed_copy(incremental, fake_l
     other = read(files, a, library_id=lib, source_id=kept[2])["source"]
     assert other["state"] == "indexed" and other["available"]
     assert all(d["file_source"] != doc["file_source"] for d in fake_lightrag.inserted[2:])
+
+
+def expire_with_unconfirmed_cleanup(files, index, a, fake_lightrag, url, source_id):
+    fake_lightrag.fail_delete = True
+    result = files.post(url + "/expire", json={}).json()
+    fake_lightrag.fail_delete = False
+    assert result["warnings"]
+    doc = next(d for d in index.status(a)["documents"] if d["source_id"] == source_id)
+    assert doc["cleanup_error"] and doc["deleted_at"] is None and doc["status"] == "processed"
+    return doc
+
+
+def remote_evidence(index, fake_lightrag, a, net, document_ids):
+    query = NetworkQueryService(index.conninfo, index.libraries, index.lightrag)
+    fake_lightrag.script_query(
+        {
+            "chunks": [
+                {
+                    "file_path": d["file_source"],
+                    "content": library_text["text"],
+                    "chunk_id": d["item_key"],
+                }
+                for d in index.status(net)["documents"]
+                if not d["deleted_at"] and (library_text := fake_lightrag.docs.get(d["document_id"]))
+            ]
+        }
+    )
+    return {e.excerpt["source_id"] for _, e in query.materials(net, "rainwater")["evidence"]}
+
+
+def test_unacknowledged_deletion_keeps_the_source_unavailable(incremental, fake_lightrag):
+    files, index, a, b, lib = incremental
+    x = submit_source(files, index, a, b, lib, "xgone")
+    kept = submit_source(files, index, a, b, lib, "ykept")
+    index.index_source(*x)
+    index.index_source(*kept)
+    url = f"/v1/libraries/{lib}/sources/{x[2]}"
+    doc = expire_with_unconfirmed_cleanup(files, index, a, fake_lightrag, url, x[2])
+
+    # The remote copy is actually gone although its deletion was never acknowledged.
+    del fake_lightrag.docs[doc["document_id"]]
+    assert files.post(url + "/reinstate", json={}).status_code == 200
+    version = files.get(url).json()["version"]
+    files.app.state.network.retry_update(a, lib, x[2], version)
+    assert remote_evidence(index, fake_lightrag, a, a, [doc["document_id"]]) == {kept[2]}
+    state = read(files, a, library_id=lib, source_id=x[2])["source"]
+    assert state["state"] == "failed" and not state["available"]
+    other = read(files, a, library_id=lib, source_id=kept[2])["source"]
+    assert other["state"] == "indexed" and other["available"]
+
+
+def test_replaced_remote_copy_keeps_the_source_unavailable(incremental, fake_lightrag):
+    files, index, a, b, lib = incremental
+    x = submit_source(files, index, a, b, lib, "xswap")
+    kept = submit_source(files, index, a, b, lib, "ykept")
+    index.index_source(*x)
+    index.index_source(*kept)
+    url = f"/v1/libraries/{lib}/sources/{x[2]}"
+    doc = expire_with_unconfirmed_cleanup(files, index, a, fake_lightrag, url, x[2])
+
+    # The same-name remote copy now holds unrelated text and refuses deletion.
+    fake_lightrag.docs[doc["document_id"]]["text"] = "unrelated document with the same filename"
+    assert files.post(url + "/reinstate", json={}).status_code == 200
+    version = files.get(url).json()["version"]
+    with pytest.raises(LightRAGError):
+        files.app.state.network.retry_update(a, lib, x[2], version)
+    assert remote_evidence(index, fake_lightrag, a, a, [doc["document_id"]]) == {kept[2]}
+    state = read(files, a, library_id=lib, source_id=x[2])["source"]
+    assert state["state"] == "failed" and not state["available"]
+    other = read(files, a, library_id=lib, source_id=kept[2])["source"]
+    assert other["state"] == "indexed" and other["available"]

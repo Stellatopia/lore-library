@@ -62,7 +62,12 @@ from psycopg.types.json import Jsonb
 from lore_library.citations import parse_article, verify_article
 from lore_library.config import connect_database
 from lore_library.library_disk import LibraryError
-from lore_library.network.lightrag import LightRAGError, TextInsertRejected, named_document_id
+from lore_library.network.lightrag import (
+    TERMINAL_PROCESSED,
+    LightRAGError,
+    TextInsertRejected,
+    named_document_id,
+)
 from lore_library.network.service import (
     SNAPSHOT_FIELDS,
     NetworkError,
@@ -388,15 +393,22 @@ class NetworkIndexService:
                     if doc["document_id"] != named_document_id(name) or not doc["track_id"]:
                         raise LightRAGError("recorded document identity does not match the indexed source")
                     self._check_remote_owner(conn, name, doc["track_id"], doc["document_id"])
-                    if doc["cleanup_error"]:
-                        # The owner check just reconfirmed this processed copy, so the recorded
-                        # cleanup failure is historical: the failed deletion never removed it.
-                        conn.execute(
-                            "UPDATE public.network_index_document SET cleanup_error = NULL "
-                            "WHERE build_id = %s AND item_key = %s AND deleted_at IS NULL",
-                            (build_id, key),
-                        )
             if doc["status"] == "processed":
+                if doc["cleanup_error"]:
+                    # The local checks alone cannot forgive a recorded cleanup failure: the
+                    # remote copy may be gone (an unacknowledged deletion) or replaced. Ask the
+                    # remote: only the one processed, identity-matching original copy allows
+                    # clearing the stale error; a pending deletion or a conflict keeps it.
+                    rows = self.lightrag.track_status(
+                        doc["track_id"], file_source=name, header=index_header(name)
+                    )
+                    if len(rows) == 1 and rows[0]["status"] == TERMINAL_PROCESSED:
+                        with connect_database(self.conninfo) as conn, conn.transaction():
+                            conn.execute(
+                                "UPDATE public.network_index_document SET cleanup_error = NULL "
+                                "WHERE build_id = %s AND item_key = %s AND deleted_at IS NULL",
+                                (build_id, key),
+                            )
                 if item:
                     self._cleanup_other_versions(conn, doc)
                 return doc
