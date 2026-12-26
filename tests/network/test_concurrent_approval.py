@@ -6,14 +6,19 @@ is used. The LightRAG stand-in is not exercised here: PMO verifies the released 
 isolated LightRAG at the same candidate SHA, so this module only counts the announced incremental
 update targets.
 
-Both workers prepare on independent database connections and independent library objects and
-rendezvous before either commits, so the transactions genuinely overlap; a controllable gate then
-fixes which one commits first. No fixed delay decides an outcome.
+The two racing operations run on independent database connections and independent library
+objects and their transactions genuinely overlap: the first worker pauses while it already holds
+the advisory membership lock inside its open transaction (the pause wraps
+``_lock_library_membership``, the same window a real contender uses, as in
+``test_membership.py``); the second worker is started afterwards and the main thread waits until
+``pg_locks`` shows its transaction queued on that lock before releasing the pause. No fixed
+delay decides an outcome, and the two transactions are provably open at the same time.
 """
 
 from __future__ import annotations
 
 import threading
+import time
 from concurrent.futures import ThreadPoolExecutor
 
 import pytest
@@ -21,6 +26,7 @@ from test_admission import network_db, revision_of
 from test_pages import create_library, files_service, source_items, upload
 
 from lore_library import files_api
+from lore_library.network import service as network_service_module
 from lore_library.network.page_runtime import NetworkRuntime
 from lore_library.network.service import NetworkError, NetworkService
 
@@ -61,14 +67,45 @@ class Gate:
         return self._open.wait(timeout)
 
 
-def worker(files, database, library_id, run, gate, prepared):
-    """``run(independent_service)`` after ``gate`` opens, on connections of its own."""
+def gate_inside_the_membership_lock(monkeypatch):
+    """Hold the first worker at the gate while its transaction already holds the membership
+    lock: the pause wraps the advisory lock, so both transactions are open at once."""
+    original_lock = network_service_module._lock_library_membership
+
+    def lock_then_hold(conn, library_id):
+        original_lock(conn, library_id)
+        hold = getattr(threading.current_thread(), "membership_gate", None)
+        if hold is not None:
+            hold["ready"].set()
+            assert hold["gate"].wait(15), "membership gate never opened"
+
+    monkeypatch.setattr(network_service_module, "_lock_library_membership", lock_then_hold)
+
+
+def wait_for_contender(database, timeout=10):
+    """Wait until a second transaction is queued on the advisory membership lock, proving the
+    two transactions overlap; ``lock_timeout`` keeps such a wait short, so this cannot drift."""
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        with database.admin_connect() as conn:
+            (waiting,) = conn.execute(
+                "SELECT count(*) FROM pg_locks WHERE locktype = 'advisory' AND NOT granted"
+            ).fetchone()
+        if waiting:
+            return
+        time.sleep(0.05)
+    raise AssertionError("the second transaction never queued on the membership lock")
+
+
+def worker(files, database, library_id, run, hold=None):
+    """``run(independent_service)`` on connections of its own; ``hold`` parks this worker inside
+    its open transaction while it holds the membership lock."""
     libraries = files_api.OpenLibraries(files.app.state.hub)
     try:
         service = NetworkService(database.runtime_dsn, libraries)
         libraries.get(library_id)
-        prepared.set()
-        assert gate.wait(15), "gate never opened"
+        if hold is not None:
+            threading.current_thread().membership_gate = hold
         return run(service)
     except NetworkError as refused:
         return refused
@@ -103,19 +140,18 @@ def world(files, database, members=(A, B)):
     return service, runtime, library, released, queued, networks, revision_of(files, library)
 
 
-def approve_worker(files, database, library, queued, name, gate, prepared):
+def approve_worker(files, database, library, queued, name, hold=None):
     """The vote worker of one network, prepared on its own connections."""
     return worker(
         files,
         database,
         library,
         lambda service: service.approve_with_result(name, library, queued["id"], queued["version"]),
-        gate,
-        prepared,
+        hold,
     )
 
 
-def unlink_worker(files, database, library, name, gate, prepared, runtime):
+def unlink_worker(files, database, library, name, hold, runtime):
     """The unlink worker of one network; committed releases reach the recording runtime."""
 
     def run(service):
@@ -123,55 +159,66 @@ def unlink_worker(files, database, library, name, gate, prepared, runtime):
             name, library, on_activated=lambda release: runtime.update_activated(release)
         )
 
-    return worker(files, database, library, run, gate, prepared)
+    return worker(files, database, library, run, hold)
 
 
 # -- acceptance 1: a member joins while the last vote commits ----------------------------
 
 
 @pytest.mark.parametrize("joins_first", [False, True])
-def test_joining_member_and_last_vote_settle_in_one_direction(files, network_db, joins_first):
+def test_joining_member_and_last_vote_settle_in_one_direction(files, network_db, monkeypatch, joins_first):
     service, runtime, library, released, queued, networks, revision = world(files, network_db)
     a, b, c = networks[A], networks[B], networks[C]
     assert not service.approve_with_result(a, library, queued["id"], queued["version"])["effective"]
 
-    join_gate, vote_gate = Gate(), Gate()
-    joined, prepared_vote = threading.Event(), threading.Event()
+    gate_inside_the_membership_lock(monkeypatch)
+    hold = {"gate": Gate(), "ready": threading.Event()}
     with ThreadPoolExecutor(max_workers=2) as pool:
-        joining = pool.submit(
-            worker,
-            files,
-            network_db,
-            library,
-            lambda service, library_id=library: service.select_library(c, library_id),
-            join_gate,
-            joined,
-        )
-        voting = pool.submit(approve_worker, files, network_db, library, queued, b, vote_gate, prepared_vote)
-        assert joined.wait(15) and prepared_vote.wait(15), "workers never prepared"
-
+        # Whichever operation goes first parks inside the membership lock; the other queues
+        # behind it and only then the gate opens, fixing the commit order with both
+        # transactions provably open at once.
         if joins_first:
-            join_gate.release()
-            assert joining.result(timeout=30)["first"] is True
+            joining = pool.submit(
+                worker,
+                files,
+                network_db,
+                library,
+                lambda service, library_id=library: service.select_library(c, library_id),
+                hold,
+            )
+            assert hold["ready"].wait(15), "the joining worker never took the lock"
+            voting = pool.submit(approve_worker, files, network_db, library, queued, b)
+            wait_for_contender(network_db)
+            hold["gate"].release()
             # C joined the open round: its vote is now required, and the pages say so.
+            selected = joining.result(timeout=30)
+            assert selected["first"] is True
             assert [m["source_id"] for m in service.list_pending(c)] == [queued["id"]]
             page = files.get(f"/page/networks/{a}").text
             assert "已批准 1/3 · 待批知识网 beta-net、gamma-net" in page
             assert service.source_approval(library, queued["id"], queued["version"]) == UNAVAILABLE
-            vote_gate.release()
             vote_b = voting.result(timeout=30)
             assert vote_b["effective"] is False and vote_b["activated_network_ids"] == []
             release = service.approve_with_result(c, library, queued["id"], queued["version"])
             assert release["effective"] is True
             assert release["activated_network_ids"] == sorted([a, b, c])
         else:
-            vote_gate.release()
+            voting = pool.submit(approve_worker, files, network_db, library, queued, b, hold)
+            assert hold["ready"].wait(15), "the voting worker never took the lock"
+            joining = pool.submit(
+                worker,
+                files,
+                network_db,
+                library,
+                lambda service, library_id=library: service.select_library(c, library_id),
+            )
+            wait_for_contender(network_db)
+            hold["gate"].release()
             release = voting.result(timeout=30)
             assert release["effective"] is True
             assert release["activated_network_ids"] == sorted([a, b])
             page = files.get(f"/page/networks/{a}").text
             assert source_items(page, "pending") == [] and "待批知识网" not in page
-            join_gate.release()
             selected = joining.result(timeout=30)
             assert selected["first"] is True
             # C joins whole: the released snapshot and the just released source, both approved.
@@ -215,42 +262,41 @@ def test_joining_member_and_last_vote_settle_in_one_direction(files, network_db,
 
 
 @pytest.mark.parametrize("rejects_first", [False, True])
-def test_rejection_and_unlink_of_the_same_member_settle_in_one_direction(files, network_db, rejects_first):
+def test_rejection_and_unlink_of_the_same_member_settle_in_one_direction(
+    files, network_db, monkeypatch, rejects_first
+):
     service, runtime, library, released, queued, networks, revision = world(files, network_db)
     a, b = networks[A], networks[B]
     assert not service.approve_with_result(a, library, queued["id"], queued["version"])["effective"]
 
-    reject_gate, unlink_gate = Gate(), Gate()
-    prepared_reject, prepared_unlink = threading.Event(), threading.Event()
-    with ThreadPoolExecutor(max_workers=2) as pool:
-        refusing = pool.submit(
-            worker,
-            files,
-            network_db,
-            library,
-            lambda service, library_id=library: service.reject(
-                b, library_id, queued["id"], queued["version"], "并发拒绝原因"
-            ),
-            reject_gate,
-            prepared_reject,
-        )
-        leaving = pool.submit(
-            unlink_worker, files, network_db, library, b, unlink_gate, prepared_unlink, runtime
-        )
-        assert prepared_reject.wait(15) and prepared_unlink.wait(15), "workers never prepared"
+    gate_inside_the_membership_lock(monkeypatch)
+    hold = {"gate": Gate(), "ready": threading.Event()}
 
+    def refuse(service, library_id=library):
+        return service.reject(b, library_id, queued["id"], queued["version"], "并发拒绝原因")
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
         if rejects_first:
-            reject_gate.release()
+            refusing = pool.submit(worker, files, network_db, library, refuse, hold)
+            assert hold["ready"].wait(15), "the refusing worker never took the lock"
+            leaving = pool.submit(unlink_worker, files, network_db, library, b, None, runtime)
+            wait_for_contender(network_db)
+            hold["gate"].release()
             saved = refusing.result(timeout=30)
             assert saved["network_id"] == b and saved["reason"] == "并发拒绝原因"
-            unlink_gate.release()
             assert leaving.result(timeout=30)["removed"] is True
         else:
-            unlink_gate.release()
+            leaving = pool.submit(unlink_worker, files, network_db, library, b, hold, runtime)
+            assert hold["ready"].wait(15), "the leaving worker never took the lock"
+            refusing = pool.submit(worker, files, network_db, library, refuse)
+            wait_for_contender(network_db)
+            hold["gate"].release()
             assert leaving.result(timeout=30)["removed"] is True
-            reject_gate.release()
+            # The refusal passed its membership check before the unlink committed, so the
+            # mapping is gone once it reaches the post-lock check: the rejection cannot land
+            # (a page or client retry sees the removed association, not a saved reason).
             outcome = refusing.result(timeout=30)
-            assert isinstance(outcome, NetworkError) and outcome.reason == "library-not-selected"
+            assert isinstance(outcome, NetworkError) and outcome.reason == "mapping-not-found"
 
     if rejects_first:
         # The rejection keeps its reason and its rejecting network without the association.
@@ -291,7 +337,9 @@ def test_rejection_and_unlink_of_the_same_member_settle_in_one_direction(files, 
 
 
 @pytest.mark.parametrize("leaves_first", [False, True])
-def test_leaving_member_and_last_vote_update_each_remaining_network_once(files, network_db, leaves_first):
+def test_leaving_member_and_last_vote_update_each_remaining_network_once(
+    files, network_db, monkeypatch, leaves_first
+):
     service, runtime, library, released, queued, networks, revision = world(
         files, network_db, members=(A, B, C)
     )
@@ -302,31 +350,31 @@ def test_leaving_member_and_last_vote_update_each_remaining_network_once(files, 
     assert [m["source_id"] for m in service.list_pending(b)] == [queued["id"]]
     assert "已批准 1/3 · 待批知识网 beta-net、gamma-net" in files.get(f"/page/networks/{a}").text
 
-    leave_gate, vote_gate = Gate(), Gate()
-    prepared_leave, prepared_vote = threading.Event(), threading.Event()
+    gate_inside_the_membership_lock(monkeypatch)
+    hold = {"gate": Gate(), "ready": threading.Event()}
     with ThreadPoolExecutor(max_workers=2) as pool:
-        leaving = pool.submit(
-            unlink_worker, files, network_db, library, b, leave_gate, prepared_leave, runtime
-        )
-        voting = pool.submit(approve_worker, files, network_db, library, queued, c, vote_gate, prepared_vote)
-        assert prepared_leave.wait(15) and prepared_vote.wait(15), "workers never prepared"
-
         if leaves_first:
-            leave_gate.release()
+            leaving = pool.submit(unlink_worker, files, network_db, library, b, hold, runtime)
+            assert hold["ready"].wait(15), "the leaving worker never took the lock"
+            voting = pool.submit(approve_worker, files, network_db, library, queued, c)
+            wait_for_contender(network_db)
+            hold["gate"].release()
             assert leaving.result(timeout=30)["removed"] is True
             assert "已批准 1/2 · 待批知识网 gamma-net" in files.get(f"/page/networks/{a}").text
-            vote_gate.release()
             final = voting.result(timeout=30)
             assert final["effective"] is True
             assert final["activated_network_ids"] == sorted([a, c])
             runtime.update_activated(final)
         else:
-            vote_gate.release()
+            voting = pool.submit(approve_worker, files, network_db, library, queued, c, hold)
+            assert hold["ready"].wait(15), "the voting worker never took the lock"
+            leaving = pool.submit(unlink_worker, files, network_db, library, b, None, runtime)
+            wait_for_contender(network_db)
+            hold["gate"].release()
             vote_c = voting.result(timeout=30)
             assert vote_c["effective"] is False and vote_c["activated_network_ids"] == []
-            leave_gate.release()
-            assert leaving.result(timeout=30)["removed"] is True
             # The removal claims the release of the two surviving votes in its own transaction.
+            assert leaving.result(timeout=30)["removed"] is True
 
     # A and C were announced for exactly one incremental update; B is gone and never announced.
     assert runtime.calls == [sorted([a, c])]
