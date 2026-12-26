@@ -2040,28 +2040,29 @@ def test_selecting_while_an_archive_slips_in_writes_no_relation(world, network_d
 # -- acceptance: deleting an empty network by stable id (issue #483) ----------------------
 
 
-def seed_index_rows(admin_dsn, network_id, *, running=False, cleaned=False, cleanup_error=None):
+def seed_index_rows(admin_dsn, network_id, *, running=False, cleaned=False, cleanup_error=None, generation=1):
     """Synthetic index rows for one network: one build and one document."""
     build_status = "running" if running else "succeeded"
     with psycopg.connect(admin_dsn, autocommit=True) as conn:
         build_id = conn.execute(
             "INSERT INTO public.network_index_build (id, network_id, generation, status) "
-            "VALUES (%s, %s, 1, %s) RETURNING id",
-            (uuid4(), network_id, build_status),
+            "VALUES (%s, %s, %s, %s) RETURNING id",
+            (uuid4(), network_id, generation, build_status),
         ).fetchone()[0]
         conn.execute(
             "INSERT INTO public.network_index_document "
             "(build_id, network_id, generation, item_key, kind, library_id, path, "
             "content_sha256, file_source, status, deleted_at, cleanup_error) "
-            "VALUES (%s, %s, 1, %s, 'raw', %s, 'notes/shared-notes.md', %s, %s, 'processed', "
+            "VALUES (%s, %s, %s, %s, 'raw', %s, 'notes/shared-notes.md', %s, %s, 'processed', "
             "%s, %s)",
             (
                 build_id,
                 network_id,
-                f"raw:seed:{network_id}",
+                generation,
+                f"raw:seed:{network_id}:g{generation}",
                 f"seed-library-{network_id}",
                 "0" * 64,
-                f"seed-{network_id}/notes/shared-notes.md",
+                f"seed-{network_id}-g{generation}/notes/shared-notes.md",
                 (conn.execute("SELECT now()").fetchone()[0] if cleaned else None),
                 cleanup_error,
             ),
@@ -2186,3 +2187,96 @@ def test_deleting_a_network_with_unclean_index_residue_is_refused_until_cleaned(
         )
     assert service.delete_network(network["id"]) == {"network_id": network["id"], "deleted": True}
     assert [row["name"] for row in service.list_networks()] == ["failed-cleanup-delete-net"]
+
+
+def test_deleting_is_refused_while_any_generation_is_still_running(world, network_db):
+    """An older running build can recover and publish after a newer one succeeded."""
+    assert network_db.migrate() == [
+        "0001_network",
+        "0002_network_index",
+        "0003_network_default_upload",
+        "0004_network_source_pending",
+        "0005_network_source_joined_via",
+        "0006_network_source_approval",
+        "0007_network_index_cleanup",
+        "0008_network_source_rejection",
+        "0009_incremental_submission",
+        "0011_reinstated_admission",
+    ]
+    service = world.service(network_db)
+    network = service.create_network("two-generation-delete-net")
+    seed_index_rows(network_db.admin_dsn, network["id"], generation=2, cleaned=True)
+    seed_index_rows(network_db.admin_dsn, network["id"], running=True, generation=1, cleaned=True)
+
+    # Only the newest build succeeded: the delete is refused and nothing is removed.
+    with pytest.raises(NetworkError) as running:
+        service.delete_network(network["id"])
+    assert running.value.reason == "build-in-progress"
+    assert service.get_network(network["id"])["name"] == "two-generation-delete-net"
+    with psycopg.connect(network_db.admin_dsn, autocommit=True) as conn:
+        statuses = dict(
+            conn.execute(
+                "SELECT generation, status FROM public.network_index_build WHERE network_id = %s",
+                (network["id"],),
+            ).fetchall()
+        )
+    assert statuses == {1: "running", 2: "succeeded"}
+
+    # When the first generation recovers (ends without error) the delete succeeds and no
+    # later publication of that generation can run against a deleted network.
+    with psycopg.connect(network_db.admin_dsn, autocommit=True) as conn:
+        conn.execute(
+            "UPDATE public.network_index_build SET status = 'succeeded', finished_at = now() "
+            "WHERE network_id = %s AND generation = 1",
+            (network["id"],),
+        )
+    assert service.delete_network(network["id"]) == {"network_id": network["id"], "deleted": True}
+    with pytest.raises(NetworkError) as missing:
+        service.get_network(network["id"])
+    assert missing.value.reason == "network-not-found"
+
+
+def test_create_network_after_a_concurrent_delete_returns_a_live_network(world, network_db):
+    """The name conflict read a network that a concurrent delete removed before this
+    transaction read it back; the insert runs again instead of failing on ``None``."""
+    assert network_db.migrate() == [
+        "0001_network",
+        "0002_network_index",
+        "0003_network_default_upload",
+        "0004_network_source_pending",
+        "0005_network_source_joined_via",
+        "0006_network_source_approval",
+        "0007_network_index_cleanup",
+        "0008_network_source_rejection",
+        "0009_incremental_submission",
+        "0011_reinstated_admission",
+    ]
+    service = world.service(network_db)
+    name = "recreate-after-delete-net"
+    created = service.create_network(name)
+
+    real_connect = network_service_module.connect_database
+
+    @contextmanager
+    def delete_before_readback(conninfo):
+        with real_connect(conninfo) as conn:
+            original_execute = conn.execute
+
+            def execute(sql_text, *parameters, **keywords):
+                if sql_text.lstrip().startswith(
+                    "SELECT id::text, name, created_at FROM public.network WHERE name"
+                ):
+                    # The concurrent delete commits between the conflict and the read.
+                    with psycopg.connect(network_db.admin_dsn, autocommit=True) as admin:
+                        admin.execute("DELETE FROM public.network WHERE name = %s", (name,))
+                return original_execute(sql_text, *parameters, **keywords)
+
+            conn.execute = execute
+            yield conn
+
+    with pytest.MonkeyPatch.context() as patcher:
+        patcher.setattr(network_service_module, "connect_database", delete_before_readback)
+        recreated = service.create_network(name)
+    assert recreated["id"] != created["id"]
+    assert service.get_network(recreated["id"])["name"] == name
+    assert [row["id"] for row in service.list_networks()] == [recreated["id"]]
