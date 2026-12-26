@@ -38,6 +38,34 @@ def _ref(hit):
     return {k: hit[k] for k in fields}
 
 
+def _state(network, key, decision, source, aliases, meanings):
+    return sha256(
+        json.dumps([network, key, decision, source, *aliases, *meanings], ensure_ascii=False).encode()
+    ).hexdigest()
+
+
+def review_state(result):
+    """The form version of one stored review row for its network and canonical pair."""
+    left, right = result["left"]["mention"], result["right"]["mention"]
+    return _state(
+        str(network_uuid(left["network_id"])),
+        pair_key(left, right),
+        result["decision"],
+        result["source"],
+        (result["left"]["alias"], result["right"]["alias"]),
+        (result["left"]["meaning"], result["right"]["meaning"]),
+    )
+
+
+def pair_key(left, right):
+    """The opaque form identity of one ordered pair of mentions."""
+    return _pair(left, right)[0].hex()
+
+
+def _alias(value):
+    return isinstance(value, str) and value.strip() and value.isprintable()
+
+
 def _pair(left, right):
     # Keep long paths out of the B-tree. Direction and display text are not identity.
     refs = [_ref(left), _ref(right)]
@@ -207,7 +235,7 @@ class EntityDecisionStore:
             decision, source, meanings = _decision(result, sides)
             key, refs, reverse = _pair(left, right)
             aliases = [s.get("alias", s["mention"]["name"]) for s in sides]
-            if not all(isinstance(a, str) and a.strip() and a.isprintable() for a in aliases):
+            if not all(_alias(a) for a in aliases):
                 raise NetworkError("invalid-input", "invalid alias")
             if reverse:
                 aliases.reverse()
@@ -228,6 +256,88 @@ class EntityDecisionStore:
                 (network, key, Jsonb(refs[0]), Jsonb(refs[1]), *aliases, *meanings, decision, source),
             )
             return _read(conn, network, key, left, right, reverse)
+
+    def act(self, network_id, key, action, *, expected, left_alias=None, right_alias=None):
+        """Apply one review action to a stored pair of this network.
+
+        The caller names the pair and the review state its form showed. Both originals are
+        revalidated against current approved admissions, and the row is locked and compared
+        before writing. ``same`` and ``different`` store a user verdict; ``aliases`` changes
+        display text only; ``withdraw`` returns the pair to pending.
+        """
+        network = network_uuid(network_id)
+        if not isinstance(key, str) or len(key) != 64 or any(c not in "0123456789abcdef" for c in key):
+            raise NetworkError("invalid-input", "entity pair required")
+        if action not in ("same", "different", "aliases", "withdraw"):
+            raise NetworkError("invalid-input", "invalid review action")
+        pair = bytes.fromhex(key)
+        select = (
+            f"SELECT left_ref, right_ref, {FIELDS} FROM public.network_entity_decision "
+            "WHERE network_id=%s AND pair_key=%s"
+        )
+        with _snapshot(self.index, network) as (conn, snapshot):
+            row = conn.execute(select, (network, pair)).fetchone()
+            if row is None:
+                raise NetworkError("invalid-input", "entity pair not found in this network")
+            left_ref, right_ref, *stored = row
+            if expected != _state(
+                str(network),
+                key,
+                stored[0],
+                stored[1],
+                (stored[2], stored[3]),
+                (stored[4], stored[5]),
+            ):
+                raise NetworkError("version-changed", "entity pair changed; reload the page")
+            hits = []
+            for ref in (left_ref, right_ref):
+                hit = next(
+                    (one for one in _hits(self.index, conn, snapshot, ref) if _ref(one) == ref),
+                    None,
+                )
+                if hit is None:
+                    raise NetworkError("invalid-input", "two distinct current mentions required")
+                hits.append(hit)
+            # Lock after the source admissions, in the same order as retry registration.
+            locked = conn.execute(select + " FOR UPDATE", (network, pair)).fetchone()
+            if (
+                locked is None
+                or locked[:2] != row[:2]
+                or expected
+                != _state(
+                    str(network),
+                    key,
+                    locked[2],
+                    locked[3],
+                    (locked[4], locked[5]),
+                    (locked[6], locked[7]),
+                )
+            ):
+                raise NetworkError("version-changed", "entity pair changed; reload the page")
+            decision, source = locked[2], locked[3]
+            if action == "aliases":
+                if not all(_alias(a) for a in (left_alias, right_alias)):
+                    raise NetworkError("invalid-input", "invalid alias")
+                conn.execute(
+                    "UPDATE public.network_entity_decision SET left_alias=%s, right_alias=%s "
+                    "WHERE network_id=%s AND pair_key=%s",
+                    (left_alias, right_alias, network, pair),
+                )
+            elif action == "withdraw":
+                if (decision, source) == ("pending", "user"):
+                    raise NetworkError("invalid-input", "no verdict to withdraw")
+                conn.execute(
+                    "UPDATE public.network_entity_decision SET decision='pending', source='user' "
+                    "WHERE network_id=%s AND pair_key=%s",
+                    (network, pair),
+                )
+            else:
+                conn.execute(
+                    "UPDATE public.network_entity_decision SET decision=%s, source='user' "
+                    "WHERE network_id=%s AND pair_key=%s",
+                    (action, network, pair),
+                )
+            return _read(conn, network, pair, hits[0], hits[1], False)
 
     def withdraw(self, network_id, left, right):
         """Return an existing decision to pending on the user's behalf.
