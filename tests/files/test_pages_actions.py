@@ -398,3 +398,27 @@ def test_bad_scope_is_refused_before_compile_starts(tmp_path, monkeypatch, entry
 
         assert response.status_code == 422, response.text
         assert _git_state(library.path) == before
+
+
+def test_linked_page_and_api_share_one_pending_batch(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+
+    from test_wiki_generate import SLUG, StubNetwork, plan_reply, source_ids
+
+    from lore_library.wiki_candidates import WikiCandidates
+
+    model = CompileModel({})
+    with make_client(tmp_path, monkeypatch, model=model) as client:
+        library_id = client.post("/v1/libraries", json={"name": "attendance"}).json()["id"]
+        paths = [upload(client, library_id, "attendance.md", ATTENDANCE)]
+        model.replies = {"plan": plan_reply(paths), f"write:{SLUG}": write_reply(paths)}
+        stub = StubNetwork(source_ids(client, library_id).values(), members=["a", "b"])
+        client.app.state.network = SimpleNamespace(service=stub)
+        library = client.app.state.libraries.get(library_id)
+        page = _compile_page(client, library_id).text
+        batch = WikiCandidates(runtime_dir(tmp_path), library).pending()
+        assert batch and batch["change_id"] in page
+        assert "待审" in page and SLUG in page and "写了 1 篇" not in page
+        report = _compile_api(client, library_id, {"scope": "all"}).json()
+        assert not report["published"] and report["change_id"] == batch["change_id"]
+        assert not library.articles()
