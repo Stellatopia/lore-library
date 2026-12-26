@@ -413,6 +413,15 @@ def test_linked_page_and_api_share_one_pending_batch(tmp_path, monkeypatch):
         paths = [upload(client, library_id, "attendance.md", ATTENDANCE)]
         model.replies = {"plan": plan_reply(paths), f"write:{SLUG}": write_reply(paths)}
         stub = StubNetwork(source_ids(client, library_id).values(), members=["a", "b"])
+        stub.list_networks = lambda: [{"id": n, "name": n} for n in stub.members]
+        stub.wiki_vote_progress = lambda *args, **kwargs: {
+            "status": "pending",
+            "selected_at": dict.fromkeys(stub.members, "now"),
+            "waiting": stub.members,
+            "approved": [],
+            "reason": None,
+            "rejected_by": None,
+        }
         client.app.state.network = SimpleNamespace(service=stub)
         library = client.app.state.libraries.get(library_id)
         page = _compile_page(client, library_id).text

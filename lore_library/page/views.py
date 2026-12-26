@@ -5,9 +5,12 @@ from a library, the registry or a request is escaped.
 """
 
 import difflib
+import posixpath
+from hashlib import sha256
 from urllib.parse import quote, urlencode
 
 from lore_library import frontmatter
+from lore_library.citations import CitationError, parse_article
 from lore_library.frontmatter import FrontmatterError
 from lore_library.library_disk import RAW_TYPES
 from lore_library.network.graph import MOST_PAGE, NEIGHBOR_PAGE, NODE_PAGE
@@ -1234,7 +1237,113 @@ def index_result_page(library_id, status, duration):
     return document("索引已重建", "\n".join(parts))
 
 
-def compile_result_page(library_id, report):
+_WIKI_ACTION = {"create": "新增", "update": "更新", "remove": "建议移除"}
+
+
+def _wiki_review_url(batch, network_id, selected_at, path=None):
+    base = f"/page/networks/{quote(network_id, safe='')}" if network_id else "/page"
+    library_id = quote(batch["library_id"], safe="")
+    url = f"{base}/libraries/{library_id}/wiki-changes/{quote(batch['change_id'], safe='')}"
+    query = {key: value for key, value in (("path", path), ("selected_at", selected_at)) if value is not None}
+    return f"{url}?{urlencode(query)}" if query else url
+
+
+def _wiki_progress(progress, names):
+    states = {"pending": "待审", "approved": "全体已批准，等待发布", "rejected": "已拒绝"}
+    parts = [f"<p>未正式发布 · {states[progress['status']]}</p>", "<ul>"]
+    members = list(progress["selected_at"])
+    refused = progress["rejected_by"]
+    if refused and refused not in members:
+        members.append(refused)
+    for member in members:
+        if member == refused:
+            decision = f"已拒绝：{progress['reason']}"
+        elif member in progress["approved"]:
+            decision = "已批准"
+        elif member in progress["waiting"]:
+            decision = "待批"
+        else:
+            decision = "未投票"
+        parts.append(f"<li>{escape(names.get(member, member))}：{escape(decision)}</li>")
+    parts.append("</ul>")
+    return "".join(parts)
+
+
+def _article_version(item):
+    return sha256(item["text"].encode()).hexdigest() if item["text"] is not None else item["base_sha256"]
+
+
+def wiki_batch_section(review, network_id=None):
+    batch, progress, names = review
+    since = progress["selected_at"].get(network_id)
+    url = _wiki_review_url(batch, network_id, since)
+    parts = [
+        '<section class="wiki-batch">',
+        f"<h3>{_link('Wiki 变更批次 ' + batch['change_id'], url)}</h3>",
+        _wiki_progress(progress, names),
+        f"<details><summary>变更清单（{len(batch['items'])} 篇）</summary><ul>",
+    ]
+    for item in batch["items"]:
+        href = _wiki_review_url(batch, network_id, since, item["path"])
+        parts.append(
+            f"<li>{_WIKI_ACTION[item['action']]} · {_link(item['path'], href)}"
+            f" · 文章版本 <code>{escape(_article_version(item))}</code></li>"
+        )
+    parts.append("</ul></details>")
+    return "".join(parts) + "</section>"
+
+
+def _wiki_article_snapshot(path, text):
+    if text is None:
+        return "<p>无此版本</p>"
+    try:
+        article = parse_article(text, posixpath.dirname(path))
+    except (FrontmatterError, CitationError):
+        return f"<pre>{escape(text)}</pre>"
+    citations = "".join(
+        f"<li>{escape(c.key)} · {escape(c.path)} L{c.start_line}–{c.end_line}：{escape(c.quote)}</li>"
+        for c in article.citations
+    )
+    relations = "".join(
+        f"<li>{escape(row.get('subject', ''))} · {escape(row.get('verb', ''))} · "
+        f"{escape(row.get('object', ''))}（{escape(row.get('evidence', ''))}）</li>"
+        for row in (article.frontmatter.get("lore_relations") or [])
+        if isinstance(row, dict)
+    )
+    return (
+        f"<pre>{escape(article.body)}</pre><h4>引文</h4><ul>{citations}</ul>"
+        f"<h4>主要关系</h4><ul>{relations}</ul>"
+    )
+
+
+def wiki_review_page(review, network_id, item):
+    batch, progress, names = review
+    if item is None:
+        return document("Wiki 整批预览", wiki_batch_section(review, network_id))
+    path = item["path"]
+    return document(
+        "Wiki 文章预览",
+        "".join(
+            [
+                f"<h1>{escape(path)}</h1>",
+                _link(
+                    "返回整批", _wiki_review_url(batch, network_id, progress["selected_at"].get(network_id))
+                ),
+                f"<p>批次版本：{escape(batch['change_id'])} · {_WIKI_ACTION[item['action']]}</p>",
+                _wiki_progress(progress, names),
+                f"<h2>编译时的已发布版本</h2><code>{escape(item['base_sha256'] or '无')}</code>",
+                _wiki_article_snapshot(path, item["before"]),
+                "<h2>候选版本</h2>",
+                "<p>建议移除这篇文章</p>"
+                if item["text"] is None
+                else f"<code>{escape(_article_version(item))}</code>"
+                + _wiki_article_snapshot(path, item["text"]),
+            ]
+        ),
+    )
+
+
+def compile_result_page(library_id, report, *, review=None):
     """The result of a compile: status, counts, why an article was not accepted, elapsed time and
     whether the search index was updated."""
     library_href = f"/page/libraries/{escape(library_id)}"
@@ -1248,11 +1357,14 @@ def compile_result_page(library_id, report):
         f'<p class="compile-written">写了 {len(articles)} 篇</p>',
     ]
     if report.get("wiki_changes"):
-        if report["change_id"]:
-            parts.append(f"<p>变更批次：{escape(report['change_id'])}（未发布）</p>")
+        if review:
+            parts.append(wiki_batch_section(review))
+        elif report["change_id"]:
+            parts.append(f"<p>变更批次：{escape(report['change_id'])}（编译时未发布）</p>")
         states = {"pending": "待审", "unchanged": "无变化", "rejected": "已拒绝"}
+        listed = [c for c in report["wiki_changes"] if not review or c["status"] == "unchanged"]
         parts.append('<ul class="wiki-changes">')
-        for change in report["wiki_changes"]:
+        for change in listed:
             action = "建议移除" if change["action"] == "remove" else ""
             parts.append(f"<li>{escape(change['slug'])}：{action}{states[change['status']]}</li>")
         parts.append("</ul>")
@@ -1817,6 +1929,7 @@ def network_page(
     status,
     *,
     approved=(),
+    wiki_reviews=(),
     index_error=None,
     upload_feedback=None,
     remove_feedback=None,
@@ -1968,6 +2081,7 @@ def network_page(
             '<span id="network-rebuild-waiting" class="waiting"></span>\n'
             "</form>"
         )
+    batches = "".join(wiki_batch_section(review, network_id) for review in wiki_reviews)
     content = (
         f"<h1>知识网：{escape(network['name'])}</h1>\n"
         f'<p class="network-id">编号：{escape(network_id)}</p>\n'
@@ -1979,6 +2093,7 @@ def network_page(
         f"{_network_upload_section(base, upload_feedback)}\n"
         f"{_network_removed_section(base, remove_feedback)}\n"
         f"{pending_section}\n"
+        f"{batches}\n"
         f"{approved_section}\n"
         '<section class="network-index">\n<h2>索引更新</h2>\n'
         f"{_network_index_summary(status, index_error)}\n{rebuild}\n</section>"
