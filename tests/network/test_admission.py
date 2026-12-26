@@ -2392,3 +2392,80 @@ def test_reject_page_takes_the_reason_from_the_form(files, network_db):
     saved = service.source_rejection(library, original["id"])
     assert saved["reason"] == "页面拒绝的原因" and saved["network_id"] == a
     assert service.list_pending(a) == []
+
+
+def test_new_member_joins_only_open_approval_rounds(files, network_db):
+    service, (a, b), source = shared_submission(files, network_db)
+    library, source_id, version = source
+    a_vote = service.approve(a, *source)
+    released = uploaded(files, library, "released.md", b"Previously released sample.")
+    released_key = (library, released["id"], released["version"])
+    service.approve(a, *released_key)
+    service.approve(b, *released_key)
+    denied = uploaded(files, library, "refused.md", b"Retain the refused original.")
+    rejection = service.reject(b, library, denied["id"], denied["version"], "Synthetic rejection")
+    c = service.create_network("joining-in-progress")["id"]
+    selected = service.select_library(c, library)
+    assert {m["source_id"]: m["status"] for m in selected["added"]} == {
+        source_id: "pending",
+        released["id"]: "approved",
+        denied["id"]: "rejected",
+    }
+    assert service.locate(a, library, source_id=source_id) == a_vote
+    assert [m["source_id"] for m in service.list_pending(b)] == [source_id]
+    assert [m["source_id"] for m in service.list_pending(c)] == [source_id]
+    assert service.source_approval(*released_key) == {"effective": True, "network_ids": sorted([a, b, c])}
+    assert service.source_rejection(library, denied["id"]) == rejection
+    assert files.app.state.libraries.get(library).source(denied["id"]) == b"Retain the refused original."
+    assert service.approve_with_result(b, *source)["activated_network_ids"] == []
+    assert not service.source_approval(library, source_id, version)["effective"]
+    assert service.select_library(c, library)["added"] == []
+    assert service.locate(c, library, source_id=source_id)["status"] == "pending"
+    assert service.approve_with_result(c, *source)["activated_network_ids"] == sorted([a, b, c])
+    assert service.select_library(c, library)["added"] == []
+    assert service.approve_with_result(c, *source)["activated_network_ids"] == []
+
+
+def test_failed_member_backfill_rolls_back_membership_and_preserves_votes(files, network_db):
+    service, (a, b), source = shared_submission(files, network_db)
+    first_vote = service.approve(a, *source)
+    c = service.create_network("retry-joining")["id"]
+    with network_db.admin_connect() as conn:
+        conn.execute("""CREATE FUNCTION refuse_backfill() RETURNS trigger LANGUAGE plpgsql AS $$
+            BEGIN RAISE EXCEPTION 'refuse backfill'; END $$""")
+        conn.execute("""CREATE CONSTRAINT TRIGGER refuse_backfill AFTER INSERT ON network_source
+            DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION refuse_backfill()""")
+    with pytest.raises(psycopg.errors.RaiseException, match="refuse backfill"):
+        service.select_library(c, source[0])
+    assert service.list_libraries(c) == []
+    assert service.list_mappings(c) == []
+    assert service.locate(a, source[0], source_id=source[1]) == first_vote
+    assert [m["source_id"] for m in service.list_pending(b)] == [source[1]]
+    with network_db.admin_connect() as conn:
+        conn.execute("DROP TRIGGER refuse_backfill ON network_source")
+    assert [row["status"] for row in service.select_library(c, source[0])["added"]] == ["pending"]
+    assert not service.approve_with_result(b, *source)["effective"]
+    assert service.approve_with_result(c, *source)["activated_network_ids"] == sorted([a, b, c])
+
+
+def test_reselect_recovers_preexisting_unvoted_initial_grant(files, network_db):
+    service, (a, b), source = shared_submission(files, network_db)
+    service.approve(a, *source)
+    c = service.create_network("legacy-initial-grant")["id"]
+    service.select_library(c, source[0])
+    # Prior to #478 first selection inserted status=approved and left explicit_vote false.
+    with network_db.admin_connect() as conn:
+        assert conn.execute(
+            "UPDATE network_source SET status='approved' WHERE network_id=%s "
+            "AND library_id=%s AND source_id=%s AND NOT explicit_vote RETURNING version",
+            (c, *source[:2]),
+        ).fetchone() == (source[2],)
+    assert not service.list_pending(c)
+    assert not service.source_approval(*source)["effective"]
+    assert service.select_library(c, source[0])["added"] == []
+    assert [m["source_id"] for m in service.list_pending(c)] == [source[1]]
+    explicit = service.approve(c, *source)
+    assert not service.source_approval(*source)["effective"]
+    assert service.select_library(c, source[0])["added"] == []
+    assert service.locate(c, source[0], source_id=source[1]) == explicit
+    assert service.approve_with_result(b, *source)["activated_network_ids"] == sorted([a, b, c])

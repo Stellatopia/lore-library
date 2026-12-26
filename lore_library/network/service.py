@@ -243,9 +243,8 @@ class NetworkService:
     def select_library(self, network_id, library_id):
         """Select a library into the network and read its sources.
 
-        The first selection records the membership and adds the current sources the library has
-        now as ``approved``. Selecting the library again adds only sources that appeared since as
-        ``pending``; it never changes a status or duplicates a mapping.
+        First selection admits ordinary existing sources and released snapshots. A new member
+        joins an open approval round with a pending vote. Repeating selection preserves decisions.
         """
         network = _network_uuid(network_id)
         library_id = _library_id(library_id)
@@ -272,18 +271,40 @@ class NetworkService:
                     "WHERE network_id = %s AND library_id = %s",
                     (network, library_id),
                 ).fetchone()[0]
-            marked = set()
-            if first:
-                marked = {
-                    row[0]
-                    for row in conn.execute(
-                        "SELECT source_id FROM public.network_source_pending WHERE library_id = %s",
-                        (library_id,),
-                    ).fetchall()
-                }
+            marked = {
+                row[0]
+                for row in conn.execute(
+                    "SELECT source_id FROM public.network_source_pending WHERE library_id = %s",
+                    (library_id,),
+                )
+            }
+            # A pre-0006 database has first-selection grants but no approval receipts yet.
+            rounds = {}
+            if conn.execute("SELECT to_regclass('public.network_source_activation')").fetchone()[0]:
+                for source_id, version, snapshot in conn.execute(
+                    "SELECT source_id, version, snapshot FROM public.network_source_activation "
+                    "WHERE library_id = %s",
+                    (library_id,),
+                ):
+                    rounds.setdefault(source_id, {})[version] = snapshot
+                if not first:
+                    # Previous releases could record first selection as approved without a vote.
+                    # Restore that member's outstanding task without altering any explicit decision.
+                    conn.execute(
+                        "UPDATE public.network_source s SET status = 'pending' "
+                        "FROM public.network_source_activation a WHERE s.network_id = %s "
+                        "AND s.library_id = %s AND (s.library_id, s.source_id, s.version) = "
+                        "(a.library_id, a.source_id, a.version) AND a.snapshot IS NULL "
+                        "AND s.status = 'approved' AND NOT s.explicit_vote",
+                        (network, library_id),
+                    )
             added = []
             for source in sources:
-                status = "pending" if not first or source["source_id"] in marked else "approved"
+                source_id = source["source_id"]
+                released = (
+                    rounds[source_id].get(source["version"]) == source if source_id in rounds else first
+                )
+                status = "approved" if released and source_id not in marked else "pending"
                 added.extend(self._record_sources(conn, network, library_id, [source], status))
         return {
             "network_id": str(network),
