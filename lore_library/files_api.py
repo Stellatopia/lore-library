@@ -1107,14 +1107,14 @@ def get_source(
 
 async def json_body(request: Request, allowed: set[str], required: set[str]):
     """The JSON object of the body: every field of ``required`` there, none outside ``allowed``.
-    Not JSON, not an object, a field missing or one the route does not take, is 422."""
+    Malformed JSON is 400. A non-object, missing field or unknown field is 422."""
     if request.headers.get("content-type", "").split(";", 1)[0].strip().lower() not in (
         "",
         "application/json",
     ):
         raise invalid()
     try:
-        values = json.loads((await request.body()).decode("utf-8"))
+        values = json.loads((await request.body()).decode("utf-8"), parse_constant=reject_constant)
     except (ValueError, UnicodeDecodeError):
         raise Problem("malformed-json") from None
     if not isinstance(values, dict) or not required <= set(values) or set(values) - allowed:
@@ -1480,7 +1480,14 @@ def register(app):
     """Hang on ``app`` what is common to the routes of ``files``, then one router per capability.
     The routes of the ``postgres`` storage are not hung here: the knowledge pipeline and ``/runtime``
     join when their Issues do."""
+    from psycopg import Error as DatabaseError
+
+    from lore_library.network.api import database_problem, network_problem, networks_router
+    from lore_library.network.service import NetworkError
+
     app.add_exception_handler(LibraryError, library_problem)
+    app.add_exception_handler(NetworkError, network_problem)
+    app.add_exception_handler(DatabaseError, database_problem)
     app.include_router(libraries)
     app.include_router(sources)
     from lore_library.files_ask import ask_router  # the ask hangs here, one line
@@ -1501,6 +1508,7 @@ def register(app):
     from lore_library.files_versions import versions_router  # the versions of a source, one line
 
     app.include_router(versions_router)
+    app.include_router(networks_router)
     from lore_library.page.routes import register as register_pages  # the pages (LL-L10a-1)
 
     register_pages(app)

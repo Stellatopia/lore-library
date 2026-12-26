@@ -8,7 +8,6 @@ shown. Nothing here writes a library file.
 """
 
 import json
-import os
 import posixpath
 import re
 import time
@@ -70,7 +69,7 @@ from lore_library.library_disk import ARTICLE_CATEGORIES, RAW_TYPES, valid_name
 from lore_library.library_git import LibraryError
 from lore_library.network import graph as network_graph
 from lore_library.network.lightrag import LightRAGError
-from lore_library.network.page_runtime import NetworkRuntime
+from lore_library.network.page_runtime import NETWORK_DATABASE_VARIABLE, network_runtime
 from lore_library.network.query import NetworkQueryService
 from lore_library.network.service import NetworkError
 from lore_library.page import home_scope, render, views
@@ -1569,35 +1568,6 @@ async def revision_view(
 
 
 # -- knowledge networks (issue #359) ------------------------------------------------------
-
-NETWORK_DATABASE_VARIABLE = "LORE_LIBRARY_NETWORK_DATABASE_URL"
-
-
-def network_runtime(request):
-    """The network services of this app: the one a test put on the state, else the environment's."""
-    state = request.app.state
-    runtime = getattr(state, "network", None)
-    if runtime is not None:
-        return runtime
-    conninfo = os.environ.get(NETWORK_DATABASE_VARIABLE, "").strip()
-    if not conninfo:
-        return None
-    from lore_library.network.lightrag import LightRAGClient
-    from lore_library.network.rebuild import NetworkIndexService
-    from lore_library.network.service import NetworkService
-
-    service = NetworkService(conninfo, state.libraries)
-    index = None
-    error = None
-    try:
-        client = LightRAGClient.from_env()
-    except LightRAGError as failure:
-        error = str(failure)
-    else:
-        index = NetworkIndexService(conninfo, state.libraries, client)
-    runtime = NetworkRuntime(service, index, error)
-    state.network = runtime
-    return runtime
 
 
 def network_unavailable():

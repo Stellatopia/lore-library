@@ -26,6 +26,7 @@ from lore_library.app import create_app
 from lore_library.config import FILES
 from lore_library.files_api import served_contract
 from lore_library.knowledge.llm import ModelError
+from lore_library.network.page_runtime import NetworkRuntime
 
 CONTRACTS = pathlib.Path(__file__).resolve().parents[2] / "specs/contracts/files"
 DOCUMENTS = [
@@ -196,6 +197,29 @@ def test_every_operation_answers_the_fields_its_contract_declares(tmp_path, monk
         library = call("createLibrary", "POST", "/v1/libraries", json={"name": "attendance"})
         library_id = library["id"]
         call("listLibraries", "GET", "/v1/libraries")
+
+        # The files service fixture forbids PostgreSQL connections; the real network storage is
+        # exercised in tests/network/test_api.py, and this holds the network answers to their schema.
+        class Networks:
+            network = {
+                "id": "95c4f9df-1fbe-49d9-8275-f330287cc956",
+                "name": "attendance",
+                "created_at": "2026-12-22T01:02:03.000000Z",
+            }
+
+            def create_network(self, name):
+                return dict(self.network)
+
+            def list_networks(self):
+                return [dict(self.network)]
+
+            def get_network(self, network_id):
+                return dict(self.network)
+
+        client.app.state.network = NetworkRuntime(Networks(), None)
+        network = call("createNetwork", "POST", "/v1/networks", json={"name": "attendance"})
+        call("listNetworks", "GET", "/v1/networks")
+        call("getNetwork", "GET", f"/v1/networks/{network['id']}")
         from test_library_hub_adopt import wiki  # noqa: PLC0415 - the llm-wiki layout helper
 
         wiki(client.app.state.hub.path, "adopted")
