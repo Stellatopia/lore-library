@@ -5,6 +5,7 @@ No real model is called: one object answers per ``label``, as the design asks th
 
 import json
 from contextlib import contextmanager
+from types import SimpleNamespace
 
 import pytest
 from fake_llm import FakeLlmServer, say
@@ -2868,3 +2869,148 @@ def test_a_plan_that_is_an_empty_object_reports_the_missing_fields_and_one_call(
     for field in ("articles", "drop", "not_covered"):
         assert field in report["failure_detail"]
     assert "两次" not in report["failure_detail"]
+
+
+# -- a source the knowledge network holds back stays out of the compile (#557) ----------------
+
+
+class StubNetwork:
+    """A network service that says per source whether it is effective, as the test scripts it."""
+
+    def __init__(self, effective=()):
+        self.effective = set(effective)
+
+    def source_approval(self, library_id, source_id, version):
+        return {"effective": source_id in self.effective, "network_ids": []}
+
+
+def source_ids(client, library_id):
+    """The id of each raw file, by path: what the admission is asked with."""
+    return {
+        item["path"]: item["id"] for item in client.get(f"/v1/libraries/{library_id}/sources").json()["items"]
+    }
+
+
+def compile_effective(client, library_id, model, stub, paths):
+    """A compile with the admission holding back every source not in ``stub.effective``."""
+    client.app.state.network = SimpleNamespace(service=stub)
+    model.replies = {
+        "plan": plan_reply(paths),
+        f"write:{SLUG}": write_reply(paths),
+    }
+    return generate(client, library_id).json()
+
+
+def test_a_pending_source_stays_out_of_the_model_input_and_the_article(compiled):
+    client, library_id, model, paths = compiled
+    ids = source_ids(client, library_id)
+    stub = StubNetwork({ids[paths[0]]})  # the second upload still waits for approval
+
+    report = compile_effective(client, library_id, model, stub, [paths[0]])
+
+    assert report["published"] is True
+    for prompt in model.prompts.values():
+        assert "加班需要部门负责人批准" not in prompt  # the pending text never reaches the model
+    article = client.get(f"/v1/libraries/{library_id}/wiki/{SLUG}.md").json()
+    assert all(check["path"] != paths[1] for check in article["checks"])
+    assert paths[1] not in article["frontmatter"]["sources"]
+
+
+def test_a_source_approved_later_enters_at_the_next_compile(compiled):
+    client, library_id, model, paths = compiled
+    ids = source_ids(client, library_id)
+    stub = StubNetwork({ids[paths[0]]})
+    report = compile_effective(client, library_id, model, stub, [paths[0]])
+    assert report["published"] is True
+
+    stub.effective.add(ids[paths[1]])  # every network has approved it now
+    plan = json.loads(plan_reply(paths))
+    plan["articles"][0]["action"] = "update"  # the article of the first source is updated
+    model.replies = {
+        "plan": json.dumps(plan, ensure_ascii=False),
+        f"write:{SLUG}": write_reply(paths),  # the update now covers both sources
+    }
+    report = generate(client, library_id).json()
+
+    assert report["published"] is True
+    article = client.get(f"/v1/libraries/{library_id}/wiki/{SLUG}.md").json()
+    assert [check["path"] for check in article["checks"]] == list(paths)
+
+
+def test_a_citation_of_a_pending_source_is_repaired_away(compiled):
+    client, library_id, model, paths = compiled
+    ids = source_ids(client, library_id)
+    stub = StubNetwork({ids[paths[0]]})
+    client.app.state.network = SimpleNamespace(service=stub)
+    model.replies = {
+        "plan": plan_reply([paths[0]]),
+        f"write:{SLUG}": write_reply(paths),  # the model cites the pending source all the same
+        f"write:{SLUG}:repair": write_reply([paths[0]]),
+    }
+
+    report = generate(client, library_id).json()
+
+    assert report["published"] is True
+    assert report["articles"][0]["attempts"] == 2  # one refused write and the repair that passed
+    assert model.labels == ["plan", f"write:{SLUG}", f"write:{SLUG}:repair"]
+    article = client.get(f"/v1/libraries/{library_id}/wiki/{SLUG}.md").json()
+    assert all(check["path"] != paths[1] for check in article["checks"])
+
+
+def test_revoking_a_source_rewrites_the_article_and_the_relations_without_it(compiled):
+    """An article citing a source the admission holds back is stale: the next compile rewrites it
+    without the citation, and the relations file keeps no row of the held-back source (#557)."""
+    client, library_id, model, paths = compiled
+    ids = source_ids(client, library_id)
+    stub = StubNetwork({ids[paths[0]], ids[paths[1]]})
+    report = compile_effective(client, library_id, model, stub, paths)
+    assert report["published"] is True
+    library = client.app.state.libraries.get(library_id)
+    rows = [
+        json.loads(line)
+        for line in library.read_bytes("lore/relations.jsonl").decode("utf-8").split("\n")
+        if line
+    ]
+    assert [row["path"] for row in rows if row["kind"] == "article-cites-source"] == list(paths)
+
+    stub.effective.discard(ids[paths[1]])  # the approval is undone
+    plan = json.loads(plan_reply(paths))
+    plan["articles"][0]["action"] = "update"
+    plan["articles"][0]["sources"] = [paths[0]]  # the plan only sees the effective source
+    model.replies = {
+        "plan": json.dumps(plan, ensure_ascii=False),
+        f"write:{SLUG}": write_reply([paths[0]]),
+    }
+    report = generate(client, library_id).json()
+
+    assert report["published"] is True
+    assert report["survey"]["stale"] == 1  # the article citing the held-back source is forced
+    article = client.get(f"/v1/libraries/{library_id}/wiki/{SLUG}.md").json()
+    assert all(check["path"] != paths[1] for check in article["checks"])
+    assert paths[1] not in article["frontmatter"]["sources"]
+    rows = [
+        json.loads(line)
+        for line in library.read_bytes("lore/relations.jsonl").decode("utf-8").split("\n")
+        if line
+    ]
+    assert rows
+    assert all(row.get("path") != paths[1] for row in rows)
+
+
+def test_a_source_that_loses_approval_while_compiling_is_not_published(compiled):
+    client, library_id, model, paths = compiled
+    ids = source_ids(client, library_id)
+    stub = StubNetwork({ids[paths[0]], ids[paths[1]]})
+    client.app.state.network = SimpleNamespace(service=stub)
+
+    def revoke():
+        stub.effective.discard(ids[paths[1]])  # the approval is undone while the model runs
+
+    model.replies = {"plan": plan_reply(paths), f"write:{SLUG}": write_reply(paths)}
+    model.hand = {f"write:{SLUG}": revoke}
+
+    report = generate(client, library_id).json()
+
+    assert report["published"] is False
+    assert {"slug": SLUG, "code": "source-not-effective", "path": paths[1]} in report["skipped"]
+    assert report["status"] == "failed"  # nothing else was planned, so nothing is published

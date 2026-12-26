@@ -6,17 +6,22 @@ No real model is called; the fixture and the scripted replies come from ``test_w
 """
 
 import json
+from types import SimpleNamespace
 
 from test_wiki_generate import (  # noqa: F401 - the fixture
     SLUG,
+    StubNetwork,
     compiled,
+    generate,
     one_article_reply,
     plan_reply,
+    source_ids,
     write_reply,
 )
 
 from files.files_tools import service  # noqa: F401 - the fixture of the tests, imported for pytest
 from lore_library import frontmatter
+from lore_library.files_compile import _without_blocked_rows
 from lore_library.files_relations import canonical_name, relations_bytes, relations_of
 
 RELATION = {
@@ -395,3 +400,57 @@ def test_relations_of_skips_the_relation_whose_evidence_is_not_text():
 
     assert [relation["subject"] for relation in relations] == ["考勤制度"]
     assert relations[0]["evidence"] == ["k1", "k2"]
+
+
+def test_a_relation_whose_evidence_is_held_back_is_repaired_away(compiled):
+    """A relation that only a pending source supports does not survive the compile (#557): the
+    article is repaired to keep the relation that its effective sources back."""
+    client, library_id, model, paths = compiled
+    ids = source_ids(client, library_id)
+    stub = StubNetwork({ids[paths[0]]})
+    client.app.state.network = SimpleNamespace(service=stub)
+    kept = reply_with_relations([paths[0]], [RELATION])
+    model.replies = {
+        "plan": plan_reply([paths[0]]),
+        # the first reply ties the relation to the citation of the pending source
+        f"write:{SLUG}": reply_with_relations(paths, [{**RELATION, "evidence": ["k1", "k2"]}]),
+        f"write:{SLUG}:repair": kept,
+    }
+
+    report = generate(client, library_id).json()
+
+    assert report["published"] is True
+    library = client.app.state.libraries.get(library_id)
+    rows = rows_of(library)
+    assert rows
+    assert all(entry["path"] != paths[1] for row in rows for entry in row.get("evidence", []))
+    assert all(row.get("path") != paths[1] for row in rows)
+
+
+def test_the_rows_of_a_held_back_source_are_taken_out_of_the_file():
+    """The rebuild reads the whole library, so the file is cleaned of the rows that name a source
+    the compile may not publish: a supersede row of a pending raw file, or the citation of an
+    article this compile did not touch (#557)."""
+    pending, kept_path = "raw/notes/pending.md", "raw/notes/kept.md"
+    rows = [
+        {"kind": "article-cites-source", "article": "wiki/a/a.md", "n": 0, "path": pending},
+        {"kind": "article-cites-source", "article": "wiki/a/a.md", "n": 1, "path": kept_path},
+        {"kind": "source-supersedes", "path": pending, "supersedes": "old", "source_status": "current"},
+        {
+            "kind": "concept-relation",
+            "article": "wiki/a/a.md",
+            "n": 0,
+            "verb": "applies-to",
+            "evidence": [
+                {"key": "k1", "path": pending},
+                {"key": "k2", "path": kept_path},
+            ],
+        },
+    ]
+    data = ("\n".join(json.dumps(row) for row in rows) + "\n").encode("utf-8")
+
+    cleaned = _without_blocked_rows(data, {pending})
+    hold = [json.loads(line) for line in cleaned.decode("utf-8").split("\n") if line]
+
+    assert [row["kind"] for row in hold] == ["article-cites-source"]
+    # the relation loses its row with its pending evidence: it is not rebuilt from a partial basis
