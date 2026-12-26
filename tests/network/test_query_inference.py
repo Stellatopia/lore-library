@@ -44,6 +44,11 @@ LIMITS = {"expansion_budget": 200, "result_budget": 40}
 QUESTION = "仅用于检索的合成问题"
 
 
+def fixed_revision(net, build):
+    """Only for a synthetic decision set that stays fixed throughout the query."""
+    return 0
+
+
 @pytest.fixture
 def comparison(tmp_path, monkeypatch, network_db, fake_lightrag):
     network_db.migrate()
@@ -103,6 +108,8 @@ def comparison(tmp_path, monkeypatch, network_db, fake_lightrag):
             if {left["name"], right["name"]} == {LEFT, RIGHT}:
                 return "unjudged"
             return STATES.get(right["name"], "pending")
+
+        decision.revision = fixed_revision
 
         def run(**kwargs):
             options = {**LIMITS, "max_hops": 2, "decision_for": decision, **kwargs}
@@ -199,6 +206,7 @@ def test_recheck_pending_before_dispatch(comparison, keep_other):
                 return "unjudged"
         return "different"
 
+    decide.revision = lambda *_: int(pending)
     service.model.complete.return_value = reply([])
     result = run(decision_for=decide)
     assert pending and result["pairs"] == []
@@ -279,6 +287,7 @@ def test_budgets_include_candidate_checks_and_the_full_single_request(comparison
     def available(*args):
         return "unjudged"
 
+    available.revision = fixed_revision
     wide = run(decision_for=available)
     request = service.model.complete.call_args.args[0]
     assert wide["requested_pairs"] == len(json.loads(request.prompt)) == LIMITS["result_budget"]
@@ -302,6 +311,7 @@ def test_budgets_include_candidate_checks_and_the_full_single_request(comparison
     def only_left(net, build, a, b):
         return "unjudged" if a["name"] == LEFT else "pending"
 
+    only_left.revision = fixed_revision
     assert run(decision_for=only_left)["pairs"] == []
 
 
@@ -319,6 +329,7 @@ def test_recheck_decisions_and_admission_after_model(comparison, monkeypatch):
         pending = True
         return reply([same(json.loads(request.prompt)[0])])
 
+    decide.revision = lambda *_: int(pending)
     service.model.complete.side_effect = change
     assert not run(decision_for=decide)["pairs"]
     assert run(decision_for=decide)["model_calls"] == 0
@@ -348,6 +359,7 @@ def test_library_drift_during_decision_lookup_stops_before_model(comparison, mon
             changed = True
         return "unjudged"
 
+    drift.revision = fixed_revision
     with monkeypatch.context() as patch:
         with pytest.raises(NetworkError, match="index-changed"):
             run(decision_for=drift)
@@ -371,6 +383,7 @@ def test_earlier_pair_changes_during_last_check(comparison, keep_last):
             return "unjudged" if visits == 1 or keep_last else "pending"
         return "different"
 
+    decide.revision = lambda *_: int(visits >= 2)
     service.model.complete.side_effect = lambda req: reply([same(p) for p in json.loads(req.prompt)])
     result = run(decision_for=decide)
     assert visits >= 2
@@ -434,7 +447,59 @@ def test_admission_changed_during_final_pair_read_stops_dispatch(comparison, mon
             return "unjudged"
         return "unjudged" if pair == (LEFT, RIGHT) else "different"
 
+    decide.revision = fixed_revision
     service.model.complete.return_value = reply([])
     with pytest.raises(NetworkError, match="index-changed"):
         run(decision_for=decide)
     service.model.complete.assert_not_called()
+
+
+def test_no_dispatch_on_unverifiable_decision_revision(comparison):
+    service, run, _, _ = comparison
+
+    def open_pair(*args):
+        return "unjudged"
+
+    for revision in (None, Mock(return_value=None), Mock(side_effect=TimeoutError)):
+        if revision is not None:
+            open_pair.revision = revision
+        result = run(decision_for=open_pair)
+        assert result["model_calls"] == result["requested_pairs"] == 0
+        assert result["pairs"] == []
+    service.model.complete.assert_not_called()
+
+
+@pytest.mark.parametrize("blocked", [RIGHT, "甲院"])
+def test_revision_covers_both_pairs_through_final_admission(comparison, monkeypatch, blocked):
+    service, run, _, _ = comparison
+    build = service._build
+    visits = 0
+    pending = False
+
+    def decide(net, generation, left, right):
+        nonlocal visits
+        if left["name"] != LEFT or right["name"] not in (RIGHT, "甲院"):
+            return "different"
+        if right["name"] == "甲院":
+            visits += 1
+        return "pending" if pending and right["name"] == blocked else "unjudged"
+
+    def last_check(net):
+        nonlocal pending
+        if visits == 2:
+            pending = True  # Both decisions were read before this source check.
+        return build(net)
+
+    def capture(request):
+        assert pending
+        (row,) = json.loads(request.prompt)
+        assert blocked not in request.prompt
+        assert row["right"]["mention"] == ("甲院" if blocked == RIGHT else RIGHT)
+        return reply([same(row)])
+
+    decide.revision = lambda *_: int(pending)
+    monkeypatch.setattr(service, "_build", last_check)
+    service.model.complete.side_effect = capture
+    result = run(decision_for=decide)
+    assert result["requested_pairs"] == result["model_calls"] == len(result["pairs"]) == 1
+    service.model.complete.assert_called_once()

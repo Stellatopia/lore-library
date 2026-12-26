@@ -65,31 +65,30 @@ def _confirmed(text, requested):
             yield key, answer
 
 
-def _dispatch_keys(batch, allowed, decision_for, build):
-    """Filter the bounded batch without adding candidates or refilling removed rows."""
+def _dispatch_keys(batch, allowed, decision_for, build, current):
+    """Only a stable decision revision can authorize a batch, even for one-way changes."""
     revision = getattr(decision_for, "revision", None)
-    if revision is None:
-        # For one-way decisions, bracket the last lookup with reads of each earlier pair.
-        # Every survivor was unjudged at that common point, including across a slow last read.
-        last = next(reversed(batch))
-        eligible = [key for key in batch if allowed(*key)]
-        return {key for key in reversed(eligible) if key == last or allowed(*key)}
+    if not callable(revision):
+        return set()
 
-    # A mutable reader must cover the whole network/build with one monotonic revision.
-    # Retry a torn read once, then withhold the batch on continued churn or read failure.
-    scope = build["network_id"], build["build_id"]
-    try:
-        before = revision(*scope)
-        for _ in range(2):
-            if before is None:
-                break
-            eligible = {key for key in batch if allowed(*key)}
-            after = revision(*scope)
-            if before == after:
-                return eligible
-            before = after
-    except (NetworkError, TimeoutError):
-        pass
+    def version():
+        try:
+            value = revision(build["network_id"], build["build_id"])
+        except (NetworkError, TimeoutError):
+            return None
+        return value if type(value) is int and value >= 0 else None
+
+    before = version()
+    for _ in range(2):
+        if before is None:
+            break
+        eligible = {key for key in batch if allowed(*key)}
+        # A pair read can wait on admission, and a decision can change during that final check.
+        current()
+        after = version()
+        if before == after:
+            return eligible
+        before = after
     return set()
 
 
@@ -164,9 +163,7 @@ def compare_pairs(
     if not batch:
         return result
     current()
-    eligible = _dispatch_keys(batch, allowed, decision_for, build)
-    # A decision lookup can itself wait while a source loses admission.
-    current()
+    eligible = _dispatch_keys(batch, allowed, decision_for, build, current)
     # Only the pairs actually sent can authorize a reply.
     requested, rows = {}, []
     for (a, b), (pair, encoded) in batch.items():
