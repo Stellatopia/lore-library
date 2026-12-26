@@ -8,7 +8,6 @@ shown. Nothing here writes a library file.
 """
 
 import json
-import os
 import posixpath
 import re
 import time
@@ -74,7 +73,7 @@ from lore_library.library_disk import ARTICLE_CATEGORIES, RAW_TYPES, valid_name
 from lore_library.library_git import LibraryError
 from lore_library.network import graph as network_graph
 from lore_library.network.lightrag import LightRAGError
-from lore_library.network.page_runtime import NetworkRuntime
+from lore_library.network.page_runtime import NETWORK_DATABASE_VARIABLE, network_runtime
 from lore_library.network.query import NetworkQueryService
 from lore_library.network.service import NetworkError
 from lore_library.page import home_scope, render, views
@@ -1612,35 +1611,6 @@ async def revision_view(
 
 # -- knowledge networks (issue #359) ------------------------------------------------------
 
-NETWORK_DATABASE_VARIABLE = "LORE_LIBRARY_NETWORK_DATABASE_URL"
-
-
-def network_runtime(request):
-    """The network services of this app: the one a test put on the state, else the environment's."""
-    state = request.app.state
-    runtime = getattr(state, "network", None)
-    if runtime is not None:
-        return runtime
-    conninfo = os.environ.get(NETWORK_DATABASE_VARIABLE, "").strip()
-    if not conninfo:
-        return None
-    from lore_library.network.lightrag import LightRAGClient
-    from lore_library.network.rebuild import NetworkIndexService
-    from lore_library.network.service import NetworkService
-
-    service = NetworkService(conninfo, state.libraries)
-    index = None
-    error = None
-    try:
-        client = LightRAGClient.from_env()
-    except LightRAGError as failure:
-        error = str(failure)
-    else:
-        index = NetworkIndexService(conninfo, state.libraries, client)
-    runtime = NetworkRuntime(service, index, error)
-    state.network = runtime
-    return runtime
-
 
 def network_unavailable():
     return html(
@@ -1680,11 +1650,11 @@ def network_page_data(runtime, hub, network_id):
         "documents": [],
     }
     status = runtime.index.status(network_id) if runtime.index is not None else empty_status
-    updates = runtime.update_states(runtime.service.voted_mappings(network_id), status)
+    updates = runtime.update_states(runtime.service.voted_mappings(network_id, include_selected=True), status)
     errors = {
-        (doc["library_id"], doc["source_id"], doc["path"], doc["content_sha256"]): doc["error"]
+        (doc["library_id"], doc["source_id"], doc["path"], doc["content_sha256"]): reason
         for doc in status["documents"]
-        if doc["kind"] == "raw" and not doc["deleted_at"] and doc["error"]
+        if doc["kind"] == "raw" and not doc["deleted_at"] and (reason := doc["error"] or doc["cleanup_error"])
     }
     for mapping in mappings:
         key = (mapping["library_id"], mapping["source_id"])
@@ -1957,8 +1927,14 @@ async def network_select_library_page(request: Request, network_id: str):
     if runtime is None:
         return network_unavailable()
     form = await form_text(request)
-    await run_in_threadpool(runtime.service.select_library, network_id, form.get("library_id") or "")
-    return RedirectResponse(f"/page/networks/{network_id}", status_code=303)
+    selection = await run_in_threadpool(
+        runtime.service.select_library, network_id, form.get("library_id") or ""
+    )
+    approved = [mapping for mapping in selection["added"] if mapping["status"] == "approved"]
+    task = None
+    if selection["first"] and approved and runtime.index is not None:
+        task = BackgroundTask(runtime.index.update_selected, approved)
+    return RedirectResponse(f"/page/networks/{network_id}", status_code=303, background=task)
 
 
 @pages.post("/page/networks/{network_id}/refresh")

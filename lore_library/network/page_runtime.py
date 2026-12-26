@@ -1,7 +1,9 @@
 """The network services the knowledge-network pages use (issue #359)."""
 
+import os
 from dataclasses import dataclass
 
+from lore_library.network.lightrag import LightRAGClient, LightRAGError
 from lore_library.network.rebuild import NetworkIndexService
 from lore_library.network.service import NetworkError, NetworkService
 
@@ -19,7 +21,9 @@ class NetworkRuntime:
             self.index.update_activated(result)
 
     def retry_update(self, network_id, library_id, source_id, version):
-        rows = self.service.voted_mappings(network_id, library_id=library_id, source_id=source_id)
+        rows = self.service.voted_mappings(
+            network_id, library_id=library_id, source_id=source_id, include_selected=True
+        )
         if not rows or not rows[0]["released"] or rows[0]["version"] != version:
             raise NetworkError("source-not-approved", source_id)
         status = self.index.status(network_id)
@@ -49,6 +53,8 @@ class NetworkRuntime:
                 or doc["path"] != mapping["path"]
             ):
                 state = "waiting"
+            elif doc.get("cleanup_error"):
+                state = "failed"
             elif doc["status"] == "processed" and status["state"] == "ready":
                 state = "indexed"
             elif doc["status"] == "failed" or doc["error"]:
@@ -57,3 +63,29 @@ class NetworkRuntime:
                 state = "processing"
             states[key] = state
         return states
+
+
+NETWORK_DATABASE_VARIABLE = "LORE_LIBRARY_NETWORK_DATABASE_URL"
+
+
+def network_runtime(request):
+    """The network services of this app: the one a test put on the state, else the environment's."""
+    state = request.app.state
+    runtime = getattr(state, "network", None)
+    if runtime is not None:
+        return runtime
+    conninfo = os.environ.get(NETWORK_DATABASE_VARIABLE, "").strip()
+    if not conninfo:
+        return None
+    service = NetworkService(conninfo, state.libraries)
+    index = None
+    error = None
+    try:
+        client = LightRAGClient.from_env()
+    except LightRAGError as failure:
+        error = str(failure)
+    else:
+        index = NetworkIndexService(conninfo, state.libraries, client)
+    runtime = NetworkRuntime(service, index, error)
+    state.network = runtime
+    return runtime

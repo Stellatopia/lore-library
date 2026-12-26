@@ -245,12 +245,13 @@ def test_network_page_builds_selects_approves_rebuilds_and_a_new_client_reads_th
         "0007_network_index_cleanup",
         "0008_network_source_rejection",
         "0009_incremental_submission",
+        "0011_reinstated_admission",
     ]
     fake = FakeLightRAG().start()
     root, runtime = tmp_path / "libraries", tmp_path / "runtime"
     try:
         with files_service(root, runtime) as client:
-            service, _index = attach_network(client, network_db, fake)
+            service, index = attach_network(client, network_db, fake)
             library_a = create_library(client, "personal-a", "个人库甲")
             library_b = create_library(client, "personal-b", "个人库乙")
             first_a = upload(client, library_a["id"], "alpha.md", "# Alpha\n\nalpha-token-one is here.\n")
@@ -290,12 +291,16 @@ def test_network_page_builds_selects_approves_rebuilds_and_a_new_client_reads_th
                 first_b["id"],
             }
 
-            # Rebuild the first time with the page form.
+            # Both libraries already share the automatically created first generation.
+            assert index.status(network_id)["generation"] == 1
+            assert len(fake.docs) == 2
+            # The explicit form creates the next generation.
             action, _form = form_of(page.text, f"/page/networks/{network_id}/rebuild")
             rebuilt = post(client, action, follow_redirects=False)
             assert rebuilt.status_code == 303, rebuilt.text
             page = client.get(network_url)
             assert "索引已就绪" in page.text
+            assert index.status(network_id)["generation"] == 2
             assert len(fake.docs) == 2
 
             # A later source in a selected library stays pending until approved in the page.
@@ -400,7 +405,7 @@ def test_network_page_builds_selects_approves_rebuilds_and_a_new_client_reads_th
                 first_b["id"],
                 second_a["id"],
             }
-            assert index.status(network_id)["generation"] == 3
+            assert index.status(network_id)["generation"] == 4
             graph = client.get(f"{network_url}/graph")
             assert "gamma-token-two" in graph.text and "alpha-token-one" in graph.text
     finally:
@@ -421,6 +426,7 @@ def test_graph_page_limits_expands_links_back_and_distinguishes_the_states(tmp_p
         "0007_network_index_cleanup",
         "0008_network_source_rejection",
         "0009_incremental_submission",
+        "0011_reinstated_admission",
     ]
     fake = FakeLightRAG().start()
     root, runtime = tmp_path / "libraries", tmp_path / "runtime"
@@ -698,6 +704,7 @@ def test_network_pages_refuse_bad_input_and_cross_origin_requests(tmp_path, netw
         "0007_network_index_cleanup",
         "0008_network_source_rejection",
         "0009_incremental_submission",
+        "0011_reinstated_admission",
     ]
     fake = FakeLightRAG().start()
     root, runtime = tmp_path / "libraries", tmp_path / "runtime"
@@ -778,6 +785,7 @@ def test_network_page_removes_ordinary_library_protects_default_and_shows_cleanu
         "0007_network_index_cleanup",
         "0008_network_source_rejection",
         "0009_incremental_submission",
+        "0011_reinstated_admission",
     ]
     fake = FakeLightRAG().start()
     root, runtime = tmp_path / "libraries", tmp_path / "runtime"
@@ -949,6 +957,7 @@ def test_graph_page_shows_entity_type_instead_of_a_repeated_node_name_label(tmp_
         "0007_network_index_cleanup",
         "0008_network_source_rejection",
         "0009_incremental_submission",
+        "0011_reinstated_admission",
     ]
     fake = FakeLightRAG().start()
     root, runtime = tmp_path / "libraries", tmp_path / "runtime"
@@ -1013,6 +1022,7 @@ def test_graph_page_joins_sep_text_and_keeps_sep_source_paths(tmp_path, network_
         "0007_network_index_cleanup",
         "0008_network_source_rejection",
         "0009_incremental_submission",
+        "0011_reinstated_admission",
     ]
     fake = FakeLightRAG().start()
     root, runtime = tmp_path / "libraries", tmp_path / "runtime"
@@ -1633,6 +1643,7 @@ def test_graph_page_real_response_hides_mixed_untrusted_segments_and_keeps_valid
         "0007_network_index_cleanup",
         "0008_network_source_rejection",
         "0009_incremental_submission",
+        "0011_reinstated_admission",
     ]
     fake = FakeLightRAG().start()
     root, runtime = tmp_path / "libraries", tmp_path / "runtime"
@@ -1890,6 +1901,7 @@ def test_graph_page_hides_expired_source_content_without_rebuild(tmp_path, netwo
         "0007_network_index_cleanup",
         "0008_network_source_rejection",
         "0009_incremental_submission",
+        "0011_reinstated_admission",
     ]
     fake = FakeLightRAG().start()
     root, runtime = tmp_path / "libraries", tmp_path / "runtime"
@@ -1987,6 +1999,301 @@ def test_graph_page_hides_expired_source_content_without_rebuild(tmp_path, netwo
         fake.close()
 
 
+def test_graph_page_hides_source_without_every_network_approval_until_both_approve(
+    tmp_path, monkeypatch, network_db
+):
+    # Issue #474: while only one of two selected networks has approved a pending source, its raw
+    # document, derived wiki and derived relations must not reach the graph. A stale build can
+    # still hold them after the second network selects the library again, so the graph verifier
+    # must re-check effectiveness. Both networks' approval of the same version restores them.
+    from test_rebuild import (
+        MIXED_PATH,
+        PENDING_NOTES,
+        PENDING_PATH,
+        WIKI_PATH,
+        add_pending_derived_content,
+        prepared_world,
+        unlink_before_479,
+    )
+
+    assert network_db.migrate() == [
+        "0001_network",
+        "0002_network_index",
+        "0003_network_default_upload",
+        "0004_network_source_pending",
+        "0005_network_source_joined_via",
+        "0006_network_source_approval",
+        "0007_network_index_cleanup",
+        "0008_network_source_rejection",
+        "0009_incremental_submission",
+        "0011_reinstated_admission",
+    ]
+    fake = FakeLightRAG().start()
+    try:
+        with prepared_world(tmp_path, monkeypatch) as world:
+            client = world.client
+            service, index = attach_network(client, network_db, fake)
+            library_id = world.libraries["a"]["id"]
+            first = service.create_network("graph-consent-a")
+            second = service.create_network("graph-consent-b")
+            for network in (first, second):
+                assert service.select_library(network["id"], library_id)["first"] is True
+
+            pending = upload(client, library_id, "pending-notes.md", PENDING_NOTES)
+            add_pending_derived_content(client, library_id, world.sources["a"]["shared-notes.md"], pending)
+            mapping = service.locate(first["id"], library_id, source_id=pending["id"])
+            assert mapping["status"] == "pending"
+            assert (
+                service.approve(first["id"], library_id, pending["id"], mapping["version"])["status"]
+                == "approved"
+            )
+            assert service.source_approval(library_id, pending["id"], mapping["version"]) == {
+                "effective": False,
+                "network_ids": [],
+            }
+
+            # With B away, A's next build accepts the locally approved source and its derived
+            # content. B's first selection of the library again is not an explicit vote, so the
+            # already built documents become stale and must stop verifying.
+            unlink_before_479(network_db, second["id"], library_id, pending["id"])
+            report = index.rebuild(first["id"])
+            assert report["status"] == "succeeded", report
+            build = index.status(first["id"])
+            pending_raw = next(
+                document
+                for document in build["documents"]
+                if document["kind"] == "raw" and document["source_id"] == pending["id"]
+            )
+            pending_wiki = next(
+                document
+                for document in build["documents"]
+                if document["kind"] == "wiki" and document["path"] == PENDING_PATH
+            )
+            mixed_wiki = next(
+                document
+                for document in build["documents"]
+                if document["kind"] == "wiki" and document["path"] == MIXED_PATH
+            )
+            relations = next(
+                document
+                for document in build["documents"]
+                if document["kind"] == "relations" and document["library_id"] == library_id
+            )
+            approved_raw = next(
+                document
+                for document in build["documents"]
+                if document["kind"] == "raw"
+                and document["source_id"] == world.sources["a"]["shared-notes.md"]["id"]
+            )
+            shared_wiki = next(
+                document
+                for document in build["documents"]
+                if document["kind"] == "wiki" and document["path"] == WIKI_PATH
+            )
+            assert service.select_library(second["id"], library_id)["first"] is True
+            assert service.locate(second["id"], library_id, source_id=pending["id"])["status"] == "pending"
+            assert (
+                service.source_approval(library_id, pending["id"], mapping["version"])["effective"] is False
+            )
+
+            fake.graph_nodes = [
+                {
+                    "id": "pending-raw-node",
+                    "labels": ["entity"],
+                    "properties": {
+                        "entity_name": "Pending Raw",
+                        "description": "pending-raw-marker",
+                        "file_path": pending_raw["file_source"],
+                    },
+                },
+                {
+                    "id": "pending-wiki-node",
+                    "labels": ["entity"],
+                    "properties": {
+                        "entity_name": "Pending Wiki",
+                        "description": "pending-wiki-marker",
+                        "file_path": pending_wiki["file_source"],
+                    },
+                },
+                {
+                    "id": "mixed-wiki-node",
+                    "labels": ["entity"],
+                    "properties": {
+                        "entity_name": "Mixed Wiki",
+                        "description": "mixed-wiki-marker",
+                        "file_path": mixed_wiki["file_source"],
+                    },
+                },
+                {
+                    "id": "pending-relations-node",
+                    "labels": ["entity"],
+                    "properties": {
+                        "entity_name": "Pending Relations",
+                        "description": "pending-relations-marker",
+                        "file_path": relations["file_source"],
+                    },
+                },
+                {
+                    "id": "approved-a-node",
+                    "labels": ["entity"],
+                    "properties": {
+                        "entity_name": "Approved A",
+                        "description": "approved-node-a-marker",
+                        "file_path": approved_raw["file_source"],
+                    },
+                },
+                {
+                    "id": "approved-b-node",
+                    "labels": ["entity"],
+                    "properties": {
+                        "entity_name": "Approved B",
+                        "description": "approved-node-b-marker",
+                        "file_path": approved_raw["file_source"],
+                    },
+                },
+            ]
+            fake.graph_edges = [
+                {
+                    "source": "approved-a-node",
+                    "target": "approved-b-node",
+                    "properties": {
+                        "description": "mixed-pending-edge-marker",
+                        "file_path": f"{pending_raw['file_source']}<SEP>{approved_raw['file_source']}",
+                    },
+                },
+                {
+                    "source": "approved-a-node",
+                    "target": "approved-b-node",
+                    "properties": {
+                        "description": "approved-only-edge-marker",
+                        "file_path": approved_raw["file_source"],
+                    },
+                },
+            ]
+
+            base = f"http://127.0.0.1/page/networks/{first['id']}/graph"
+            graph = client.get(base)
+            assert graph.status_code == 200, graph.text
+            for marker in (
+                "pending-raw-marker",
+                "pending-wiki-marker",
+                "mixed-wiki-marker",
+                "pending-relations-marker",
+                "mixed-pending-edge-marker",
+                "zephyr42",
+                PENDING_PATH,
+            ):
+                assert marker not in graph.text
+            for marker in (
+                "approved-node-a-marker",
+                "approved-node-b-marker",
+                "approved-only-edge-marker",
+            ):
+                assert marker in graph.text
+            assert graph.text.count('class="graph-node"') == 2
+
+            # Both networks now approve the same version; the ordinary rebuild takes the source,
+            # its wiki and its relations in, and the graph shows them again.
+            assert (
+                service.approve(second["id"], library_id, pending["id"], mapping["version"])["status"]
+                == "approved"
+            )
+            assert service.source_approval(library_id, pending["id"], mapping["version"])["effective"] is True
+            report = index.rebuild(first["id"])
+            assert report["status"] == "succeeded", report
+            assert report["generation"] == 2
+            recovered = index.status(first["id"])["documents"]
+            recovered_pending = next(
+                document
+                for document in recovered
+                if document["kind"] == "raw" and document["source_id"] == pending["id"]
+            )
+            recovered_wiki = next(
+                document
+                for document in recovered
+                if document["kind"] == "wiki" and document["path"] == PENDING_PATH
+            )
+            recovered_relations = next(
+                document
+                for document in recovered
+                if document["kind"] == "relations" and document["library_id"] == library_id
+            )
+            recovered_approved = next(
+                document
+                for document in recovered
+                if document["kind"] == "raw"
+                and document["source_id"] == world.sources["a"]["shared-notes.md"]["id"]
+            )
+            assert shared_wiki["file_source"] != next(
+                document["file_source"]
+                for document in recovered
+                if document["kind"] == "wiki" and document["path"] == WIKI_PATH
+            )
+            fake.graph_nodes = [
+                {
+                    "id": "pending-raw-node",
+                    "labels": ["entity"],
+                    "properties": {
+                        "entity_name": "Recovered Pending Raw",
+                        "description": "recovered-pending-raw-marker",
+                        "file_path": recovered_pending["file_source"],
+                    },
+                },
+                {
+                    "id": "pending-wiki-node",
+                    "labels": ["entity"],
+                    "properties": {
+                        "entity_name": "Recovered Pending Wiki",
+                        "description": "recovered-pending-wiki-marker",
+                        "file_path": recovered_wiki["file_source"],
+                    },
+                },
+                {
+                    "id": "pending-relations-node",
+                    "labels": ["entity"],
+                    "properties": {
+                        "entity_name": "Recovered Relations",
+                        "description": "recovered-relations-marker",
+                        "file_path": recovered_relations["file_source"],
+                    },
+                },
+                {
+                    "id": "approved-node",
+                    "labels": ["entity"],
+                    "properties": {
+                        "entity_name": "Recovered Approved",
+                        "description": "recovered-approved-marker",
+                        "file_path": recovered_approved["file_source"],
+                    },
+                },
+            ]
+            fake.graph_edges = [
+                {
+                    "source": "pending-raw-node",
+                    "target": "approved-node",
+                    "properties": {
+                        "description": "recovered-mixed-edge-marker",
+                        "file_path": (
+                            f"{recovered_pending['file_source']}<SEP>{recovered_approved['file_source']}"
+                        ),
+                    },
+                }
+            ]
+            recovered_graph = client.get(base)
+            assert recovered_graph.status_code == 200, recovered_graph.text
+            for marker in (
+                "recovered-pending-raw-marker",
+                "recovered-pending-wiki-marker",
+                "recovered-relations-marker",
+                "recovered-approved-marker",
+                "recovered-mixed-edge-marker",
+            ):
+                assert marker in recovered_graph.text
+            assert recovered_graph.text.count('class="graph-node"') == 4
+    finally:
+        fake.close()
+
+
 # -- acceptance: direct upload on the network management page (issue #459) ---------------
 
 
@@ -2012,6 +2319,7 @@ def test_network_page_uploads_directly_shows_pending_and_approves(tmp_path, netw
         "0007_network_index_cleanup",
         "0008_network_source_rejection",
         "0009_incremental_submission",
+        "0011_reinstated_admission",
     ]
     fake = FakeLightRAG().start()
     root, runtime = tmp_path / "libraries", tmp_path / "runtime"
@@ -2107,6 +2415,7 @@ def test_network_upload_refuses_bad_input_cancel_unknown_network_and_cross_origi
         "0007_network_index_cleanup",
         "0008_network_source_rejection",
         "0009_incremental_submission",
+        "0011_reinstated_admission",
     ]
     fake = FakeLightRAG().start()
     root, runtime = tmp_path / "libraries", tmp_path / "runtime"
@@ -2163,6 +2472,7 @@ def test_network_upload_refuses_unavailable_bound_library_without_creating_anoth
         "0007_network_index_cleanup",
         "0008_network_source_rejection",
         "0009_incremental_submission",
+        "0011_reinstated_admission",
     ]
     fake = FakeLightRAG().start()
     root, runtime = tmp_path / "libraries", tmp_path / "runtime"
@@ -2222,6 +2532,7 @@ def test_network_page_distinguishes_direct_upload_and_library_sources(tmp_path, 
         "0007_network_index_cleanup",
         "0008_network_source_rejection",
         "0009_incremental_submission",
+        "0011_reinstated_admission",
     ]
     fake = FakeLightRAG().start()
     root, runtime = tmp_path / "libraries", tmp_path / "runtime"
@@ -2387,6 +2698,7 @@ def test_rejected_source_is_not_counted_pending_and_reupload_feedback_names_it(t
         "0007_network_index_cleanup",
         "0008_network_source_rejection",
         "0009_incremental_submission",
+        "0011_reinstated_admission",
     ]
     fake = FakeLightRAG().start()
     root, runtime = tmp_path / "libraries", tmp_path / "runtime"
