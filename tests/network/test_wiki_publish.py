@@ -431,12 +431,14 @@ def test_precondition_one_conflict_blocks_mixed_batch(proposal, changed, files):
     if changed == "revoked":
         # The expiry entry marked the two pre-existing articles; nothing of the batch released.
         rows = relation_rows(library)
-        assert {row["article"] for row in rows} <= {update, remove}
-        assert all(
-            row.get("source_status", "expired") == "expired"
-            and all(evidence["source_status"] == "expired" for evidence in row.get("evidence", []))
-            for row in rows
-        )
+        assert rows
+        assert {row["article"] for row in rows} == {update, remove}
+        for row in rows:
+            if row["kind"] == "concept-relation":
+                assert row["evidence"]
+                assert all(evidence["source_status"] == "expired" for evidence in row["evidence"])
+            else:
+                assert row["source_status"] == "expired"
     else:
         assert library.read_bytes(RELATIONS) == b"[]\n"
 
