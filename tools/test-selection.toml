@@ -344,6 +344,9 @@
   "tests/files/test_wiki_generate.py"
 ]
 
+"lore_library/files_candidates.py" = ["tests/files/test_library_entity_2.py"]
+"lore_library/files_mentions.py" = ["tests/files/test_library_entity_1.py"]
+
 "lore_library/files_relations.py" = [
   "tests/files/test_ask.py",
   "tests/files/test_pages_reads.py",
@@ -517,6 +520,8 @@
   "tests/network/test_lightrag_probe.py",
   "tests/network/test_paths.py",
   "tests/network/test_depth.py",
+  "tests/network/test_path_inference.py",
+  "tests/network/test_query_candidates.py",
 ]
 
 "lore_library/network_migrate.py" = [

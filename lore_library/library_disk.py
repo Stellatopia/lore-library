@@ -633,7 +633,8 @@ class DiskLibrary:
         self._counted = None  # the HEAD whose commits were counted last, and their number
         self._revision = 0
         self._versions_head = None  # the HEAD the versions of the raw files were read at
-        self._versions = {}  # the path of a raw file, the revision of the commit that added it
+        self._versions = {}  # raw path -> adding revisions, newest first
+        self._version_numbers = {}  # commit -> revision in that same history
         self._paths_head = None  # the HEAD the paths of the raw files by source id were read at
         self._paths = {}  # the path of a raw file, by the source id it is known by
         self._unreadable = []  # the paths of raw files whose front matter cannot be read
@@ -860,8 +861,8 @@ class DiskLibrary:
             finally:
                 os.close(raw)
 
-    def source_versions(self):
-        """The revision of the commit that added each raw file, by its path below the library.
+    def source_versions(self, *, at: str | None = None):
+        """The latest adding revision of each raw path at HEAD or a known commit.
 
         Counted once per HEAD: one ``git rev-list HEAD``, oldest first, its nth commit being the
         revision n; and one ``git log`` of the files added below ``raw/``. A file whose adding
@@ -878,15 +879,36 @@ class DiskLibrary:
                 }
                 versions, commit = {}, None
                 listing = self.git.run(
-                    "log", "--diff-filter=A", "--name-only", "--format=%H", "--", f"{RAW}/"
+                    "log",
+                    "--no-renames",
+                    "--diff-filter=A",
+                    "--name-only",
+                    "-z",
+                    "--format=%H",
+                    "--",
+                    f"{RAW}/",
                 )
-                for line in listing.split("\n"):
+                # Git separates the commit header from the first path with a line feed.
+                for entry in listing.split("\0"):
+                    line = entry.removeprefix("\n")
                     if re.fullmatch(r"[0-9a-f]{40}", line):
                         commit = line
-                    elif line:
-                        versions[line] = numbers.get(commit)
+                    elif line and commit in numbers:
+                        versions.setdefault(line, []).append(numbers[commit])
                 self._versions, self._versions_head = versions, head
-            return dict(self._versions)
+                self._version_numbers = numbers
+            if at is None:
+                return {path: revisions[0] for path, revisions in self._versions.items()}
+            cutoff = self._version_numbers.get(at)
+            if cutoff is None:
+                return {}
+            result = {}
+            for path, revisions in self._versions.items():
+                for revision in revisions:
+                    if revision <= cutoff:
+                        result[path] = revision
+                        break
+            return result
 
     def _read_raw(self, path):
         """The front matter, the body and the size on disk of the raw file at ``path``, and by how
