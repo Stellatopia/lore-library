@@ -256,6 +256,8 @@ def _blocked_sources(library, records, admission):
     blocked = set()
     for path, record in records.items():
         if record["status"] not in ("current", ""):
+            # Old article text must meet the same network eligibility rule as planned sources.
+            blocked.add(path)
             continue
         if versions is None:
             versions = library.source_versions()

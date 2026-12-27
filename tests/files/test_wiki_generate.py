@@ -3403,3 +3403,31 @@ def test_article_without_source_versions_does_not_trigger_backfill(compiled):
     report = generate(client, library_id).json()
     assert report["status"] == "completed" and model.labels == []
     assert library.read_bytes(target).decode() == legacy
+
+
+@pytest.mark.parametrize("network", [False, True], ids=["personal", "network"])
+def test_superseded_old_evidence_in_update_and_repair(compiled, network):
+    client, library_id, model, paths = compiled
+    library = compile_single_article(client, library_id, model, paths)
+    ids = source_ids(client, library_id)
+    mark_superseded(library, paths[1], paths[0])
+    write = f"write:{SLUG}"
+    if network:
+        stub = StubNetwork(set(ids.values()))
+        client.app.state.network = SimpleNamespace(service=stub)
+        model.hand[write] = lambda: stub.effective.remove(ids[paths[1]])
+
+    plan = json.loads(plan_reply(paths[:1]))
+    plan["articles"][0]["action"] = "update"
+    model.prompts.clear()
+    model.replies = {
+        "plan": json.dumps(plan),
+        write: "bad",
+        f"{write}:repair": write_reply(paths[:1]),
+    }
+    report = generate(client, library_id).json()
+    for label in (write, f"{write}:repair"):
+        assert (OVERTIME.strip() in model.prompts[label]) == (not network)
+    assert report["published"]
+    assert OVERTIME.strip() not in library.read_bytes(f"wiki/references/{SLUG}.md").decode()
+    assert generate(client, library_id).json()["model_calls"] == 0
