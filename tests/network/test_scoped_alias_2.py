@@ -8,7 +8,13 @@ from network.test_scoped_alias_1 import ARTICLE, seed, selection
 
 from files.files_tools import service
 from files.test_files_search import SearchQmd, replay, search
-from lore_library.files_decisions import PATH, alias_matches, library_decisions, save_library_alias
+from lore_library.files_decisions import (
+    PATH,
+    alias_matches,
+    edit_library_alias,
+    library_decisions,
+    save_library_alias,
+)
 from lore_library.files_index import collection_names
 from lore_library.knowledge.llm import ModelResponse
 from lore_library.library_disk import raw_file
@@ -139,3 +145,108 @@ def test_old_evidence_cannot_be_reused(saved, change):
     data = dict(revision=revision, pair=token, action="remove_alias", alias="北京研究所")
     assert client.post(f"/page/libraries/{key}/entities", headers=HEADERS, data=data).status_code == 412
     assert library.revision() == before
+
+
+@pytest.mark.parametrize(("short", "long"), [("研究所", "南京研究所"), ("BIR", "BıR")])
+def test_match_only_the_requested_occurrences(saved, short, long):
+    client, key, library, ref, _, _ = saved
+    for index, name in enumerate((short, long)):
+        assert (
+            save_library_alias(
+                library, *selection(library, index), name, authorize=lambda *_: True, approved={ref}
+            )
+            == "saved"
+        )
+    assert [name for name, _ in alias_matches(library, short)] == [short]
+    reason = f"本库别名「{long}」匹配原称「北京乙院」"
+    assert search(client, key, long)["hits"][0]["snippet"] == reason
+    body = client.post(f"/v1/libraries/{key}/ask", json={"question": long}).json()
+    assert body["references"][0]["alias_match"] == reason
+    (hit,) = search(client, key, f"{long}和{short}有什么不同？")["hits"]
+    assert hit["snippet"] == reason + f"；本库别名「{short}」匹配原称「北京研究院」"
+
+
+def test_rename_during_raw_query_uses_actual_read_revision(saved):
+    client, key, library, _, fake, _ = saved
+    revision, token = selection(library)
+
+    def rename():
+        edit_library_alias(library, revision, token, "北京研究所", "新名称")
+        return []
+
+    fake.results[collection_names(key)[1], "新名称"] = rename
+    (hit,) = search(client, key, "新名称")["hits"]
+    assert hit["source_refs"][0]["version"] == revision + 1 == library.revision()
+
+
+@pytest.mark.parametrize("change", ["remove", "replace", "delete", "direct"])
+def test_recheck_after_searching_another_library(saved, change):
+    client, key, library, ref, fake, model = saved
+    other = client.post("/v1/libraries", json={"name": "other"}).json()["id"]
+    sibling = client.app.state.libraries.get(other)
+    seed(sibling, "未选对象")
+    before = sibling.revision(), sibling.read_bytes(PATH)
+    query = "北京研究所"
+    if change == "direct":
+        raw = collection_names(key)[1]
+        path, data = raw_file("direct.md", "北京研究所独立原文".encode(), ingested=date(2026, 1, 1))
+        library.apply({path: data}, "upload", "independent direct hit")
+        fake.results[raw, query] = [replay(raw, path[4:], 1, 1, 1)]
+    revision, token = selection(library)
+
+    def invalidate():
+        if change == "delete":
+            library.apply({ref.path: None}, "delete", "deleted")
+        elif change == "replace":
+            source = library.path / ref.path
+            source.write_bytes(source.read_bytes().replace("记录".encode(), "改版".encode()))
+            library.sync()
+        else:
+            edit_library_alias(library, revision, token, query, None)
+        return []
+
+    fake.results[collection_names(other)[0], query] = invalidate
+    body = client.post("/v1/ask", json={"question": query, "library_ids": [key, other]}).json()
+    assert library.revision() == revision + 1 and not alias_matches(library, query)
+    assert before == (sibling.revision(), sibling.read_bytes(PATH))
+    if change == "direct":
+        (reference,) = body["references"]
+        assert reference["version"] == revision and reference["path"] == path
+        assert "本库别名" not in model.complete.call_args.args[0].prompt
+    else:
+        assert body["grounding_status"] == "insufficient_evidence"
+        model.complete.assert_not_called()
+
+
+def test_withdrawal_blocks_retry_of_old_prompt(saved):
+    client, key, library, _, _, model = saved
+
+    def withdraw(request):
+        edit_library_alias(library, *selection(library), "北京研究所", None)
+        return ModelResponse("invalid", None, {"outcome": "ok"})
+
+    model.complete.side_effect = withdraw
+    body = client.post(f"/v1/libraries/{key}/ask", json={"question": "北京研究所"}).json()
+    assert body["model_calls"] == model.complete.call_count == 1
+    assert body["grounding_status"] == "insufficient_evidence" and not body["references"]
+
+
+def test_unsynced_source_change_after_layout_blocks_first_call(saved, monkeypatch):
+    from lore_library import files_ask
+
+    client, key, library, ref, _, model = saved
+    revision = library.revision()
+    layout = files_ask._lay_out
+
+    def changed(*args):
+        result = layout(*args)
+        assert "本库别名" in result[1]
+        source = library.path / ref.path
+        source.write_bytes(source.read_bytes().replace("记录".encode(), "改版".encode()))
+        return result
+
+    monkeypatch.setattr(files_ask, "_lay_out", changed)
+    body = client.post(f"/v1/libraries/{key}/ask", json={"question": "北京研究所"}).json()
+    assert library.revision() == revision
+    assert body["grounding_status"] == "insufficient_evidence"
+    model.complete.assert_not_called()

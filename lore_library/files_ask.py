@@ -14,6 +14,7 @@ import os
 import re
 import time
 import types
+from contextlib import ExitStack
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -25,6 +26,7 @@ from lore_library.citations import CitationError, check_citation, parse_article,
 from lore_library.clock import today
 from lore_library.files_api import invalid
 from lore_library.files_compile import _json_object, failed_usage, usage_of
+from lore_library.files_decisions import alias_lines
 from lore_library.files_relations import relations_of
 from lore_library.files_search import LIBRARY_IDS_MOST, search_library
 from lore_library.frontmatter import FrontmatterError
@@ -581,6 +583,21 @@ def _add_article(
     materials.articles.append(adraft)
 
 
+def _stale_aliases(library, question, refs):
+    """Verify the binding and the exact excerpt once per library, including unsynced edits."""
+    if not refs:
+        return []
+    with library.locked():
+        revision = library.revision()
+        lines = alias_lines(library, question)
+        return [
+            ref
+            for ref in refs
+            if ref["version"] != revision
+            or lines.get((ref["path"], ref["start_line"], ref["content_sha256"])) != ref["alias_match"]
+        ]
+
+
 def _add_raw(
     materials: _Materials,
     library: DiskLibrary,
@@ -592,7 +609,7 @@ def _add_raw(
 ) -> None:
     refs = hit.get("source_refs") or []
     for ref in refs:
-        excerpt = {**ref, "cited_by": [], "version": library.revision()}
+        excerpt = {**ref, "cited_by": []}
         e_fields = _source_fields(library, ref["path"])
         draft = _make_e(materials, library, library_id, name, title, excerpt, e_fields, "raw")
         if draft not in raw_e_list:
@@ -1121,8 +1138,11 @@ def _ask_body(
         for hit in wiki_hits:
             _add_article(materials, library, library_id, name, title, hit, records, cache, revision)
         raw_hits = [hit for hit in outcome.hits if hit["layer"] == "raw"][:RAW_HITS_MOST]
+        refs = [ref for hit in raw_hits for ref in hit["source_refs"] if "alias_match" in ref]
+        stale = _stale_aliases(library, question, refs)
         for hit in raw_hits:
-            _add_raw(materials, library, library_id, name, title, hit, raw_e_list)
+            if hit["source_refs"][0] not in stale:
+                _add_raw(materials, library, library_id, name, title, hit, raw_e_list)
 
     system, prompt, evidence, skipped, e_by_number, a_by_number = _lay_out(
         question, materials, raw_e_list, evidence_chars, len(pairs) > 1
@@ -1158,17 +1178,30 @@ def _ask_body(
     used_e: list[int] = []
     used_a: list[int] = []
     second_no_marker = False
+    aliases = {}
+    for draft in e_by_number.values():
+        if "alias_match" in draft.excerpt:
+            aliases.setdefault(draft.library, []).append(draft.excerpt)
     while True:
-        call_count += 1
         try:
-            response = model.complete(
-                ModelRequest(
-                    system=system,
-                    prompt=current_prompt,
-                    max_output_tokens=MODEL_OUTPUT_TOKENS,
-                    label=label,
+            # Each retry reuses the original prompt, including any now-withdrawn material.
+            with ExitStack() as locks:
+                for library in sorted(aliases, key=lambda lib: lib.wiki_id):
+                    locks.enter_context(library.locked())
+                if any(_stale_aliases(lib, question, refs) for lib, refs in aliases.items()):
+                    notes.append("stale-alias")
+                    payload = None
+                    used_e, used_a = [], []
+                    break
+                call_count += 1
+                response = model.complete(
+                    ModelRequest(
+                        system=system,
+                        prompt=current_prompt,
+                        max_output_tokens=MODEL_OUTPUT_TOKENS,
+                        label=label,
+                    )
                 )
-            )
         except ModelError as error:
             usages.append(failed_usage(error))
             if error.record is not None:

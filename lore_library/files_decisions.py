@@ -174,17 +174,44 @@ def alias_matches(library, query, *, approved=None):
     with library.locked():
         rows = _published(library)["decisions"]
         matches = {}
+        spans = []
         for row in rows:
             if not isinstance(row, dict) or row.get("status") != "same":
                 continue
             for name in _saved_names(row):
                 key = canonical_name(name).casefold()
-                if _pattern(key).search(text):
-                    matches[key] = (name, row) if key not in matches else None
-        if not matches:
+                # Use mention boundaries, but no IGNORECASE beyond the save key's casefold.
+                for match in re.finditer(_pattern(key).pattern, text):
+                    spans.append((match.start(), -match.end(), key))
+                matches[key] = (name, row) if key not in matches else None
+        if not spans:
             return []
         current = _current_rows(library, rows, approved)
-        return [item for item in matches.values() if item and item[1] in current]
+        # Prefer the longest spelling at this position. A later independent mention still counts.
+        selected = {}
+        end = 0
+        for start, negative_end, key in sorted(spans):
+            if start < end:
+                continue
+            end = -negative_end
+            item = matches[key]
+            if item and item[1] in current:
+                selected[key] = item
+        return list(selected.values())
+
+
+def alias_lines(library, query):
+    """Keep distinct reasons even when two objects share one line of evidence."""
+    reasons = defaultdict(list)
+    for alias, row in alias_matches(library, query):
+        seen = set()
+        for mention in row["left"] + row["right"]:
+            source = mention["source"]
+            key = source["path"], mention["line"], source["content_sha256"]
+            if key not in seen:
+                reasons[key].append(f"本库别名「{alias}」匹配原称「{mention['name']}」")
+                seen.add(key)
+    return {key: "；".join(values) for key, values in reasons.items()}
 
 
 def _valid_alias(name):
