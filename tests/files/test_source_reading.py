@@ -9,6 +9,7 @@ from test_wiki_generate import compiled, upload_source  # noqa: F401
 
 from lore_library import files_compile
 from lore_library.files_source_reading import read_source
+from lore_library.library_git import LibraryError
 from lore_library.runs import new_run, read_run
 
 
@@ -170,3 +171,58 @@ def test_textless_pdf_page_is_a_gap_and_later_clues_keep_original_positions(comp
     assert not result.complete and result.ranges == ((1, 2), (5, 6))
     assert [(c.line, c.page) for c in result.clues] == [(2, 1), (6, 3)]
     assert [(g.start_line, g.end_line, g.page, g.reason) for g in result.gaps] == [(3, 4, 2, "textless_page")]
+
+
+@pytest.mark.parametrize("delete_after", [0, 1, 2])
+def test_deleted_source_is_skipped_and_next_source_can_be_read(compiled, monkeypatch, delete_after):
+    client, library_id, model, paths = compiled
+    library = client.app.state.libraries.get(library_id)
+    results = []
+    replies = [
+        [clue("topic", 1, "全职")],
+        [clue("claim", 3, "加班")],
+    ][:delete_after] + [[clue("claim", 1, "部门负责人")]]
+
+    def delete():
+        library.apply({paths[0]: None}, "delete", "Remove the first source.")
+
+    def complete(request):
+        model.replies[request.label] = json.dumps(replies[len(model.labels)])
+        response = original(request)
+        if len(model.labels) == delete_after:
+            delete()
+        return response
+
+    def one_at_a_time(library, hooks, scope, report, call, env, admission):
+        records = files_compile._survey(library, scope, [])[4]
+        if delete_after == 0:
+            delete()
+        for path in paths:
+            results.append(read_source(library, records[path], call, 23, admission=admission))
+
+    original = model.complete
+    monkeypatch.setattr(model, "complete", complete)
+    monkeypatch.setattr(files_compile, "_compile", one_at_a_time)
+    report = files_compile.generate(library, model, None, "incremental")
+    assert report["status"] == "completed"
+    assert report["model_calls"] == len(model.labels) == delete_after + 1
+    assert results[0] is None
+    assert results[1].complete and results[1].path == paths[1]
+    assert model.prompts["read-source"] == "L1|加班需要部门负责人批准。\n"
+
+
+@pytest.mark.parametrize("reason", ["source-not-found", "invalid-source-file"])
+def test_source_disappears_between_record_and_body_read(compiled, monkeypatch, reason):
+    client, library_id, _, paths = compiled
+    library = client.app.state.libraries.get(library_id)
+    record = next(r for r in library.sources() if r["path"] == paths[0])
+
+    def fail(path):
+        raise LibraryError(reason, path)
+
+    monkeypatch.setattr(library, "read_source", fail)
+    if reason == "source-not-found":
+        assert read_source(library, record, pytest.fail, 23, admission=None) is None
+    else:
+        with pytest.raises(LibraryError, match=reason):
+            read_source(library, record, pytest.fail, 23, admission=None)
