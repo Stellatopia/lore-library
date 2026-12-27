@@ -1292,7 +1292,17 @@ def _compile(library, hooks, scope, report, call, env):
     report["not_accepted"] = not_accepted
     # -- step 4: publish -----------------------------------------------------------------------
     _publish(
-        library, hooks, report, accepted, not_accepted, drops, readable, records, categories_of, baseline
+        library,
+        hooks,
+        report,
+        accepted,
+        not_accepted,
+        drops,
+        readable,
+        records,
+        categories_of,
+        baseline,
+        call,
     )
 
 
@@ -1475,7 +1485,7 @@ def _path_of(result, readable):
 
 
 def _publish(
-    library, hooks, report, accepted, not_accepted, drops, readable, records, categories_of, baseline
+    library, hooks, report, accepted, not_accepted, drops, readable, records, categories_of, baseline, call
 ):
     """One commit with everything that passed, one ``apply``. What changed while the compile ran
     is not touched: it is said in ``skipped``, and the rest is published all the same. ``baseline``
@@ -1483,6 +1493,7 @@ def _publish(
     digest is another one now moved during the compile, however the second ``sync`` has committed
     the move already."""
     library.sync()  # the second sync; what moved since the survey is left out below
+    revision = library.revision()
 
     def moved(path):
         return baseline.get(path) != _digest_of(library, path)
@@ -1593,8 +1604,16 @@ def _publish(
         f"{len(sources)} sources -> {created} new, {len(kept) - created} updated, "
         f"{len(not_accepted) + len(report['skipped'])} not accepted"
     )
+    from lore_library.files_decisions import prepare_decisions
+
+    accepted_paths = {_path_of(result, readable) for result in kept}
+    pending = {path: changes[path] for path in accepted_paths | {drop["path"] for drop in drops}}
+    prepare_decisions(library, pending, changes, call, report)
     try:
-        library.apply(changes, "compile", summary)
+        with library.locked():
+            if library.revision() != revision:
+                raise LibraryError("dirty-tree", "library changed during identity review")
+            library.apply(changes, "compile", summary)
     except LibraryError as error:
         report.update(status="failed", published=False)
         if error.reason == "commit-outcome-unknown":
