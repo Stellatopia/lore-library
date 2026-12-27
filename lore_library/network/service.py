@@ -42,6 +42,7 @@ from uuid import UUID, uuid4
 import psycopg
 from psycopg.types.json import Jsonb
 
+from lore_library import clock
 from lore_library.clock import today
 from lore_library.config import connect_database
 from lore_library.files_compile import release_changes
@@ -94,6 +95,10 @@ def _network_name(name):
     text = name.strip()
     if not 1 <= len(text) <= 120 or "\0" in text:
         raise NetworkError("invalid-input", "a network name is 1 to 120 characters")
+    try:
+        text.encode("utf-8")
+    except UnicodeEncodeError:
+        raise NetworkError("invalid-input", "a network name must be valid Unicode") from None
     return text
 
 
@@ -245,6 +250,14 @@ def _mapping(row):
         "recorded_at": _instant(row[12]),
         "joined_via": row[13],
     }
+
+
+def _past_validity(record):
+    """Whether the original's own ``lore_valid_until`` fell before today. A file can still say
+    ``current`` on the day after its validity ended, and it is then no current source either.
+    """
+    until = record["frontmatter"].get("lore_valid_until")
+    return isinstance(until, str) and until < clock.today().isoformat()
 
 
 def _mapped_source(record, version):
@@ -618,14 +631,18 @@ class NetworkService:
                 (library_id, source_id),
             )
 
-    def register_source(self, library_id, source_id, *, direct_network_id=None):
+    def register_source(self, library_id, source_id, *, direct_network_id=None, replace=False):
         """Record the current source ``source_id`` of ``library_id`` as ``pending`` in every
         network selecting the library.
 
         Uploads call this after committing a new source and again for the same bytes, so a failed
         registration can be completed by repeating the upload or calling this method directly.
-        A source that is not current records nothing. Existing mappings, approved or pending, are
-        left untouched: the call never changes a decision and never duplicates a row. A mapping
+        A source that is not current records nothing. Existing mappings whose snapshot still
+        matches the file keep their decision, so the call never changes a decision and never
+        duplicates a row. With ``replace`` — the upload wrote the original anew, as after the
+        path was removed — a mapping at that path restarts its admission with the current
+        snapshot, without the stale votes. A retry after a failed registration (the marker of
+        the interrupted attempt is still there) replaces in the same way. A mapping
         for ``direct_network_id`` records that this network uploaded the source directly; every
         other mapping records that the source came from the library.
         """
@@ -643,6 +660,18 @@ class NetworkService:
             )
         added = []
         with connect_database(self.conninfo) as conn, conn.transaction():
+            if not replace:
+                # An unremoved marker means an earlier registration of this source started but
+                # did not commit: the current snapshot at the path still needs its registration,
+                # so the retry replaces the mappings at the path just like the upload did.
+                replace = (
+                    conn.execute(
+                        "SELECT 1 FROM public.network_source_pending "
+                        "WHERE library_id = %s AND source_id = %s",
+                        (library_id, source_id),
+                    ).fetchone()
+                    is not None
+                )
             networks = conn.execute(
                 "SELECT network_id FROM public.network_library "
                 "WHERE library_id = %s ORDER BY network_id FOR SHARE",
@@ -651,7 +680,9 @@ class NetworkService:
             for (network_id,) in networks:
                 joined_via = "direct-upload" if network_id == direct else "library"
                 added.extend(
-                    self._record_sources(conn, network_id, library_id, [source], "pending", joined_via)
+                    self._record_sources(
+                        conn, network_id, library_id, [source], "pending", joined_via, replace=replace
+                    )
                 )
             conn.execute(
                 "DELETE FROM public.network_source_pending WHERE library_id = %s AND source_id = %s",
@@ -1002,15 +1033,88 @@ class NetworkService:
                 results[network] = {"state": "failed", "error": str(error), "items": []}
         return results
 
+    def pending_items(self, network_id):
+        """Actionable versions of the network's pending originals, without excerpts."""
+        items = []
+        mappings = self.list_pending(network_id)
+        if not mappings:
+            return items
+        with connect_database(self.conninfo) as conn:
+            for mapping in mappings:
+                library_id = mapping["library_id"]
+                try:
+                    library = self.libraries.get(library_id)
+                except LibraryError as error:
+                    if error.reason in ("library-not-found", "library-archived"):
+                        continue
+                    raise
+                with library.locked():
+                    live = self._current_mapped_source(library, mapping)
+                    if live is None:
+                        continue
+                    state = self._approval_state(conn, library_id, live)
+                    if (
+                        state["unregistered"]
+                        or state["rejected"]
+                        or state["effective"]
+                        or mapping["network_id"] not in state["members"]
+                        or mapping["network_id"] in state["accepted"]
+                    ):
+                        continue
+                    items.append({k: mapping[k] for k in ("library_id", "source_id", "version", "filename")})
+        return items
+
+    def source_admission(self, library_id, source_id):
+        """Current personal-library decision and the required networks for that exact original."""
+        library = self.libraries.get(_library_id(library_id))
+        with library.locked(), connect_database(self.conninfo) as conn:
+            live = self._live_source(library, _source_id(source_id))
+            conn.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY")
+            state = self._approval_state(conn, library_id, live)
+            rejection = self._saved_rejection(conn, library_id, source_id) if state["rejected"] else None
+
+        if rejection:
+            decision = "rejected"
+        elif not state["effective"]:
+            decision = "pending"
+        elif state["members"]:
+            decision = "approved"
+        else:
+            decision = "not_required"
+        networks, waiting = [], []
+        accepted = set(state["accepted"])
+        for member in state["members"]:
+            if rejection:
+                status = "rejected" if member == rejection["network_id"] else "closed"
+            elif state["effective"] or member in accepted:
+                status = "approved"
+            else:
+                status = "pending"
+                waiting.append(member)
+            networks.append({"network_id": member, "status": status})
+        return {
+            "library_id": library_id,
+            "source_id": source_id,
+            "version": live["version"],
+            "decision": decision,
+            "networks": networks,
+            "pending_network_ids": waiting,
+            "rejection": {k: rejection[k] for k in ("network_id", "version", "reason")}
+            if rejection
+            else None,
+        }
+
     def reject(self, network_id, library_id, source_id, version, reason):
         """Reject the source ``source_id`` of a selected library at ``version`` with a reason.
 
         One rejection ends the approval of the whole source for every network: the votes already
         cast stop counting, every mapping of the source becomes ``rejected`` and no incremental
         update is announced. The call names the version it judged; the live source must still be
-        at that version. The reason is required. The rejection is kept with the identity of the
-        rejecting network, so removing an association loses neither; repeating the call keeps the
-        first saved reason and changes nothing.
+        at that version and match its snapshot, and a round the votes have already completed is
+        not overturned: an effective approval refuses the rejection with ``source-approved``.
+        The reason is required. The rejection is kept with the identity of the rejecting
+        network, so removing an association loses neither; repeating the call keeps the first
+        saved reason and changes nothing.
         """
         network = _network_uuid(network_id)
         library_id = _library_id(library_id)
@@ -1027,20 +1131,28 @@ class NetworkService:
             saved = self._saved_rejection(conn, library_id, source_id)
             if saved is not None:
                 return saved
-            if (
-                conn.execute(
-                    "SELECT 1 FROM public.network_source "
-                    "WHERE network_id = %s AND library_id = %s AND source_id = %s",
-                    (network, library_id, source_id),
-                ).fetchone()
-                is None
-            ):
+            row = conn.execute(
+                f"SELECT {MAPPING_COLUMNS} FROM public.network_source "
+                "WHERE network_id = %s AND library_id = %s AND source_id = %s FOR UPDATE",
+                (network, library_id, source_id),
+            ).fetchone()
+            if row is None:
                 raise NetworkError("mapping-not-found", f"{library_id}/{source_id}")
+            mapping = _mapping(row)
             live = self._live_source(library, source_id)
+            if live["path"] != mapping["path"]:
+                raise NetworkError("source-moved", live["path"])
             if live["version"] != version:
                 raise NetworkError(
                     "version-changed", f"source {source_id} is at version {live['version']}, not {version}"
                 )
+            if mapping["version"] == version and not _same_snapshot(mapping, live):
+                raise NetworkError("source-changed", f"source {source_id} changed without a new version")
+            state = self._approval_state(conn, library_id, live)
+            if state["unregistered"]:
+                raise NetworkError("source-registration-pending", source_id)
+            if state["effective"]:
+                raise NetworkError("source-approved", f"source {source_id} was already approved")
             conn.execute(
                 "INSERT INTO public.network_source_rejection "
                 "(library_id, source_id, version, network_id, reason) VALUES (%s, %s, %s, %s, %s) "
@@ -1110,7 +1222,9 @@ class NetworkService:
 
     def approve_with_result(self, network_id, library_id, source_id, version):
         """Record this network's vote. Only the transaction completing the snapshot returns
-        networks to update. The mapping retains the local decision used by management callers.
+        networks to update. The mapping retains the local decision used by management callers,
+        and ``progress`` is the overall decision and member progress read from the same
+        transaction, so the vote commits or the caller sees neither.
         """
         network = _network_uuid(network_id)
         library_id = _library_id(library_id)
@@ -1152,7 +1266,12 @@ class NetworkService:
             # A newly associated network's first-selection grant cannot stand in for a
             # manual vote on a still pending source. Its explicit approval can confirm it.
             if not changed and (before["effective"] or str(network) in before["voters"]):
-                return {"mapping": mapping, "effective": before["effective"], "activated_network_ids": []}
+                return {
+                    "mapping": mapping,
+                    "effective": before["effective"],
+                    "activated_network_ids": [],
+                    "progress": self._admission_progress(library_id, source_id, version, before),
+                }
             self._track_approval(conn, library_id, live)
             updated = conn.execute(
                 "UPDATE public.network_source SET version = %s, content_sha256 = %s, "
@@ -1176,7 +1295,39 @@ class NetworkService:
             mapping = _mapping(updated)
             state = self._approval_state(conn, library_id, live)
             activate = [] if before["effective"] else self._claim_activation(conn, library_id, live, state)
-            return {"mapping": mapping, "effective": state["effective"], "activated_network_ids": activate}
+            return {
+                "mapping": mapping,
+                "effective": state["effective"],
+                "activated_network_ids": activate,
+                "progress": self._admission_progress(library_id, source_id, version, state),
+            }
+
+    @staticmethod
+    def _admission_progress(library_id, source_id, version, state):
+        """The overall decision and member progress of the source, from the same transaction
+        snapshot as the vote: approval is not retrieval, and a rejection cannot be reached here
+        because the vote refuses one first.
+        """
+        networks, waiting = [], []
+        accepted = set(state["accepted"])
+        for member in state["members"]:
+            if state["effective"] or member in accepted:
+                status = "approved"
+            else:
+                status = "pending"
+                waiting.append(member)
+            networks.append({"network_id": member, "status": status})
+        return {
+            "library_id": library_id,
+            "source_id": source_id,
+            "version": version,
+            "decision": ("approved" if state["members"] else "not_required")
+            if state["effective"]
+            else "pending",
+            "networks": networks,
+            "pending_network_ids": waiting,
+            "rejection": None,
+        }
 
     @staticmethod
     def _save_activation(conn, library_id, live):
@@ -1274,6 +1425,8 @@ class NetworkService:
         return {
             "effective": effective,
             "network_ids": approved if effective else [],
+            "members": members,
+            "accepted": approved if receipt == live or not tracked else voters,
             "voters": voters,
             "unregistered": unregistered,
             "rejected": rejected,
@@ -1290,8 +1443,8 @@ class NetworkService:
     @staticmethod
     def _live_source(library, source_id):
         record = library.record(source_id)
-        if record["status"] != "current":
-            raise NetworkError("source-not-current", f"{record['path']}: {record['status']}")
+        if record["status"] != "current" or _past_validity(record):
+            raise NetworkError("source-not-current", record["path"])
         version = library.source_versions().get(record["path"], library.revision())
         return _mapped_source(record, version)
 
@@ -1310,7 +1463,9 @@ class NetworkService:
         )
 
     @staticmethod
-    def _record_sources(conn, network_id, library_id, sources, status, joined_via="library"):
+    def _record_sources(
+        conn, network_id, library_id, sources, status, joined_via="library", *, replace=False
+    ):
         # Only the through-0005 upgrade fixture records mappings before 0008 exists; there is
         # nothing to refuse yet, and no production path runs this code on an older schema.
         rejections_tracked = conn.execute(
@@ -1329,29 +1484,73 @@ class NetworkService:
                 ).fetchone()
                 else status
             )
-            row = conn.execute(
-                "INSERT INTO public.network_source ("
-                "network_id, library_id, source_id, path, version, content_sha256, title, filename, "
-                "line_count, line_offset, summary, status, joined_via) "
-                "VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s) "
-                "ON CONFLICT DO NOTHING "
-                f"RETURNING {MAPPING_COLUMNS}",
-                (
-                    network_id,
-                    library_id,
-                    source["source_id"],
-                    source["path"],
-                    source["version"],
-                    source["content_sha256"],
-                    source["title"],
-                    source["filename"],
-                    source["line_count"],
-                    source["line_offset"],
-                    source["summary"],
-                    recorded,
-                    joined_via,
-                ),
-            ).fetchone()
+            snapshot = (
+                source["source_id"],
+                source["path"],
+                source["version"],
+                source["content_sha256"],
+                source["title"],
+                source["filename"],
+                source["line_count"],
+                source["line_offset"],
+                source["summary"],
+            )
+            # Only a re-upload that wrote the original anew (``replace``) restarts the admission
+            # of a mapping at this path: it takes the current snapshot and loses the stale votes.
+            # Reading the library again or repeating a registration never touches a mapping.
+            # Only schemas from 0006 on carry the vote columns the reset clears.
+            votes = (
+                "".join(
+                    f", {name} = false"
+                    for (name,) in conn.execute(
+                        "SELECT column_name FROM information_schema.columns "
+                        "WHERE table_schema = 'public' AND table_name = 'network_source' "
+                        "AND column_name IN ('explicit_vote', 'reinstated_grant') "
+                        "ORDER BY column_name DESC"
+                    ).fetchall()
+                )
+                if replace
+                else ""
+            )
+            row = (
+                conn.execute(
+                    "UPDATE public.network_source SET source_id = %s, version = %s, content_sha256 = %s, "
+                    "title = %s, filename = %s, line_count = %s, line_offset = %s, summary = %s, "
+                    f"status = %s{votes} "
+                    "WHERE network_id = %s AND library_id = %s AND path = %s "
+                    "AND (source_id, version, content_sha256, title, filename, line_count, line_offset, "
+                    "summary) IS DISTINCT FROM (%s, %s, %s, %s, %s, %s, %s, %s) "
+                    f"RETURNING {MAPPING_COLUMNS}",
+                    (
+                        *snapshot[:1],
+                        *snapshot[2:],
+                        recorded,
+                        network_id,
+                        library_id,
+                        source["path"],
+                        *snapshot[:1],
+                        *snapshot[2:],
+                    ),
+                ).fetchone()
+                if replace
+                else None
+            )
+            if row is None:
+                row = conn.execute(
+                    "INSERT INTO public.network_source ("
+                    "network_id, library_id, source_id, path, version, content_sha256, title, filename, "
+                    "line_count, line_offset, summary, status, joined_via) "
+                    "VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s) "
+                    "ON CONFLICT DO NOTHING "
+                    f"RETURNING {MAPPING_COLUMNS}",
+                    (
+                        network_id,
+                        library_id,
+                        *snapshot,
+                        recorded,
+                        joined_via,
+                    ),
+                ).fetchone()
             if row is not None:
                 if recorded == "pending":
                     NetworkService._track_approval(conn, library_id, source)

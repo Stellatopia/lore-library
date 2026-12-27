@@ -211,6 +211,7 @@ def world(tmp_path, monkeypatch, database):
     monkeypatch.setattr(files_ask, "today", lambda: DAY)
     monkeypatch.setattr(files_compile, "today", lambda: DAY)
     monkeypatch.setattr("lore_library.network.service.today", lambda: DAY)
+    monkeypatch.setattr("lore_library.clock.today", lambda: DAY)
     qmd = DirectoryQmd()
     model = CompileScript({})
     database.migrate()
@@ -477,6 +478,7 @@ def test_expired_source_removes_the_old_version_even_while_a_new_version_is_unap
             monkeypatch.setattr(files_ask, "today", lambda: LATER)
             monkeypatch.setattr(files_compile, "today", lambda: LATER)
             monkeypatch.setattr("lore_library.network.service.today", lambda: LATER)
+            monkeypatch.setattr("lore_library.clock.today", lambda: LATER)
             # The old published version is no longer served by personal search, ask or QMD hits.
             expired_hits = search(client, key, OLD)
             assert expired_hits["hits"] == []

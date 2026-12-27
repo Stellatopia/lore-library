@@ -44,7 +44,7 @@ from lore_library.library_disk import LORE, RAW, RAW_TYPES, DiskLibrary, raw_fil
 from lore_library.library_git import LibraryError
 from lore_library.library_hub import HUB, STATUSES, TOPICS, LibraryHub
 from lore_library.pdf_extract import PDF_MAGIC, PdfRejected, extract_pdf
-from lore_library.problems import Problem
+from lore_library.problems import PROBLEMS, Problem
 from lore_library.source_view import page_around, read_lines
 from lore_library.sources import FORMATS, MAX_BYTES, check_text, count_lines, validate_name
 
@@ -1102,7 +1102,7 @@ def create_source(
     network = network_service(request)
     created, record = write_upload(library, library_id, filename, kind, data, lore, network)
     if network is not None:
-        network.register_source(library_id, record["source_id"])
+        network.register_source(library_id, record["source_id"], replace=created)
     location = {"Location": f"{SOURCE_COLLECTION.format(library_id=library_id)}/{digest}"} if created else {}
     return JSONResponse(
         said(library, library_id, record), status_code=201 if created else 200, headers=location
@@ -1188,7 +1188,9 @@ def direct_upload(network, network_id, filename, kind, data, lore=None, *, max_u
     )
     view = said(library, library_id, record)
     try:
-        added = network.register_source(library_id, record["source_id"], direct_network_id=network_id)
+        added = network.register_source(
+            library_id, record["source_id"], direct_network_id=network_id, replace=created
+        )
     except (psycopg.Error, LibraryError, NetworkError) as error:
         raise NetworkError(
             "source-registration-failed",
@@ -1263,14 +1265,14 @@ def get_source(
 
 async def json_body(request: Request, allowed: set[str], required: set[str]):
     """The JSON object of the body: every field of ``required`` there, none outside ``allowed``.
-    Not JSON, not an object, a field missing or one the route does not take, is 422."""
+    Malformed JSON is 400. A non-object, missing field or unknown field is 422."""
     if request.headers.get("content-type", "").split(";", 1)[0].strip().lower() not in (
         "",
         "application/json",
     ):
         raise invalid()
     try:
-        values = json.loads((await request.body()).decode("utf-8"))
+        values = json.loads((await request.body()).decode("utf-8"), parse_constant=reject_constant)
     except (ValueError, UnicodeDecodeError):
         raise Problem("malformed-json") from None
     if not isinstance(values, dict) or not required <= set(values) or set(values) - allowed:
@@ -1660,16 +1662,14 @@ def register(app):
     """Hang on ``app`` what is common to the routes of ``files``, then one router per capability.
     The routes of the ``postgres`` storage are not hung here: the knowledge pipeline and ``/runtime``
     join when their Issues do."""
-    app.add_exception_handler(LibraryError, library_problem)
+    from lore_library.network.api import networks_router
+    from lore_library.network.service import NetworkError
 
-    from lore_library.network.service import NetworkError  # noqa: PLC0415 - avoids a cycle
-
-    async def network_problem(request, error):  # the archive guard says 409 on the JSON route too
-        from lore_library.problems import PROBLEMS  # noqa: PLC0415 - keeps the import beside its use
-
+    async def network_problem(request, error):
         kind = error.reason if error.reason in PROBLEMS else "storage-failure"
         return Problem(kind, detail=str(error)).response()
 
+    app.add_exception_handler(LibraryError, library_problem)
     app.add_exception_handler(NetworkError, network_problem)
     app.include_router(libraries)
     app.include_router(sources)
@@ -1691,6 +1691,7 @@ def register(app):
     from lore_library.files_versions import versions_router  # the versions of a source, one line
 
     app.include_router(versions_router)
+    app.include_router(networks_router)
     from lore_library.page.routes import register as register_pages  # the pages (LL-L10a-1)
 
     register_pages(app)

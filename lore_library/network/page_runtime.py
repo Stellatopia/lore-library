@@ -3,6 +3,8 @@
 import os
 from dataclasses import dataclass
 
+from starlette.background import BackgroundTask
+
 from lore_library.network.lightrag import LightRAGClient, LightRAGError
 from lore_library.network.rebuild import NetworkIndexService
 from lore_library.network.service import NetworkError, NetworkService
@@ -15,6 +17,12 @@ class NetworkRuntime:
     service: NetworkService
     index: NetworkIndexService | None
     lightrag_error: str | None = None
+
+    def selection_task(self, selection):
+        if not selection["first"] or self.index is None:
+            return None
+        approved = [mapping for mapping in selection["added"] if mapping["status"] == "approved"]
+        return BackgroundTask(self.index.update_selected, approved) if approved else None
 
     def update_activated(self, result):
         if self.index is not None:

@@ -139,6 +139,7 @@ NETWORK_STATUS = {
     "version-changed": 409,
     "source-changed": 409,
     "source-moved": 409,
+    "source-approved": 409,
     "source-not-current": 409,
     "library-unavailable": 503,
     "index-paused": 409,
@@ -2047,11 +2048,9 @@ async def network_select_library_page(request: Request, network_id: str):
     selection = await run_in_threadpool(
         runtime.service.select_library, network_id, form.get("library_id") or ""
     )
-    approved = [mapping for mapping in selection["added"] if mapping["status"] == "approved"]
-    task = None
-    if selection["first"] and approved and runtime.index is not None:
-        task = BackgroundTask(runtime.index.update_selected, approved)
-    return RedirectResponse(f"/page/networks/{network_id}", status_code=303, background=task)
+    return RedirectResponse(
+        f"/page/networks/{network_id}", status_code=303, background=runtime.selection_task(selection)
+    )
 
 
 @pages.post("/page/networks/{network_id}/refresh")
