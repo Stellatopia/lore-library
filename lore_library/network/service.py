@@ -787,7 +787,6 @@ class NetworkService:
         """The mappings of selected libraries that wait for the user's consent."""
         return self.list_mappings(network_id, library_id=library_id, status="pending")
 
-
     def wiki_vote_progress(self, library_id, change_id, *, runtime_dir):
         """Current votes on a whole compilation, independent of source admission."""
         return self._wiki_vote(library_id, change_id, runtime_dir)
@@ -1033,6 +1032,7 @@ class NetworkService:
                 getLogger(__name__).warning("Release sync failed for network %s: %s", network, error)
                 results[network] = {"state": "failed", "error": str(error), "items": []}
         return results
+
     def pending_items(self, network_id):
         """Actionable versions of the network's pending originals, without excerpts."""
         items = []
