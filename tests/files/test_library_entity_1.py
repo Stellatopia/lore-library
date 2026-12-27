@@ -1,0 +1,138 @@
+"""#635. A temporary disk library, with scripted compile replies and no model server."""
+
+import hashlib
+import json
+from dataclasses import replace
+from datetime import date
+
+from test_wiki_generate import SLUG, compiled, generate, plan_reply, upload_source, write_reply  # noqa: F401
+
+from lore_library import frontmatter
+from lore_library.citations import Citation, RawSource, check_citation
+from lore_library.files_mentions import _passage, library_mentions
+from lore_library.library_disk import DiskLibrary, raw_file
+from lore_library.source_view import PageMap
+
+LINE = "🍎苹果送给小林，苹果留在桌上。"
+
+
+def test_compile_update_and_direct_lookup(compiled):
+    client, library_id, model, paths = compiled
+    library = client.app.state.libraries.get(library_id)
+    raw = upload_source(client, library_id, "fruit.md", LINE + "\n")
+    paths.append(raw)
+    hits, errors = library_mentions(library, "苹果")
+    assert not errors
+    assert [(m.line, m.column, m.end_column) for m in hits] == [(1, 2, 4), (1, 9, 11)]
+    ref = hits[0].source
+    assert ref.library_id == library_id and ref.path == raw
+    assert ref.version == library.source_versions()[raw]
+    assert ref.content_sha256 == hashlib.sha256((LINE + "\n").encode()).hexdigest()
+    assert all(m.source == ref and m.article is None for m in hits)
+
+    reply = json.loads(write_reply(paths))
+    reply["citations"][-1]["quote"] = LINE
+    reply["aliases"] = ["苹果"]
+    reply["relations"] = [
+        {
+            "subject": "苹果",
+            "subject_type": "fruit",
+            "verb": "given-to",
+            "object": "小林",
+            "object_type": "person",
+            "evidence": ["k3"],
+        }
+    ]
+    model.replies = {"plan": plan_reply(paths), f"write:{SLUG}": json.dumps(reply)}
+    assert generate(client, library_id).json()["published"]
+    before = library.revision()
+    original = library.read_bytes(raw)
+    hits, errors = library_mentions(library)
+    assert [(m.name, m.column, m.role, m.entity_type) for m in hits] == [
+        ("苹果", 2, None, None),
+        ("苹果", 9, None, None),
+        ("小林", 6, "object", "person"),
+    ]
+    assert all(m.source == ref and m.citation == "k3" for m in hits)
+    assert [(e.path, e.role, e.reason) for e in errors] == [(raw, "subject", "ambiguous_role")]
+    assert library_mentions(library) == (hits, errors)
+    assert library.revision() == before and library.read_bytes(raw) == original
+
+    plan = json.loads(plan_reply(paths))
+    plan["articles"][0]["action"] = "update"
+    reply["citations"][-1]["quote"] = "苹果送给小林"
+    model.replies = {"plan": json.dumps(plan), f"write:{SLUG}": json.dumps(reply)}
+    assert generate(client, library_id, "all").json()["published"]
+    hits, errors = library_mentions(library)
+    assert not errors
+    assert [(m.role, m.column, m.entity_type) for m in hits] == [
+        (None, 2, None),
+        ("subject", 2, "fruit"),
+        ("object", 6, "person"),
+    ]
+    restricted, failures = library_mentions(library, "苹果", approved={ref})
+    assert [m.column for m in restricted] == [2, 9]
+    assert all(m.article is None for m in restricted)
+    assert any(e.reason == "not_approved" and e.path == paths[0] for e in failures)
+    assert library.revision() > before and library.read_bytes(raw) == original
+    assert library_mentions(library, "苹果", approved={replace(ref, version=ref.version + 1)})[0] == []
+    assert library_mentions(library, "苹果", approved=set())[0] == []
+    assert library_mentions(library, "苹果", approved={replace(ref, library_id="other")})[0] == []
+    assert library_mentions(library, "苹果", approved={replace(ref, content_sha256="old")})[0] == []
+    assert library_mentions(library, "苹果", approved={replace(ref, source_id="other")})[0] == []
+    article = hits[0].article
+    text = library.read_bytes(article).decode()
+    library.apply({article: text.replace("苹果送给小林", "苹果送给小李").encode()}, "ingest", "bad quote")
+    hits, errors = library_mentions(library, "苹果")
+    assert all(m.article is None for m in hits)
+    assert [(e.path, e.reason) for e in errors] == [(raw, "quote_not_found")]
+
+
+def test_ambiguous_quote_and_unverified_article_keep_only_direct_hits(compiled):
+    client, library_id, model, paths = compiled
+    library = client.app.state.libraries.get(library_id)
+    quote = "苹果送给小林了"
+    raw = upload_source(client, library_id, "fruit.md", quote * 2 + "\n")
+    paths.append(raw)
+    reply = json.loads(write_reply(paths))
+    reply["citations"][-1]["quote"] = quote
+    reply["aliases"] = ["苹果"]
+    model.replies = {"plan": plan_reply(paths), f"write:{SLUG}": json.dumps(reply)}
+    assert generate(client, library_id).json()["published"]
+    hits, errors = library_mentions(library, "苹果")
+    assert [m.column for m in hits] == [1, 8]
+    assert [(e.path, e.reason) for e in errors] == [(raw, "ambiguous_quote")]
+    text = library.read_bytes(raw).decode()
+    library.apply({raw: frontmatter.replace(text, {"lore_status": "expired"}).encode()}, "ingest", "expire")
+    hits, errors = library_mentions(library, "苹果")
+    assert not hits
+    assert any(e.path == raw and e.reason == "not_current" for e in errors)
+
+
+def test_verified_multiline_quote_cannot_guess_across_pages():
+    body = "苹果送给\n小林了\n"
+    pages = PageMap((1, 2), 2)
+    source = RawSource("raw/articles/fruit.md", body, None, "current", page_of_line=pages.get)
+    cite = Citation("k1", source.path, 1, 2, "苹果送给 小林了")
+    assert check_citation(cite, source).ok
+    assert _passage(source, cite) == (None, "cross_page")
+    assert _passage(replace(source, page_of_line=None), cite) == (None, "quote_not_literal")
+
+
+def test_same_bytes_in_two_libraries_do_not_share_approval(tmp_path):
+    body = "MAIL AI 苹果苹果苹果\n"
+    path, data = raw_file("notes.md", body.encode(), ingested=date(2026, 1, 1))
+    with DiskLibrary.create(tmp_path / "a", name="a") as a, DiskLibrary.create(tmp_path / "b", name="b") as b:
+        for library in (a, b):
+            library.apply({path: data}, "upload", "synthetic source")
+        before = b.revision()
+        hits, errors = library_mentions(a, "苹果苹果")
+        assert not errors
+        assert [m.column for m in hits] == [9, 11]
+        assert [m.column for m in library_mentions(a, "AI")[0]] == [6]
+        assert library_mentions(b, "苹果苹果", approved={hits[0].source})[0] == []
+        assert b.revision() == before and b.read_bytes(path) == data
+        a.apply({path: data.replace(b"MAIL", b"POST")}, "ingest", "changed body")
+        hits, errors = library_mentions(a, "苹果苹果")
+        assert not hits
+        assert [(e.path, e.reason) for e in errors] == [(path, "content_hash_mismatch")]
