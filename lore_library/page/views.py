@@ -1658,47 +1658,37 @@ def network_delete_confirm_page(network, libraries):
 
 
 def _networks_deleted_section(feedback):
-    """The cleanup record of a deleted network (issue #487): what the last run handled, the
-    failed reasons, the durations and one retry entry per failed item.
+    """The still pending cleanup of a deleted network, read from the persistent record (issue #487).
 
-    Only a deletion that was actually submitted leads here, so this section never shows for
-    a deletion that was only opened, refreshed or cancelled.
+    The section is only built for a network whose row is gone and whose ``network_index_cleanup``
+    rows still exist, so nothing here claims an outcome from the query: the records are the
+    only statement. Each failed item keeps its reason and one retry entry scoped to the
+    deleted network's id, the generation and the item key.
     """
     if not feedback:
         return ""
     pending = feedback["pending"]
     failed = [one for one in pending if one["cleanup_error"]]
-    ran = feedback["ran"]
-    elapsed = feedback["elapsed_ms"]
     lines = [
-        '<p class="deleted-summary">删除已提交并生效。下面只是它的索引副本清理状态；'
-        "仅打开确认页、刷新或取消都不会删除，也不会有这一节。</p>"
+        f'<p class="deleted-summary">知识网 {escape(feedback["network_id"])} 已删除；'
+        f"它的索引副本清理还没有完成，下面是删除时留下的持久清理记录。</p>",
+        f'<p class="deleted-remaining">剩余待清理 {escape(len(pending))} 项，'
+        f"其中清理失败 {escape(len(failed))} 项。</p>",
     ]
-    if ran is not None:
-        lines.append(
-            f'<p class="deleted-run">上次清理处理了 {escape(ran)} 项，耗时合计 {escape(elapsed)} ms。</p>'
+    for one in failed:
+        retry = (
+            f'<form method="post" action="/page/networks/deleted/'
+            f'{escape(feedback["network_id"])}/cleanup" class="form">\n'
+            f'<input type="hidden" name="generation" value="{escape(one["generation"])}">\n'
+            f'<input type="hidden" name="item_key" value="{escape(one["item_key"])}">\n'
+            '<button type="submit">重试这一项</button>\n</form>'
         )
-    if pending:
         lines.append(
-            f'<p class="deleted-remaining">剩余待清理 {escape(len(pending))} 项，'
-            f"其中清理失败 {escape(len(failed))} 项。</p>"
+            '<div class="deleted-failed">\n'
+            f'<p class="deleted-failed-item">{escape(one["path"])}'
+            f"（{escape(one['cleanup_error'])}）</p>\n{retry}\n</div>"
         )
-        for one in failed:
-            retry = (
-                f'<form method="post" action="/page/networks/deleted/'
-                f'{escape(feedback["network_id"])}/cleanup" class="form">\n'
-                f'<input type="hidden" name="generation" value="{escape(one["generation"])}">\n'
-                f'<input type="hidden" name="item_key" value="{escape(one["item_key"])}">\n'
-                '<button type="submit">重试这一项</button>\n</form>'
-            )
-            lines.append(
-                '<div class="deleted-failed">\n'
-                f'<p class="deleted-failed-item">{escape(one["path"])}'
-                f"（{escape(one['cleanup_error'])}）</p>\n{retry}\n</div>"
-            )
-        lines.append('<p class="form-note">重试只处理这个已删除网络留下的清理任务，不会影响其他知识网。</p>')
-    else:
-        lines.append('<p class="deleted-done">清理已完成，检索不会再出现这个网的内容。</p>')
+    lines.append('<p class="form-note">重试只处理指名的这一项，不会影响其他知识网或其他残留项。</p>')
     return (
         '<section class="networks-deleted">\n<h2>已删除知识网的清理状态</h2>\n'
         + "\n".join(lines)

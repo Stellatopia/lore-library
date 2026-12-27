@@ -142,6 +142,8 @@ NETWORK_STATUS = {
     "library-unavailable": 503,
     "index-paused": 409,
     "index-untrusted": 502,
+    "network-not-deleted": 409,
+    "cleanup-item-not-found": 404,
 }
 
 
@@ -1799,42 +1801,40 @@ async def networks_page(request: Request):
 
 
 def network_deleted_feedback(runtime, params):
-    """The pending cleanup of a deleted network this page just deleted or retried (issue #487).
+    """The still pending cleanup of a deleted network, found in the persistent record (issue #487).
 
-    The state is read from the pending record, which survives the network's own deletion, so
-    a refresh shows the same outcome with its per-item failure reasons and the remaining
-    items. Only a submitted deletion names a network here.
+    The id in the query only locates the section; nothing is ever claimed from it. The state
+    is proven by the records alone: a network whose row still exists is live and shows
+    nothing, and a deleted network shows only what ``network_index_cleanup`` still holds,
+    so a refresh shows the same pending items with their failure reasons.
     """
     network_id = params.get("deleted")
     if not network_id or runtime.index is None:
         return None
     try:
+        runtime.service.get_network(network_id)
+    except NetworkError:
+        pass
+    else:
+        return None
+    try:
         pending = runtime.index.pending_cleanup(network_id)
     except NetworkError:
         return None
-    return {
-        "network_id": network_id,
-        "pending": pending,
-        "ran": _cleanup_count(params.get("ran")),
-        "elapsed_ms": _cleanup_count(params.get("elapsed")),
-    }
-
-
-def _cleanup_count(raw):
-    """A cleanup item count or duration from the redirect; anything else is not one."""
-    if raw is None or not (raw.isascii() and raw.isdigit()):
+    if not pending:
         return None
-    return int(raw)
+    return {"network_id": network_id, "pending": pending}
 
 
 @pages.post("/page/networks/deleted/{network_id}/cleanup")
 async def network_deleted_cleanup_page(request: Request, network_id: str):
-    """Retry the targeted cleanup a deleted network left behind (issue #487).
+    """Retry the cleanup of one pending copy a deleted network left behind (issue #487).
 
-    The run only ever touches the pending rows recorded for this exact network id, so a
-    retry can never reach another network's copies or a network that still exists. When the
-    form names one item, the reported run is that item alone; the run itself still settles
-    every row of the same original task that is still pending.
+    The form names the item with the deleted network's id, the generation and the item key,
+    and the service processes exactly that one recorded row through the per-item path of a
+    full run (issue #486), binding and claimant checks included. A missing or unmatched
+    name — a stale, forged or already finished key — or a network that still exists is
+    refused whole, so a retry never widens its scope.
     """
     runtime = await run_in_threadpool(network_runtime, request)
     if runtime is None:
@@ -1842,24 +1842,20 @@ async def network_deleted_cleanup_page(request: Request, network_id: str):
     if runtime.index is None:
         return _lightrag_unavailable()
     form = await form_text(request)
+    raw_generation = (form.get("generation") or "").strip()
+    item_key = (form.get("item_key") or "").strip()
+    if not raw_generation.isdigit() or not item_key:
+        raise Problem("invalid-input")
     try:
-        items = await run_in_threadpool(runtime.index.cleanup_deleted_network, network_id)
+        await run_in_threadpool(
+            runtime.index.cleanup_deleted_network_item,
+            network_id,
+            int(raw_generation),
+            item_key,
+        )
     except NetworkError as error:
         return network_problem_response(error)
-    generation = form.get("generation") or ""
-    item_key = form.get("item_key") or ""
-    if generation or item_key:
-        items = {
-            **items,
-            "items": [
-                item
-                for item in items["items"]
-                if str(item["generation"]) == generation and item["item_key"] == item_key
-            ],
-        }
-    ran = len(items["items"])
-    elapsed = sum(item["elapsed_ms"] for item in items["items"])
-    query = urlencode({"deleted": network_id, "ran": ran, "elapsed": elapsed})
+    query = urlencode({"deleted": network_id})
     return RedirectResponse(f"/page/networks?{query}", status_code=303)
 
 
@@ -1887,7 +1883,9 @@ async def network_delete_page(request: Request, network_id: str):
 
     The submission carries the network id again and the service locks and verifies that exact
     row, so a repeated submission, a stale form or a recreated same-named network is refused
-    with ``network-not-found`` instead of deleting anything else. Only after the delete
+    with ``network-not-found`` instead of deleting anything else. The server also demands the
+    explicit ``confirm=yes`` itself: a missing or other value is refused with
+    ``invalid-input`` before anything runs. Only after the delete
     transaction commits does the service run the recorded cleanup, whose per-item outcome is
     reported on the list page.
     """
@@ -1897,25 +1895,20 @@ async def network_delete_page(request: Request, network_id: str):
     if runtime.index is None:
         return _lightrag_unavailable()
     form = await form_text(request)
-    if (form.get("network_id") or "") != network_id:
+    if (form.get("network_id") or "") != network_id or (form.get("confirm") or "") != "yes":
         raise Problem("invalid-input")
     updates = BackgroundTasks()
     try:
-        result = await run_in_threadpool(
+        await run_in_threadpool(
             runtime.index.delete_network,
             network_id,
             on_activated=lambda release: updates.add_task(runtime.update_activated, release),
         )
     except NetworkError as error:
         return network_problem_response(error)
-    cleanup = result.get("cleanup") or []
-    query = urlencode(
-        {
-            "deleted": network_id,
-            "ran": len(cleanup),
-            "elapsed": sum(item["elapsed_ms"] for item in cleanup),
-        }
-    )
+    # The list page finds the pending cleanup in the persistent record; the query only
+    # locates the section and never states an outcome.
+    query = urlencode({"deleted": network_id})
     return RedirectResponse(f"/page/networks?{query}", status_code=303, background=updates)
 
 

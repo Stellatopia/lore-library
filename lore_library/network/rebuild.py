@@ -1206,6 +1206,29 @@ class NetworkIndexService:
         result["cleanup"] = self.cleanup_deleted_network(network)["items"]
         return result
 
+    def cleanup_deleted_network_item(self, network_id, generation, item_key):
+        """Clean up one pending copy of a deleted network, named by id, generation and key (issue #487).
+
+        The single item is processed through exactly the per-item path of a full run
+        (issue #486): the same binding and claimant checks, the same identity-checked remote
+        deletion. Nothing else is processed: a network that still exists, or a name that
+        matches no pending row of this network — a stale, forged or already finished key —
+        is refused whole, so a retry can never widen its scope beyond the original task's
+        one recorded item.
+        """
+        network = network_uuid(network_id)
+        with connect_database(self.conninfo) as conn:
+            if conn.execute("SELECT 1 FROM public.network WHERE id = %s", (network,)).fetchone():
+                raise NetworkError("network-not-deleted", str(network))
+            row = conn.execute(
+                f"SELECT {CLEANUP_SELECT} FROM public.network_index_cleanup "
+                "WHERE network_id = %s AND generation = %s AND item_key = %s",
+                (network, generation, item_key),
+            ).fetchone()
+        if row is None:
+            raise NetworkError("cleanup-item-not-found", f"{network}:{generation}:{item_key}")
+        return self._cleanup_pending_item(network, row)
+
     def _cleanup_pending_item(self, network, row):
         document = self._cleanup_document(row)
         started = time.monotonic()
