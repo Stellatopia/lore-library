@@ -47,6 +47,7 @@ from lore_library.citations import (
     make_citation,
     parse_article,
     render_definition,
+    split_lines,
     verify_article,
 )
 from lore_library.clock import today
@@ -624,9 +625,29 @@ def _relation_instruction(citation_keys=()):
     )
 
 
+def _shown_blocks(text: str) -> dict[tuple[int, int], str]:
+    """Read the original line numbers from the numbered material, keeping gaps separate."""
+    blocks = {}
+    first = last = 0
+    lines = []
+    for line in split_lines(text) if text else ():
+        label, _, body = line.partition("|")
+        number = int(label[1:])
+        if lines and number != last + 1:
+            blocks[first, last] = "\n".join(lines)
+            lines = []
+        if not lines:
+            first = number
+        lines.append(body)
+        last = number
+    if lines:
+        blocks[first, last] = "\n".join(lines)
+    return blocks
+
+
 def write_prompt(config, schema, planned, readable, records, shown, existing_text):
     """The prompt of one article: the two root files, the article to write (an update carries the
-    existing article in full), the articles of the library, and every source of it in full, one
+    existing article in full), the articles of the library, and the selected source lines, one
     ``L<n>|`` line at a time. The model may only cite the lines it is shown."""
     slug = planned["slug"]
     lines = [config, "", schema, "", "# 要写的文章"]
@@ -647,7 +668,7 @@ def write_prompt(config, schema, planned, readable, records, shown, existing_tex
             f"<来源：{path}，{record['title']}，{record['status']}，共 {record['line_count']} 行"
             f"{_source_head(record)}>"
         )
-        lines.append(shown[path][0].rstrip("\n"))
+        lines.append(shown[path].rstrip("\n"))
     lines.append(
         "# 任务\n综合着写，解释、串起来，不照抄；来源说法不一致时把分歧写出来，不替人选边。"
         f"每个事实句的句末带一个或几个引用，形如 [^k1]；{CITATION_KEY_RULE}"
@@ -824,7 +845,7 @@ def _assemble(
     existing_text,
     readable,
     records,
-    shown,
+    shown_ranges,
     categories_of,
     vocabulary,
     blocked=(),
@@ -952,8 +973,6 @@ def _assemble(
             updates["confidence"] = confidence
         head = frontmatter.split(frontmatter.replace(existing_text, updates))[0]
     text = article_text(head, body, citations, article_dir, sources_of, titles, see_also_lines)
-    # Every source was given to the model in full, so rule 8 has the whole body as the range shown.
-    shown_ranges = {path: ((1, shown[path][1]),) for path in planned["sources"] if path in shown}
     article, check_errors = _check_article(library, text, article_dir, shown_ranges)
     if article is not None and not check_errors:
         return (
@@ -1238,8 +1257,8 @@ def _compile(library, hooks, scope, report, call, env, admission=None):
         return  # nothing to do: no model call, no commit
     shown, shown_chars = {}, {}
     for path in records:
-        shown[path] = _shown_text(library, path)
-        shown_chars[path] = len(shown[path][0])
+        shown[path], _ = _shown_text(library, path)
+        shown_chars[path] = len(shown[path])
 
     # -- step 2: the plan ----------------------------------------------------------------------
     prompt = plan_prompt(config, schema, uncovered, flagged | stale, readable, records, shown_chars, limit)
@@ -1344,7 +1363,7 @@ def _citation_entry(given, key):
     return None
 
 
-def _quote_hint(library, given, error):
+def _quote_hint(blocks, given, error, *, full):
     """The extra sentence of a ``quote_not_found`` error: where the quote of the reply lies in
     the body of its source, by the numbers the L labels carry, and what to change."""
     entry = _citation_entry(given, error.get("key"))
@@ -1353,14 +1372,16 @@ def _quote_hint(library, given, error):
     path, quote = entry.get("path"), entry.get("quote")
     if not isinstance(path, str) or not isinstance(quote, str):
         return ""
-    try:
-        source = library.raw_source(path)
-    except Exception:
+    if path not in blocks:
         return ""
     clean = LINE_LABEL.sub("", quote)
     note = "；quote 里不要带 L<行号>| 前缀，只写行号后面的原文" if clean != quote else ""
-    location = locate_quote(source.body, clean)
-    if location is None:
+    for (start, _), body in blocks[path].items():
+        location = locate_quote(body, clean)
+        if location is not None:
+            numbers = [start + line - 1 for line in location.lines]
+            break
+    else:
         return (
             note + "；quote 在来源正文里找不到，逐字照抄来源里的原文，不要改字或漏字；"
             "quote 必须从给出的 L<行号>| 行逐字照抄，覆盖 start_line 到 end_line 里连续的一段；"
@@ -1370,13 +1391,16 @@ def _quote_hint(library, given, error):
             "要么把引用缩到不含标记的连续一段，不要跳过中间行拼接"
         )
     if location.contiguous:
-        first, last = location.lines[0], location.lines[-1]
+        first, last = numbers[0], numbers[-1]
         where = f"L{first}" if first == last else f"L{first}–L{last}"
+        reported = ""
+        if full:
+            reported = f"（回复里标的是 L{entry.get('start_line')}–L{entry.get('end_line')}）"
         return (
-            f"{note}；这条 quote 实际在来源正文的 {where}（回复里标的是 L{entry.get('start_line')}–"
-            f"L{entry.get('end_line')}）；把 start_line、end_line 改成实际行号，quote 照抄这一段"
+            f"{note}；这条 quote 实际在来源正文的 {where}{reported}；"
+            "把 start_line、end_line 改成实际行号，quote 照抄这一段"
         )
-    named = "、".join(f"L{line}" for line in location.lines)
+    named = "、".join(f"L{line}" for line in numbers)
     return (
         f"{note}；这条 quote 不是连续的一段原文：它的各行分别出现在 {named}；"
         "quote 必须是 start_line 到 end_line 里连续的一段原文，把中间的行也抄上，"
@@ -1384,14 +1408,19 @@ def _quote_hint(library, given, error):
     )
 
 
-def _repair_detail(library, given, errors):
+def _repair_detail(blocks, given, errors, *, full):
     """One line per error of a reply to repair; a ``quote_not_found`` names the lines of the
     source the quote it gave actually lies on, and what to write there instead."""
     lines = []
     for error in errors:
-        line = f"{error['key'] or '-'}: {error['code']}，{error['detail']}"
+        key = error["key"] or "-"
+        if not full and (not isinstance(key, str) or not CITATION_KEY.fullmatch(key)):
+            key = "-"
+        line = f"{key}: {error['code']}"
+        if full:
+            line += f"，{error['detail']}"
         if error["code"] == "quote_not_found":
-            line += _quote_hint(library, given, error)
+            line += _quote_hint(blocks, given, error, full=full)
         lines.append(line)
     return "\n".join(lines)
 
@@ -1409,13 +1438,21 @@ def _write_article(
     vocabulary,
     blocked=(),
 ):
-    """One article, written and checked, at most two calls. ``ok`` says whether it passed; the
-    text it produced and what the model said of the others is kept for the release."""
+    """Write and check one article in at most two calls.
+
+    ``shown`` maps source paths to the numbered material from ``source_view.show_ranges`` or
+    the full ``_shown_text``. Only the planned paths enter the prompt and the citation check.
+    """
     slug = planned["slug"]
     existing = None
     if planned["action"] == "update":
         held = readable.get(slug)
         existing = _read_text(library, held["path"]) if held else None
+    blocks = {path: _shown_blocks(shown[path]) for path in planned["sources"]}
+    shown_ranges = {path: tuple(parts) for path, parts in blocks.items()}
+    # A rejected draft can itself contain an unshown passage. For excerpts, repair from the
+    # original prompt and diagnostics alone, including when the first reply was malformed.
+    full = all(ranges == ((1, records[path]["line_count"]),) for path, ranges in shown_ranges.items())
     prompt = write_prompt(config, schema, planned, readable, records, shown, existing)
     _assemble.notes = []
     reply = call(
@@ -1429,10 +1466,12 @@ def _write_article(
     asked_again = False
     if given is None:
         asked_again = True  # the asking again is a repair, and counts in ``attempts``
+        last = f"\n\n# 上一次的回复\n{reply}" if full else ""
+        reason = f"：{why}" if full else ""
         reply = call(
             f"write:{slug}:repair",
             SYSTEM,
-            prompt + f"\n\n# 上一次的回复\n{reply}\n\n上一次不是一个 JSON 对象：{why}。只回一个 JSON 对象。",
+            prompt + last + f"\n\n上一次不是一个 JSON 对象{reason}。只回一个 JSON 对象。",
             variant=LOW,
             max_output_tokens=WRITE_MAX_OUTPUT_TOKENS,
         )
@@ -1453,7 +1492,7 @@ def _write_article(
             existing,
             readable,
             records,
-            shown,
+            shown_ranges,
             categories_of,
             vocabulary,
             blocked,
@@ -1477,9 +1516,10 @@ def _write_article(
         attempts += 1
         if attempts > WRITE_ATTEMPTS:
             break
-        detail = _repair_detail(library, given, errors)
-        last = f"\n\n# 上一次的回复\n{json.dumps(given, ensure_ascii=False)}"
-        guidance = f"\n\n# 正确格式\n{CITATION_KEY_RULE}\n{_relation_instruction(_citation_keys_of(given))}"
+        detail = _repair_detail(blocks, given, errors, full=full)
+        last = f"\n\n# 上一次的回复\n{json.dumps(given, ensure_ascii=False)}" if full else ""
+        keys = _citation_keys_of(given) if full else ()
+        guidance = f"\n\n# 正确格式\n{CITATION_KEY_RULE}\n{_relation_instruction(keys)}"
         ask = (
             f"\n\n# 错误清单\n{detail}\n把每一个错误改掉，再回一个 JSON 对象。"
             "对每一个被拒的引用，按上面来源的 L<行号>| 重新对照行号和 quote："
