@@ -20,24 +20,58 @@
       ],
       "get": {
         "operationId": "listNetworkPending",
-        "summary": "List current pending originals for one network",
+        "summary": "List this network's pending originals or whole Wiki batches",
         "responses": {
           "200": {
-            "description": "List current pending originals for one network",
+            "description": "Items for the requested type; an empty queue returns an empty array.",
             "content": {
               "application/json": {
                 "schema": {
                   "$ref": "#/components/schemas/NetworkPendingList"
                 },
-                "example": {
-                  "items": [
-                    {
-                      "library_id": "4bff7c04-ac7e-4885-aaee-a8cfab747f98",
-                      "source_id": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
-                      "version": 2,
-                      "filename": "sample.md"
+                "examples": {
+                  "source": {
+                    "value": {
+                      "items": [
+                        {
+                          "library_id": "4bff7c04-ac7e-4885-aaee-a8cfab747f98",
+                          "source_id": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                          "version": 2,
+                          "filename": "sample.md"
+                        }
+                      ]
                     }
-                  ]
+                  },
+                  "wiki": {
+                    "value": {
+                      "items": [
+                        {
+                          "type": "wiki",
+                          "library_id": "4bff7c04-ac7e-4885-aaee-a8cfab747f98",
+                          "change_id": "38cd7cde-ed86-4ee9-b358-a910427d5723",
+                          "version": "38cd7cde-ed86-4ee9-b358-a910427d5723",
+                          "selected_at": "2026-12-26T12:00:00Z",
+                          "article_count": 1,
+                          "published": false,
+                          "progress": {
+                            "status": "pending",
+                            "approved": [],
+                            "waiting": [
+                              "95c4f9df-1fbe-49d9-8275-f330287cc956"
+                            ],
+                            "rejected_by": null,
+                            "reason": null
+                          },
+                          "articles": [
+                            {
+                              "path": "wiki/topics/orbit.md",
+                              "action": "create"
+                            }
+                          ]
+                        }
+                      ]
+                    }
+                  }
                 }
               }
             }
@@ -59,7 +93,7 @@
             }
           },
           "422": {
-            "description": "The path id is not a UUID",
+            "description": "Invalid network id or unknown pending item type",
             "content": {
               "application/problem+json": {
                 "schema": {
@@ -116,7 +150,22 @@
               }
             }
           }
-        }
+        },
+        "description": "Omit type or use type=source for the existing original-source response. Use type=wiki to get one entry per current batch still waiting for this network. The list contains paths, actions and approval progress. Article text and citations are available only through the scoped management preview.",
+        "parameters": [
+          {
+            "name": "type",
+            "in": "query",
+            "schema": {
+              "type": "string",
+              "enum": [
+                "source",
+                "wiki"
+              ],
+              "default": "source"
+            }
+          }
+        ]
       }
     },
     "/v1/networks/{network_id}/approve": {
@@ -610,6 +659,146 @@
         },
         "description": "Current approval snapshot. not_required means the valid source needs no network votes. A rejection closes the other members’ tasks and remains available after the rejecting network leaves. This decision does not describe indexing."
       }
+    },
+    "/v1/networks/{network_id}/libraries/{library_id}/wiki-changes/{change_id}": {
+      "parameters": [
+        {
+          "name": "network_id",
+          "in": "path",
+          "required": true,
+          "schema": {
+            "type": "string",
+            "description": "The stable UUID of the knowledge network. Text that is not a UUID is 422 invalid-input; a UUID that names no network is 404 network-not-found."
+          },
+          "example": "95c4f9df-1fbe-49d9-8275-f330287cc956"
+        },
+        {
+          "name": "library_id",
+          "in": "path",
+          "required": true,
+          "description": "Library selected by this network.",
+          "schema": {
+            "type": "string"
+          },
+          "example": "4bff7c04-ac7e-4885-aaee-a8cfab747f98"
+        },
+        {
+          "name": "change_id",
+          "in": "path",
+          "required": true,
+          "description": "Exact version of the current candidate.",
+          "schema": {
+            "type": "string"
+          },
+          "example": "38cd7cde-ed86-4ee9-b358-a910427d5723"
+        }
+      ],
+      "get": {
+        "operationId": "getNetworkWikiPreview",
+        "summary": "Read the exact Wiki batch for a current network member",
+        "description": "Without path the response includes every article. With path it includes only the named manifest entry; article_count remains the whole batch size. For a candidate citation, use its library_id (from the batch), source_id and line range on the source content API. The reported source version is the one captured at compile time. Superseded candidates and nonmemberships return 404.",
+        "parameters": [
+          {
+            "name": "path",
+            "in": "query",
+            "required": false,
+            "description": "Exact article path from the pending batch.",
+            "schema": {
+              "type": "string"
+            },
+            "example": "wiki/topics/orbit.md"
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Management preview at the requested version.",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/WikiBatchPreview"
+                },
+                "example": {
+                  "type": "wiki",
+                  "library_id": "4bff7c04-ac7e-4885-aaee-a8cfab747f98",
+                  "change_id": "38cd7cde-ed86-4ee9-b358-a910427d5723",
+                  "version": "38cd7cde-ed86-4ee9-b358-a910427d5723",
+                  "selected_at": "2026-12-26T12:00:00Z",
+                  "article_count": 1,
+                  "published": false,
+                  "progress": {
+                    "status": "pending",
+                    "approved": [],
+                    "waiting": [
+                      "95c4f9df-1fbe-49d9-8275-f330287cc956"
+                    ],
+                    "rejected_by": null,
+                    "reason": null
+                  },
+                  "articles": [
+                    {
+                      "path": "wiki/topics/orbit.md",
+                      "action": "create",
+                      "before": null,
+                      "text": "Jade orbits Amber.[^k1]\n\n[^k1]: \"Jade orbits Amber.\" — [Orbits](<raw/articles/orbits.md#L1>)",
+                      "citations": [
+                        {
+                          "key": "k1",
+                          "path": "raw/articles/orbits.md",
+                          "start_line": 1,
+                          "end_line": 1,
+                          "quote": "Jade orbits Amber.",
+                          "source_id": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                          "version": 2
+                        }
+                      ]
+                    }
+                  ]
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Network, current membership, candidate version or named article not found.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Invalid network id.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "Unexpected internal failure.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "Network or library storage unavailable.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                }
+              }
+            }
+          }
+        }
+      }
     }
   },
   "components": {
@@ -776,32 +965,14 @@
           "items": {
             "type": "array",
             "items": {
-              "type": "object",
-              "additionalProperties": false,
-              "required": [
-                "library_id",
-                "source_id",
-                "version",
-                "filename"
-              ],
-              "properties": {
-                "library_id": {
-                  "type": "string"
+              "oneOf": [
+                {
+                  "$ref": "#/components/schemas/PendingSourceItem"
                 },
-                "source_id": {
-                  "type": "string"
-                },
-                "version": {
-                  "type": "integer",
-                  "minimum": 1
-                },
-                "filename": {
-                  "type": [
-                    "string",
-                    "null"
-                  ]
+                {
+                  "$ref": "#/components/schemas/WikiPendingBatch"
                 }
-              }
+              ]
             }
           }
         }
@@ -961,6 +1132,272 @@
           "decided_at": {
             "type": "string",
             "format": "date-time"
+          }
+        }
+      },
+      "WikiReviewProgress": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "status",
+          "approved",
+          "waiting",
+          "rejected_by",
+          "reason"
+        ],
+        "properties": {
+          "status": {
+            "type": "string",
+            "enum": [
+              "pending",
+              "approved",
+              "rejected"
+            ]
+          },
+          "approved": {
+            "type": "array",
+            "items": {
+              "type": "string",
+              "format": "uuid"
+            }
+          },
+          "waiting": {
+            "type": "array",
+            "items": {
+              "type": "string",
+              "format": "uuid"
+            }
+          },
+          "rejected_by": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "uuid"
+          },
+          "reason": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        }
+      },
+      "WikiBatchMetadata": {
+        "type": "object",
+        "required": [
+          "type",
+          "library_id",
+          "change_id",
+          "version",
+          "selected_at",
+          "article_count",
+          "published",
+          "progress"
+        ],
+        "properties": {
+          "type": {
+            "type": "string",
+            "const": "wiki"
+          },
+          "library_id": {
+            "type": "string"
+          },
+          "change_id": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "version": {
+            "type": "string",
+            "format": "uuid",
+            "description": "The immutable batch version is its change_id. New content gets a new UUID."
+          },
+          "selected_at": {
+            "type": "string",
+            "format": "date-time",
+            "description": "The requesting network's current selection as observed at review."
+          },
+          "article_count": {
+            "type": "integer",
+            "minimum": 1
+          },
+          "published": {
+            "type": "boolean"
+          },
+          "progress": {
+            "$ref": "#/components/schemas/WikiReviewProgress"
+          }
+        }
+      },
+      "WikiArticleChange": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "path",
+          "action"
+        ],
+        "properties": {
+          "path": {
+            "type": "string"
+          },
+          "action": {
+            "type": "string",
+            "enum": [
+              "create",
+              "update",
+              "remove"
+            ]
+          }
+        }
+      },
+      "WikiReviewCitation": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "key",
+          "path",
+          "start_line",
+          "end_line",
+          "quote",
+          "source_id",
+          "version"
+        ],
+        "properties": {
+          "key": {
+            "type": "string"
+          },
+          "path": {
+            "type": "string"
+          },
+          "start_line": {
+            "type": "integer",
+            "minimum": 1
+          },
+          "end_line": {
+            "type": "integer",
+            "minimum": 1
+          },
+          "quote": {
+            "type": "string"
+          },
+          "source_id": {
+            "type": "string"
+          },
+          "version": {
+            "type": "integer",
+            "minimum": 1
+          }
+        }
+      },
+      "WikiPreviewArticle": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "path",
+          "action",
+          "before",
+          "text",
+          "citations"
+        ],
+        "properties": {
+          "path": {
+            "type": "string"
+          },
+          "action": {
+            "type": "string",
+            "enum": [
+              "create",
+              "update",
+              "remove"
+            ]
+          },
+          "before": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Reviewed Markdown of the old article, null for creation."
+          },
+          "text": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Candidate Markdown with its relations and citations, null for removal."
+          },
+          "citations": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/WikiReviewCitation"
+            }
+          }
+        }
+      },
+      "WikiPendingBatch": {
+        "type": "object",
+        "allOf": [
+          {
+            "$ref": "#/components/schemas/WikiBatchMetadata"
+          }
+        ],
+        "required": [
+          "articles"
+        ],
+        "properties": {
+          "articles": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/WikiArticleChange"
+            }
+          }
+        },
+        "unevaluatedProperties": false
+      },
+      "WikiBatchPreview": {
+        "type": "object",
+        "allOf": [
+          {
+            "$ref": "#/components/schemas/WikiBatchMetadata"
+          }
+        ],
+        "required": [
+          "articles"
+        ],
+        "properties": {
+          "articles": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/WikiPreviewArticle"
+            }
+          }
+        },
+        "unevaluatedProperties": false
+      },
+      "PendingSourceItem": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "library_id",
+          "source_id",
+          "version",
+          "filename"
+        ],
+        "properties": {
+          "library_id": {
+            "type": "string"
+          },
+          "source_id": {
+            "type": "string"
+          },
+          "version": {
+            "type": "integer",
+            "minimum": 1
+          },
+          "filename": {
+            "type": [
+              "string",
+              "null"
+            ]
           }
         }
       }

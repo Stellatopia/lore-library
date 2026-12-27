@@ -76,10 +76,10 @@ from lore_library.network.lightrag import LightRAGError
 from lore_library.network.page_runtime import NETWORK_DATABASE_VARIABLE, network_runtime
 from lore_library.network.query import NetworkQueryService
 from lore_library.network.service import NetworkError
+from lore_library.network.wiki_review import current_review
 from lore_library.page import home_scope, render, views
 from lore_library.problems import Problem
 from lore_library.source_view import SourceFileError, make_raw_source
-from lore_library.wiki_candidates import WikiCandidates
 
 CSP = "default-src 'self'"
 LOOPBACK_HOSTS = {"127.0.0.1", "localhost", "[::1]"}
@@ -1864,25 +1864,13 @@ def network_remove_feedback(runtime, hub, network_id, params):
 
 
 def wiki_review(request, service, library_id, change_id=None, network_id=None):
-    """Bind the saved manifest and vote progress to the same current candidate."""
-    runtime_dir = request.app.state.runtime_dir
-    try:
-        library = request.app.state.libraries.get(library_id)
-    except LibraryError as error:
-        if change_id is None and error.reason in {
-            "library-not-found",
-            "library-archived",
-            "library-unavailable",
-        }:
-            return None
-        raise
-    with library.locked():
-        batch = WikiCandidates(runtime_dir, library).latest()
-        if not batch or (change_id is not None and batch["change_id"] != change_id):
-            return None
-        progress = service.wiki_vote_progress(library_id, batch["change_id"], runtime_dir=runtime_dir)
-        if network_id is not None and network_id not in progress["selected_at"]:
-            return None
+    state = request.app.state
+    review = current_review(
+        state.libraries, service, state.runtime_dir, library_id, change_id=change_id, network_id=network_id
+    )
+    if review is None:
+        return None
+    batch, progress = review
     names = {row["id"]: row["name"] for row in service.list_networks()}
     return batch, progress, names
 
