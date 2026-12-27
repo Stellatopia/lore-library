@@ -12,7 +12,7 @@ from fastapi.responses import JSONResponse
 from starlette.concurrency import run_in_threadpool
 
 from lore_library.files_api import json_body, problem_for
-from lore_library.library_git import LibraryError
+from lore_library.library_disk import LibraryError
 from lore_library.network.page_runtime import network_runtime
 from lore_library.network.service import NetworkError
 from lore_library.problems import Problem
@@ -109,3 +109,66 @@ async def list_network_pending(request: Request, network_id: str):
 async def get_source_admission(request: Request, library_id: str, source_id: str):
     network = runtime_of(request).service
     return await run_in_threadpool(network.source_admission, library_id, source_id)
+
+
+def _source_index_status(runtime, report, library_id, source_id):
+    network_id = report["network_id"]
+    mapping = runtime.service.locate(network_id, library_id, source_id=source_id)
+    if mapping is None:
+        raise Problem("source-not-found")
+    try:
+        library = runtime.service.libraries.get(library_id)
+        with library.locked():
+            record, _, _ = library.record_and_bytes(source_id)
+            version = library.source_versions().get(record["path"], library.revision())
+            state = mapping["status"]
+            if (
+                record["status"] != "current"
+                or version != mapping["version"]
+                or record["path"] != mapping["path"]
+                or record["content_sha256"] != mapping["content_sha256"]
+            ):
+                state = "not_current"
+            elif state == "approved":
+                approval = runtime.service.source_approval(library_id, source_id, version)
+                vote = {**mapping, "released": network_id in approval["network_ids"]}
+                state = runtime.update_states([vote], report)[(library_id, source_id)]
+    except LibraryError as error:
+        if error.reason in ("source-not-found", "library-not-found", "library-archived"):
+            raise Problem("source-not-found") from None
+        raise Problem("storage-failure") from None
+    return {
+        "library_id": library_id,
+        "source_id": source_id,
+        "version": version,
+        "state": state,
+        "available": state == "indexed",
+    }
+
+
+@networks_router.get(ITEM + "/index", operation_id="getNetworkIndex")
+def get_network_index(
+    request: Request, network_id: str, library_id: str | None = None, source_id: str | None = None
+):
+    if (library_id is None) != (source_id is None) or any(
+        value is not None and (not value.strip() or "\0" in value) for value in (library_id, source_id)
+    ):
+        raise Problem(
+            "invalid-input", detail="library_id and source_id must be supplied together as nonempty IDs"
+        )
+    runtime = runtime_of(request)
+    if runtime.index is None:
+        runtime.service.get_network(network_id)
+        raise Problem("runtime-unavailable", detail="knowledge network index is not configured")
+    report = runtime.index.status(network_id)
+    build = report["latest_build"]
+    response = {
+        "network_id": report["network_id"],
+        "state": report["state"],
+        "available": report["state"] == "ready",
+        "generation": report["generation"],
+        "build_status": build["status"] if build else None,
+    }
+    if library_id is not None:
+        response["source"] = _source_index_status(runtime, report, library_id, source_id)
+    return response
