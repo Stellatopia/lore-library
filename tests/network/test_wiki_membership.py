@@ -8,6 +8,10 @@ the valid pending batch is released ordinarily to the personal library. Rejected
 candidates never revive, and a departed network is neither a voter nor a sync target.
 """
 
+import threading
+import time
+from concurrent.futures import ThreadPoolExecutor
+
 import psycopg
 import pytest
 from test_admission import created_library
@@ -16,10 +20,12 @@ from test_admission import network_db as network_db
 from test_rebuild import TEST_KEY
 from test_rebuild import fake_lightrag as fake_lightrag  # noqa: F401
 
+import lore_library.network.service as service_module
 from files.test_wiki_candidates import DATA, PATHS, RAW, article, baseline
 from lore_library.network.lightrag import LightRAGClient
 from lore_library.network.page_runtime import NetworkRuntime
 from lore_library.network.rebuild import NetworkIndexService
+from lore_library.network.service import NetworkError
 from lore_library.wiki_candidates import WikiCandidates
 
 
@@ -181,3 +187,46 @@ def test_a_failed_removal_commit_keeps_the_round_waiting_and_the_retry_publishes
     assert len(fake.inserted) - submitted == 4  # alpha alone was synced
     again = service.publish_wiki(key, change, runtime_dir=store.runtime_dir)
     assert again["sync"] is None and again["commit"] == library.git.head()
+
+
+def test_the_last_claim_and_a_stale_vote_overlap_without_starving(world, monkeypatch):
+    """The claim holds the locks in the vote order — library first, membership second — so an
+    old selected_at vote queued behind it is refused on business grounds instead of both
+    threads waiting on each other's lock (issue #540 rework)."""
+    files, service, store, fake, key, library = world
+    a, b = network(world, "alpha"), network(world, "beta")
+    change = register_batch(world)
+    service.approve_wiki(a, key, change, runtime_dir=store.runtime_dir)
+    members_now = service.wiki_vote_progress(key, change, runtime_dir=store.runtime_dir)["selected_at"]
+    stale = dict(members_now, **{b: members_now[a]})  # a vote judged at a selection that is gone
+    real = service_module._wiki_approvals
+    fired, outcomes = [], []
+
+    def overlapping_vote():
+        try:
+            service.approve_wiki(b, key, change, runtime_dir=store.runtime_dir, selected_at=stale)
+            outcomes.append(None)
+        except NetworkError as error:
+            outcomes.append(error)
+
+    def hooked(batch, members):
+        result = real(batch, members)
+        if not fired:
+            fired.append(1)
+            threading.Thread(target=overlapping_vote).start()
+            time.sleep(0.5)  # the vote queues behind the locks this claim holds
+            assert not outcomes  # queued, not yet refused
+        return result
+
+    monkeypatch.setattr(service_module, "_wiki_approvals", hooked)
+    with ThreadPoolExecutor(1) as pool:
+        removal = pool.submit(service.remove_library, b, key)
+        assert removal.result(timeout=30)["removed"]
+    assert fired, "the overlapping vote never ran against the claim"
+    for _ in range(100):
+        if outcomes:
+            break
+        time.sleep(0.1)
+    assert outcomes and isinstance(outcomes[0], NetworkError)  # refused on business grounds
+    assert store.preview(change)["published"]["commit"] == library.git.head()
+    assert not [row for row in library.articles() if row["path"] not in PATHS[:3]]

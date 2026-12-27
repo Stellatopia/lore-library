@@ -943,20 +943,24 @@ class NetworkService:
     def _claim_pending_wiki_after_removal(self, library_id, library):
         """Claim a whole-batch release that the committed removal completed (issue #540 rework).
 
-        Runs after the removal transaction committed, under the caller's library lock and a
-        fresh membership transaction: the still-pending candidate, the members right now and
-        the reviewed evidence are all rejudged here, so a batch the removal made unanimous —
-        or the valid pending batch at the last unlink, where the empty electorate judges it
-        ordinarily — commits exactly once. A rejected, published, stale or unverifiable
-        candidate is left standing: nothing revives it, and if the removal itself failed, this
-        is never reached and the round keeps waiting on the remaining votes.
+        Runs after the removal transaction committed, in the same lock order as a manual vote:
+        the library lock first (reentrant when the caller already holds it), then the membership
+        lock, with the pending candidate, the members right now and the reviewed evidence read
+        and rejudged inside both. The old order — membership first, the library again for the
+        candidate record — starved against a vote holding the library lock and waiting for the
+        membership one. The remote sync of a claimed release belongs to the caller, outside
+        both locks. A batch the removal made unanimous — or the valid pending batch at the last
+        unlink, where the empty electorate judges it ordinarily — commits exactly once. A
+        rejected, published, stale or unverifiable candidate is left standing: nothing revives
+        it, and if the removal itself failed, this is never reached and the round keeps waiting
+        on the remaining votes.
         """
         if self.runtime_dir is None:
             # A service assembled without the candidate directory leaves the rejudgement to the
             # explicit vote and publication calls, as before this entry existed.
             return None
         store = WikiCandidates(self.runtime_dir, library)
-        with connect_database(self.conninfo) as conn, conn.transaction():
+        with library.locked(), connect_database(self.conninfo) as conn, conn.transaction():
             try:
                 batch = store.pending()
                 if batch is None:
