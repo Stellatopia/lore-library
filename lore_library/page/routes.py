@@ -138,6 +138,7 @@ NETWORK_STATUS = {
     "version-changed": 409,
     "source-changed": 409,
     "source-moved": 409,
+    "source-approved": 409,
     "source-not-current": 409,
     "library-unavailable": 503,
     "index-paused": 409,

@@ -755,9 +755,11 @@ class NetworkService:
         One rejection ends the approval of the whole source for every network: the votes already
         cast stop counting, every mapping of the source becomes ``rejected`` and no incremental
         update is announced. The call names the version it judged; the live source must still be
-        at that version. The reason is required. The rejection is kept with the identity of the
-        rejecting network, so removing an association loses neither; repeating the call keeps the
-        first saved reason and changes nothing.
+        at that version and match its snapshot, and a round the votes have already completed is
+        not overturned: an effective approval refuses the rejection with ``source-approved``.
+        The reason is required. The rejection is kept with the identity of the rejecting
+        network, so removing an association loses neither; repeating the call keeps the first
+        saved reason and changes nothing.
         """
         network = _network_uuid(network_id)
         library_id = _library_id(library_id)
@@ -774,20 +776,28 @@ class NetworkService:
             saved = self._saved_rejection(conn, library_id, source_id)
             if saved is not None:
                 return saved
-            if (
-                conn.execute(
-                    "SELECT 1 FROM public.network_source "
-                    "WHERE network_id = %s AND library_id = %s AND source_id = %s",
-                    (network, library_id, source_id),
-                ).fetchone()
-                is None
-            ):
+            row = conn.execute(
+                f"SELECT {MAPPING_COLUMNS} FROM public.network_source "
+                "WHERE network_id = %s AND library_id = %s AND source_id = %s FOR UPDATE",
+                (network, library_id, source_id),
+            ).fetchone()
+            if row is None:
                 raise NetworkError("mapping-not-found", f"{library_id}/{source_id}")
+            mapping = _mapping(row)
             live = self._live_source(library, source_id)
+            if live["path"] != mapping["path"]:
+                raise NetworkError("source-moved", live["path"])
             if live["version"] != version:
                 raise NetworkError(
                     "version-changed", f"source {source_id} is at version {live['version']}, not {version}"
                 )
+            if mapping["version"] == version and not _same_snapshot(mapping, live):
+                raise NetworkError("source-changed", f"source {source_id} changed without a new version")
+            state = self._approval_state(conn, library_id, live)
+            if state["unregistered"]:
+                raise NetworkError("source-registration-pending", source_id)
+            if state["effective"]:
+                raise NetworkError("source-approved", f"source {source_id} was already approved")
             conn.execute(
                 "INSERT INTO public.network_source_rejection "
                 "(library_id, source_id, version, network_id, reason) VALUES (%s, %s, %s, %s, %s) "

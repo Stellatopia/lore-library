@@ -2346,6 +2346,40 @@ def test_rejection_requires_a_reason_and_a_valid_identity(files, network_db):
     assert [mapping["status"] for mapping in service.list_mappings(a)] == ["pending"]
 
 
+def test_a_completed_approval_refuses_a_late_rejection(files, network_db):
+    """A rejection may not overwrite a decision the round has already reached: after the
+    snapshot is effective, both networks keep their approval and no rejection is saved."""
+    service, (a, b), source = shared_submission(files, network_db)
+    assert service.approve_with_result(a, *source)["effective"] is False
+    assert service.approve_with_result(b, *source)["effective"] is True
+
+    with pytest.raises(NetworkError) as late:
+        service.reject(b, *source[:2], source[2], "迟到的意见")
+    assert late.value.reason == "source-approved"
+    approval = service.source_approval(*source)
+    assert approval["effective"] is True and set(approval["network_ids"]) == {a, b}
+    assert service.source_rejection(source[0], source[1]) is None
+    assert [mapping["status"] for mapping in service.list_mappings(a)] == ["approved"]
+    assert [mapping["status"] for mapping in service.list_mappings(b)] == ["approved"]
+
+
+def test_a_drifted_body_refuses_rejection_without_a_decision(files, network_db):
+    """A body that changed under the same version is no longer a valid todo: pending items
+    drop it, and neither network can reject what it can no longer see."""
+    service, (a, b), source = shared_submission(files, network_db)
+    library = files.app.state.libraries.get(source[0])
+    path = service.locate(a, source[0], source_id=source[1])["path"]
+    edited = rewritten_source(library, path, "# Sample\n\nA drifted synthetic body.\n")
+    library.apply({path: edited}, "ingest", "fixture: drifted content")
+
+    assert service.pending_items(a) == [] and service.pending_items(b) == []
+    with pytest.raises(NetworkError) as refused:
+        service.reject(a, *source[:2], source[2], "原因")
+    assert refused.value.reason == "source-changed"
+    assert service.source_rejection(source[0], source[1]) is None
+    assert service.pending_items(b) == []
+
+
 def test_rejected_source_keeps_its_original_and_cannot_be_reset_by_uploads(files, network_db):
     service, (a, b), source = shared_submission(files, network_db)
     rejected = service.reject(a, *source[:2], source[2], "重复内容")

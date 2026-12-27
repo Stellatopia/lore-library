@@ -22,12 +22,14 @@ COLLECTION = "/v1/networks"
 ITEM = COLLECTION + "/{network_id}"
 LIBRARIES = ITEM + "/libraries"
 APPROVE = ITEM + "/approve"
+REJECT = ITEM + "/reject"
 UNAVAILABLE_DETAIL = "knowledge network storage is not configured"
 
 # Refusals of the single-network vote: a mapping or membership that is not there is a
 # missing source; the other states mean this exact version can no longer be confirmed.
 APPROVAL_NOT_FOUND = {"mapping-not-found", "library-not-selected"}
 APPROVAL_REFUSED = {
+    "source-approved",
     "source-rejected",
     "version-changed",
     "source-moved",
@@ -144,6 +146,32 @@ async def approve_network_source(request: Request, network_id: str):
     # vote back, so a retry records it once, and the committed vote always answers.
     background = BackgroundTask(runtime.update_activated, result) if result["activated_network_ids"] else None
     return JSONResponse({**result["progress"], "status": result["mapping"]["status"]}, background=background)
+
+
+@networks_router.post(REJECT, operation_id="rejectNetworkSource")
+async def reject_network_source(request: Request, network_id: str):
+    """Reject the source named by ``library_id`` and ``source_id`` at one named version.
+
+    The body takes ``library_id``, ``source_id``, ``version`` and the required ``reason``; the
+    same single-network rejection service as the knowledge network pages validates the values
+    and records the decision, and its answer carries the saved rejection with its reason and
+    rejecting network. A rejection that is already recorded is answered unchanged, so a repeat
+    or a late call cannot overwrite the first reason.
+    """
+    values = await json_body(
+        request,
+        {"library_id", "source_id", "version", "reason"},
+        {"library_id", "source_id", "version", "reason"},
+    )
+    runtime = runtime_of(request)
+    return await run_in_threadpool(
+        runtime.service.reject,
+        network_id,
+        values["library_id"],
+        values["source_id"],
+        values["version"],
+        values["reason"],
+    )
 
 
 @networks_router.get(

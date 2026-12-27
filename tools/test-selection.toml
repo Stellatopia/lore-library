@@ -512,6 +512,7 @@
   "tests/network/test_admission.py",
   "tests/network/test_admission_api.py",
   "tests/network/test_approve_api.py",
+  "tests/network/test_reject_api.py",
   "tests/network/test_library_api.py",
   "tests/network/test_concurrent_approval.py",
   "tests/network/test_rebuild.py",
