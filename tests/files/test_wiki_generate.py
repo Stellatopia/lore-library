@@ -12,9 +12,11 @@ from fake_llm import FakeLlmServer, say
 from files_tools import service
 from llm_harness import env_for, model_for
 
-from lore_library import frontmatter
+from lore_library import files_compile, frontmatter
+from lore_library.citations import check_citation
 from lore_library.knowledge.llm import ModelError, ModelResponse
 from lore_library.runtime_locks import LOCKS
+from lore_library.source_view import show_ranges
 
 ATTENDANCE = "全职员工每个工作日工作八小时。\n\n加班每天不超过两小时。\n"
 OVERTIME = "加班需要部门负责人批准。\n"
@@ -811,6 +813,102 @@ def one_article_reply(
         },
         ensure_ascii=False,
     )
+
+
+@pytest.fixture
+def table_writer(compiled):
+    from test_pdf_extract import SONG, pdf, text
+
+    client, library_id, _, paths = compiled
+    header = "项目 2024年 2025年"
+    row = "营业收入 100 120"
+    hidden = "未展示明细 300 400"
+    data = pdf(text((72, SONG, [header, hidden])), text((72, SONG, [row, hidden])))
+    response = client.post(
+        f"/v1/libraries/{library_id}/sources",
+        params={"filename": "table.pdf"},
+        content=data,
+        headers={"Content-Type": "application/octet-stream"},
+    )
+    assert response.status_code == 201
+    path = response.json()["path"]
+    library = library_of(client, library_id)
+    source = library.read_source(path)
+    planned = json.loads(plan_reply([path]))["articles"][0]
+    records = {record["path"]: record for record in library.sources()}
+    shown = show_ranges(source, [(5, 5), (2, 2), (4, 5)], 100)
+    assert shown == f"L2|{header}\nL4|## Page 2\nL5|{row}\n"
+
+    def write(first, repair):
+        prompts = []
+
+        def call(label, system, prompt, **kwargs):
+            prompts.append(prompt)
+            return first if len(prompts) == 1 else repair
+
+        result = files_compile._write_article(
+            library, planned, {}, records, {path: shown}, {SLUG: "reference"}, call, "", "", {}
+        )
+        assert len(prompts) == result["attempts"]
+        for prompt in prompts:
+            assert shown in prompt
+            assert "L3|" not in prompt and "L6|" not in prompt
+            assert hidden not in prompt
+        return result, prompts
+
+    return write, source, paths[1], header, row, hidden
+
+
+def test_shown_table_header_and_row_keep_original_pages(table_writer):
+    write, source, _, header, row, _ = table_writer
+    reply = json.loads(one_article_reply(source.path, header, start_line=2))
+    reply["body"] += "营业收入为120。[^k2]\n"
+    reply["citations"].append(
+        {"key": "k2", "path": source.path, "start_line": 4, "end_line": 5, "quote": f"## Page 2 {row}"}
+    )
+    result, _ = write(json.dumps(reply), "")
+    assert result["ok"] and result["attempts"] == 1
+    citations = result["article"].citations
+    assert [(c.path, c.start_line, c.end_line) for c in citations] == [
+        (source.path, 2, 2),
+        (source.path, 4, 5),
+    ]
+    assert [check_citation(c, source).page for c in citations] == [1, 2]
+
+
+@pytest.mark.parametrize("case", ["hidden", "gap", "wide_range", "other_path"])
+def test_unshown_citations_fail_on_both_attempts(table_writer, case):
+    write, source, other, header, row, hidden = table_writer
+    reply = {
+        "hidden": one_article_reply(source.path, hidden, start_line=3),
+        "gap": one_article_reply(source.path, f"{header} {row}", start_line=2, end_line=5),
+        "wide_range": one_article_reply(source.path, header, start_line=2, end_line=5),
+        "other_path": one_article_reply(other, OVERTIME),
+    }[case]
+    result, prompts = write(reply, reply)
+    assert not result["ok"] and result["attempts"] == 2
+    code = "quote_not_found" if case == "gap" else "lines_not_shown"
+    assert [error["code"] for error in result["errors"]] == [code]
+    assert code in prompts[1].split("# 错误清单", 1)[1]
+
+
+@pytest.mark.parametrize("visible", [True, False])
+def test_repair_locates_only_shown_lines(table_writer, visible):
+    write, source, _, _, row, hidden = table_writer
+    first = one_article_reply(source.path, row if visible else hidden, start_line=2)
+    result, prompts = write(first, one_article_reply(source.path, row, start_line=5))
+    assert result["ok"] and result["attempts"] == 2
+    assert result["article"].citations[0].start_line == 5
+    hint = prompts[1].split("# 错误清单", 1)[1]
+    assert "L3" not in hint and "L6" not in hint
+    assert ("实际在来源正文的 L5" in hint) == visible
+
+
+def test_malformed_reply_cannot_echo_hidden_text_or_bypass_the_scope(table_writer):
+    write, source, _, _, _, hidden = table_writer
+    result, _ = write(hidden, one_article_reply(source.path, hidden, start_line=6))
+    assert not result["ok"] and result["attempts"] == 2
+    assert result["errors"][0]["code"] == "lines_not_shown"
 
 
 def test_one_article_that_never_passes_leaves_the_others_published(compiled):
