@@ -7,7 +7,7 @@ from dataclasses import asdict
 from hashlib import sha256
 
 from lore_library.files_candidates import entity_candidates
-from lore_library.files_mentions import _mentions, library_mentions
+from lore_library.files_mentions import SourceRef, _mentions, library_mentions
 from lore_library.knowledge.llm import ModelError
 from lore_library.library_git import LibraryError
 from lore_library.source_view import read_lines
@@ -186,13 +186,16 @@ def review_decision(library, revision, token, action, *, approved=None):
         raise LibraryError("stale-revision", "Entity evidence is no longer current")
 
 
-def prepare_decisions(library, pending, changes, call, report):
+def prepare_decisions(library, pending, changes, call, report, *, approved=None):
     """Read only the local verified snapshot. The caller checks its revision at apply."""
     with library.locked():
         original = library.read_bytes(PATH) if library.git.tracked(PATH) else None
         previous = json.loads(original) if original is not None else {"decisions": [], "truncated": False}
         incomplete = set()
-        hits, failures = _mentions(library, None, None, pending, incomplete=incomplete)
+        current_sources = set()
+        hits, failures = _mentions(
+            library, None, approved, pending, incomplete=incomplete, current_sources=current_sources
+        )
     for error in failures:
         report["notes"].append({"code": "identity-unlocated", "detail": f"{error.path}: {error.reason}"})
     changed = {hit.source for hit in hits if hit.article in pending}
@@ -202,10 +205,18 @@ def prepare_decisions(library, pending, changes, call, report):
     held = defaultdict(list)
     for row in previous["decisions"]:
         key = _key(row["left"], row["right"])
-        if len(key) == 2 and key <= positions:
-            if row["origin"] == "compile" and key & clipped:
-                row = dict(row, status="pending", reason="incomplete_context")
-            held[key].append(row)
+        if len(key) != 2:
+            continue
+        if row["origin"] == "human":
+            # Wiki evidence may disappear temporarily. Keep the decision for these exact
+            # originals only. Read and edit paths still require both verified citations.
+            if not all(SourceRef(**row[side][0]["source"]) in current_sources for side in ("left", "right")):
+                continue
+        elif not key <= positions:
+            continue
+        elif key & clipped:
+            row = dict(row, status="pending", reason="incomplete_context")
+        held[key].append(row)
 
     for index, pair in enumerate(candidates.pairs, 1):
         left = [asdict(hit) for hit in pair.left]

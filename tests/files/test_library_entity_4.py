@@ -6,9 +6,9 @@ import re
 import pytest
 from test_library_entity_3 import LEFT, RIGHT, prepare, publish
 from test_relations import RELATION, rows_of
-from test_wiki_generate import SLUG, compiled  # noqa: F401 - fixture
+from test_wiki_generate import SLUG, compiled, generate  # noqa: F401 - fixture
 
-from lore_library.files_decisions import PATH, library_decisions, review_decision
+from lore_library.files_decisions import PATH, library_decisions, prepare_decisions, review_decision
 from lore_library.files_mentions import library_mentions
 from lore_library.library_git import LibraryError
 
@@ -150,3 +150,51 @@ def test_complete_escaped_line_and_archived_library(compiled):
     submit(client, f"/page/libraries/{library_id}/archive", {"revision": data["revision"]})
     submit(client, url, data, 409)
     assert client.get(url, headers=HOST).status_code == 409
+
+
+@pytest.mark.parametrize(("action", "status"), [("different", "different"), ("withdraw", "pending")])
+@pytest.mark.parametrize("change", ["aliases", "version", "revoked"])
+def test_manual_review_survives_missing_alias(compiled, action, status, change):
+    library = prepare(compiled)
+    assert publish(compiled)["status"] == "same"
+    client, library_id, model, paths = compiled
+    url, content = page(compiled)
+    submit(client, url, form(content, action))
+    manual = library_decisions(library)[0]
+    assert (manual["origin"], manual["status"]) == ("human", status)
+    plan = json.loads(model.replies["plan"])
+    plan["articles"][0]["action"] = "update"
+    model.replies["plan"] = json.dumps(plan)
+    key = f"write:{SLUG}"
+    original = model.replies[key]
+    model.replies[key] = json.dumps(dict(json.loads(original), aliases=[]))
+    model.labels.clear()
+    result = generate(client, library_id, "all").json()
+    assert result["published"], result
+    assert library_decisions(library) == []
+    assert LEFT not in page(compiled)[1] and RIGHT not in page(compiled)[1]
+    assert model.labels == ["plan", key]
+    assert json.loads(library.read_bytes(PATH))["decisions"] == [manual]
+    if change == "version":
+        raw = paths[-1]
+        data = library.read_bytes(raw)
+        library.apply({raw: None}, "ingest", "remove")
+        library.apply({raw: data}, "ingest", "readd")
+    elif change == "revoked":
+        changes = {}
+        prepare_decisions(library, {}, changes, pytest.fail, {"notes": [], "scope": "all"}, approved=set())
+        library.apply(changes, "compile", "Revoke source approval")
+        assert json.loads(library.read_bytes(PATH))["decisions"] == []
+        assert library_decisions(library, approved=set()) == []
+
+    model.replies[key] = original
+    model.labels.clear()
+    restored = publish(compiled)
+    if change == "aliases":
+        assert (restored, model.labels) == (manual, ["plan", key])
+    else:
+        assert (restored["origin"], restored["status"]) == ("compile", "same")
+        assert model.labels == ["plan", key, "identity:1"]
+        if change == "version":
+            assert restored["left"] != manual["left"] or restored["right"] != manual["right"]
+    assert library_decisions(library) == [restored]
