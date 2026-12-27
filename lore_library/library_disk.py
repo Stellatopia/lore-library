@@ -29,11 +29,10 @@ Every write that is committed goes through one of two methods. ``apply(changes, 
 summary)`` writes what the library itself produced: it needs a clean work tree, holds the new
 content below ``.lore/staging`` until it is checked, swaps it in and commits the named paths once.
 ``sync()`` commits what Kover or another agent left uncommitted, and of their files changes only
-what no longer holds: the body digest and line count, the recompile flag of articles citing a
-changed body, and the indexes. A failed ``apply`` leaves the files, the index, the history and
-the objects as they were. A failed ``sync`` leaves every file as it found them. When the commit of
-a write may exist after all, nothing is undone. The line of ``log.md`` is written before the commit
-and is part of it.
+what no longer holds: the body digest and the line count of a raw file whose body was changed, and
+the indexes. A failed ``apply`` leaves the files, the index, the history and the objects as they
+were. A failed ``sync`` leaves every file as it found them. When the commit of a write may exist
+after all, nothing is undone. The line of ``log.md`` is written before the commit and is part of it.
 
 A write that ends by a crash is undone, or completed, the next time the library is opened: by what
 ``.lore/manifest.json`` says about it. ``.lore/`` holds something only while a write is under way.
@@ -1479,7 +1478,7 @@ class DiskLibrary:
         """Commit what was changed in the library by anyone else; return the new revision.
 
         Nothing of theirs is taken back, whatever fails: a file is left as it is, or replaced whole.
-        A changed raw body updates its digest and line count and flags citing articles for recompile. The
+        A raw file whose body was changed gets the digest and the line count of its body. The
         identity of the library is read first: a ``config.md`` that names no library, or another
         one, stops ``sync`` before anything is touched, as it does with ``apply``. Nothing of
         ``config.md`` is written here, so the file as it is now is the file the write would leave.
@@ -1575,35 +1574,16 @@ class DiskLibrary:
         return commit
 
     def _refresh(self, changed):
-        """Flag affected articles before renewing raw digests so a retry cannot lose the flag."""
-        renewals = {}
-        changed_bodies = set()
+        """Bring up to date what the changed files make outdated: the body digest and the line count
+        of a raw file whose body was changed, and the indexes. Each file is replaced whole or not."""
         for path in changed:
             if path.startswith(f"{RAW}/") and path.endswith(".md") and not _generated(path):
-                renewal = self._renew_raw(path)
-                if renewal is not None:
-                    data, body_changed = renewal
-                    renewals[path] = data
-                    if body_changed:
-                        changed_bodies.add(path)
-        if changed_bodies:
-            for article in self.articles():
-                fields = article["frontmatter"]
-                sources = fields.get("sources")
-                if not isinstance(sources, list) or not changed_bodies.intersection(sources):
-                    continue
-                if fields.get("lore_needs_recompile") == "true":
-                    continue
-                path = article["path"]
-                text = self.read_bytes(path).decode("utf-8")
-                marked = frontmatter.replace(text, {"lore_needs_recompile": "true"})
-                _store(self._root, path, marked.encode("utf-8"))
-        for path, data in renewals.items():
-            _store(self._root, path, data)
+                self._renew_raw(path)
         self._write_indexes(changed)
 
     def _renew_raw(self, path):
-        """Prepare the renewed bytes and report a changed digest. Leave legacy files alone."""
+        """Write the digest and the line count of the body as it is now, and nothing else. A file
+        that recorded no digest is left alone."""
         data = _load(self._root, path)
         try:
             text = data.decode("utf-8")
@@ -1616,8 +1596,7 @@ class DiskLibrary:
             fields["lore_body_sha256"] != digest or fields.get("lore_line_count") != count
         ):
             renewed = frontmatter.replace(text, {"lore_body_sha256": digest, "lore_line_count": int(count)})
-            return renewed.encode("utf-8"), fields["lore_body_sha256"] != digest
-        return None
+            _store(self._root, path, renewed.encode("utf-8"))
 
     # -- the bytes of an index -------------------------------------------------------------
 

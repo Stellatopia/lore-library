@@ -6,7 +6,15 @@ from dataclasses import replace
 from datetime import date
 
 import pytest
-from test_wiki_generate import SLUG, compiled, generate, plan_reply, upload_source, write_reply  # noqa: F401
+from test_wiki_generate import (
+    SLUG,
+    compiled,  # noqa: F401 - fixture
+    generate,
+    one_article_reply,
+    plan_reply,
+    upload_source,
+    write_reply,
+)
 
 from lore_library import frontmatter
 from lore_library.citations import Citation, RawSource, check_citation
@@ -147,7 +155,7 @@ def test_normalized_overlapping_quotes_are_ambiguous():
     assert _passage(source, cite) == (None, "ambiguous_quote")
 
 
-@pytest.mark.parametrize("change", ["markup", "sync", "stale"])
+@pytest.mark.parametrize("change", ["markup", "sync", "stale", "legacy", "same_digest"])
 def test_compiled_evidence_requires_unique_quote_and_current_article(compiled, change):
     client, library_id, model, paths = compiled
     library = client.app.state.libraries.get(library_id)
@@ -180,12 +188,21 @@ def test_compiled_evidence_requires_unique_quote_and_current_article(compiled, c
     hits, errors = library_mentions(library)
     assert not errors and [m.role for m in hits] == [None, "subject", "object"]
     article = hits[0].article
+    original_article = library.read_bytes(article)
     old = hits[0].source
-    if change == "sync":
-        (library.path / raw).write_bytes(
-            library.read_bytes(raw).replace(quote.encode(), (quote + "，前述内容是反例。").encode())
-        )
+    if change != "stale":
+        if change == "legacy":
+            text = library.read_bytes(raw).decode()
+            library.apply(
+                {raw: frontmatter.replace(text, {"lore_body_sha256": None}).encode()}, "ingest", "legacy"
+            )
+        changed = library.read_bytes(raw).decode().replace(quote, quote + "，前述内容是反例。")
+        if change == "same_digest":
+            digest = hashlib.sha256(frontmatter.split(changed)[1].encode()).hexdigest()
+            changed = frontmatter.replace(changed, {"lore_body_sha256": digest})
+        (library.path / raw).write_text(changed, encoding="utf-8")
         library.sync()
+        assert library.read_bytes(article) == original_article
         assert not library_mentions(library, "苹果", approved={old})[0]
     else:
         text = library.read_bytes(article).decode()
@@ -197,15 +214,46 @@ def test_compiled_evidence_requires_unique_quote_and_current_article(compiled, c
     assert [m.column for m in hits if m.article is None] == [1]
     assert [m for m in hits if m.article] == []
     assert [(e.path, e.reason) for e in errors] == [(article, "stale_article")]
-    if change == "sync":
+    if change != "stale":
         assert hits[0].source.version == old.version
         assert hits[0].source.content_sha256 != old.content_sha256
         assert [item["path"] for item in survey(library)["flagged"]] == [article]
     plan = json.loads(plan_reply(paths))
     plan["articles"][0]["action"] = "update"
     model.replies["plan"] = json.dumps(plan)
+    if change != "stale":
+        # An identical update is reported as published but does not change the article in Git.
+        report = generate(client, library_id, "all").json()
+        assert report["published"] and report["articles"][0]["path"] == article
+        assert library.read_bytes(article) == original_article
+        hits, errors = library_mentions(library, "苹果")
+        assert [m.column for m in hits] == [1]
+        assert [(e.path, e.reason) for e in errors] == [(article, "stale_article")]
+        other = upload_source(client, library_id, "pear.md", "梨子产自南方果园。\n")
+        other_plan = json.loads(plan_reply([other]))
+        other_plan["articles"][0].update(slug="pear", title="梨子")
+        other_plan["articles"].append(plan["articles"][0])
+        other_reply = json.loads(
+            one_article_reply(other, "梨子产自南方果园。", body="梨子产自南方果园。[^k1]")
+        )
+        other_reply.update(aliases=["梨子"], see_also=[{"slug": SLUG, "note": "苹果"}])
+        model.replies = {
+            "plan": json.dumps(other_plan),
+            "write:pear": json.dumps(other_reply),
+            f"write:{SLUG}": write_reply(paths, quote_ok=False),
+            f"write:{SLUG}:repair": write_reply(paths, quote_ok=False),
+        }
+        report = generate(client, library_id).json()
+        assert report["published"] and [a["slug"] for a in report["articles"]] == ["pear"]
+        assert library.read_bytes(article) != original_article
+        hits, errors = library_mentions(library, "苹果")
+        assert [(m.name, m.article is None) for m in hits] == [("苹果", True), ("梨子", False)]
+        assert [(e.path, e.reason) for e in errors] == [(article, "stale_article")]
+        reply["citations"][-1]["quote"] = quote + "，前述内容是反例。"
+        model.replies["plan"] = json.dumps(plan)
+        model.replies[f"write:{SLUG}"] = json.dumps(reply)
     assert generate(client, library_id).json()["published"]
     hits, errors = library_mentions(library)
-    assert not errors and [m.role for m in hits] == [None, "subject", "object"]
-    if change == "sync":
+    assert not errors and [m.role for m in hits if m.article == article] == [None, "subject", "object"]
+    if change != "stale":
         assert all(m.source.content_sha256 != old.content_sha256 for m in hits)

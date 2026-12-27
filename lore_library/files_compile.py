@@ -238,6 +238,47 @@ def stale_sources_changed(fields, paths, statuses):
     return set(held if isinstance(held, list) else []) != now
 
 
+def compiled_sources_changed(library, path, article, records):
+    """Return None when Git cannot establish which source bodies supported this evidence.
+
+    A compile can change backlinks in an otherwise untouched article. Only a change to
+    the cited evidence itself establishes a new snapshot, never the latest commit alone.
+    """
+
+    def evidence(item):
+        fields = item.frontmatter
+        return fields.get("aliases"), fields.get("lore_relations"), item.citations
+
+    expected = evidence(article)
+    if not expected[0] and not expected[1]:
+        return False
+    try:
+        log = library.git.run("log", "--format=%H%x00%s", "--", path)
+        snapshot = None
+        for line in log.split("\n"):
+            if not line:
+                continue
+            commit, _, subject = line.partition("\0")
+            text = library.git.content(commit, path).decode("utf-8")
+            previous = parse_article(text, posixpath.dirname(path))
+            if evidence(previous) != expected:
+                break
+            snapshot = commit if subject.startswith("compile: ") else None
+        if snapshot is None:
+            return None
+        for cite in article.citations:
+            current = records.get(cite.path)
+            if current is None:
+                return None
+            data = library.git.content(snapshot, cite.path)
+            original = library.record_from_bytes(cite.path, data)
+            if any(original[key] != current[key] for key in ("source_id", "content_sha256")):
+                return True
+    except (LibraryError, CitationError, FrontmatterError, UnicodeDecodeError):
+        return None
+    return False
+
+
 def _survey(library, scope, warnings):
     """The three lists of step 1, after one ``sync``: the sources no article covers, the articles
     flagged ``lore_needs_recompile``, and the articles whose ``lore_stale_sources`` no longer
@@ -262,7 +303,7 @@ def _survey(library, scope, warnings):
         readable[record["slug"]] = {"path": path, "fields": fields, "article": article}
         header_sources = fields.get("sources")
         covered.update(header_sources if isinstance(header_sources, list) else article.sources_section)
-        if str(fields.get("lore_needs_recompile", "")) == "true":
+        if needs_recompile(fields) or compiled_sources_changed(library, path, article, records):
             flagged.add(record["slug"])
         if stale_sources_changed(fields, article.sources_section, statuses):
             stale.add(record["slug"])
@@ -1788,13 +1829,14 @@ def survey(library):
     """The three lists a compile starts from, as the ``backlog`` answers them.
 
     ``uncovered``: a source that is current and is named in the ``sources`` field of no article.
-    ``flagged``: an article whose ``lore_needs_recompile`` is ``true``. ``stale``: an article the
+    ``flagged``: an article marked for recompile or citing a changed body. ``stale``: an article the
     stale sources of which, computed now from the statuses the raw files carry, are not the ones
     its ``lore_stale_sources`` records — a hand edit of a status, or a library adopted as it is,
     shows here.
     """
     articles, warnings = readable_articles(library)
-    statuses = {record["path"]: record["status"] for record in library.sources()}
+    records = {record["path"]: record for record in library.sources()}
+    statuses = {path: record["status"] for path, record in records.items()}
     covered = {path for item in articles for path in (item["frontmatter"].get("sources") or [])}
     uncovered = [
         {"path": record["path"], "title": record["title"], "type": record["type"]}
@@ -1809,7 +1851,9 @@ def survey(library):
             "title": item["title"],
             "path": item["path"],
         }
-        if needs_recompile(fields):
+        if needs_recompile(fields) or compiled_sources_changed(
+            library, item["path"], item["article"], records
+        ):
             flagged.append(entry)
         if stale_sources_changed(fields, fields.get("sources") or [], statuses):
             stale.append(entry)

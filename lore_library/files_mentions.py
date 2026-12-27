@@ -8,7 +8,7 @@ from datetime import date
 
 from lore_library.citations import CitationError, normalize, parse_article, split_lines, verify_article
 from lore_library.clock import today
-from lore_library.files_compile import stale_sources_changed
+from lore_library.files_compile import compiled_sources_changed, stale_sources_changed
 from lore_library.files_relations import check_relations, relations_of
 from lore_library.frontmatter import FrontmatterError
 from lore_library.library_disk import DiskLibrary, LibraryError
@@ -154,7 +154,7 @@ def _roles(path, row, index, passages, hits, failures):
                 )
 
 
-def _article(path, article, sources, hits, failures):
+def _article(library, path, article, records, sources, hits, failures):
     check = verify_article(article, lambda p: sources[p][1] if p in sources else None)
     if not check.ok:
         failures.extend(Unlocated(path, error.code, path, error.key) for error in check.errors)
@@ -162,6 +162,10 @@ def _article(path, article, sources, hits, failures):
             if not item.ok:
                 cite = item.citation
                 failures.append(Unlocated(cite.path, item.code, path, cite.key))
+        return
+    changed = compiled_sources_changed(library, path, article, records)
+    if changed is not False:
+        failures.append(Unlocated(path, "stale_article" if changed else "unverified_history", path))
         return
     passages = {}
     keys = {c.key for c in article.citations}
@@ -206,7 +210,7 @@ def library_mentions(
         versions = library.source_versions()
         revision = library.revision()
         unreadable = []
-        statuses = {}
+        records = {}
         for listed in library.sources(unreadable=unreadable):
             path = listed["path"]
             try:
@@ -215,7 +219,7 @@ def library_mentions(
             except LibraryError as error:
                 failures.append(Unlocated(path, error.reason))
                 continue
-            statuses[path] = record["status"]
+            records[path] = record
             ref = SourceRef(
                 library.wiki_id,
                 record["source_id"],
@@ -241,6 +245,7 @@ def library_mentions(
             if pattern is not None:
                 for number, line in enumerate(split_lines(source.body), 1):
                     hits.extend(_hit(ref, number, line, m) for m in _matches(pattern, line))
+        statuses = {path: record["status"] for path, record in records.items()}
         for record in library.articles(unreadable=unreadable):
             path = record["path"]
             try:
@@ -256,6 +261,6 @@ def library_mentions(
             ):
                 failures.append(Unlocated(path, "stale_article", path))
                 continue
-            _article(path, article, sources, hits, failures)
+            _article(library, path, article, records, sources, hits, failures)
         failures.extend(Unlocated(path, "unreadable") for path in unreadable)
     return hits, failures
