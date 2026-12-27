@@ -4,10 +4,13 @@ import json
 import re
 from collections import defaultdict
 from dataclasses import asdict
+from hashlib import sha256
 
 from lore_library.files_candidates import entity_candidates
-from lore_library.files_mentions import _mentions
+from lore_library.files_mentions import _mentions, library_mentions
 from lore_library.knowledge.llm import ModelError
+from lore_library.library_git import LibraryError
+from lore_library.source_view import read_lines
 
 PATH = "lore/entity-decisions.json"
 # Require an affirmative, complete statement binding this occurrence to a named
@@ -101,6 +104,88 @@ def _judge(pair, call, label):
     return supported, reason
 
 
+def _published(library):
+    if not library.git.tracked(PATH):
+        return {"decisions": [], "truncated": False}
+    try:
+        snapshot = json.loads(library.git.content(library.git.head(), PATH))
+        if not isinstance(snapshot["decisions"], list):
+            raise ValueError
+        return snapshot
+    except (ValueError, KeyError, TypeError):
+        raise LibraryError("invalid-source-file", PATH) from None
+
+
+def _current_rows(library, rows, approved):
+    # Only the original, still verified citations may support a published decision.
+    if not rows:
+        return []
+    hits, _ = library_mentions(library, approved=approved)
+    evidence = {json.dumps(asdict(hit), sort_keys=True) for hit in hits}
+    pairs = defaultdict(list)
+    for row in rows:
+        if not isinstance(row, dict) or row.get("status") not in ("same", "different", "pending"):
+            continue
+        if row.get("origin") not in ("compile", "human") or not isinstance(row.get("reason"), str):
+            continue
+        left, right = row.get("left"), row.get("right")
+        if not all(isinstance(side, list) and side for side in (left, right)):
+            continue
+        if not all(json.dumps(hit, sort_keys=True) in evidence for hit in left + right):
+            continue
+        key = _key(left, right)
+        if len(key) == 2:
+            pairs[key].append(row)
+    # Never expose a positive link when the same pair has competing records.
+    return [group[0] for group in pairs.values() if len(group) == 1]
+
+
+def library_decisions(library, *, approved=None):
+    """Read current personal decisions. Restricted callers supply exact approved snapshots."""
+    with library.locked():
+        return _current_rows(library, _published(library)["decisions"], approved)
+
+
+def _pair_token(row, revision):
+    return sha256(json.dumps([revision, row], sort_keys=True).encode()).hexdigest()
+
+
+def review_page_data(library):
+    with library.locked():
+        revision = library.revision()
+        rows = library_decisions(library)
+        lines = {}
+        for row in rows:
+            for side in ("left", "right"):
+                hit = row[side][0]
+                path, number = hit["source"]["path"], hit["line"]
+                if (path, number) not in lines:
+                    source = library.read_source(path)
+                    lines[path, number] = read_lines(source, number, number)[0].text
+        return revision, [(_pair_token(row, revision), row) for row in rows], lines
+
+
+def review_decision(library, revision, token, action, *, approved=None):
+    """Replace one current decision under the publication lock, including a durable withdrawal."""
+    if action not in ("same", "different", "withdraw"):
+        raise ValueError("invalid decision action")
+    status = "pending" if action == "withdraw" else action
+    reason = "manual_withdrawal" if action == "withdraw" else "manual_confirmation"
+    with library.locked():
+        if library.revision() != revision:
+            raise LibraryError("stale-revision")
+        snapshot = _published(library)
+        for row in _current_rows(library, snapshot["decisions"], approved):
+            if _pair_token(row, revision) == token:
+                if row["origin"] == "human" and row["status"] == status and row["reason"] == reason:
+                    return
+                row.update(status=status, origin="human", reason=reason)
+                data = json.dumps(snapshot, ensure_ascii=False, sort_keys=True).encode()
+                library.apply({PATH: data}, "review", f"Entity decision {action}")
+                return
+        raise LibraryError("stale-revision", "Entity evidence is no longer current")
+
+
 def prepare_decisions(library, pending, changes, call, report):
     """Read only the local verified snapshot. The caller checks its revision at apply."""
     with library.locked():
@@ -139,7 +224,7 @@ def prepare_decisions(library, pending, changes, call, report):
                     )
                 ]
             else:
-                held[key] = manual
+                held[key] = [dict(row, left=left, right=right) for row in manual]
             continue
         if key & clipped:
             status, reason = "pending", "incomplete_context"
