@@ -520,6 +520,8 @@
   "tests/network/test_lightrag_probe.py",
   "tests/network/test_paths.py",
   "tests/network/test_depth.py",
+  "tests/network/test_path_inference.py",
+  "tests/network/test_query_candidates.py",
 ]
 
 "lore_library/network_migrate.py" = [
