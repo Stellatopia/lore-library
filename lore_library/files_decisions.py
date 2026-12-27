@@ -1,4 +1,4 @@
-"""Personal Wiki compilation only. Decisions are staged with the accepted articles."""
+"""Personal Wiki decisions, manual review and explicitly authorized local aliases."""
 
 import json
 import re
@@ -147,6 +147,8 @@ def library_decisions(library, *, approved=None):
 
 
 def _pair_token(row, revision):
+    # A retry after saving a name still identifies the same evidence and verdict.
+    row = {key: value for key, value in row.items() if key != "saved_aliases"}
     return sha256(json.dumps([revision, row], sort_keys=True).encode()).hexdigest()
 
 
@@ -165,6 +167,45 @@ def review_page_data(library):
         return revision, [(_pair_token(row, revision), row) for row in rows], lines
 
 
+def save_library_alias(library, revision, token, alias, *, authorize, approved):
+    """Save only the selected text. A trusted caller checks write and disclosure rights
+    for this library, review token and exact spelling, and supplies current source approvals.
+    """
+    if not isinstance(alias, str) or not alias.isprintable() or not alias or alias != alias.strip():
+        raise ValueError("invalid alias")
+    with library.locked():
+        if authorize(library.wiki_id, token, alias) is not True:
+            return "denied"
+        snapshot = _published(library)
+        rows = snapshot["decisions"]
+        target = next(
+            (row for row in _current_rows(library, rows, approved) if _pair_token(row, revision) == token),
+            None,
+        )
+        if target is None or target["status"] != "same":
+            return "stale"
+        # Even a hidden binding must not be overwritten. Never return the other object's data.
+        exists = False
+        for row in rows:
+            if not isinstance(row, dict):
+                continue
+            names = row.get("saved_aliases", [])
+            if not isinstance(names, list) or not all(isinstance(name, str) for name in names):
+                raise LibraryError("invalid-source-file", PATH)
+            if any(name.casefold() == alias.casefold() for name in names):
+                if row is not target:
+                    return "conflict"
+                exists = True
+        if exists:
+            return "exists"
+        if library.revision() != revision:
+            return "stale"
+        target.setdefault("saved_aliases", []).append(alias)
+        data = json.dumps(snapshot, ensure_ascii=False, sort_keys=True).encode()
+        library.apply({PATH: data}, "review", "Save personal entity alias")
+        return "saved"
+
+
 def review_decision(library, revision, token, action, *, approved=None):
     """Replace one current decision under the publication lock, including a durable withdrawal."""
     if action not in ("same", "different", "withdraw"):
@@ -179,6 +220,8 @@ def review_decision(library, revision, token, action, *, approved=None):
             if _pair_token(row, revision) == token:
                 if row["origin"] == "human" and row["status"] == status and row["reason"] == reason:
                     return
+                if status != "same":
+                    row.pop("saved_aliases", None)
                 row.update(status=status, origin="human", reason=reason)
                 data = json.dumps(snapshot, ensure_ascii=False, sort_keys=True).encode()
                 library.apply({PATH: data}, "review", f"Entity decision {action}")
@@ -216,6 +259,7 @@ def prepare_decisions(library, pending, changes, call, report, *, approved=None)
             continue
         elif key & clipped:
             row = dict(row, status="pending", reason="incomplete_context")
+            row.pop("saved_aliases", None)
         held[key].append(row)
 
     for index, pair in enumerate(candidates.pairs, 1):
@@ -241,7 +285,12 @@ def prepare_decisions(library, pending, changes, call, report, *, approved=None)
             status, reason = "pending", "incomplete_context"
         else:
             status, reason = _judge(pair, call, f"identity:{index}")
-        held[key] = [dict(left=left, right=right, origin="compile", status=status, reason=reason)]
+        updated = dict(left=left, right=right, origin="compile", status=status, reason=reason)
+        if status == "same" and len(held[key]) == 1:
+            previous_row = held[key][0]
+            if previous_row["status"] == "same" and previous_row.get("saved_aliases"):
+                updated["saved_aliases"] = previous_row["saved_aliases"]
+        held[key] = [updated]
 
     decisions = [row for rows in held.values() for row in rows]
     truncated = candidates.truncated or (previous["truncated"] and report["scope"] != "all")
