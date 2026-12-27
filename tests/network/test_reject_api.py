@@ -113,6 +113,23 @@ def test_api_rejection_refuses_blank_reasons_and_wrong_versions(files, network_d
     assert service.source_rejection(lib, source_id) is None
 
 
+def test_api_rejection_refuses_a_completed_approval(files, network_db):
+    """After every network has voted, a late rejection must not strip the approval: the page
+    and the API share the service's refusal, and the recorded decision stays untouched."""
+    service, (a, b), source = submitted(files, network_db)
+    lib, source_id, version = source
+    assert service.approve_with_result(a, lib, source_id, version)["effective"] is False
+    assert service.approve_with_result(b, lib, source_id, version)["effective"] is True
+
+    response = reject(files, b, lib, source_id, version, "迟到的意见")
+    assert response.status_code == 409, response.text
+    assert response.json()["type"].endswith("invalid-source-state")
+    approval = service.source_approval(lib, source_id, version)
+    assert approval["effective"] is True and set(approval["network_ids"]) == {a, b}
+    assert [mapping["status"] for mapping in service.list_mappings(b)] == ["approved"]
+    assert service.source_rejection(lib, source_id) is None
+
+
 def test_api_rejection_survives_a_same_name_upload_and_leaving(files, network_db):
     service, (a, b), source = submitted(files, network_db)
     lib, source_id, version = source

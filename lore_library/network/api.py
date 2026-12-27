@@ -29,6 +29,7 @@ UNAVAILABLE_DETAIL = "knowledge network storage is not configured"
 # missing source; the other states mean this exact version can no longer be confirmed.
 APPROVAL_NOT_FOUND = {"mapping-not-found", "library-not-selected"}
 APPROVAL_REFUSED = {
+    "source-approved",
     "source-rejected",
     "version-changed",
     "source-moved",
