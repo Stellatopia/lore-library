@@ -111,3 +111,22 @@ def test_recheck_permission_and_current_evidence(local):
             save(library, version, request[1], "别称", authorize=lambda *_: True, approved={ref}) == "stale"
         )
     assert (library.revision(), library.read_bytes(decisions.PATH)) == (revision, before[1])
+
+
+@pytest.mark.parametrize(("original", "equivalent"), [("Cafe\u0301", "Café"), ("Ｓtraße", "STRASSE")])
+def test_alias_normalization_only_for_comparison(local, original, equivalent):
+    library, ref = local
+    save = decisions.save_library_alias
+
+    def allowed(target, token, text):
+        return text == original
+
+    request = selection(library)
+    assert save(library, *request, equivalent, authorize=allowed, approved={ref}) == "denied"
+    assert save(library, *request, original, authorize=allowed, approved={ref}) == "saved"
+    assert decisions.library_decisions(library)[0]["saved_aliases"] == [original]
+    before = library.revision(), library.read_bytes(decisions.PATH)
+    options = dict(authorize=lambda *_: True, approved={ref})
+    assert save(library, *selection(library), equivalent, **options) == "exists"
+    assert save(library, *selection(library, 1), equivalent, **options) == "conflict"
+    assert before == (library.revision(), library.read_bytes(decisions.PATH))

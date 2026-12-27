@@ -8,6 +8,7 @@ from hashlib import sha256
 
 from lore_library.files_candidates import entity_candidates
 from lore_library.files_mentions import SourceRef, _mentions, library_mentions
+from lore_library.files_relations import canonical_name
 from lore_library.knowledge.llm import ModelError
 from lore_library.library_git import LibraryError
 from lore_library.source_view import read_lines
@@ -185,6 +186,7 @@ def save_library_alias(library, revision, token, alias, *, authorize, approved):
         if target is None or target["status"] != "same":
             return "stale"
         # Even a hidden binding must not be overwritten. Never return the other object's data.
+        key = canonical_name(alias).casefold()
         exists = False
         for row in rows:
             if not isinstance(row, dict):
@@ -192,7 +194,7 @@ def save_library_alias(library, revision, token, alias, *, authorize, approved):
             names = row.get("saved_aliases", [])
             if not isinstance(names, list) or not all(isinstance(name, str) for name in names):
                 raise LibraryError("invalid-source-file", PATH)
-            if any(name.casefold() == alias.casefold() for name in names):
+            if any(canonical_name(name).casefold() == key for name in names):
                 if row is not target:
                     return "conflict"
                 exists = True
