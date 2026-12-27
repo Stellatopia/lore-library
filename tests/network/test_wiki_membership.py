@@ -8,6 +8,7 @@ the valid pending batch is released ordinarily to the personal library. Rejected
 candidates never revive, and a departed network is neither a voter nor a sync target.
 """
 
+import psycopg
 import pytest
 from test_admission import created_library
 from test_admission import files as files
@@ -141,3 +142,42 @@ def test_an_expired_original_keeps_the_pending_batch_unreleased(world, monkeypat
     monkeypatch.setattr("lore_library.network.service.today", lambda: date(2027, 1, 1))
     assert service.remove_library(b, key)["removed"]  # the original expired: nothing releases
     assert not library.articles() and store.preview(change).get("published") is None
+
+
+def test_a_failed_removal_commit_keeps_the_round_waiting_and_the_retry_publishes_once(world, network_db):
+    """A removal whose final commit fails must not leave a claimed release behind (issue #540
+    rework): the round still waits on the remaining vote, and the retry publishes exactly once."""
+    files, service, store, fake, key, library = world
+    a, b = network(world, "alpha"), network(world, "beta")
+    change = register_batch(world)
+    service.approve_wiki(a, key, change, runtime_dir=store.runtime_dir)
+    head = library.git.head()
+    submitted = len(fake.inserted)
+    with network_db.admin_connect() as admin:
+        admin.execute(
+            "CREATE FUNCTION fail_removal() RETURNS trigger LANGUAGE plpgsql AS"
+            " $$ BEGIN RAISE EXCEPTION 'removal commit failed'; END $$"
+        )
+        admin.execute(
+            "CREATE CONSTRAINT TRIGGER fail_removal_commit AFTER DELETE ON network_library"
+            " DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION fail_removal()"
+        )
+    with pytest.raises(psycopg.errors.RaiseException):
+        service.remove_library(b, key)
+    with network_db.admin_connect() as admin:
+        admin.execute("DROP TRIGGER fail_removal_commit ON network_library")
+        admin.execute("DROP FUNCTION fail_removal()")
+    # The rollback stands: two members, still waiting on beta, nothing published or synced.
+    progress = service.wiki_vote_progress(key, change, runtime_dir=store.runtime_dir)
+    assert set(progress["selected_at"]) == {a, b} and progress["waiting"] == [b]
+    assert not library.articles()
+    assert store.preview(change).get("published") is None
+    assert len(fake.inserted) == submitted
+    # The retry commits the removal and claims the release, exactly once.
+    assert service.remove_library(b, key)["removed"]
+    assert sorted(row["path"] for row in library.articles()) == sorted(PATHS[:3])
+    assert store.preview(change)["published"]["commit"] == library.git.head()
+    assert library.history()[1]["commit"] == head  # one commit for the whole batch
+    assert len(fake.inserted) - submitted == 4  # alpha alone was synced
+    again = service.publish_wiki(key, change, runtime_dir=store.runtime_dir)
+    assert again["sync"] is None and again["commit"] == library.git.head()

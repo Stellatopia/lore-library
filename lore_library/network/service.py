@@ -424,10 +424,11 @@ class NetworkService:
         library earlier cannot publish it after the removal commits. Remaining unanimous votes
         claim their release in this transaction; on_activated receives each result after commit.
         At the last unlink the release is personal only, with no network indexing target.
-        A still-pending whole-batch Wiki candidate the removal makes unanimous commits here too,
-        through the same membership-change entry as the source rounds (issue #540); at the last
-        unlink the empty electorate releases the valid pending batch ordinarily. A departed
-        network is never a sync target of that release.
+        A still-pending whole-batch Wiki candidate the removal makes unanimous is claimed after
+        the commit stands, under a fresh membership rejudgement (issue #540 rework): a removal
+        whose commit fails leaves the round waiting, publishes nothing, and a retry claims the
+        release exactly once. At the last unlink the empty electorate releases the valid
+        pending batch ordinarily. A departed network is never a sync target of that release.
         """
         network = _network_uuid(network_id)
         library_id = _library_id(library_id)
@@ -482,7 +483,6 @@ class NetworkService:
             if deletion is None:
                 raise NetworkError("library-not-removed", library_id)
             releases = []
-            wiki_release = None
             if library is not None:
                 remaining = conn.execute(
                     "SELECT 1 FROM public.network_library WHERE library_id = %s LIMIT 1", (library_id,)
@@ -491,17 +491,14 @@ class NetworkService:
                     releases = self._release_after_removal(conn, library_id, library)
                 else:
                     self._release_to_personal_library(conn, library_id, library, removed)
-                # The same membership change entry recomputes the still-pending whole-batch
-                # candidates (issue #540): a batch the removal made unanimous commits here,
-                # after the source rounds so a cited source's personal receipt already stands
-                # at the last unlink.
-                wiki_release = self._release_pending_wiki(conn, library_id, library)
         if on_activated is not None:
             for release in releases:
                 on_activated(release)
-        # A whole-batch Wiki release this removal completed commits inside the transaction
-        # above; its per-network sync runs here, after the commit, isolated per network
-        # (issues #540, #544).
+        # The whole-batch Wiki claim runs only after the removal commit stands: a commit that
+        # fails here leaves the round exactly as it was, waiting on the remaining votes (issue
+        # #540 rework). The per-network sync of a claimed release runs after it, isolated per
+        # network (issues #540, #544).
+        wiki_release = self._claim_pending_wiki_after_removal(library_id, library) if library else None
         if wiki_release is not None:
             self._sync_release(wiki_release)
         return {
@@ -943,31 +940,34 @@ class NetworkService:
             # The commit stands on its own; a later call repairs the record from the history.
             return dict(batch, published={"commit": commit, "revision": revision})
 
-    def _release_pending_wiki(self, conn, library_id, library):
-        """Claim a whole-batch release that this membership change completed (issue #540).
+    def _claim_pending_wiki_after_removal(self, library_id, library):
+        """Claim a whole-batch release that the committed removal completed (issue #540 rework).
 
-        Called inside the membership transaction after the deletion: a batch whose remaining
-        members have all approved — or the ordinary release at the last unlink, where the
-        empty electorate judges the batch — commits here once, exactly like a released source
-        round. A rejected, published, stale or unverifiable candidate is left standing: nothing
-        revives it, and the ordinary flows keep judging it.
+        Runs after the removal transaction committed, under the caller's library lock and a
+        fresh membership transaction: the still-pending candidate, the members right now and
+        the reviewed evidence are all rejudged here, so a batch the removal made unanimous —
+        or the valid pending batch at the last unlink, where the empty electorate judges it
+        ordinarily — commits exactly once. A rejected, published, stale or unverifiable
+        candidate is left standing: nothing revives it, and if the removal itself failed, this
+        is never reached and the round keeps waiting on the remaining votes.
         """
         if self.runtime_dir is None:
             # A service assembled without the candidate directory leaves the rejudgement to the
             # explicit vote and publication calls, as before this entry existed.
             return None
         store = WikiCandidates(self.runtime_dir, library)
-        batch = store.pending()
-        if batch is None:
-            return None
-        members = _vote_members(conn, library_id)
-        if _wiki_approvals(batch, members) != members.keys():
-            return None
-        try:
-            return self._release_wiki_batch(conn, library_id, library, store, batch, members)
-        except (NetworkError, LibraryError, ValueError):
-            # An expired original or broken evidence is not revived by a membership change.
-            return None
+        with connect_database(self.conninfo) as conn, conn.transaction():
+            try:
+                batch = store.pending()
+                if batch is None:
+                    return None
+                members = _vote_members(conn, library_id)
+                if _wiki_approvals(batch, members) != members.keys():
+                    return None
+                return self._release_wiki_batch(conn, library_id, library, store, batch, members)
+            except (NetworkError, LibraryError, ValueError):
+                # An expired original or broken evidence is not revived by a membership change.
+                return None
 
     def _sync_release(self, saved):
         """One incremental sync per approving member network; a failure is reported, never raised.
