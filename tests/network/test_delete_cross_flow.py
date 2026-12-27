@@ -18,6 +18,7 @@ stand-ins only; no model, real LightRAG or production data.
 from __future__ import annotations
 
 import hashlib
+from concurrent.futures import ThreadPoolExecutor
 
 import pytest
 from fastapi.testclient import TestClient
@@ -249,7 +250,7 @@ def test_delete_candidate_spares_originals_and_every_state_of_the_survivors(
     }
     assert index.pending_cleanup(doomed_id) == []
 
-    # Layer 1, the page: the candidate's page and confirmation are inaccessible.
+    # Layer 1: the candidate's page is inaccessible.
     gone_page = page_get(world, f"/page/networks/{doomed_id}")
     assert gone_page.status_code == 404 and "network-not-found" in gone_page.text
 
@@ -385,8 +386,7 @@ def test_blocked_cleanup_survives_a_same_named_rebuild_and_the_retry_keeps_only_
     doomed_remotes = {remote_doc_id(d["file_source"]) for d in doomed_documents}
     assert doomed_remotes <= set(fake_lightrag.docs)
 
-    # The remote refuses every deletion past the client's deadline; the delete itself
-    # happens during another network's in-flight query against the doomed id.
+    # Commit the database deletion during the doomed network's in-flight query.
     world.client.app.state.network = NetworkRuntime(service, index)
     fake_lightrag.busy_delete_responses = 10_000
     fake_lightrag.on_query = lambda: service.delete_network(doomed["id"])
@@ -403,12 +403,31 @@ def test_blocked_cleanup_survives_a_same_named_rebuild_and_the_retry_keeps_only_
         service.get_network(doomed["id"])
     assert backend.value.reason == "network-not-found"
 
-    # The blocked cleanup: the copies are recorded remotely intact and stay pending.
+    # Let B query while the index service is checking one of A's remote copies.
+    cleanup = make_index(network_db, world, fake_lightrag, poll_timeout=0.1)
+    fake_lightrag.block_track = index.pending_cleanup(doomed["id"])[-1]["track_id"]
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        attempt = pool.submit(cleanup.cleanup_deleted_network, doomed["id"])
+        try:
+            assert fake_lightrag.track_entered.wait(5)
+            live = query.materials(keeper["id"], QUESTION_B)
+            assert live["status"] == "mapped"
+            assert provenance_of(live, library_b, notes_b["id"])["content_sha256"] == notes_b["sha256"]
+        finally:
+            fake_lightrag.release_track.set()
+        failed = attempt.result()["items"]
+
+    assert 0 < fake_lightrag.busy_delete_responses < 10_000
+    assert {item["item_key"] for item in failed} == {doc["item_key"] for doc in doomed_documents}
+    assert all(item["status"] == "failed" and "busy" in item["error"] for item in failed)
     pending = index.pending_cleanup(doomed["id"])
     assert pending
+    assert {row["document_id"] for row in pending} == doomed_remotes
+    assert all(row["cleanup_error"] and "busy" in row["cleanup_error"] for row in pending)
+    assert fake_lightrag.deleted == []
     assert doomed_remotes <= set(fake_lightrag.docs)
 
-    # The survivor keeps answering during the whole blocked window.
+    # B still serves its own source while the failed items await retry.
     during = query.materials(keeper["id"], QUESTION_B)
     assert during["status"] == "mapped"
     assert foreign_rejected(during, keeper_documents) == set()
@@ -447,6 +466,7 @@ def test_blocked_cleanup_survives_a_same_named_rebuild_and_the_retry_keeps_only_
     fake_lightrag.busy_delete_responses = 0
     retry = index.cleanup_deleted_network(doomed["id"])
     assert [item["status"] for item in retry["items"]] == ["deleted"] * len(pending)
+    assert {item["item_key"] for item in retry["items"]} == {row["item_key"] for row in pending}
     assert index.pending_cleanup(doomed["id"]) == []
     assert set(fake_lightrag.deleted) == doomed_remotes
     assert doomed_remotes.isdisjoint(set(fake_lightrag.docs))
