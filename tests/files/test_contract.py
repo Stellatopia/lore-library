@@ -227,6 +227,13 @@ def test_every_operation_answers_the_fields_its_contract_declares(tmp_path, monk
                     "rejection": None,
                 }
 
+            def approve_with_result(self, network_id, library_id, source_id, version):
+                return {
+                    "mapping": {"status": "approved"},
+                    "effective": False,
+                    "activated_network_ids": [],
+                }
+
             def select_library(self, network_id, library_id):
                 return {"network_id": network_id, "library_id": library_id, "first": True, "added": []}
 
@@ -259,6 +266,12 @@ def test_every_operation_answers_the_fields_its_contract_declares(tmp_path, monk
             call("getNetwork", "GET", f"/v1/networks/{network['id']}")
             call("getNetworkIndex", "GET", f"/v1/networks/{network['id']}/index")
             call("listNetworkPending", "GET", f"/v1/networks/{network['id']}/pending")
+            call(
+                "approveNetworkSource",
+                "POST",
+                f"/v1/networks/{network['id']}/approve",
+                json={"library_id": library_id, "source_id": "example", "version": 1},
+            )
             call("getSourceAdmission", "GET", f"/v1/libraries/{library_id}/sources/example/admission")
         from test_library_hub_adopt import wiki  # noqa: PLC0415 - the llm-wiki layout helper
 
