@@ -2,7 +2,8 @@
 
 from contextlib import nullcontext
 from datetime import UTC, datetime
-from unittest.mock import Mock
+from shutil import copyfile
+from unittest.mock import MagicMock, Mock
 from uuid import UUID
 
 import pytest
@@ -13,6 +14,7 @@ from network.test_entity_mentions import NET, OTHER
 from network.test_entity_mentions import build as build
 from network.test_membership import network_db as network_db
 
+from lore_library import network_migrate
 from lore_library.network import entity_decisions_store as decisions
 from lore_library.network.entity_decisions_store import EntityDecisionStore, pair_key, review_state
 from lore_library.network.service import NetworkError
@@ -183,7 +185,10 @@ def test_incomplete_group_cannot_bridge_a_different_pair(pair, monkeypatch):
     assert not store.lookup_alias(NET, b["name"])
 
 
-def test_staged_store_reloads_and_clears_searchable_pair(world, network_db):
+ALIAS_SQL = network_migrate.MIGRATIONS / "pending" / "0015_network_searchable_alias.sql"
+
+
+def test_staged_store_reloads_and_clears_searchable_pair(world, network_db, tmp_path):
     store, net, (a, _, _, _) = world
     other, _ = select(store.index, "未选网")
     b = store.index._prepare_mentions(net, "财报")[0][1]
@@ -196,7 +201,14 @@ def test_staged_store_reloads_and_clears_searchable_pair(world, network_db):
         with pytest.raises(NetworkError, match="migration required"):
             fresh.act(net, key, "save_alias", expected=review_state(row))
         assert fresh.withdraw(net, b, a)["decision"] == "pending"
-        return
+        assert fresh.register(net, verdict(a, b)) == row
+        plan = tmp_path / "plan"
+        copyfile(ALIAS_SQL, plan / ALIAS_SQL.name)
+        assert network_migrate.apply(network_db.admin_dsn, plan) == [ALIAS_SQL.stem]
+        assert network_migrate.apply(network_db.admin_dsn, plan) == []
+        assert fresh.get(net, a, b) == {**row, "alias_revision": 0}
+        assert not fresh.lookup_alias(net, a["name"])
+        row = fresh.get(net, a, b)
     saved = store.act(net, key, "save_alias", expected=review_state(row))
     for name in (a["name"], b["name"]):
         assert fresh.lookup_alias(net, name) == [saved]
@@ -272,12 +284,43 @@ def test_legacy_pair_keeps_verdict_and_display_without_alias_columns(pair):
     assert store.withdraw(NET, b, a)["decision"] == "pending"
 
 
-def test_upgrade_preserves_existing_pair_and_requires_explicit_save(pair):
+def test_upgrade_preserves_existing_pair_and_requires_explicit_save(pair, tmp_path, monkeypatch):
     store, a, b, rows, _ = pair
     net = UUID(NET)
     rows[net] = (*rows[net][:-1], None)
     old = store.get(NET, a, b)
-    rows[net] = (*rows[net][:-1], 0)
+    root = network_migrate.MIGRATIONS
+    assert ALIAS_SQL.stem not in dict(network_migrate.expected_history())
+    for path in [*root.glob("*.sql"), root / "pending" / "0012_network_entity_decision.sql"]:
+        copyfile(path, tmp_path / path.name)
+    ledger = network_migrate.expected_history(tmp_path)
+    assert ledger[-1][1] == "5e3726059b3b68b760e4780bf8d6d97f48a34d15829b265ee98ad5f89dd4b13a"
+    conn = MagicMock()
+    conn.__enter__.return_value = conn
+    monkeypatch.setattr(network_migrate, "connect_database", lambda _: conn)
+    monkeypatch.setattr(network_migrate, "protect", Mock())
+    executed = []
+
+    def execute(sql, params=None, **kwargs):
+        if sql.startswith("SELECT version, checksum"):
+            return Mock(fetchall=lambda: ledger.copy())
+        if sql.startswith("INSERT INTO"):
+            ledger.append(params)
+        if kwargs.get("prepare") is False:
+            executed.append(sql)
+            assert "ADD COLUMN searchable boolean NOT NULL DEFAULT false" in sql
+            assert "ADD COLUMN alias_revision bigint NOT NULL DEFAULT 0" in sql
+            assert "CHECK (NOT searchable OR (decision = 'same' AND source = 'user'))" in sql
+            for key, row in rows.items():
+                rows[key] = (*row[:-1], 0)
+
+    conn.execute.side_effect = execute
+    assert network_migrate.validate_history(conn, ledger, complete=True) == ledger
+    copyfile(ALIAS_SQL, tmp_path / ALIAS_SQL.name)
+    assert network_migrate.apply("fixed", tmp_path) == [ALIAS_SQL.stem]
+    assert network_migrate.apply("fixed", tmp_path) == []
+    assert executed == [ALIAS_SQL.read_text()]
+    assert ledger == network_migrate.expected_history(tmp_path)
     current = store.get(NET, a, b)
     assert current == {**old, "alias_revision": 0}
     assert not store.lookup_alias(NET, a["name"])
