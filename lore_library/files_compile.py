@@ -65,6 +65,7 @@ from lore_library.library_git import LibraryError
 from lore_library.problems import Problem
 from lore_library.runs import Run, new_run, read_run
 from lore_library.runtime_locks import try_acquire
+from lore_library.source_view import numbered_line
 
 ITEM = "/v1/libraries/{library_id}"
 GENERATE = ITEM + "/wiki/generate"
@@ -312,7 +313,7 @@ def _shown_text(library, path):
     lines = source.body.split("\n")
     if lines and lines[-1] == "":
         lines.pop()
-    return "".join(f"L{number}|{line}\n" for number, line in enumerate(lines, start=1)), len(lines)
+    return "".join(numbered_line(number, line) for number, line in enumerate(lines, start=1)), len(lines)
 
 
 def _source_head(record):

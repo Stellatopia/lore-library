@@ -14,12 +14,13 @@ the line as it is.
 """
 
 from bisect import bisect_right
-from collections.abc import Mapping
+from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
 
 from lore_library import frontmatter
-from lore_library.citations import RawSource, split_lines
+from lore_library.citations import HEADING, RawSource, split_lines
 from lore_library.frontmatter import FrontmatterError
+from lore_library.pdf_extract import TEXTLESS_PAGE
 from lore_library.sources import count_lines
 
 
@@ -112,18 +113,22 @@ def make_raw_source(
     )
 
 
+def _check_range(start_line: int, end_line: int, count: int) -> None:
+    if not isinstance(start_line, int) or not isinstance(end_line, int):
+        raise ValueError("the lines of a range are integers")
+    if isinstance(start_line, bool) or isinstance(end_line, bool):
+        raise ValueError("the lines of a range are integers")
+    if not 1 <= start_line <= end_line <= count:
+        raise ValueError(f"lines {start_line}-{end_line} are not within the {count} lines")
+
+
 def read_lines(source: RawSource, start_line: int, end_line: int) -> list[Line]:
     """Lines ``start_line`` to ``end_line`` of the body of ``source``, counted from 1.
 
     A range that is not within the body raises ``ValueError``: the caller answers 422.
     """
     lines = split_lines(source.body)
-    if not isinstance(start_line, int) or not isinstance(end_line, int):
-        raise ValueError("the lines of a range are integers")
-    if isinstance(start_line, bool) or isinstance(end_line, bool):
-        raise ValueError("the lines of a range are integers")
-    if not 1 <= start_line <= end_line <= len(lines):
-        raise ValueError(f"lines {start_line}-{end_line} are not within the {len(lines)} lines")
+    _check_range(start_line, end_line, len(lines))
     return [
         Line(
             number,
@@ -155,3 +160,105 @@ def page_around(source: RawSource, start_line: int, end_line: int, context_pages
     first_line = starts[first_page - 1]
     last_line = starts[last_page] - 1 if last_page < pages else len(split_lines(source.body))
     return page, first_page, last_page, first_line, last_line
+
+
+@dataclass(frozen=True)
+class ReadingRange:
+    start_line: int
+    end_line: int
+    text: str  # exactly what is charged to the budget, including the final LF
+
+
+@dataclass(frozen=True)
+class ReadingGap:
+    start_line: int
+    end_line: int
+    page: int | None
+    reason: str
+
+
+def numbered_line(number: int, text: str) -> str:
+    return f"L{number}|{text}\n"
+
+
+def _check_budget(budget: int) -> None:
+    if type(budget) is not int or budget <= 0:
+        raise ValueError("budget must be a positive integer")
+
+
+def show_ranges(source: RawSource, ranges: Iterable[tuple[int, int]], budget: int) -> str:
+    """Show selected lines and any explicitly supplied table headers once, in body order.
+
+    A header can be separate from the rows. Never fill the space between ranges or infer columns.
+    """
+    _check_budget(budget)
+    lines = split_lines(source.body) if source.body else ()
+    shown = []
+    last = used = 0
+    for first, end in sorted(ranges):
+        _check_range(first, end, len(lines))
+        for number in range(max(first, last + 1), end + 1):
+            text = numbered_line(number, lines[number - 1])
+            used += len(text)
+            if used > budget:
+                raise ValueError("shown lines exceed the budget")
+            shown.append(text)
+        last = max(last, end)
+    return "".join(shown)
+
+
+def reading_ranges(source: RawSource, budget: int) -> tuple[list[ReadingRange], list[ReadingGap]]:
+    """Partition one body into inclusive ranges and explicit gaps, in original line numbers.
+
+    Only back up to a heading or page boundary when the next line would overflow. A PDF page
+    marker is a page boundary, not a chapter. A gap always ends the current range.
+    """
+    _check_budget(budget)
+    if not source.body:
+        return [], []
+    count = count_lines(source.body.encode("utf-8"))
+    lines = read_lines(source, 1, count)
+    shown = [numbered_line(line.line, line.text) for line in lines]
+    starts = source.page_starts or ()
+    pages = set(starts)
+    if starts and starts[0] != 1:
+        raise ValueError("invalid page starts")
+    missing = {}
+    for page, first in enumerate(starts, 1):
+        stop = starts[page] if page < len(starts) else count + 1
+        if not first < stop <= count + 1:
+            raise ValueError("invalid page starts")
+        # The extractor puts one placeholder under the marker of a page without text.
+        if stop == first + 2 and lines[first].text == TEXTLESS_PAGE:
+            missing[first] = ReadingGap(first, stop - 1, page, "textless_page")
+
+    ranges, gaps = [], []
+    first = 1
+    while first <= count:
+        gap = missing.get(first)
+        if gap is None and len(shown[first - 1]) > budget:
+            page = bisect_right(starts, first) if starts else lines[first - 1].page
+            gap = ReadingGap(first, first, page, "line_too_long")
+        if gap is not None:
+            gaps.append(gap)
+            first = gap.end_line + 1
+            continue
+
+        used = 0
+        heading = page_start = None
+        end = first
+        while end <= count and end not in missing:
+            size = len(shown[end - 1])
+            if used + size > budget:
+                end = heading or page_start or end
+                break
+            if end > first:
+                if end in pages:
+                    page_start = end
+                elif HEADING.fullmatch(lines[end - 1].text.rstrip()):
+                    heading = end
+            used += size
+            end += 1
+        ranges.append(ReadingRange(first, end - 1, "".join(shown[first - 1 : end - 1])))
+        first = end
+    return ranges, gaps

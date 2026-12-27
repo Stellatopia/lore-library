@@ -11,6 +11,9 @@ import jsonschema
 import pytest
 
 from files.files_tools import files_client  # noqa: F401 - the fixture, imported for pytest
+from lore_library.citations import RawSource
+from lore_library.files_compile import _shown_text
+from lore_library.source_view import reading_ranges, show_ranges
 
 COLLECTION = "/v1/libraries"
 SOURCES = COLLECTION + "/{library_id}/sources"
@@ -328,3 +331,58 @@ def test_a_resolve_is_422_when_the_request_is_not_one(files_client):
         422,
         "invalid-input",
     )  # a body of another media type than JSON is no JSON body
+
+
+# ---- reading a single source within a character budget ---------------------------------------
+
+
+def test_numbered_budget_includes_blank_lines_and_the_last_line(files_client):
+    library = made(files_client)
+    body = "甲\n\n乙\n末"
+    record = upload(files_client, library["id"], "notes.md", body.encode())
+    held = files_client.app.state.libraries.get(library["id"])
+    source = held.read_source(record["path"])
+    full = "L1|甲\nL2|\nL3|乙\nL4|末\n"
+    assert _shown_text(held, record["path"]) == (full, 4)
+    ranges, gaps = reading_ranges(source, len(full))
+    assert not gaps
+    assert [(r.start_line, r.end_line, r.text) for r in ranges] == [(1, 4, full)]
+    ranges, gaps = reading_ranges(source, len(full) - 1)
+    assert not gaps
+    assert [(r.start_line, r.end_line) for r in ranges] == [(1, 3), (4, 4)]
+    assert "".join(r.text for r in ranges) == full
+
+
+def test_reading_prefers_a_heading_and_counts_the_tenth_line_in_full():
+    source = RawSource("notes.md", "一\n二\n# 章\n三\n四\n", None, "current")
+    ranges, gaps = reading_ranges(source, 18)
+    assert not gaps
+    assert [r.text for r in ranges] == ["L1|一\nL2|二\n", "L3|# 章\nL4|三\nL5|四\n"]
+    source = RawSource("notes.md", "甲\n" * 10, None, "current")
+    ranges, gaps = reading_ranges(source, 5)
+    assert [r.start_line for r in ranges] == list(range(1, 10))
+    assert [(g.start_line, g.end_line, g.reason) for g in gaps] == [(10, 10, "line_too_long")]
+    ranges, gaps = reading_ranges(source, 6)
+    assert not gaps
+    assert ranges[-1].text == "L10|甲\n"
+
+
+def test_a_long_line_leaves_a_gap_and_reading_resumes():
+    source = RawSource("notes.md", "甲\n" + "长" * 10000 + "\n乙", None, "current")
+    ranges, gaps = reading_ranges(source, 10)
+    assert [r.text for r in ranges] == ["L1|甲\n", "L3|乙\n"]
+    assert [(g.start_line, g.end_line, g.page, g.reason) for g in gaps] == [(2, 2, None, "line_too_long")]
+    with pytest.raises(ValueError):
+        reading_ranges(source, 0)
+
+
+def test_explicit_header_context_is_counted_once_and_never_fills_a_gap():
+    source = RawSource("table.md", "名称|值\n---|---\n甲|1\n乙|2\n丙|3", None, "current")
+    full = "L1|名称|值\nL2|---|---\nL4|乙|2\nL5|丙|3\n"
+    spans = [(4, 5), (1, 2), (2, 2), (4, 4)]
+    assert show_ranges(source, spans, len(full)) == full
+    with pytest.raises(ValueError):
+        show_ranges(source, spans, len(full) - 1)
+    for invalid in [(1, 6), (True, 2), (3, 2), (0, 1)]:
+        with pytest.raises(ValueError):
+            show_ranges(source, [invalid], len(full))
