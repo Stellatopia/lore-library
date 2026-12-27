@@ -137,3 +137,29 @@ def test_same_position_covers_both_facts_and_old_decision_cannot_link_new_versio
     result = plan([a], [new], decisions={old: "same"})
     assert not result.confirmed
     assert result.question is not None
+
+
+def test_same_without_shared_clues_prevents_an_unnecessary_question():
+    a, b = mention("a", "星河院，支出十万。"), mention("b", "远山社，收入二十万。")
+    key = frozenset((position(a), position(b)))
+    result = plan([a], [b], decisions={key: "same"})
+    assert [(p.left, p.right) for p in result.confirmed] == [((a,), (b,))]
+    assert not result.pending and result.question is None
+
+    alternative = mention("c", "星河院，收入三十万。")
+    result = plan([a], [b, alternative], decisions={key: "same"})
+    assert result.confirmed and result.pending[0].right == (alternative,)
+    assert result.question is None
+
+
+def test_same_requires_both_current_authorized_positions():
+    a, b = mention("a", "星河院，支出十万。"), mention("b", "远山社，收入二十万。")
+    key = frozenset((position(a), position(b)))
+    changed = replace(b, source=replace(b.source, version=2))
+    for result in (
+        plan([a], [b], decisions={key: "revoked"}),
+        plan([a], [b], decisions={key: "same"}, allowed={a.source}),
+        plan([a], [changed], decisions={key: "same"}),
+        plan([a], [], extra=[b], decisions={key: "same"}),
+    ):
+        assert not result.confirmed and not result.pending and result.question is None

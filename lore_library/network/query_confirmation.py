@@ -1,5 +1,6 @@
 """Plan one attribution from the current question's verified, authorized mentions."""
 
+from collections import defaultdict
 from collections.abc import Collection, Iterable, Mapping
 from dataclasses import dataclass, replace
 from typing import Literal
@@ -51,13 +52,28 @@ def plan_confirmation(
 
     visible_set = set(visible)
     left, right = (set(group) & visible_set for group in required)
+    relevant = [m for m in visible if m in left or m in right]
+    by_position = defaultdict(list)
+    for hit in relevant:
+        by_position[position(hit)].append(hit)
     left_positions = {position(m) for m in left}
     right_positions = {position(m) for m in right}
     if not left_positions or not right_positions or left_positions & right_positions:
         return Confirmation(visible)
-    relevant = [m for m in visible if m in left or m in right]
+
+    # A current decision can link two names even when the originals share no clue.
+    confirmed = []
+    for key, decision in decisions.items():
+        if decision != "same" or len(key) != 2:
+            continue
+        x, y = key
+        if x in right_positions:
+            x, y = y, x
+        if x in left_positions and y in right_positions and x[0].library_id != y[0].library_id:
+            confirmed.append(Candidate(tuple(by_position[x]), tuple(by_position[y]), ("decision:same",)))
+
     candidates = entity_candidates(relevant, changed={m.source for m in relevant})
-    pending, confirmed = [], []
+    pending = []
     for pair in candidates.pairs:
         a, b = pair.left[0], pair.right[0]
         if a.source.library_id == b.source.library_id:
@@ -66,11 +82,8 @@ def plan_confirmation(
         # Both endpoints are relevant and the two groups are disjoint.
         if (x in left_positions) == (y in left_positions):
             continue
-        key = frozenset((x, y))
-        if key not in decisions:
+        if frozenset((x, y)) not in decisions:
             pending.append(pair)
-        elif decisions[key] == "same":
-            confirmed.append(pair)
     return Confirmation(visible, tuple(pending), tuple(confirmed), candidates.truncated)
 
 
