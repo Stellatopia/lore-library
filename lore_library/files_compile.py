@@ -260,6 +260,9 @@ def _blocked_sources(library, records, admission):
             versions = library.source_versions()
         version = versions.get(path, library.revision())
         if not admission(library_id, record["source_id"], version):
+            from lore_library.files_source_reading import discard_reading  # noqa: PLC0415 - imports this module
+
+            discard_reading(library, record["source_id"])
             blocked.add(path)
     return blocked
 

@@ -48,7 +48,7 @@ class Reading:
         return bool(self.ranges) and not self.gaps
 
 
-def _available(library, record, admission):
+def _valid_today(record):
     if record["status"] not in ("current", ""):
         return False
     fields = record["frontmatter"]
@@ -59,7 +59,7 @@ def _available(library, record, admission):
             return False
     except (TypeError, ValueError):
         return False
-    return not _blocked_sources(library, {record["path"]: record}, admission)
+    return True
 
 
 def _unique_fields(pairs):
@@ -157,9 +157,9 @@ def _cached_clues(entry, context, key, source, section, lines):
 def read_source(library, record, call, budget, *, admission, profile="") -> Reading | None:
     """Read one _survey record. None means unavailable, including revocation mid-read.
 
-    Pass the same profile only for identical model settings. Only complete readings may
-    enter planning. The compile's call owns usage, audit records and model errors.
-    A malformed reply fails its whole range.
+    A nonblank profile identifies identical model settings. Without one, skip caching.
+    Only complete readings may enter planning. The compile's call owns usage, audit
+    records and model errors. A malformed reply fails its whole range.
     """
     path, source_id = record["path"], record["source_id"]
     library_id = _wiki_id_of(library)
@@ -169,10 +169,14 @@ def read_source(library, record, call, budget, *, admission, profile="") -> Read
         if library_id != str(library.wiki_id) or _wiki_id_of(library) != library_id:
             return False
         current = _if_present(library.record, source_id)
-        if current is None or (current == record and not _available(library, record, admission)):
+        if current is None or (current == record and not _valid_today(record)):
             discard_reading(library, source_id)
             return False
-        return current == record and library.source_versions().get(path, library.revision()) == version
+        return (
+            current == record
+            and library.source_versions().get(path, library.revision()) == version
+            and not _blocked_sources(library, {path: record}, admission)
+        )
 
     if not available():
         return None
@@ -180,20 +184,24 @@ def read_source(library, record, call, budget, *, admission, profile="") -> Read
     if source is None or hashlib.sha256(source.body.encode()).hexdigest() != record["content_sha256"]:
         return None
     sections, gaps = reading_ranges(source, budget)
-    context = _digest(
-        [
-            library_id,
-            source_id,
-            version,
-            path,
-            record["content_sha256"],
-            SYSTEM,
-            profile,
-            list(source.page_starts or ()),
-            sorted(source.textless_pages),
-        ]
+    context = (
+        _digest(
+            [
+                library_id,
+                source_id,
+                version,
+                path,
+                record["content_sha256"],
+                SYSTEM,
+                profile,
+                list(source.page_starts or ()),
+                sorted(source.textless_pages),
+            ]
+        )
+        if isinstance(profile, str) and profile.strip()
+        else None
     )
-    replies = _load_reading(library, source_id, context)
+    replies = _load_reading(library, source_id, context) if context else {}
     lines = split_lines(source.body)
     ranges, clues = [], []
     for index, section in enumerate(sections):
@@ -209,12 +217,13 @@ def read_source(library, record, call, budget, *, admission, profile="") -> Read
                 page = source.page_of_line(section.start_line) if source.page_of_line else None
                 gaps.append(ReadingGap(section.start_line, section.end_line, page, "invalid_reply"))
                 continue
-            with library.locked():
-                if not available():
-                    return None
-                checked = json.dumps([{"kind": c.kind, "line": c.line, "quote": c.quote} for c in found])
-                replies[key] = [_digest([context, key, checked]), checked]
-                _save_reading(library, source_id, context, replies)
+            if context:
+                with library.locked():
+                    if not available():
+                        return None
+                    checked = json.dumps([{"kind": c.kind, "line": c.line, "quote": c.quote} for c in found])
+                    replies[key] = [_digest([context, key, checked]), checked]
+                    _save_reading(library, source_id, context, replies)
         ranges.append((section.start_line, section.end_line))
         clues.extend(found)
     if not available():
