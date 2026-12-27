@@ -98,6 +98,76 @@ def test_compile_update_and_direct_lookup(compiled):
     assert [(e.path, e.reason) for e in errors] == [(raw, "quote_not_found")]
 
 
+def test_readded_source_requires_new_approval_and_new_compile_evidence(compiled, monkeypatch):
+    client, library_id, model, paths = compiled
+    library = client.app.state.libraries.get(library_id)
+    raw = upload_source(client, library_id, "fruit.md", LINE + "\n")
+    paths.append(raw)
+    original = library.read_bytes(raw)
+    reply = json.loads(write_reply(paths))
+    reply["citations"][-1]["quote"] = "苹果送给小林"
+    reply["aliases"] = ["苹果"]
+    reply["relations"] = [
+        {
+            "subject": "苹果",
+            "subject_type": "fruit",
+            "verb": "given-to",
+            "object": "小林",
+            "object_type": "person",
+            "evidence": ["k3"],
+        }
+    ]
+    model.replies = {"plan": plan_reply(paths), f"write:{SLUG}": json.dumps(reply)}
+    assert generate(client, library_id).json()["published"]
+    hits, errors = library_mentions(library)
+    assert not errors and [m.role for m in hits] == [None, "subject", "object"]
+    article, old = hits[0].article, hits[0].source
+    assert old.version == 4
+    approved = {
+        hit.source
+        for name in ("全职员工", "加班", "苹果")
+        for hit in library_mentions(library, name)[0]
+        if hit.article is None
+    }
+
+    library.apply({raw: None}, "ingest", "remove fruit")
+    assert library.revision() == 6
+    library.apply({raw: original}, "ingest", "add same fruit")
+    (library.path / "inbox/other.txt").write_text("unrelated", encoding="utf-8")
+    library.sync()
+    assert library.revision() == 8
+    assert library.source_versions()[raw] == 7
+    assert not library_mentions(library, "苹果", approved=approved)[0]
+    new = replace(old, version=7)
+    approved.remove(old)
+    approved.add(new)
+    hits, errors = library_mentions(library, "苹果", approved=approved)
+    assert [m.column for m in hits] == [2, 9]
+    assert all(m.source == new and m.article is None for m in hits)
+    assert [(e.path, e.reason) for e in errors] == [(article, "stale_article")]
+    assert [item["path"] for item in survey(library)["flagged"]] == [article]
+
+    plan = json.loads(plan_reply(paths))
+    plan["articles"][0]["action"] = "update"
+    reply["citations"][-1]["quote"] = "苹果送给小林，"
+    model.replies = {"plan": json.dumps(plan), f"write:{SLUG}": json.dumps(reply)}
+    assert generate(client, library_id).json()["published"]
+    hits, errors = library_mentions(library, approved=approved)
+    assert not errors and [m.role for m in hits] == [None, "subject", "object"]
+    assert all(m.source == new for m in hits)
+    for status in ("expired", "current"):
+        data = frontmatter.replace(original.decode(), {"lore_status": status}).encode()
+        library.apply({raw: data}, "ingest", status)
+        assert library.source_versions()[raw] == 7
+    assert library_mentions(library, approved=approved) == (hits, errors)
+    versions = library.source_versions()
+    monkeypatch.setattr(library, "source_versions", lambda *, at=None: versions if at is None else {})
+    hits, errors = library_mentions(library, "苹果", approved=approved)
+    assert [m.column for m in hits] == [2, 9]
+    assert all(m.article is None for m in hits)
+    assert [(e.path, e.reason) for e in errors] == [(article, "unverified_history")]
+
+
 def test_ambiguous_quote_and_unverified_article_keep_only_direct_hits(compiled):
     client, library_id, model, paths = compiled
     library = client.app.state.libraries.get(library_id)
@@ -146,6 +216,16 @@ def test_same_bytes_in_two_libraries_do_not_share_approval(tmp_path):
         hits, errors = library_mentions(a, "苹果苹果")
         assert not hits
         assert [(e.path, e.reason) for e in errors] == [(path, "content_hash_mismatch")]
+
+
+def test_raw_version_uses_literal_path_and_ignores_in_place_changes(tmp_path):
+    with DiskLibrary.create(tmp_path / "notes", name="notes") as library:
+        path = "raw/articles/2026-12-28-苹果.md"
+        library.apply({path: "苹果\n".encode()}, "upload", "source")
+        first = library.revision()
+        library.apply({path: "苹果和梨\n".encode()}, "ingest", "edit")
+        assert library.source_versions()[path] == first
+        assert library_mentions(library, "苹果")[0][0].source.version == first
 
 
 def test_normalized_overlapping_quotes_are_ambiguous():

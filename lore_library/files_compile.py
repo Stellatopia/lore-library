@@ -266,10 +266,14 @@ def compiled_sources_changed(library, path, article, records):
             snapshot = commit if subject.startswith("compile: ") else None
         if snapshot is None:
             return None
+        original_versions = library.source_versions(at=snapshot)
+        current_versions = library.source_versions()
         for cite in article.citations:
             current = records.get(cite.path)
-            if current is None:
+            if current is None or cite.path not in original_versions or cite.path not in current_versions:
                 return None
+            if original_versions[cite.path] != current_versions[cite.path]:
+                return True
             data = library.git.content(snapshot, cite.path)
             original = library.record_from_bytes(cite.path, data)
             if any(original[key] != current[key] for key in ("source_id", "content_sha256")):
