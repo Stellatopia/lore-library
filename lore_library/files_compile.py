@@ -474,7 +474,18 @@ def plan_prompt(
 
 
 def _check_plan(
-    plan, uncovered, forced, readable, records, limit, shown_chars, *, library=None, readings=None
+    plan,
+    uncovered,
+    forced,
+    readable,
+    records,
+    limit,
+    shown_chars,
+    *,
+    library=None,
+    readings=None,
+    historical=(),
+    cached_reading=None,
 ):
     """Every rule of a plan the design names, one entry per fault: ``path``, ``code``, ``detail``."""
     errors = []
@@ -486,6 +497,16 @@ def _check_plan(
         error = _reading_error(library, readings, uncovered, records)
         if error:
             return [{"path": "readings", "code": "invalid-reading", "detail": error}]
+    if cached_reading is not None:
+        readings = dict(readings)
+
+    def has_reading(path):
+        if path not in readings and cached_reading is not None and path in records:
+            reading = cached_reading(path)
+            if reading and reading.complete:
+                readings[path] = reading
+        return path in readings
+
     slugs, planned, covered_by = set(), set(), set()
     assigned = {}
     for index, item in enumerate(plan["articles"]):
@@ -547,11 +568,14 @@ def _check_plan(
             elif (
                 path not in records
                 or readings is not None
-                and (path not in shown_chars or records[path]["status"] not in ("current", ""))
+                and (
+                    path not in shown_chars
+                    or (records[path]["status"] not in ("current", "") and path not in historical)
+                )
             ):
                 errors.append({"path": f"{where}.sources", "code": "source-not-found", "detail": path})
             elif ranges is not None:
-                if path not in readings:
+                if not has_reading(path):
                     errors.append({"path": f"{where}.ranges", "code": "invalid-reading", "detail": path})
                     continue
                 try:
@@ -615,7 +639,7 @@ def _check_plan(
             errors.append({**fault, "detail": f"a string, not {str(reason)[:200]}"})
         if isinstance(path, str):
             if readings is not None and (
-                path not in readings or not isinstance(reason, str) or not reason.strip()
+                not has_reading(path) or not isinstance(reason, str) or not reason.strip()
             ):
                 errors.append({**fault, "detail": "expected a read source and a nonempty reason"})
                 continue
@@ -1283,6 +1307,18 @@ def _wiki_id_of(library, fallback=None):
         return "" if held is None else str(held)
 
 
+def _reading_profile(model):
+    """Only cache readings tied to known model settings. Never store the token command."""
+    settings = getattr(model, "settings", None)
+    if not getattr(settings, "model", None) or not all(
+        hasattr(settings, key) for key in ("base_url", "variant", "output_limit")
+    ):
+        return ""
+    return json.dumps(
+        [settings.model, settings.base_url, settings.variant, settings.output_limit, PLAN_MAX_OUTPUT_TOKENS]
+    )
+
+
 def generate(
     library: DiskLibrary,
     model: Model,
@@ -1328,7 +1364,8 @@ def generate(
         return response.text
 
     try:
-        _compile(library, hooks, scope, report, call, env, admission)
+        profile = _reading_profile(model)
+        _compile(library, hooks, scope, report, call, env, admission, profile=profile)
     except ModelError as error:
         report.update(
             status="failed", published=False, failure_reason=error.code, failure_detail=error.detail
@@ -1392,7 +1429,26 @@ def compile_library(library: DiskLibrary, scope: CompileScope, runtime: CompileR
         return report
 
 
-def _compile(library, hooks, scope, report, call, env, admission=None):
+def _include_changed_sources(library, readable, records, stale, uncovered):
+    """A path can stay covered while its cited sentence changes. Only inspect admitted sources."""
+    changed = set()
+    sources = {}
+    for slug, held in readable.items():
+        for citation in held["article"].citations:
+            path = citation.path
+            if path not in records or records[path]["status"] != "current":
+                continue
+            if path not in sources:
+                sources[path] = library.read_source(path)
+            if not check_citation(citation, sources[path]).ok:
+                stale.add(slug)
+                changed.add(path)
+    uncovered.extend(sorted(changed.difference(uncovered)))
+
+
+def _compile(library, hooks, scope, report, call, env, admission=None, *, profile=""):
+    from lore_library.files_source_reading import read_source  # noqa: PLC0415 - imports this module
+
     """Steps 0 to 4. ``report`` is filled in as far as each step gets."""
     _assemble.notes = []
     limit = input_chars_limit(env)
@@ -1414,6 +1470,8 @@ def _compile(library, hooks, scope, report, call, env, admission=None):
                 cited.update(header)
             if cited & blocked:
                 stale.add(slug)
+    if scope == "incremental":
+        _include_changed_sources(library, readable, records, stale, uncovered)
     report["survey"] = {"uncovered": len(uncovered), "flagged": len(flagged), "stale": len(stale - flagged)}
     # The digest of every file of ``raw/`` and ``wiki/`` as the survey saw it: what the release
     # compares against, so that a hand edit made while the model runs is seen even though the
@@ -1421,27 +1479,88 @@ def _compile(library, hooks, scope, report, call, env, admission=None):
     baseline = {path: _digest_of(library, path) for path in (*article_paths, *records)}
     if not uncovered and not flagged and not stale:
         return  # nothing to do: no model call, no commit
-    shown, shown_chars = {}, {}
+    readings = {}
+    for path in uncovered:
+        reading = read_source(library, records[path], call, limit, admission=admission, profile=profile)
+        if reading is None or not reading.complete:
+            gaps = (
+                []
+                if reading is None
+                else [f"L{gap.start_line}-L{gap.end_line}: {gap.reason}" for gap in reading.gaps]
+            )
+            report["errors"].append(
+                {"path": path, "code": "invalid-reading", "detail": ", ".join(gaps) or "source unavailable"}
+            )
+            continue
+        readings[path] = reading
+    if report["errors"]:
+        report.update(
+            status="failed",
+            failure_reason="compile-plan-invalid",
+            failure_detail="来源未读完，复核权限及未完成范围后重试。",
+        )
+        return
+    shown_chars = {}
     for path in records:
-        shown[path], _ = _shown_text(library, path)
-        shown_chars[path] = len(shown[path])
+        shown_chars[path] = len(_shown_text(library, path)[0])
 
     # -- step 2: the plan ----------------------------------------------------------------------
-    prompt = plan_prompt(config, schema, uncovered, flagged | stale, readable, records, shown_chars, limit)
+    def can_plan():
+        if _blocked_sources(library, records, admission) or _reading_error(
+            library, readings, uncovered, records
+        ):
+            report.update(
+                status="failed", failure_reason="compile-plan-invalid", failure_detail="来源已变化，请重试。"
+            )
+            return False
+        return True
+
+    if not can_plan():
+        return
+    prompt = plan_prompt(
+        config,
+        schema,
+        uncovered,
+        flagged | stale,
+        readable,
+        records,
+        shown_chars,
+        limit,
+        library=library,
+        readings=readings,
+    )
     reply = call("plan", SYSTEM, prompt)
     plan, why = _json_object(reply)
     if plan is None:
+        if not can_plan():
+            return
         reply = call(
             "plan:retry",
             SYSTEM,
             prompt + f"\n\n# 上一次的回复\n{reply}\n\n上一次不是一个 JSON 对象：{why}。只回一个 JSON 对象。",
         )
         plan, why = _json_object(reply)
-    errors = (
-        _check_plan(plan, uncovered, flagged | stale, readable, records, limit, shown_chars)
-        if plan is not None
-        else []
-    )
+    errors = []
+    if plan is not None:
+        # An old source can supply an excerpt only from a verified prior reading.
+        def cached_reading(path):
+            return read_source(
+                library, records[path], call, limit, admission=admission, profile=profile, cached_only=True
+            )
+
+        errors = _check_plan(
+            plan,
+            uncovered,
+            flagged | stale,
+            readable,
+            records,
+            limit,
+            shown_chars,
+            library=library,
+            readings=readings,
+            cached_reading=cached_reading if profile else None,
+            historical={p for p, r in records.items() if admission is None and r["status"] == "superseded"},
+        )
     if plan is None or errors:
         detail = (
             "模型的回复两次都不是一个 JSON 对象。"
@@ -1463,7 +1582,25 @@ def _compile(library, hooks, scope, report, call, env, admission=None):
     # -- step 3: one article at a time ---------------------------------------------------------
     accepted, not_accepted = [], []
     vocabulary = vocabulary_of(schema)
+
+    def can_write(item):
+        denied = _blocked_sources(library, {path: records[path] for path in item["sources"]}, admission)
+        conflict = _article_conflict(library, item, readable, baseline, denied)
+        if conflict:
+            report["skipped"].append({"slug": item["slug"], **conflict})
+            return False
+        return True
+
     for item in plan["articles"]:
+        if not can_write(item):
+            continue
+        paths = item["sources"]
+        shown = {}
+        for path in paths:
+            if "ranges" in item:
+                shown[path] = show_ranges(library.read_source(path), item["ranges"][path], limit)
+            else:
+                shown[path] = _shown_text(library, path)[0]
         result = _write_article(
             library,
             item,
@@ -1476,8 +1613,12 @@ def _compile(library, hooks, scope, report, call, env, admission=None):
             schema,
             vocabulary,
             blocked,
+            can_write=can_write,
         )
+        if result is None:
+            continue
         if result["ok"]:
+            result["sources"] = paths
             accepted.append(result)
             report["notes"].extend(result["notes"])
         else:
@@ -1603,6 +1744,8 @@ def _write_article(
     schema,
     vocabulary,
     blocked=(),
+    *,
+    can_write=None,
 ):
     """Write and check one article in at most two calls.
 
@@ -1613,7 +1756,8 @@ def _write_article(
     existing = None
     if planned["action"] == "update":
         held = readable.get(slug)
-        existing = _read_text(library, held["path"]) if held else None
+        if held and not any(c.path in blocked for c in held["article"].citations):
+            existing = _read_text(library, held["path"])
     blocks = {path: _shown_blocks(shown[path]) for path in planned["sources"]}
     shown_ranges = {path: tuple(parts) for path, parts in blocks.items()}
     # A rejected draft can itself contain an unshown passage. For excerpts, repair from the
@@ -1621,6 +1765,8 @@ def _write_article(
     full = all(ranges == ((1, records[path]["line_count"]),) for path, ranges in shown_ranges.items())
     prompt = write_prompt(config, schema, planned, readable, records, shown, existing)
     _assemble.notes = []
+    if can_write and not can_write(planned):
+        return None
     reply = call(
         f"write:{slug}",
         SYSTEM,
@@ -1634,6 +1780,8 @@ def _write_article(
         asked_again = True  # the asking again is a repair, and counts in ``attempts``
         last = f"\n\n# 上一次的回复\n{reply}" if full else ""
         reason = f"：{why}" if full else ""
+        if can_write and not can_write(planned):
+            return None
         reply = call(
             f"write:{slug}:repair",
             SYSTEM,
@@ -1691,6 +1839,8 @@ def _write_article(
             "对每一个被拒的引用，按上面来源的 L<行号>| 重新对照行号和 quote："
             "行号用 L 标签上的数字，quote 只写 L<行号>| 后面的连续原文。"
         )
+        if can_write and not can_write(planned):
+            return None
         reply = call(
             f"write:{slug}:repair",
             SYSTEM,
@@ -1758,6 +1908,22 @@ def _path_of(result, readable):
     return f"{WIKI}/{CATEGORY_DIRS[result['category']]}/{result['slug']}.md"
 
 
+def _article_conflict(library, item, readable, baseline, denied):
+    """Check the target and every input, including material used without a footnote."""
+    target = _path_of(item, readable)
+    if item["action"] == "create":
+        if _digest_of(library, target) is not None:
+            return {"path": target, "code": "changed-during-compile"}
+    elif baseline.get(target) != _digest_of(library, target):
+        return {"path": target, "code": "changed-during-compile"}
+    for path in item["sources"]:
+        if baseline[path] != _digest_of(library, path):
+            return {"path": path, "code": "changed-during-compile"}
+        if path in denied:
+            return {"path": path, "code": "source-not-effective"}
+    return None
+
+
 def _publish(
     library,
     hooks,
@@ -1796,27 +1962,9 @@ def _publish(
     # -- what moved during the compile is left out ---------------------------------------------
     kept = []
     for result in accepted:
-        conflict, code = None, "changed-during-compile"
-        if result["action"] == "update":
-            held = readable.get(result["slug"])
-            if held and moved(held["path"]):
-                conflict = held["path"]
-        else:
-            target = _path_of(result, readable)
-            if _digest_of(library, target) is not None:
-                conflict = target  # a create onto a file that is there now
-        if conflict is None:
-            for citation in result["article"].citations:
-                if moved(citation.path):
-                    conflict = citation.path
-                    break
-        if conflict is None:
-            for citation in result["article"].citations:
-                if citation.path in blocked_now:
-                    conflict, code = citation.path, "source-not-effective"
-                    break
-        if conflict is not None:
-            skipped_here(result["slug"], conflict, code)
+        conflict = _article_conflict(library, result, readable, baseline, blocked_now)
+        if conflict:
+            skipped_here(result["slug"], **conflict)
             written.pop(result["slug"], None)
         else:
             kept.append(result)
