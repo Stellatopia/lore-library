@@ -19,6 +19,19 @@ _SUBJECT = re.compile(
 )
 
 
+def _whole_name(line, match, start, end):
+    # Check this occurrence, not the entire sentence. A longer name and a
+    # separate mention of its substring can both occur on the same line.
+    first, last = match.span()
+    if first > start and line[first - 1] not in "与和跟" and re.match(r"[\w·-]", line[first - 1]):
+        return False
+    if last == end or line[last] in "与和跟是的" or not re.match(r"[\w·-]", line[last]):
+        return True
+    # A recognized fact or identifier may immediately follow the subject.
+    subject = _SUBJECT.match(line, first, end)
+    return subject is not None and subject.end() == last
+
+
 def _occurrences(library, excerpt, version, names):
     path = excerpt["path"]
     data = library.read_bytes(path)
@@ -44,6 +57,8 @@ def _occurrences(library, excerpt, version, names):
             if names:
                 for pattern in names:
                     for match in pattern.finditer(line, start, sentence.end()):
+                        if not _whole_name(line, match, start, sentence.end()):
+                            continue
                         hit = _hit(ref, number, line, match)
                         yield hit, line[max(start, match.start() - 64) : sentence.end()], line
             elif match := _SUBJECT.match(line, start, sentence.end()):

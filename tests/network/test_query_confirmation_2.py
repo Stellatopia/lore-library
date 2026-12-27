@@ -467,3 +467,42 @@ def test_unbound_identity_question_keeps_only_named_evidence(ask):
     assert result["model_calls"] == 0 and result["missing"]
     assert result["confirmation"]["status"] == "insufficient"
     assert [hit["name"] for hit in result["confirmation"]["independent"]] == ["星河院"]
+
+
+@pytest.mark.parametrize("expected", ["revoked", "blocked", "insufficient"])
+def test_embedded_name_cannot_replace_a_restricted_or_missing_side(ask, expected):
+    lib = Library("a", [LEFT, RIGHT])
+    if expected == "revoked":
+        lib.decide(("human", "revoked"))
+    elif expected == "blocked":
+        lib.decide(("human", "same"), ("human", "different"))
+    else:
+        lib.hits.pop()
+    other = Library("x", ["新远山社编号A7，金额九元。", "远山社分院编号A7，金额八元。"])
+    result = ask(other, lib, question="星河院和远山社属于同一家机构吗？")
+    assert result["model_calls"] == 0
+    assert result["confirmation"]["status"] == expected
+    assert "pair_ref" not in result["confirmation"]
+    assert {m["source"]["library_id"] for m in result["confirmation"]["independent"]} == {"a"}
+
+
+@pytest.mark.parametrize("prefix", ["新远山社编号A7，", "远山社分院编号A7。", "新远山社与"])
+def test_independent_occurrence_after_longer_name_keeps_original_columns(ask, prefix):
+    result = ask(Library("a", [LEFT]), Library("b", [prefix + RIGHT]), question="星河院和远山社是否相同？")
+    pair = result["confirmation"]
+    assert pair["status"] == "pending" and result["model_calls"] == 0
+    assert pair["right"]["name"] == "远山社"
+    assert pair["right"]["column"] == len(prefix) + 1
+    assert pair["right"]["end_column"] == len(prefix) + 4
+
+
+@pytest.mark.parametrize("a,b", [("星河院", "星河院"), ("银河天文研究院", "银河天文研究所")])
+def test_complete_named_mentions_still_reach_screening(ask, a, b):
+    result = ask(
+        Library("a", [a + "，项目：探月。"]),
+        Library("b", [b + "，金额九元。"]),
+        question=f"{a}和{b}是否为同一家机构？",
+    )
+    pair = result["confirmation"]
+    assert pair["status"] == "pending" and result["model_calls"] == 0
+    assert (pair["left"]["name"], pair["right"]["name"]) == (a, b)
