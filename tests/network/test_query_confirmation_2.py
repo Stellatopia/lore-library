@@ -323,3 +323,46 @@ def test_direct_statement_does_not_send_unresolved_alternative_to_model(ask):
     assert result["grounding_status"] == "grounded"
     assert [ref["text"] for ref in result["references"]] == [direct]
     assert RIGHT not in str(result)
+
+
+@pytest.mark.parametrize("revoked", [False, True])
+def test_separate_evidence_still_requires_identity(ask, revoked):
+    if revoked:
+        lib = Library("a", [LEFT, RIGHT])
+        lib.decide(("human", "revoked"))
+        libraries = [lib]
+    else:
+        libraries = [Library("a", [LEFT]), Library("b", [RIGHT])]
+    result = ask(*libraries, question="星河院和远山社是否为同一家机构？请分别列出依据。")
+    assert result["model_calls"] == 0
+    assert result["confirmation"]["status"] == ("revoked" if revoked else "pending")
+
+
+@pytest.mark.parametrize("include_right", [False, True])
+def test_each_requested_fact_stays_with_its_named_subject(ask, include_right):
+    libraries = [Library("x", ["云舟所，项目：造船，金额九元。"]), Library("a", [LEFT])]
+    if include_right:
+        libraries.append(Library("b", [RIGHT]))
+    result = ask(*libraries, question="星河院的项目和远山社的金额是否属于同一家机构？")
+    assert result["model_calls"] == 0 and "云舟所" not in str(result)
+    pair = result["confirmation"]
+    if include_right:
+        assert pair["status"] == "pending"
+        assert (pair["left"]["name"], pair["right"]["name"]) == ("星河院", "远山社")
+    else:
+        assert pair["status"] == "insufficient"
+        assert [hit["name"] for hit in pair["independent"]] == ["星河院"]
+
+
+def test_column_merge_is_not_an_identity_request(ask):
+    result = ask(Library("a", [LEFT, RIGHT]), question="项目和金额这两个字段是否必须合并为一列？")
+    assert result["model_calls"] == 1 and "confirmation" not in result
+
+
+def test_named_subject_with_both_facts_cannot_replace_other_subject(ask):
+    a = Library("a", ["星河院编号A7，项目：探月，金额五元。"])
+    b = Library("b", [RIGHT])
+    result = ask(a, b, question="远山社的金额与星河院的项目是否属于同一机构？")
+    assert result["confirmation"]["status"] == "pending"
+    assert result["confirmation"]["right"]["name"] == "远山社"
+    assert result["model_calls"] == 0

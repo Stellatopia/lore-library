@@ -23,13 +23,15 @@ _SUBJECT = re.compile(
 
 
 def _roles(question):
-    if re.search("分别|各自|分列|不要合并", question):
-        return None
     identity = _IDENTITY.search(question)
+    # A request to list the supporting quotes separately can accompany
+    # an explicit identity question.
+    if not identity and re.search("分别|各自|分列|不要合并", question):
+        return None
     for left, right in _FACTS:
         if (left in question and re.search(right, question)) or (left == "收入" and "收支" in question):
             if identity or re.search(
-                "同一家|合并|归给|归于|归属|归到|总计|合计|汇总|收支|该机构|这家|其项目", question
+                "同一家|合并归属|归给|归于|归属|归到|总计|合计|汇总|收支|该机构|这家|其项目", question
             ):
                 return left, right
     # Explicit identity questions without fact labels need exactly two
@@ -122,6 +124,12 @@ def attribution(question, drafts, run_id):
     names = ()
     if not roles and (match := _NAMES.match(question)):
         names = tuple(_pattern(name) for name in match.groups())
+    # Bind each fact independently before looking for direct evidence.
+    # A third subject cannot supply either of two explicitly named roles.
+    owners = []
+    for role in roles:
+        owner = re.search(rf"(?:^|[与和跟、，])(?:请问)?([^与和跟、，。？\s]{{2,40}})的(?:{role})", question)
+        owners.append(owner[1] if owner else None)
     left, right = [], []
     by_library = defaultdict(list)
     for number, draft in drafts.items():
@@ -138,7 +146,10 @@ def attribution(question, drafts, run_id):
                         continue
                     if roles:
                         facts = sentence[len(hit.name) :]
-                        a, b = (re.search(role, facts) for role in roles)
+                        a, b = (
+                            (owner is None or owner == hit.name) and re.search(role, facts)
+                            for role, owner in zip(roles, owners, strict=True)
+                        )
                         if not (a or b):
                             continue
                         if a:
