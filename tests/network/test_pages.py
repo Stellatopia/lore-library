@@ -954,6 +954,168 @@ def test_network_page_removes_ordinary_library_protects_default_and_shows_cleanu
         fake.close()
 
 
+def test_network_page_deletes_with_confirmation_and_reports_cleanup(tmp_path, network_db):
+    """Deleting a network (issue #487): opening, refreshing or cancelling the confirmation never
+    deletes; the submitted id is verified so a replay or a stale form cannot delete the new
+    same-named network; the post-commit cleanup runs and its failures, durations and remaining
+    items stay visible on the list page even after the network row is gone, with a retry that
+    only touches that original task."""
+    assert network_db.migrate() == [
+        "0001_network",
+        "0002_network_index",
+        "0003_network_default_upload",
+        "0004_network_source_pending",
+        "0005_network_source_joined_via",
+        "0006_network_source_approval",
+        "0007_network_index_cleanup",
+        "0008_network_source_rejection",
+        "0009_incremental_submission",
+        "0011_reinstated_admission",
+        "0013_network_delete_cleanup",
+        "0014_network_index_naming_version",
+    ]
+    fake = FakeLightRAG().start()
+    root, runtime = tmp_path / "libraries", tmp_path / "runtime"
+    try:
+        with files_service(root, runtime) as client:
+            service, index = attach_network(client, network_db, fake)
+            network = service.create_network("doomed-net")
+            network_id = network["id"]
+            base = f"/page/networks/{network_id}"
+            library = create_library(client, "doomed-a", "删除库甲")
+            upload(client, library["id"], "a.md", "# A\n\ndelete-token-a is here.\n")
+            service.select_library(network_id, library["id"])
+            default = upload_through_page(client, network_id, "d.md", b"# D\n\ndelete-default.\n")
+            assert default.status_code == 303, default.text
+            action, _form = form_of(client.get(base).text, f"{base}/rebuild")
+            assert post(client, action, follow_redirects=False).status_code == 303
+            assert network_id in client.get("/page/networks").text
+            assert fake.docs
+
+            # Opening the confirmation changes nothing.
+            delete_url = f"{base}/delete"
+            confirm = client.get(delete_url)
+            assert confirm.status_code == 200, confirm.text
+            assert "删除知识网：doomed-net" in confirm.text
+            assert "删除不可恢复" in confirm.text
+            assert "新建同名知识网不会承接它的历史" in confirm.text
+            assert "个人库里的原件全部保留" in confirm.text
+            assert "待审件会在个人库自动生效" in confirm.text
+            assert "删除库甲" in confirm.text
+            assert hidden(confirm.text, "network_id") == network_id
+            assert "取消，回到知识网" in confirm.text
+            assert service.get_network(network_id)["id"] == network_id
+            assert fake.docs and all(doc["file_source"] not in fake.deleted for doc in fake.docs.values())
+
+            # Refreshing the confirmation and cancelling change nothing either.
+            assert client.get(delete_url).status_code == 200
+            assert service.get_network(network_id)["id"] == network_id
+
+            # A cross-site form is refused whole.
+            cross = post(
+                client,
+                delete_url,
+                data={"network_id": network_id, "confirm": "yes"},
+                headers={"Sec-Fetch-Site": "cross-site"},
+            )
+            assert cross.status_code == 403 and "cross-origin-request" in cross.text
+            assert service.get_network(network_id)["id"] == network_id
+
+            # A form that names another id than the URL is refused before anything runs.
+            mismatched = post(client, delete_url, data={"network_id": str(uuid4()), "confirm": "yes"})
+            assert mismatched.status_code == 422, mismatched.text
+            assert service.get_network(network_id)["id"] == network_id
+
+            # The submitted delete removes the network and runs the recorded cleanup.
+            deleted = post(
+                client,
+                delete_url,
+                data={"network_id": network_id, "confirm": "yes"},
+                follow_redirects=False,
+            )
+            assert deleted.status_code == 303, deleted.text
+            location = deleted.headers["location"]
+            assert f"deleted={network_id}" in location and "ran=" in location and "elapsed=" in location
+            page = client.get(location)
+            assert page.status_code == 200, page.text
+            assert "已删除知识网的清理状态" in page.text
+            assert "删除已提交并生效" in page.text
+            assert "清理已完成" in page.text
+            assert service.list_networks() == []
+            gone = client.get(base)
+            assert gone.status_code == 404 and "network-not-found" in gone.text
+            home = client.get("/", params={"network": network_id})
+            assert home.status_code == 200 and "已为检索预选知识网" not in home.text
+            assert not fake.docs
+            assert index.pending_cleanup(network_id) == []
+
+            # The same-named network that is recreated afterwards is a different network, and
+            # a replayed or stale submission of the old form cannot delete it.
+            again = service.create_network("doomed-net")
+            assert again["id"] != network_id
+            replay = post(
+                client,
+                delete_url,
+                data={"network_id": network_id, "confirm": "yes"},
+            )
+            assert replay.status_code == 404 and "network-not-found" in replay.text
+            assert service.get_network(again["id"])["id"] == again["id"]
+            assert client.get(f"/page/networks/{uuid4()}/delete").status_code == 404
+
+            # A failing cleanup keeps the failed items, their reasons and the retry entries on
+            # the list page, even though the network row is already gone.
+            fake.fail_delete = True
+            doomed = service.create_network("doomed-net-2")
+            doomed_id = doomed["id"]
+            doomed_base = f"/page/networks/{doomed_id}"
+            doomed_library = create_library(client, "doomed-b", "删除库乙")
+            upload(client, doomed_library["id"], "b.md", "# B\n\ndelete-token-b is here.\n")
+            service.select_library(doomed_id, doomed_library["id"])
+            action, _form = form_of(client.get(doomed_base).text, f"{doomed_base}/rebuild")
+            assert post(client, action, follow_redirects=False).status_code == 303
+            deleted = post(
+                client,
+                f"{doomed_base}/delete",
+                data={"network_id": doomed_id, "confirm": "yes"},
+                follow_redirects=False,
+            )
+            assert deleted.status_code == 303, deleted.text
+            page = client.get(deleted.headers["location"])
+            assert page.status_code == 200, page.text
+            assert "清理失败" in page.text
+            assert "剩余待清理" in page.text
+            assert "重试这一项" in page.text
+            assert "重试只处理这个已删除网络留下的清理任务" in page.text
+            pending = index.pending_cleanup(doomed_id)
+            assert pending and all(one["cleanup_error"] for one in pending)
+
+            # The retry targets only this deleted network's original task.
+            fake.fail_delete = False
+            retry_form = re.search(
+                r'<form method="post" action="(/page/networks/deleted/[^"]*)/cleanup" class="form">'
+                r'.*?name="generation" value="([^"]*)".*?name="item_key" value="([^"]*)"',
+                page.text,
+                re.S,
+            )
+            assert retry_form, page.text
+            retried = post(
+                client,
+                f"{retry_form.group(1)}/cleanup",
+                data={"generation": retry_form.group(2), "item_key": retry_form.group(3)},
+                follow_redirects=False,
+            )
+            assert retried.status_code == 303, retried.text
+            assert f"deleted={doomed_id}" in retried.headers["location"]
+            page = client.get(retried.headers["location"])
+            assert "清理已完成" in page.text
+            assert "重试这一项" not in page.text
+            assert index.pending_cleanup(doomed_id) == []
+            # The recreated network and its cleanup record are untouched by that retry.
+            assert index.pending_cleanup(network_id) == []
+    finally:
+        fake.close()
+
+
 def test_graph_page_shows_entity_type_instead_of_a_repeated_node_name_label(tmp_path, network_db):
     assert network_db.migrate() == [
         "0001_network",
