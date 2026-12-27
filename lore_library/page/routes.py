@@ -17,6 +17,7 @@ from pathlib import Path
 from tempfile import SpooledTemporaryFile
 from typing import cast
 from urllib.parse import urlencode, urlsplit
+from uuid import uuid4
 
 import psycopg
 from fastapi import APIRouter, Request
@@ -1796,34 +1797,74 @@ async def networks_page(request: Request):
     if runtime is None:
         return network_unavailable()
     networks = await run_in_threadpool(runtime.service.list_networks)
-    deleted = await run_in_threadpool(network_deleted_feedback, runtime, request.query_params)
-    return html(views.networks_page(networks, deleted_feedback=deleted))
+    deleted = await run_in_threadpool(network_deleted_feedbacks, runtime, request)
+    return html(views.networks_page(networks, deleted_feedbacks=deleted))
 
 
-def network_deleted_feedback(runtime, params):
-    """The still pending cleanup of a deleted network, found in the persistent record (issue #487).
+def network_deleted_feedbacks(runtime, request):
+    """Every deleted network that still has pending cleanup, from the persistent record (issue #487).
 
-    The id in the query only locates the section; nothing is ever claimed from it. The state
-    is proven by the records alone: a network whose row still exists is live and shows
-    nothing, and a deleted network shows only what ``network_index_cleanup`` still holds,
-    so a refresh shows the same pending items with their failure reasons.
+    The page shows the section with or without any query parameter: the record
+    (``network_index_cleanup`` rows of networks whose row is gone) is the only source, so a
+    plain revisit lists the same failed reasons and remaining items. The query never states
+    an outcome. The only exception is the redirect of a delete or retry that just ran: it
+    carries an opaque token that names a run result held in this process's memory — the
+    trusted ``elapsed_ms`` of that one call — never a number from the URL itself. The token
+    is consumed on first read, so a refresh or a forged value shows nothing.
     """
-    network_id = params.get("deleted")
-    if not network_id or runtime.index is None:
-        return None
+    if runtime.index is None:
+        return []
     try:
-        runtime.service.get_network(network_id)
+        groups = runtime.index.deleted_network_cleanups()
     except NetworkError:
-        pass
-    else:
+        return []
+    feedbacks = [
+        {"network_id": group["network_id"], "pending": group["pending"], "run": None} for group in groups
+    ]
+    run = pop_cleanup_run(request, request.query_params.get("run"))
+    if run is not None:
+        try:
+            runtime.service.get_network(run["network_id"])
+        except NetworkError:
+            entry = next((one for one in feedbacks if one["network_id"] == run["network_id"]), None)
+            if entry is None:
+                entry = {"network_id": run["network_id"], "pending": [], "run": None}
+                feedbacks.insert(0, entry)
+            entry["run"] = run
+    return feedbacks
+
+
+RUN_TOKEN = re.compile(r"\A[0-9a-f]{32}\Z")
+
+
+def pop_cleanup_run(request, token):
+    """The remembered outcome of the delete or retry this page was redirected from, once.
+
+    Only a token this process handed out names anything; the URL number itself is never
+    trusted, and the entry is removed when read, so a refresh repeats nothing.
+    """
+    if not token or not RUN_TOKEN.fullmatch(token):
         return None
-    try:
-        pending = runtime.index.pending_cleanup(network_id)
-    except NetworkError:
+    runs = getattr(request.app.state, "network_cleanup_runs", None)
+    if runs is None:
         return None
-    if not pending:
-        return None
-    return {"network_id": network_id, "pending": pending}
+    return runs.pop(token, None)
+
+
+def remember_cleanup_run(request, network_id, items):
+    """Hold the outcome of one cleanup call for its redirect, keyed by an opaque token."""
+    runs = getattr(request.app.state, "network_cleanup_runs", None)
+    if runs is None:
+        runs = request.app.state.network_cleanup_runs = {}
+    if len(runs) > 64:
+        runs.clear()
+    token = uuid4().hex
+    runs[token] = {
+        "network_id": network_id,
+        "items": len(items),
+        "elapsed_ms": sum(item["elapsed_ms"] for item in items),
+    }
+    return token
 
 
 @pages.post("/page/networks/deleted/{network_id}/cleanup")
@@ -1847,7 +1888,7 @@ async def network_deleted_cleanup_page(request: Request, network_id: str):
     if not raw_generation.isdigit() or not item_key:
         raise Problem("invalid-input")
     try:
-        await run_in_threadpool(
+        item = await run_in_threadpool(
             runtime.index.cleanup_deleted_network_item,
             network_id,
             int(raw_generation),
@@ -1855,7 +1896,12 @@ async def network_deleted_cleanup_page(request: Request, network_id: str):
         )
     except NetworkError as error:
         return network_problem_response(error)
-    query = urlencode({"deleted": network_id})
+    query = urlencode(
+        {
+            "deleted": network_id,
+            "run": remember_cleanup_run(request, network_id, [item]),
+        }
+    )
     return RedirectResponse(f"/page/networks?{query}", status_code=303)
 
 
@@ -1899,16 +1945,21 @@ async def network_delete_page(request: Request, network_id: str):
         raise Problem("invalid-input")
     updates = BackgroundTasks()
     try:
-        await run_in_threadpool(
+        result = await run_in_threadpool(
             runtime.index.delete_network,
             network_id,
             on_activated=lambda release: updates.add_task(runtime.update_activated, release),
         )
     except NetworkError as error:
         return network_problem_response(error)
-    # The list page finds the pending cleanup in the persistent record; the query only
-    # locates the section and never states an outcome.
-    query = urlencode({"deleted": network_id})
+    # The list page finds the pending cleanup in the persistent record; the redirect's token
+    # only names this call's outcome, held in memory, never a number from the URL.
+    query = urlencode(
+        {
+            "deleted": network_id,
+            "run": remember_cleanup_run(request, network_id, result.get("cleanup") or []),
+        }
+    )
     return RedirectResponse(f"/page/networks?{query}", status_code=303, background=updates)
 
 

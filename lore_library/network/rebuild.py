@@ -1206,6 +1206,25 @@ class NetworkIndexService:
         result["cleanup"] = self.cleanup_deleted_network(network)["items"]
         return result
 
+    def deleted_network_cleanups(self):
+        """The pending cleanup record of every deleted network, oldest first (issue #487).
+
+        Only a network whose row is already gone is listed: a live network's rows, whatever
+        they hold, are never reported here, and a deleted network with no pending row is not
+        listed at all. The read survives restarts — the record is the only source, not any
+        query the page may have been given.
+        """
+        with connect_database(self.conninfo) as conn:
+            rows = conn.execute(
+                f"SELECT {CLEANUP_SELECT} FROM public.network_index_cleanup c "
+                "WHERE NOT EXISTS (SELECT 1 FROM public.network n WHERE n.id = c.network_id) "
+                "ORDER BY c.network_id, c.generation, c.item_key"
+            ).fetchall()
+        grouped = {}
+        for row in rows:
+            grouped.setdefault(row[0], []).append(self._cleanup_document(row))
+        return [{"network_id": network_id, "pending": pending} for network_id, pending in grouped.items()]
+
     def cleanup_deleted_network_item(self, network_id, generation, item_key):
         """Clean up one pending copy of a deleted network, named by id, generation and key (issue #487).
 

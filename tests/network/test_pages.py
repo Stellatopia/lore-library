@@ -959,8 +959,10 @@ def test_network_page_deletes_with_confirmation_and_reports_cleanup(tmp_path, ne
     deletes; the server demands confirm=yes and the submitted id itself, so a missing confirm,
     a replay or a stale form deletes nothing; the list page states the pending cleanup only
     from the persistent record, never from the query, and never shows a live network as
-    deleted; a retry names the deleted network's id, generation and key exactly and anything
-    else processes nothing."""
+    deleted; a plain revisit without any query lists the same pending record and drains it
+    item by item; a retry names the deleted network's id, generation and key exactly and
+    anything else processes nothing; the only elapsed_ms shown comes from the just-run call,
+    named by a one-shot token, never from the URL."""
     assert network_db.migrate() == [
         "0001_network",
         "0002_network_index",
@@ -1036,8 +1038,9 @@ def test_network_page_deletes_with_confirmation_and_reports_cleanup(tmp_path, ne
                 assert service.get_network(network_id)["id"] == network_id
                 assert fake.docs and all(doc["file_source"] not in fake.deleted for doc in fake.docs.values())
 
-            # The submitted delete removes the network and runs the recorded cleanup; the
-            # redirect only locates the cleanup section and states no outcome of its own.
+            # The submitted delete removes the network and runs the recorded cleanup. Its
+            # redirect carries an opaque token that names this call's trusted outcome; the
+            # first follow-up shows that elapsed_ms once, a refresh of the same URL nothing.
             deleted = post(
                 client,
                 delete_url,
@@ -1046,15 +1049,18 @@ def test_network_page_deletes_with_confirmation_and_reports_cleanup(tmp_path, ne
             )
             assert deleted.status_code == 303, deleted.text
             location = deleted.headers["location"]
-            assert f"deleted={network_id}" in location
+            assert f"deleted={network_id}" in location and "run=" in location
             assert "ran=" not in location and "elapsed=" not in location
             page = client.get(location)
             assert page.status_code == 200, page.text
-            # The record shows nothing pending any more, so nothing is claimed here: the
-            # deletion itself is proven by the network being gone everywhere.
-            assert "已删除知识网的清理状态" not in page.text
+            assert "已删除知识网的清理状态" in page.text
+            run_line = re.search(r"本次清理处理了 (\d+) 项，耗时合计 (\d+) ms", page.text)
+            assert run_line and int(run_line.group(1)) > 0 and int(run_line.group(2)) > 0
             assert "删除已提交" not in page.text
-            assert network_id not in page.text
+            # The token was consumed: the same URL now shows nothing, and the deletion itself
+            # is proven by the network being gone everywhere.
+            page = client.get(location)
+            assert "已删除知识网的清理状态" not in page.text
             assert service.list_networks() == []
             gone = client.get(base)
             assert gone.status_code == 404 and "network-not-found" in gone.text
@@ -1076,13 +1082,18 @@ def test_network_page_deletes_with_confirmation_and_reports_cleanup(tmp_path, ne
             assert replay.status_code == 404 and "network-not-found" in replay.text
             assert service.get_network(again["id"])["id"] == again["id"]
             assert client.get(f"/page/networks/{uuid4()}/delete").status_code == 404
-            live = client.get("/page/networks", params={"deleted": again["id"]})
-            assert live.status_code == 200 and "已删除知识网的清理状态" not in live.text
-            unknown = client.get("/page/networks", params={"deleted": str(uuid4())})
-            assert unknown.status_code == 200 and "已删除知识网的清理状态" not in unknown.text
+            for params in (
+                {"deleted": again["id"]},
+                {"deleted": again["id"], "run": "0" * 32},
+                {"deleted": str(uuid4())},
+                {"run": "0" * 32},
+            ):
+                forged = client.get("/page/networks", params=params)
+                assert forged.status_code == 200 and "已删除知识网的清理状态" not in forged.text
 
             # A failing cleanup keeps the failed items, their reasons and the retry entries on
-            # the list page, even though the network row is already gone.
+            # the list page even on a plain revisit without any query parameter, straight from
+            # the persistent record; the network row is already gone.
             fake.fail_delete = True
             doomed = service.create_network("doomed-net-2")
             doomed_id = doomed["id"]
@@ -1102,14 +1113,17 @@ def test_network_page_deletes_with_confirmation_and_reports_cleanup(tmp_path, ne
             page = client.get(deleted.headers["location"])
             assert page.status_code == 200, page.text
             assert "已删除知识网的清理状态" in page.text
-            assert "清理失败" in page.text
-            assert "剩余待清理" in page.text
-            assert "重试这一项" in page.text
-            assert "重试只处理指名的这一项" in page.text
+            assert "本次清理处理了" in page.text and "耗时合计" in page.text
             pending = index.pending_cleanup(doomed_id)
             assert pending and all(one["cleanup_error"] for one in pending)
-            # A refresh of the same URL shows the same persistent record again.
-            assert "清理失败" in client.get(deleted.headers["location"]).text
+
+            # A plain revisit — no query at all — lists the same record again.
+            plain = client.get("/page/networks")
+            assert "已删除知识网的清理状态" in plain.text
+            assert "本次清理" not in plain.text  # the run line was one-shot
+            assert "清理失败" in plain.text and "剩余待清理" in plain.text
+            assert f"剩余待清理 {len(pending)} 项" in plain.text
+            assert plain.text.count("重试这一项") == len(pending)
 
             # A retry that does not name a recorded item exactly is refused whole: a stale or
             # forged generation or key processes nothing, not even the other pending rows.
@@ -1117,10 +1131,10 @@ def test_network_page_deletes_with_confirmation_and_reports_cleanup(tmp_path, ne
             retry_form = re.search(
                 r'<form method="post" action="(/page/networks/deleted/[^"]*)/cleanup" class="form">'
                 r'.*?name="generation" value="([^"]*)".*?name="item_key" value="([^"]*)"',
-                page.text,
+                plain.text,
                 re.S,
             )
-            assert retry_form, page.text
+            assert retry_form, plain.text
             retry_url = f"{retry_form.group(1)}/cleanup"
             generation, item_key = retry_form.group(2), retry_form.group(3)
             deleted_before = set(fake.deleted)
@@ -1144,25 +1158,45 @@ def test_network_page_deletes_with_confirmation_and_reports_cleanup(tmp_path, ne
             assert index.pending_cleanup(doomed_id) == pending
             assert set(fake.deleted) == deleted_before
 
-            # The exact name cleans up exactly that item.
-            retried = post(
-                client,
-                retry_url,
-                data={"generation": generation, "item_key": item_key},
-                follow_redirects=False,
-            )
-            assert retried.status_code == 303, retried.text
-            assert f"deleted={doomed_id}" in retried.headers["location"]
-            assert "ran=" not in retried.headers["location"]
-            page = client.get(retried.headers["location"])
-            remaining = [
-                one
-                for one in pending
-                if not (str(one["generation"]) == generation and one["item_key"] == item_key)
-            ]
-            assert index.pending_cleanup(doomed_id) == remaining
-            assert set(fake.deleted) - deleted_before  # the named item was deleted remotely
-            # The recreated network and its cleanup record are untouched by that retry.
+            # Retrying the named items one by one drains the record: the plain list page shows
+            # the remaining count go down to zero and then the section disappear; the first
+            # response after each retry states that one call's trusted elapsed_ms, once.
+            left = list(pending)
+            while left:
+                plain = client.get("/page/networks")
+                form = re.search(
+                    r'<form method="post" action="(/page/networks/deleted/[^"]*)/cleanup" class="form">'
+                    r'.*?name="generation" value="([^"]*)".*?name="item_key" value="([^"]*)"',
+                    plain.text,
+                    re.S,
+                )
+                assert form, (len(left), plain.text)
+                retried = post(
+                    client,
+                    f"{form.group(1)}/cleanup",
+                    data={"generation": form.group(2), "item_key": form.group(3)},
+                    follow_redirects=False,
+                )
+                assert retried.status_code == 303, retried.text
+                assert "ran=" not in retried.headers["location"]
+                assert f"deleted={doomed_id}" in retried.headers["location"]
+                first = client.get(retried.headers["location"])
+                run_line = re.search(r"本次清理处理了 1 项，耗时合计 (\d+) ms", first.text)
+                assert run_line and int(run_line.group(1)) > 0
+                assert "本次清理" not in client.get(retried.headers["location"]).text
+                left = [
+                    one
+                    for one in left
+                    if not (str(one["generation"]) == form.group(2) and one["item_key"] == form.group(3))
+                ]
+                plain = client.get("/page/networks")
+                if left:
+                    assert f"剩余待清理 {len(left)} 项" in plain.text
+                else:
+                    assert "已删除知识网的清理状态" not in plain.text
+            assert index.pending_cleanup(doomed_id) == []
+            assert set(fake.deleted) - deleted_before
+            # The recreated network and its cleanup record were untouched by those retries.
             assert index.pending_cleanup(network_id) == []
     finally:
         fake.close()
