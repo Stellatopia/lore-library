@@ -659,6 +659,7 @@ def test_home_refuses_mixed_or_multiple_network_scopes_and_offers_choices(tmp_pa
         "0009_incremental_submission",
         "0011_reinstated_admission",
         "0013_network_delete_cleanup",
+        "0014_network_index_naming_version",
     ]
     qmd, model = ScriptedQmd(), ScriptedModel()
     with home_world(tmp_path, monkeypatch, qmd=qmd, model=model) as client:
@@ -759,6 +760,7 @@ def test_home_selects_one_network_asks_its_index_and_returns_to_the_source(tmp_p
         "0009_incremental_submission",
         "0011_reinstated_admission",
         "0013_network_delete_cleanup",
+        "0014_network_index_naming_version",
     ]
     fake = FakeLightRAG().start()
     qmd, model = ScriptedQmd(), ScriptedModel()
@@ -857,6 +859,7 @@ def test_home_wires_the_preselected_network_and_pending_query(tmp_path, monkeypa
         "0009_incremental_submission",
         "0011_reinstated_admission",
         "0013_network_delete_cleanup",
+        "0014_network_index_naming_version",
     ]
     fake = FakeLightRAG().start()
     qmd, model = ScriptedQmd(), ScriptedModel()
