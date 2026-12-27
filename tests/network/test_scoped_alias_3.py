@@ -23,7 +23,7 @@ def pair(build, monkeypatch):
     a = build._prepare_mentions(NET, "果园")[0][0]
     b = build._prepare_mentions(NET, "财报")[0][1]
     refs = decisions._pair(a, b)[1]
-    rows = {UUID(net): (*refs, "same", "user", "甲", "乙", None, None, False) for net in (NET, OTHER)}
+    rows = {UUID(net): (*refs, "same", "user", "甲", "乙", None, None, False, 0) for net in (NET, OTHER)}
     approved = {ref["library_id"] for ref in refs}
     conn = Mock()
     monkeypatch.setattr(decisions, "connect_database", lambda _: nullcontext(conn))
@@ -33,7 +33,9 @@ def pair(build, monkeypatch):
 
     def execute(sql, params=None):
         result = Mock()
-        if "has_table_privilege" in sql:
+        if "FROM pg_attribute" in sql:
+            result.fetchone.return_value = (rows[UUID(NET)][-1] is not None,)
+        elif "has_table_privilege" in sql:
             result.fetchone.return_value = (True,)
         elif "FROM public.network_source" in sql:
             net, library, source = params
@@ -59,18 +61,31 @@ def pair(build, monkeypatch):
                 if library in approved
                 else None
             )
+        elif sql.startswith("INSERT"):
+            net, key, left, right, x, y, first, second, decision, owner = params
+            assert key.hex() == pair_key(a, b)
+            old = rows[net]
+            saved = old[-2] and decision == "same" and owner == "user"
+            if old[-1] is not None:
+                assert "alias_revision=d.alias_revision+1" in sql
+            revision = old[-1] + 1 if old[-1] is not None else None
+            rows[net] = (*old[:2], decision, owner, x, y, first, second, saved, revision)
         elif sql.startswith("UPDATE"):
             *values, net, key = params
             assert key.hex() == pair_key(a, b)
-            left, right, decision, owner, x, y, first, second, saved = rows[net]
+            left, right, decision, owner, x, y, first, second, saved, revision = rows[net]
             if "SET searchable=" in sql:
                 (saved,) = values
             elif "SET left_alias=" in sql:
                 x, y = values
             else:
-                decision, owner, saved = values[0], "user", False
-                assert "searchable=false" in sql
-            rows[net] = (left, right, decision, owner, x, y, first, second, saved)
+                decision, owner, saved = values[0] if values else "pending", "user", False
+                assert ("searchable=false" in sql) == (revision is not None)
+            if revision is not None:
+                assert "alias_revision=alias_revision+1" in sql
+                revision += 1
+            rows[net] = (left, right, decision, owner, x, y, first, second, saved, revision)
+            result.rowcount = 1
         else:
             net = params[0]
             if net not in rows:
@@ -174,8 +189,15 @@ def test_staged_store_reloads_and_clears_searchable_pair(world, network_db):
     b = store.index._prepare_mentions(net, "财报")[0][1]
     row = store.register(net, verdict(a, b))
     key = pair_key(a, b)
-    saved = store.act(net, key, "save_alias", expected=review_state(row))
     fresh = EntityDecisionStore(store.index)
+    if row["alias_revision"] is None:
+        assert fresh.get(net, a, b) == row
+        assert not fresh.lookup_alias(net, a["name"])
+        with pytest.raises(NetworkError, match="migration required"):
+            fresh.act(net, key, "save_alias", expected=review_state(row))
+        assert fresh.withdraw(net, b, a)["decision"] == "pending"
+        return
+    saved = store.act(net, key, "save_alias", expected=review_state(row))
     for name in (a["name"], b["name"]):
         assert fresh.lookup_alias(net, name) == [saved]
         assert fresh.lookup_alias(other, name) == []
@@ -201,3 +223,66 @@ def test_save_requires_a_current_user_confirmation(pair):
     with pytest.raises(NetworkError):
         store.act(NET, pair_key(a, b), "save_alias", expected="unused")
     assert net not in rows
+
+
+@pytest.mark.parametrize("action", ["withdraw", "different", "forget_alias"])
+def test_replay(pair, action):
+    store, a, b, rows, _ = pair
+    old = review_state(store.get(NET, a, b))
+    act(store, a, b, "save_alias")
+    act(store, a, b, action)
+    if action != "forget_alias":
+        act(store, a, b, "same")
+    before = rows.copy()
+    with pytest.raises(NetworkError, match="version-changed"):
+        store.act(NET, pair_key(a, b), "save_alias", expected=old)
+    assert before == rows
+    assert not store.lookup_alias(NET, a["name"])
+    saved = act(store, a, b, "save_alias")
+    assert store.lookup_alias(NET, b["name"]) == [saved]
+
+
+def test_repeat(pair):
+    store, a, b, _, _ = pair
+    act(store, a, b, "save_alias")
+    act(store, a, b, "same")
+    assert store.lookup_alias(NET, a["name"])
+    store.register(NET, verdict(b, a))
+    assert store.lookup_alias(NET, b["name"])
+
+
+def test_reverse(pair):
+    store, a, b, _, _ = pair
+    assert review_state(store.get(NET, a, b)) == review_state(store.get(NET, b, a))
+    assert act(store, b, a, "save_alias")["searchable"]
+
+
+def test_legacy_pair_keeps_verdict_and_display_without_alias_columns(pair):
+    store, a, b, rows, _ = pair
+    net = UUID(NET)
+    rows[net] = (*rows[net][:-1], None)
+    old = store.get(NET, a, b)
+    assert old["may_link"] and old["left"]["alias"] == "甲"
+    assert not store.lookup_alias(NET, a["name"])
+    with pytest.raises(NetworkError, match="migration required"):
+        act(store, a, b, "save_alias")
+    assert store.get(NET, a, b) == old
+    act(store, a, b, "aliases", left_alias="新甲", right_alias="新乙")
+    assert store.register(NET, verdict(a, b))["may_link"]
+    assert store.withdraw(NET, b, a)["decision"] == "pending"
+
+
+def test_upgrade_preserves_existing_pair_and_requires_explicit_save(pair):
+    store, a, b, rows, _ = pair
+    net = UUID(NET)
+    rows[net] = (*rows[net][:-1], None)
+    old = store.get(NET, a, b)
+    rows[net] = (*rows[net][:-1], 0)
+    current = store.get(NET, a, b)
+    assert current == {**old, "alias_revision": 0}
+    assert not store.lookup_alias(NET, a["name"])
+    with pytest.raises(NetworkError, match="version-changed"):
+        store.act(NET, pair_key(a, b), "save_alias", expected=review_state(old))
+    saved = act(store, b, a, "save_alias")
+    for name in (a["name"], b["name"]):
+        assert store.lookup_alias(NET, name) == [saved]

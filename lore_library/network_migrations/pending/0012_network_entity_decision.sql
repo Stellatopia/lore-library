@@ -14,8 +14,6 @@ CREATE TABLE public.network_entity_decision (
     right_meaning varchar(80),
     decision text NOT NULL CHECK (decision IN ('same', 'different', 'pending')),
     source text NOT NULL CHECK (source IN ('model', 'user')),
-    searchable boolean NOT NULL DEFAULT false,
-    CHECK (NOT searchable OR (decision = 'same' AND source = 'user')),
     PRIMARY KEY (network_id, pair_key),
     CHECK (left_ref <> right_ref),
     FOREIGN KEY (network_id, left_library, left_source)

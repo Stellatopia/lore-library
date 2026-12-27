@@ -17,7 +17,12 @@ from lore_library.network.entity_mentions import library_mentions
 from lore_library.network.rebuild import network_uuid
 from lore_library.network.service import MAPPING_COLUMNS, NetworkError, _mapping
 
-FIELDS = "decision, source, left_alias, right_alias, left_meaning, right_meaning, searchable"
+# The registered 0012 has neither alias column. Keep its ordinary verdicts readable.
+FIELDS = (
+    "decision, source, left_alias, right_alias, left_meaning, right_meaning, "
+    "COALESCE((to_jsonb(network_entity_decision)->>'searchable')::boolean, false), "
+    "(to_jsonb(network_entity_decision)->>'alias_revision')::bigint"
+)
 AFFECTED = """network_id = %(network)s AND (
     (left_library = %(library)s AND left_source = %(source)s AND left_ref->>'version' = %(version)s)
  OR (right_library = %(library)s AND right_source = %(source)s AND right_ref->>'version' = %(version)s))"""
@@ -56,17 +61,22 @@ def _state(network, key, *fields):
 
 def review_state(result):
     """The form version of one stored review row for its network and canonical pair."""
-    left, right = result["left"]["mention"], result["right"]["mention"]
+    first, second = result["left"], result["right"]
+    left, right = first["mention"], second["mention"]
+    key, _, reverse = _pair(left, right)
+    if reverse:
+        first, second = second, first
     return _state(
         str(network_uuid(left["network_id"])),
-        pair_key(left, right),
+        key.hex(),
         result["decision"],
         result["source"],
-        result["left"]["alias"],
-        result["right"]["alias"],
-        result["left"]["meaning"],
-        result["right"]["meaning"],
+        first["alias"],
+        second["alias"],
+        first["meaning"],
+        second["meaning"],
         result["searchable"],
+        result["alias_revision"],
     )
 
 
@@ -93,7 +103,7 @@ def _pair(left, right):
 def _result(row, left, right, reverse=False):
     if row is None:
         return None
-    decision, source, a, b, first, second, searchable = row
+    decision, source, a, b, first, second, searchable, revision = row
     if reverse:
         a, b, first, second = b, a, second, first
     return {
@@ -101,6 +111,7 @@ def _result(row, left, right, reverse=False):
         "source": source,
         "may_link": decision == "same",
         "searchable": searchable,
+        "alias_revision": revision,
         "left": {"mention": left, "alias": a, "meaning": first},
         "right": {"mention": right, "alias": b, "meaning": second},
     }
@@ -254,14 +265,26 @@ class EntityDecisionStore:
             if reverse:
                 aliases.reverse()
                 meanings.reverse()
+            # An upsert has no prior row to inspect. Only reference columns present in this plan.
+            upgraded = conn.execute(
+                "SELECT count(*) = 2 FROM pg_attribute "
+                "WHERE attrelid='public.network_entity_decision'::regclass AND NOT attisdropped "
+                "AND attname IN ('searchable', 'alias_revision')"
+            ).fetchone()[0]
+            alias_update = (
+                "searchable=d.searchable AND excluded.decision='same' AND excluded.source='user', "
+                "alias_revision=d.alias_revision+1,"
+                if upgraded
+                else ""
+            )
             conn.execute(
-                """INSERT INTO public.network_entity_decision AS d
+                f"""INSERT INTO public.network_entity_decision AS d
                    (network_id, pair_key, left_ref, right_ref, left_alias, right_alias,
                     left_meaning, right_meaning, decision, source)
                    VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)
                    ON CONFLICT (network_id, pair_key) DO UPDATE SET
                      decision=excluded.decision, source=excluded.source,
-                     searchable=d.searchable AND excluded.decision='same' AND excluded.source='user',
+                     {alias_update}
                      left_alias=excluded.left_alias, right_alias=excluded.right_alias,
                      left_meaning=CASE WHEN excluded.source='user' THEN d.left_meaning
                                        ELSE excluded.left_meaning END,
@@ -312,13 +335,17 @@ class EntityDecisionStore:
             if locked != row:
                 raise NetworkError("version-changed", "entity pair changed; reload the page")
             decision, source = locked[2], locked[3]
+            revision = ", alias_revision=alias_revision+1" if locked[9] is not None else ""
             if action in ("save_alias", "forget_alias"):
                 if (decision, source) != ("same", "user"):
                     raise NetworkError("invalid-input", "confirmed same entity required")
+                if not revision:
+                    raise NetworkError("invalid-input", "network alias migration required")
                 saved = action == "save_alias"
                 if saved != locked[8]:
                     conn.execute(
-                        "UPDATE public.network_entity_decision SET searchable=%s "
+                        "UPDATE public.network_entity_decision "
+                        "SET searchable=%s, alias_revision=alias_revision+1 "
                         "WHERE network_id=%s AND pair_key=%s",
                         (saved, network, pair),
                     )
@@ -326,7 +353,7 @@ class EntityDecisionStore:
                 if not all(_alias(a) for a in (left_alias, right_alias)):
                     raise NetworkError("invalid-input", "invalid alias")
                 conn.execute(
-                    "UPDATE public.network_entity_decision SET left_alias=%s, right_alias=%s "
+                    f"UPDATE public.network_entity_decision SET left_alias=%s, right_alias=%s{revision} "
                     "WHERE network_id=%s AND pair_key=%s",
                     (left_alias, right_alias, network, pair),
                 )
@@ -334,8 +361,11 @@ class EntityDecisionStore:
                 if action == "withdraw" and (decision, source) == ("pending", "user"):
                     raise NetworkError("invalid-input", "no verdict to withdraw")
                 verdict = "pending" if action == "withdraw" else action
+                if (decision, source) == (verdict, "user"):
+                    return _result(stored, *hits)
+                clear = ", searchable=false" if revision else ""
                 conn.execute(
-                    "UPDATE public.network_entity_decision SET decision=%s, source='user', searchable=false "
+                    f"UPDATE public.network_entity_decision SET decision=%s, source='user'{clear}{revision} "
                     "WHERE network_id=%s AND pair_key=%s",
                     (verdict, network, pair),
                 )
@@ -353,9 +383,17 @@ class EntityDecisionStore:
             if not _check(self.index, conn, snapshot, left, right):
                 raise NetworkError("invalid-input", "two distinct current mentions required")
             key, _, reverse = _pair(left, right)
+            current = _read(conn, network, key, left, right, reverse)
+            if not current:
+                return None
+            clear = (
+                ", searchable=false, alias_revision=alias_revision+1"
+                if current["alias_revision"] is not None
+                else ""
+            )
             changed = conn.execute(
                 "UPDATE public.network_entity_decision "
-                "SET decision='pending', source='user', searchable=false "
+                f"SET decision='pending', source='user'{clear} "
                 "WHERE network_id = %s AND pair_key = %s AND (decision, source) <> ('pending', 'user')",
                 (network, key),
             ).rowcount
