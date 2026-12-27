@@ -26,6 +26,7 @@ import logging
 import os
 import posixpath
 import re
+import secrets
 import time
 from collections.abc import Callable, Collection, Mapping
 from dataclasses import dataclass
@@ -416,7 +417,18 @@ def _range_size(library, path, ranges, record, full_size):
 
 
 def plan_prompt(
-    config, schema, uncovered, forced, readable, records, shown_chars, limit, *, library=None, readings=None
+    config,
+    schema,
+    uncovered,
+    forced,
+    readable,
+    records,
+    shown_chars,
+    limit,
+    *,
+    library=None,
+    readings=None,
+    withheld=(),
 ):
     """The prompt of the plan: the two root files in full, one line per item of the three lists,
     and the articles of the library as they are."""
@@ -439,6 +451,8 @@ def plan_prompt(
                 page = f" P{clue.page}" if clue.page is not None else ""
                 lines.append(f"  L{clue.line}{page} {clue.kind} {json.dumps(clue.quote, ensure_ascii=False)}")
     lines.append("# 被标记或过时的文章")
+    for token in withheld:
+        lines.append(f"- {token}，须更新或删除")
     for slug in sorted(forced):
         held = readable[slug]
         lines.append(f"- {held['path']}，{held['fields'].get('title')}，{held['fields'].get('category')}")
@@ -472,7 +486,28 @@ def plan_prompt(
         "超了就把其中一些分给别的文章，分不出去的放进 not_covered。"
         "被标记或过时的文章要么以 action=update 出现在 articles 里，要么在 drop 里。"
     )
+    if withheld:
+        lines.append("强制处理清单中的临时代号可作为 update 或 drop 的 slug，仅用于该字段。")
     return "\n".join(lines)
+
+
+def _restore_targets(plan, withheld):
+    """Resolve this plan's temporary targets before the usual slug and action checks."""
+    for field in ("articles", "drop"):
+        items = plan.get(field)
+        if not isinstance(items, list):
+            continue
+        for item in items:
+            if not isinstance(item, dict) or not isinstance(item.get("slug"), str):
+                continue
+            item["slug"] = withheld.get(item["slug"], item["slug"])
+            # A planner may repeat a temporary target in prose forwarded to the writer.
+            for key in ("title", "reason"):
+                value = item.get(key)
+                if isinstance(value, str):
+                    for token in withheld:
+                        value = value.replace(token, "该文章")
+                    item[key] = value
 
 
 def _check_plan(
@@ -843,10 +878,13 @@ def write_prompt(config, schema, planned, readable, records, shown, existing_tex
     ``L<n>|`` line at a time. The model may only cite the lines it is shown."""
     slug = planned["slug"]
     lines = [config, "", schema, "", "# 要写的文章"]
-    lines.append(
-        f"slug={slug}\ntitle={planned.get('title', slug)}\ncategory={planned['category']}\n"
-        f"reason={planned.get('reason', '')}"
-    )
+    if planned["action"] == "update" and slug not in readable:
+        lines.append(f"category={planned['category']}，只根据本次提供的来源重写。")
+    else:
+        lines.append(
+            f"slug={slug}\ntitle={planned.get('title', slug)}\ncategory={planned['category']}\n"
+            f"reason={planned.get('reason', '')}"
+        )
     if existing_text is not None:
         lines.append("# 现有文章的全文")
         lines.append(existing_text)
@@ -1486,12 +1524,21 @@ def _compile(library, hooks, scope, report, call, env, admission=None, *, profil
     # shown to the model, and no basis for a citation or a relation. Articles citing one are
     # stale, so the rewrite drops the citation.
     blocked = _blocked_sources(library, records, admission)
-    if blocked:
+    visible = readable
+    withheld = {}
+    catalog_sources = set()
+    if admission is not None:
         records = {path: record for path, record in records.items() if path not in blocked}
         uncovered = [path for path in uncovered if path not in blocked]
+        visible = {}
         for slug, held in readable.items():
-            if _article_sources(held) & blocked:
+            evidence = _article_sources(held)
+            if evidence <= records.keys():
+                visible[slug] = held
+                catalog_sources.update(evidence)
+            else:
                 stale.add(slug)
+                withheld["item-" + secrets.token_hex(12)] = slug
     if scope == "incremental":
         _include_changed_sources(library, readable, records, stale, uncovered)
     report["survey"] = {"uncovered": len(uncovered), "flagged": len(flagged), "stale": len(stale - flagged)}
@@ -1527,9 +1574,13 @@ def _compile(library, hooks, scope, report, call, env, admission=None, *, profil
         shown_chars[path] = len(_shown_text(library, path)[0])
 
     # -- step 2: the plan ----------------------------------------------------------------------
+    plan_inputs = {path: records[path] for path in catalog_sources | readings.keys()}
+
     def can_plan():
-        if _blocked_sources(library, records, admission) or _reading_error(
-            library, readings, uncovered, records
+        if (
+            _blocked_sources(library, plan_inputs, admission)
+            or any(_digest_of(library, path) != baseline[path] for path in catalog_sources)
+            or _reading_error(library, readings, uncovered, records)
         ):
             report.update(
                 status="failed", failure_reason="compile-plan-invalid", failure_detail="来源已变化，请重试。"
@@ -1543,27 +1594,32 @@ def _compile(library, hooks, scope, report, call, env, admission=None, *, profil
         config,
         schema,
         uncovered,
-        flagged | stale,
-        readable,
+        (flagged | stale) & visible.keys(),
+        visible,
         records,
         shown_chars,
         limit,
         library=library,
         readings=readings,
+        withheld=withheld,
     )
     reply = call("plan", SYSTEM, prompt)
     plan, why = _json_object(reply)
     if plan is None:
         if not can_plan():
             return
+        previous = "" if withheld else f"\n\n# 上一次的回复\n{reply}"
         reply = call(
             "plan:retry",
             SYSTEM,
-            prompt + f"\n\n# 上一次的回复\n{reply}\n\n上一次不是一个 JSON 对象：{why}。只回一个 JSON 对象。",
+            prompt + previous + f"\n\n上一次不是一个 JSON 对象：{why}。只回一个 JSON 对象。",
         )
         plan, why = _json_object(reply)
     errors = []
     if plan is not None:
+        if withheld:
+            _restore_targets(plan, withheld)
+
         # An old source can supply an excerpt only from a verified prior reading.
         def cached_reading(path):
             return read_source(
@@ -1597,7 +1653,7 @@ def _compile(library, hooks, scope, report, call, env, admission=None, *, profil
     report["not_covered"] = plan["not_covered"]
     report["notes"].extend(_assemble.notes)
 
-    categories_of = {slug: held["fields"].get("category") for slug, held in readable.items()}
+    categories_of = {slug: held["fields"].get("category") for slug, held in visible.items()}
     for item in plan["articles"]:
         categories_of[item["slug"]] = item["category"]
 
@@ -1616,10 +1672,14 @@ def _compile(library, hooks, scope, report, call, env, admission=None, *, profil
 
     for item in plan["articles"]:
         # An update also shows the old article, even when the new plan cites different sources.
-        held = readable.get(item["slug"])
+        held = visible.get(item["slug"])
         evidence = _article_sources(held) if held else set()
         item["show_existing"] = bool(held) and evidence <= records.keys()
-        item["input_paths"] = sorted(set(item["sources"]) | (evidence if item["show_existing"] else set()))
+        # Other titles are evidence too. Keep their dependencies through repair and publication.
+        inputs = set(item["sources"]) | catalog_sources
+        if item["show_existing"]:
+            inputs.update(evidence)
+        item["input_paths"] = sorted(inputs)
         if not can_write(item):
             continue
         paths = item["sources"]
@@ -1632,7 +1692,7 @@ def _compile(library, hooks, scope, report, call, env, admission=None, *, profil
         result = _write_article(
             library,
             item,
-            readable,
+            visible,
             records,
             shown,
             categories_of,

@@ -3324,6 +3324,18 @@ def test_new_material_can_reuse_old_evidence_without_backfill(compiled, cached):
     assert generate(client, library_id).json()["model_calls"] == 0
 
 
+def revoke_at_commit(client, monkeypatch, stub, source_id):
+    hooks = client.app.state.hooks
+    relations = hooks.relations_bytes
+
+    def revoke_after_relations(*args, **kwargs):
+        result = relations(*args, **kwargs)
+        stub.effective.remove(source_id)
+        return result
+
+    monkeypatch.setattr(hooks, "relations_bytes", revoke_after_relations)
+
+
 @pytest.mark.parametrize("stage", ["plan", "repair", "publish", "commit", "allowed"])
 def test_old_article_evidence_is_checked_through_publication(compiled, stage, monkeypatch):
     client, library_id, model, paths = compiled
@@ -3345,15 +3357,7 @@ def test_old_article_evidence_is_checked_through_publication(compiled, stage, mo
     }
     model.prompts.clear()
     if stage == "commit":
-        hooks = client.app.state.hooks
-        relations = hooks.relations_bytes
-
-        def revoke_after_relations(*args, **kwargs):
-            result = relations(*args, **kwargs)
-            stub.effective.remove(ids[paths[1]])
-            return result
-
-        monkeypatch.setattr(hooks, "relations_bytes", revoke_after_relations)
+        revoke_at_commit(client, monkeypatch, stub, ids[paths[1]])
     elif stage != "allowed":
         model.hand["plan" if stage == "plan" else write] = lambda: stub.effective.remove(ids[paths[1]])
     report = generate(client, library_id).json()
@@ -3431,3 +3435,129 @@ def test_superseded_old_evidence_in_update_and_repair(compiled, network):
     assert report["published"]
     assert OVERTIME.strip() not in library.read_bytes(f"wiki/references/{SLUG}.md").decode()
     assert generate(client, library_id).json()["model_calls"] == 0
+
+
+@pytest.mark.parametrize("mode", ["revoked", "superseded", "mixed", "concurrent", "missing"])
+def test_network_plan_handles_hidden_article_by_temporary_target(compiled, mode):
+    client, library_id, model, paths = compiled
+    secret = OVERTIME.strip()
+    hidden = "overtime-rules"
+    target = f"wiki/references/{hidden}.md"
+    write = f"write:{SLUG}"
+    model.replies = {
+        "plan": json.dumps(two_article_plan(paths)),
+        write: write_reply(paths[:1]),
+        f"write:{hidden}": one_article_reply(paths[1], secret, title=secret, summary=secret),
+    }
+    assert generate(client, library_id).json()["published"]
+    library = library_of(client, library_id)
+    ids = source_ids(client, library_id)
+    stub = StubNetwork({ids[paths[0]]})
+    client.app.state.network = SimpleNamespace(service=stub)
+    if mode == "superseded":
+        stub.effective.add(ids[paths[1]])
+        mark_superseded(library, paths[1], paths[0])
+    if mode == "mixed":
+        text = library.read_bytes(target).decode()
+        overwrite(library, target, frontmatter.replace(text, {"sources": paths[:1]}))
+    original = library.read_bytes(target)
+    tokens = []
+
+    def reply_to_plan():
+        prompt = model.prompts["plan"]
+        (line,) = [line for line in prompt.splitlines() if "须更新或删除" in line]
+        token = line.removeprefix("- ").split("，")[0]
+        assert line == f"- {token}，须更新或删除"
+        tokens.append(token)
+        plan = json.loads(plan_reply(paths[:1]))
+        plan["articles"][0]["action"] = "update"
+        if mode != "missing":
+            plan["articles"][0]["reason"] = f"替代 {token}"
+            plan["drop"] = [{"slug": token, "reason": "清理"}]
+        model.replies["plan:retry"] = json.dumps(plan)
+
+    model.prompts.clear()
+    model.hand = {"plan": reply_to_plan}
+    if mode == "concurrent":
+        model.hand[write] = lambda: overwrite(library, target, "手工修改。")
+    model.replies = {"plan": "bad", write: "bad", f"{write}:repair": write_reply(paths[:1])}
+    report = generate(client, library_id).json()
+    assert len(tokens) == 1 and "plan:retry" in model.prompts
+    for label, prompt in model.prompts.items():
+        assert all(value not in prompt for value in (secret, hidden, paths[1]))
+        assert prompt.count(tokens[0]) == int(label.startswith("plan"))
+    if mode == "missing":
+        assert not report["published"] and library.read_bytes(target) == original
+        assert report["errors"][0]["code"] == "flagged-article-missing"
+        return
+    assert report["published"] and f"{write}:repair" in model.prompts
+    if mode == "concurrent":
+        assert library.read_bytes(target).decode() == "手工修改。"
+        assert not report["dropped"]
+    else:
+        assert report["dropped"][0]["slug"] == hidden
+        assert not (library.path / target).exists()
+
+
+@pytest.mark.parametrize("stage", ["plan:retry", "plan", "repair", "publish", "commit"])
+def test_network_catalog_revoked_during_compile(compiled, stage, monkeypatch):
+    client, library_id, model, paths = compiled
+    library = compile_pair(client, library_id, model, paths)
+    target = f"wiki/references/{SLUG}.md"
+    original = flag_article(library, target)
+    ids = source_ids(client, library_id)
+    stub = StubNetwork(set(ids.values()))
+    client.app.state.network = SimpleNamespace(service=stub)
+    write = f"write:{SLUG}"
+    plan = json.loads(plan_reply(paths[:1]))
+    plan["articles"][0]["action"] = "update"
+    model.labels.clear()
+    model.prompts.clear()
+    trigger = "plan" if stage.startswith("plan") else write
+    if stage == "commit":
+        revoke_at_commit(client, monkeypatch, stub, ids[paths[1]])
+    else:
+        model.hand[trigger] = lambda: stub.effective.remove(ids[paths[1]])
+    model.replies = {
+        "plan": "bad" if stage == "plan:retry" else json.dumps(plan),
+        write: "bad" if stage == "repair" else write_reply(paths[:1]),
+    }
+    report = generate(client, library_id).json()
+    assert "overtime-rules" in model.prompts["plan"]
+    assert model.labels[-1] == trigger
+    assert not report["published"] and library.read_bytes(target).decode() == original
+    assert report["failure_reason"] != "internal-error"
+
+
+def test_network_rewrites_mixed_article_from_admitted_source_only(compiled):
+    client, library_id, model, paths = compiled
+    library = compile_single_article(client, library_id, model, paths)
+    ids = source_ids(client, library_id)
+    stub = StubNetwork({ids[paths[0]]})
+    client.app.state.network = SimpleNamespace(service=stub)
+    write = f"write:{SLUG}"
+    model.prompts.clear()
+    model.labels.clear()
+    tokens = []
+
+    def update():
+        (line,) = [line for line in model.prompts["plan"].splitlines() if "须更新或删除" in line]
+        token = line.removeprefix("- ").split("，")[0]
+        tokens.append(token)
+        plan = json.loads(plan_reply(paths[:1]))
+        plan["articles"][0].update(slug=token, action="update", reason=token)
+        model.replies["plan"] = json.dumps(plan)
+
+    model.hand["plan"] = update
+    model.replies = {write: "bad", f"{write}:repair": write_reply(paths[:1])}
+    report = generate(client, library_id).json()
+    assert report["published"] and report["articles"][0]["slug"] == SLUG
+    assert model.labels == ["plan", write, f"{write}:repair"]
+    for label, prompt in model.prompts.items():
+        assert SLUG not in prompt and OVERTIME.strip() not in prompt and paths[1] not in prompt
+        assert "全职员工的工作时间、请假和加班规定" not in prompt
+        if label != "plan":
+            assert tokens[0] not in prompt and ATTENDANCE.splitlines()[0] in prompt
+    text = library.read_bytes(f"wiki/references/{SLUG}.md").decode()
+    assert tokens[0] not in text and paths[1] not in text
+    assert frontmatter.load(frontmatter.split(text)[0])["sources"] == paths[:1]
