@@ -5,10 +5,12 @@ import json
 from dataclasses import replace
 from datetime import date
 
+import pytest
 from test_wiki_generate import SLUG, compiled, generate, plan_reply, upload_source, write_reply  # noqa: F401
 
 from lore_library import frontmatter
 from lore_library.citations import Citation, RawSource, check_citation
+from lore_library.files_compile import survey
 from lore_library.files_mentions import _passage, library_mentions
 from lore_library.library_disk import DiskLibrary, raw_file
 from lore_library.source_view import PageMap
@@ -136,3 +138,74 @@ def test_same_bytes_in_two_libraries_do_not_share_approval(tmp_path):
         hits, errors = library_mentions(a, "苹果苹果")
         assert not hits
         assert [(e.path, e.reason) for e in errors] == [(path, "content_hash_mismatch")]
+
+
+def test_normalized_overlapping_quotes_are_ambiguous():
+    source = RawSource("raw/articles/fruit.md", "苹果苹果苹果**苹果**", None, "current")
+    cite = Citation("k1", source.path, 1, 1, "苹果苹果苹果")
+    assert check_citation(cite, source).ok
+    assert _passage(source, cite) == (None, "ambiguous_quote")
+
+
+@pytest.mark.parametrize("change", ["markup", "sync", "stale"])
+def test_compiled_evidence_requires_unique_quote_and_current_article(compiled, change):
+    client, library_id, model, paths = compiled
+    library = client.app.state.libraries.get(library_id)
+    quote = "苹果送给小林了"
+    body = quote + ("。**苹果**送给小林了" if change == "markup" else "")
+    raw = upload_source(client, library_id, "fruit.md", body + "\n")
+    paths.append(raw)
+    reply = json.loads(write_reply(paths))
+    reply["citations"][-1]["quote"] = quote
+    reply["aliases"] = ["苹果"]
+    reply["relations"] = [
+        {
+            "subject": "苹果",
+            "subject_type": "fruit",
+            "verb": "given-to",
+            "object": "小林",
+            "object_type": "person",
+            "evidence": ["k3"],
+        }
+    ]
+    model.replies = {"plan": plan_reply(paths), f"write:{SLUG}": json.dumps(reply)}
+    assert generate(client, library_id).json()["published"]
+    if change == "markup":
+        hits, errors = library_mentions(library, "苹果")
+        assert [m.column for m in hits if m.article is None] == [1, 11]
+        assert [m for m in hits if m.article] == []
+        assert [(e.path, e.reason) for e in errors] == [(raw, "ambiguous_quote")]
+        return
+
+    hits, errors = library_mentions(library)
+    assert not errors and [m.role for m in hits] == [None, "subject", "object"]
+    article = hits[0].article
+    old = hits[0].source
+    if change == "sync":
+        (library.path / raw).write_bytes(
+            library.read_bytes(raw).replace(quote.encode(), (quote + "，前述内容是反例。").encode())
+        )
+        library.sync()
+        assert not library_mentions(library, "苹果", approved={old})[0]
+    else:
+        text = library.read_bytes(article).decode()
+        library.apply(
+            {article: frontmatter.replace(text, {"lore_stale_sources": [raw]}).encode()}, "ingest", "stale"
+        )
+        assert [item["path"] for item in survey(library)["stale"]] == [article]
+    hits, errors = library_mentions(library, "苹果")
+    assert [m.column for m in hits if m.article is None] == [1]
+    assert [m for m in hits if m.article] == []
+    assert [(e.path, e.reason) for e in errors] == [(article, "stale_article")]
+    if change == "sync":
+        assert hits[0].source.version == old.version
+        assert hits[0].source.content_sha256 != old.content_sha256
+        assert [item["path"] for item in survey(library)["flagged"]] == [article]
+    plan = json.loads(plan_reply(paths))
+    plan["articles"][0]["action"] = "update"
+    model.replies["plan"] = json.dumps(plan)
+    assert generate(client, library_id).json()["published"]
+    hits, errors = library_mentions(library)
+    assert not errors and [m.role for m in hits] == [None, "subject", "object"]
+    if change == "sync":
+        assert all(m.source.content_sha256 != old.content_sha256 for m in hits)

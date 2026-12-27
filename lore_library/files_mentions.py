@@ -6,8 +6,9 @@ from collections.abc import Collection
 from dataclasses import dataclass
 from datetime import date
 
-from lore_library.citations import CitationError, parse_article, split_lines, verify_article
+from lore_library.citations import CitationError, normalize, parse_article, split_lines, verify_article
 from lore_library.clock import today
+from lore_library.files_compile import stale_sources_changed
 from lore_library.files_relations import check_relations, relations_of
 from lore_library.frontmatter import FrontmatterError
 from lore_library.library_disk import DiskLibrary, LibraryError
@@ -94,11 +95,14 @@ def _passage(source, citation):
     if source.page_of_line and source.page_of_line(first) != source.page_of_line(last):
         return None, "cross_page"
     block = "\n".join(lines[first - 1 : last])
+    normalized = "".join(normalize(line) for line in lines[first - 1 : last])
+    target = normalize(citation.quote)
+    at = normalized.find(target)
+    if at >= 0 and normalized.find(target, at + 1) >= 0:
+        return None, "ambiguous_quote"
     at = block.find(citation.quote)
     if at < 0:
         return None, "quote_not_literal"
-    if block.find(citation.quote, at + 1) >= 0:
-        return None, "ambiguous_quote"
     number = first + block.count("\n", 0, at)
     column = at - block.rfind("\n", 0, at) - 1
     return (number, lines[number - 1], column, column + len(citation.quote)), None
@@ -202,6 +206,7 @@ def library_mentions(
         versions = library.source_versions()
         revision = library.revision()
         unreadable = []
+        statuses = {}
         for listed in library.sources(unreadable=unreadable):
             path = listed["path"]
             try:
@@ -210,6 +215,7 @@ def library_mentions(
             except LibraryError as error:
                 failures.append(Unlocated(path, error.reason))
                 continue
+            statuses[path] = record["status"]
             ref = SourceRef(
                 library.wiki_id,
                 record["source_id"],
@@ -243,7 +249,11 @@ def library_mentions(
                 failures.append(Unlocated(path, "invalid_article", path))
                 continue
             fields = article.frontmatter
-            if not _available(fields, day) or str(fields.get("lore_needs_recompile")).lower() == "true":
+            if (
+                not _available(fields, day)
+                or str(fields.get("lore_needs_recompile")).lower() == "true"
+                or stale_sources_changed(fields, article.sources_section, statuses)
+            ):
                 failures.append(Unlocated(path, "stale_article", path))
                 continue
             _article(path, article, sources, hits, failures)

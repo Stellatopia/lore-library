@@ -231,13 +231,11 @@ def _schema_state(library, report):
     return schema
 
 
-def _stale_of(article, records):
-    """The sources this article cites that are expired or superseded now, by path."""
-    return {
-        path
-        for path in article.sources_section
-        if path in records and records[path]["status"] in ("expired", "superseded")
-    }
+def stale_sources_changed(fields, paths, statuses):
+    """Compare the article's recorded stale sources with the current source statuses."""
+    held = fields.get("lore_stale_sources", [])
+    now = {path for path in paths if statuses.get(path) in STALE_STATUSES}
+    return set(held if isinstance(held, list) else []) != now
 
 
 def _survey(library, scope, warnings):
@@ -247,6 +245,7 @@ def _survey(library, scope, warnings):
     citation at all, is no article: it enters no list, and its path is said in ``warnings``."""
     library.sync()
     records = {record["path"]: record for record in library.sources()}
+    statuses = {path: record["status"] for path, record in records.items()}
     covered, flagged, stale, readable = set(), set(), set(), {}
     article_paths, unreadable_articles = [], []
     for record in library.articles(unreadable=unreadable_articles):
@@ -265,8 +264,7 @@ def _survey(library, scope, warnings):
         covered.update(header_sources if isinstance(header_sources, list) else article.sources_section)
         if str(fields.get("lore_needs_recompile", "")) == "true":
             flagged.add(record["slug"])
-        held = fields.get("lore_stale_sources", [])
-        if set(held if isinstance(held, list) else []) != _stale_of(article, records):
+        if stale_sources_changed(fields, article.sources_section, statuses):
             stale.add(record["slug"])
     uncovered = [
         record["path"]
@@ -1813,8 +1811,7 @@ def survey(library):
         }
         if needs_recompile(fields):
             flagged.append(entry)
-        now = {path for path in (fields.get("sources") or []) if statuses.get(path) in STALE_STATUSES}
-        if now != set(fields.get("lore_stale_sources") or []):
+        if stale_sources_changed(fields, fields.get("sources") or [], statuses):
             stale.append(entry)
     return {"uncovered": uncovered, "flagged": flagged, "stale": stale, "warnings": warnings}
 
