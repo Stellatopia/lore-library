@@ -16,6 +16,7 @@ import posixpath
 import re
 import unicodedata
 from dataclasses import dataclass
+from functools import partial
 from pathlib import Path
 
 from fastapi import APIRouter, Depends, Request
@@ -168,7 +169,7 @@ def split_query(query: str, corpus: str) -> list[str]:
     return [word for word, _ in kept[:3]]
 
 
-def _corpus(library: DiskLibrary, layer: str, gate=None) -> str:
+def _corpus(library: DiskLibrary, layer: str, read_admitted=None) -> str:
     """Only admitted files may contribute words to a scoped raw search.
     A file that cannot be read is skipped (LL-188-5)."""
     root = library.path / layer
@@ -179,7 +180,10 @@ def _corpus(library: DiskLibrary, layer: str, gate=None) -> str:
             if any(part.startswith(".") for part in relative.parts[:-1]):
                 continue
             filename = f"{layer}/{relative}"
-            if gate is not None and not gate(filename):
+            if read_admitted is not None:
+                snapshot = read_admitted(filename)
+                if snapshot is not None:
+                    texts.append(snapshot[0].decode("utf-8"))
                 continue
             try:
                 texts.append(library.read_bytes(filename).decode("utf-8"))
@@ -295,26 +299,33 @@ def _merge(columns, top_k):
     return merged
 
 
-def _layer_hits(call, query, collection, top_k, library, layer, gate=None):
+def _layer_hits(call, query, collection, top_k, library, layer, read_admitted=None, map_hit=None):
     """The hits of one layer by the three steps, and the words actually searched."""
     # Raw ranges come from the admitted source, so QMD need not read files to clamp its ranges.
     root = library.path if layer == "wiki" else None
-    found = [
-        hit for hit in qmd_search(call, query, [collection], top_k, root) if not _is_index(hit["filename"])
-    ]
+
+    def column(term):
+        hits = []
+        for hit in qmd_search(call, term, [collection], top_k, root):
+            if _is_index(hit["filename"]):
+                continue
+            ranked = {**hit, "original_rank": len(hits) + 1}
+            hits.append(ranked)
+        if map_hit is None:
+            return hits
+        return [mapped for hit in hits if (mapped := map_hit(hit)) is not None]
+
+    found = column(query)
     if found:
-        return [{**hit, "original_rank": rank} for rank, hit in enumerate(found, start=1)], [query]
-    words = split_query(query, _corpus(library, layer, gate))
+        return found, [query]
+    words = split_query(query, _corpus(library, layer, read_admitted))
     if not words:
         return [], [query]
     columns, queries = [], [query]
     for word in words:
         if word not in queries:
             queries.append(word)
-        hits = [
-            hit for hit in qmd_search(call, word, [collection], top_k, root) if not _is_index(hit["filename"])
-        ]
-        columns.append([{**hit, "original_rank": rank} for rank, hit in enumerate(hits, start=1)])
+        columns.append(column(word))
     return _merge(columns, top_k), queries
 
 
@@ -547,12 +558,20 @@ def _map_wiki_hit(
 # -- the original of a raw hit -----------------------------------------------------------------
 
 
-def _map_raw_hit(hit, library, wiki_id, library_name, library_title, revision, records, warnings, gate):
+def _map_raw_hit(
+    hit, library, wiki_id, library_name, library_title, revision, records, warnings, read_admitted
+):
     filename = f"raw/{hit['filename']}"
-    if gate is not None and not gate(filename):
-        return None
+    if read_admitted is not None:
+        snapshot = read_admitted(filename)
+        if snapshot is None:
+            return None
     try:
-        source = library.read_source(filename)
+        source = (
+            library.source_view(filename, *snapshot)
+            if read_admitted is not None
+            else library.read_source(filename)
+        )
     except (LibraryError, OSError, ValueError, SourceFileError):
         warnings.append(f"{filename}: 文件头读不了，跳过")
         return None
@@ -593,7 +612,7 @@ def _map_raw_hit(hit, library, wiki_id, library_name, library_title, revision, r
         excerpt["source_line"] = lines[0].source_line
     # A stale index can still supply another version's text at an admitted path.
     snippet = hit["snippet"]
-    if gate is not None and snippet not in source.body:
+    if read_admitted is not None and snippet not in source.body:
         snippet = ""
     return {
         "layer": "raw",
@@ -688,6 +707,32 @@ def _admission_gate(admission, library, wiki_id, revision, records):
     return gate
 
 
+def _raw_reader(admission, library, wiki_id, revision, records):
+    """Recheck each read independently. Never reuse a decision from query splitting for a hit."""
+    if admission is None:
+        return None
+
+    def read_admitted(path):
+        record = records.get(path)
+        if record is None or record["status"] != "current":
+            return None
+        with library.locked():
+            if library.revision() != revision:
+                return None
+            version = library.source_versions().get(path) or revision
+            if not admission(wiki_id, record["source_id"], version)["effective"]:
+                return None
+            try:
+                current, data, fields = library.record_and_bytes(record["source_id"])
+            except (LibraryError, OSError, ValueError):
+                return None
+            if current != record or library.revision() != revision:
+                return None
+            return data, fields
+
+    return read_admitted
+
+
 def _search_built(
     library,
     query,
@@ -740,22 +785,21 @@ def _search_built(
     raw_mapped, raw_queries = [], []
     if fallback:
         if ensure_current(call, home, library, "raw"):
-            raw_gate = gate if admission is not None else None
-            raw_raw, raw_queries = _layer_hits(call, query, raw_name, top_k, library, "raw", raw_gate)
-            for hit in raw_raw:
-                mapped = _map_raw_hit(
-                    hit,
-                    library,
-                    wiki_id,
-                    library_name,
-                    library_title,
-                    revision,
-                    records,
-                    found["warnings"],
-                    raw_gate,
-                )
-                if mapped is not None:
-                    raw_mapped.append(mapped)
+            read_admitted = _raw_reader(admission, library, wiki_id, revision, records)
+            map_hit = partial(
+                _map_raw_hit,
+                library=library,
+                wiki_id=wiki_id,
+                library_name=library_name,
+                library_title=library_title,
+                revision=revision,
+                records=records,
+                warnings=found["warnings"],
+                read_admitted=read_admitted,
+            )
+            raw_mapped, raw_queries = _layer_hits(
+                call, query, raw_name, top_k, library, "raw", read_admitted, map_hit
+            )
     queries = list(wiki_queries)
     for word in raw_queries:
         if word not in queries:

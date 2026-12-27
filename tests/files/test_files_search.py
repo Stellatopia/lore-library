@@ -8,6 +8,7 @@ The real QMD is checked by ``test_files_search_qmd.py``.
 
 import hashlib
 import json
+from unittest.mock import MagicMock
 
 import jsonschema
 import pytest
@@ -494,6 +495,54 @@ def test_raw_fallback_gives_the_lines_around_the_match_and_a_header_takes_twenty
     assert header["source_refs"][0]["start_line"] == 1
     assert header["source_refs"][0]["end_line"] == 20
     assert len(header["source_refs"][0]["text"].split("\n")) == 20
+
+
+def test_raw_reader_requires_a_current_matching_snapshot():
+    path = "raw/notes/leave.md"
+    record = {"path": path, "source_id": "source", "status": "current", "content_sha256": "digest"}
+    library = MagicMock()
+    library.revision.return_value = 3
+    library.source_versions.return_value = {path: 2}
+    library.record_and_bytes.return_value = record, b"body", {}
+    approval = MagicMock(return_value={"effective": True})
+    read = files_search._raw_reader(approval, library, "library", 3, {path: record})
+    assert read(path) == (b"body", {})
+    approval.assert_called_once_with("library", "source", 2)
+
+    approval.return_value = {"effective": False}
+    assert read(path) is None
+    approval.return_value = {"effective": True}
+    library.record_and_bytes.return_value = {**record, "content_sha256": "different"}, b"other", {}
+    assert read(path) is None
+    library.record_and_bytes.return_value = record, b"body", {}
+    library.revision.return_value = 4
+    assert read(path) is None
+
+
+@pytest.mark.parametrize("direct", [True, False])
+def test_raw_uses_only_valid_hits_before_splitting_and_merging(searched, monkeypatch, direct):
+    client, library_id, library, fake, paths = searched
+    collection = f"raw-{library_id}"
+    query = "年假 加班？"
+    allowed = {r["source_id"] for r in library.sources()}
+    pending = upload(client, library_id, "pending.md", "年假 加班\n")
+
+    def approval(wiki_id, source_id, version):
+        return {"effective": source_id in allowed}
+
+    monkeypatch.setattr(files_search, "search_admission", lambda request: approval)
+    blocked, leave, overtime = [
+        replay(collection, path.removeprefix("raw/"), 1, 1, 1) for path in (pending, *paths)
+    ]
+    fake.results[collection, query] = [blocked, overtime] if direct else [blocked, blocked]
+    fake.results[collection, "年假"] = [blocked, leave]
+    fake.results[collection, "加班"] = [overtime, leave]
+    body = search(client, library_id, query, top_k=2)
+    expected = [query] if direct else [query, "年假", "加班"]
+    assert body["queries"] == expected
+    assert [word for name, word, limit in fake.searches if name == collection and limit == 2] == expected
+    assert [hit["document"]["filename"] for hit in body["hits"]] == ([paths[1]] if direct else paths)
+    assert [hit["original_rank"] for hit in body["hits"]] == ([2] if direct else [2, 1])
 
 
 def test_raw_scope_controls_words_hits_and_record(searched, monkeypatch):
