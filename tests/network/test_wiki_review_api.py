@@ -2,12 +2,17 @@
 
 from uuid import uuid4
 
+import jsonschema
 from test_admission import created_library, uploaded
 from test_admission import files as files
 from test_admission import network_db as network_db
+from test_wiki_sync import fake_lightrag as fake_lightrag
+from test_wiki_sync import make_flaky
+from test_wiki_sync import world as sync_world  # noqa: F401
 from test_wiki_visibility import ARTICLE, CAND, OLD, compile_candidate, search, seed, world
 from test_wiki_votes import proposal as proposal
 
+from files.test_contract import MERGED, deref, response_schema
 from files.test_wiki_candidates import DATA, PATHS, RAW, article, baseline
 from lore_library.network.page_runtime import NetworkRuntime
 from lore_library.wiki_candidates import WikiCandidates
@@ -142,3 +147,144 @@ def test_only_the_management_preview_serves_unpublished_text(tmp_path, monkeypat
         assert formal.status_code == 200 and OLD in formal.text and CAND not in formal.text
         assert CAND not in client.get(f"/v1/libraries/{key}/wiki").text
         assert search(client, key, CAND)["hits"] == [] and search(client, key, OLD)["hits"]
+
+
+def ticket(client, network):
+    (item,) = pending(client, network, type="wiki")
+    return {k: item[k] for k in ("type", "library_id", "change_id", "version", "selected_at")}
+
+
+def vote(client, member, data, action="approve", **options):
+    response = client.post(f"/v1/networks/{member}/{action}", json=data, **options)
+    assert "cookie" not in response.request.headers
+    if response.status_code == 200:
+        op = MERGED["paths"]["/v1/networks/{network_id}/" + action]["post"]
+        jsonschema.validate(data, deref(op["requestBody"]["content"]["application/json"]["schema"]))
+        jsonschema.validate(response.json(), response_schema(op, 200))
+    return response
+
+
+def test_final_api_vote_publishes_and_indexes_once(sync_world):  # noqa: F811
+    client, _index, _service, store, fake, a, b, key, library = sync_world
+    change = store.register(dict.fromkeys(PATHS[:2], article()), baseline(library))["change_id"]
+    first, last = ticket(client, a), ticket(client, b)
+    head, count = library.git.head(), len(fake.inserted)
+    response = vote(client, a, first)
+    assert response.status_code == 200, response.text
+    waiting = response.json()
+    assert waiting["type"] == "wiki" and waiting["library_id"] == key
+    assert waiting["change_id"] == waiting["version"] == change
+    assert waiting["progress"]["approved"] == [a] and waiting["progress"]["waiting"] == [b]
+    assert waiting["publication"] is None and waiting["index"] == {}
+    assert vote(client, a, first).json() == waiting
+    assert library.git.head() == head and len(fake.inserted) == count
+    final = vote(client, b, last)
+    assert final.status_code == 200, final.text
+    released = final.json()
+    assert released["progress"]["status"] == "approved" and set(released["progress"]["approved"]) == {a, b}
+    assert released["publication"] == store.current(change)["published"]
+    assert library.git.head() == released["publication"]["commit"] != head
+    assert len(fake.inserted) == count + 6  # two articles and one relations document, on each network
+    for network in (a, b):
+        items = released["index"][network]["items"]
+        assert {item["path"] for item in items} == {*PATHS[:2], "lore/relations.jsonl"}
+        assert {item["state"] for item in items} == {"unchanged"}
+    assert vote(client, b, last).json() == released
+    assert library.git.head() == released["publication"]["commit"] and len(fake.inserted) == count + 6
+
+
+def test_invalid_batch_votes_change_neither_votes_nor_content(files, proposal):  # noqa: F811
+    service, store, a, b, key, change = proposal
+    files.app.state.network = NetworkRuntime(service, None)
+    original = ticket(files, a)
+    before, head = store.current(change), store.library.git.head()
+    other = created_library(files, "other")["id"]
+    service.select_library(a, other)
+    for action in ("approve", "reject"):
+        data = original if action == "approve" else original | {"reason": "Needs evidence"}
+        for field in ("type", "library_id", "change_id", "version", "selected_at"):
+            assert vote(files, a, {k: v for k, v in data.items() if k != field}, action).status_code == 422
+        for extra in (
+            {"path": PATHS[0]},
+            {"articles": list(PATHS[:2])},
+            {"source_id": change},
+            {"version": 1},
+            {"selected_at": None},
+            {"type": "source"},
+        ):
+            assert vote(files, a, data | extra, action).status_code == 422
+        assert vote(files, a, data, action, params={"path": PATHS[0]}).status_code == 422
+        assert vote(files, a, data | {"version": str(uuid4())}, action).status_code == 409
+        assert vote(files, a, data | {"library_id": other}, action).status_code == 409
+    for reason in (None, "", "   ", "x" * 1001):
+        assert vote(files, a, original | {"reason": reason}, "reject").status_code == 422
+    assert vote(files, a, original, "reject").status_code == 422
+    assert store.current(change) == before and store.library.git.head() == head
+    service.remove_library(a, key)
+    assert vote(files, a, original).status_code == 404
+    service.select_library(a, key)
+    assert vote(files, a, original).status_code == 409
+    assert pending(files, a, type="wiki")[0]["progress"]["waiting"] == sorted([a, b])
+    assert store.current(change) == before and store.library.git.head() == head
+
+
+def test_api_rejection_keeps_first_reason_and_published_text(files, proposal):  # noqa: F811
+    service, store, a, b, _key, old_change = proposal
+    files.app.state.network = NetworkRuntime(service, None)
+    store.library.apply({PATHS[0]: article("Old text")}, "compile", "Published baseline")
+    change = store.register({PATHS[0]: article("New text")}, baseline(store.library))["change_id"]
+    head = store.library.git.head()
+    ticket_a, ticket_b = ticket(files, a), ticket(files, b)
+    assert vote(files, a, ticket_a | {"change_id": old_change, "version": old_change}).status_code == 409
+    assert vote(files, a, ticket_a).json()["progress"]["waiting"] == [b]
+    response = vote(files, b, ticket_b | {"reason": "  请补引文  "}, "reject")
+    assert response.status_code == 200, response.text
+    rejected = response.json()
+    assert rejected["progress"] == dict(
+        status="rejected", approved=[a], waiting=[], rejected_by=b, reason="请补引文"
+    )
+    assert rejected["publication"] is None and rejected["index"] == {}
+    assert vote(files, b, ticket_b | {"reason": "替换"}, "reject").json() == rejected
+    assert vote(files, b, ticket_b).status_code == 409
+    assert store.current(change)["reason"] == "请补引文" and store.library.git.head() == head
+    assert store.library.read_bytes(PATHS[0]) == article("Old text")
+    formal = files.get(f"/v1/libraries/{ticket_a['library_id']}/wiki/{PATHS[0].split('/')[-1]}")
+    assert formal.status_code == 200 and "Old text" in formal.text and "New text" not in formal.text
+
+
+def test_api_retries_publication_after_votes_committed(files, proposal):  # noqa: F811
+    service, store, a, b, key, change = proposal
+    files.app.state.network = NetworkRuntime(service, None)
+    a_vote, b_vote = ticket(files, a), ticket(files, b)
+    assert vote(files, a, a_vote).json()["progress"]["waiting"] == [b]
+    # Simulate a request ending after its vote committed, before the publisher runs.
+    assert service.approve_wiki(
+        b, key, change, runtime_dir=store.runtime_dir, selected_at=b_vote["selected_at"]
+    )["ready"]
+    assert not store.current(change).get("published")
+    response = vote(files, b, b_vote)
+    assert (
+        response.status_code == 200 and response.json()["publication"]["commit"] == store.library.git.head()
+    )
+    assert response.json()["index"] == {member: {"state": "unavailable", "items": []} for member in (a, b)}
+    assert vote(files, b, b_vote).json() == response.json()
+
+
+def test_release_reports_one_failed_index_and_keeps_the_other(sync_world):  # noqa: F811
+    client, index, _service, store, fake, a, b, _key, library = sync_world
+    store.register({PATHS[0]: article()}, baseline(library))
+    first, last = ticket(client, a), ticket(client, b)
+    assert vote(client, a, first).json()["progress"]["waiting"] == [b]
+    restore = make_flaky(index, a)
+    try:
+        result = vote(client, b, last)
+    finally:
+        restore()
+    assert result.status_code == 200, result.text
+    body = result.json()
+    assert library.git.head() == body["publication"]["commit"]
+    assert {row["state"] for row in body["index"][a]["items"]} == {"failed"}
+    assert {row["state"] for row in body["index"][b]["items"]} == {"unchanged"}
+    count = len(fake.inserted)
+    assert vote(client, b, last).json() == body
+    assert len(fake.inserted) == count
