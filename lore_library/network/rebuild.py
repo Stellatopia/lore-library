@@ -24,8 +24,9 @@ LightRAG returns ``<SEP>``-joined ``file_path`` values for entities and relation
 several documents; ``query`` resolves each one to the current build's documents and refuses the
 whole response when any named document is not in the current trusted generation.
 
-The service is on-demand only: no watcher, timer, incremental sync, entity conflict resolution or
-second graph is maintained.
+Before allocating a generation, refuse known identity conflicts that the whole-text endpoint
+cannot represent. Only verified Wiki roles are available here, not raw-text entity extraction.
+The service is on-demand only: no watcher, timer, incremental sync or second graph is maintained.
 """
 
 import hashlib
@@ -422,10 +423,27 @@ class NetworkIndexService:
             yield library_id, library, by_library.get(library_id, [])
 
     def _collect(self, network_id):
-        items, skipped = [], []
+        from lore_library.network.entity_graph import article_sources, check_build_identity
+
+        items, skipped, relations = [], [], []
+        mappings_by_source, heads = {}, {}
+        day = today()
         for library_id, library, mappings in self._selected_libraries(network_id):
-            paths, sources, articles = self._collect_library(library, library_id, mappings, items, skipped)
+            heads[library_id] = library.git.head()
+            start = len(items)
+            paths, sources, articles = self._collect_library(
+                library, library_id, mappings, items, skipped, as_of=day
+            )
+            if articles:
+                raw = {item.path: item.text for item in items[start:] if item.kind == "raw"}
+                _, rows = library_mentions(None, paths, raw, articles, library.revision(), day)
+                for row in rows:
+                    row["article_sources"] = article_sources(row, articles, paths)
+                    for key in row["article_sources"]:
+                        mappings_by_source[library_id, key] = sources[key]
+                relations.extend(rows)
             self._collect_relations(library, library_id, articles, paths, sources, items, skipped)
+        check_build_identity(self, network_id, relations, mappings_by_source, heads, day)
         return items, skipped
 
     def _prepare_mentions(self, network_id, name):
@@ -484,6 +502,7 @@ class NetworkIndexService:
                 skip_unverified(mapping, f"source status is {record['status']}")
                 continue
             if as_of is not None and not valid_on(record["frontmatter"], as_of):
+                skip_unverified(mapping, "source is not valid on the build date")
                 continue
             try:
                 body = library.source(mapping["source_id"])

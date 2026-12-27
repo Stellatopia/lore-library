@@ -527,6 +527,7 @@
   "tests/network/test_entity_graph.py",
   "tests/network/test_entity_refresh.py",
   "tests/network/test_network_consistency_1.py",
+  "tests/network/test_network_consistency_2.py",
   "tests/network/test_network_consistency_3.py",
 ]
 

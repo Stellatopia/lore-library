@@ -1,17 +1,26 @@
-"""Build input for isolated, occurrence-aware extraction. No whole-text engine integration."""
+"""Occurrence-aware graph inputs and the preflight for whole-text builds."""
 
 import json
 from hashlib import sha256
 
+from lore_library.network.entity_candidates import network_candidates
 from lore_library.network.entity_decision import MAX_PAIRS, _verified, decide_mentions
-from lore_library.network.entity_decisions_store import _approved_source, _ref, _snapshot
-from lore_library.network.entity_mentions import library_mentions
+from lore_library.network.entity_decisions_store import EntityDecisionStore, _approved_source, _ref, _snapshot
+from lore_library.network.entity_mentions import _pattern, library_mentions
 from lore_library.network.rebuild import network_uuid
 from lore_library.network.service import NetworkError
 
 
 def _key(hit):
     return sha256(json.dumps([hit["network_id"], _ref(hit)], sort_keys=True).encode()).hexdigest()
+
+
+def article_sources(row, articles, paths):
+    # A verified article can depend on originals without a graph mention.
+    article = articles[row["article"]][0]
+    support = {c.path for c in article.citations}
+    support.update(p for p in article.frontmatter.get("sources") or [] if isinstance(p, str))
+    return {paths[p]["source_id"] for p in support}
 
 
 def _collect(index, conn, snapshot, names, *, sources=None):
@@ -45,13 +54,9 @@ def _collect(index, conn, snapshot, names, *, sources=None):
                     continue
                 for hit in (left, right):
                     hits[_key(hit)] = hit
-                # A verified article can also depend on originals without a graph mention.
-                article = articles[row["article"]][0]
-                support = {c.path for c in article.citations}
-                support.update(p for p in article.frontmatter.get("sources") or [] if isinstance(p, str))
                 row["article_sources"] = {
-                    paths[p]["source_id"]: snapshot.admissions[library_id, paths[p]["source_id"]]
-                    for p in support
+                    source: snapshot.admissions[library_id, source]
+                    for source in article_sources(row, articles, paths)
                 }
                 relations[library_id, row["article"], row["position"]] = row
     return documents, skipped, hits, relations.values()
@@ -155,3 +160,72 @@ def collect_entity_graph(index, network_id, names, store, model, *, pairs=(), am
         decisions = _decisions(index, str(network), store, model, hits, pairs, ambiguous)
         nodes, edges = _project(hits, relations, decisions, snapshot.admissions)
         return documents, skipped, nodes, edges
+
+
+class UnsupportedEndpoints(NetworkError):
+    """In-process evidence for the rejected build. Never put excerpts in the public error."""
+
+    def __init__(self, candidates, decisions, nodes, edges, unlocated):
+        self.candidates = candidates
+        self.decisions = decisions
+        self.nodes = nodes
+        self.edges = edges
+        self.unlocated = unlocated
+        super().__init__(
+            "entity-endpoints-unsupported",
+            "LightRAG whole-text upload cannot preserve occurrence keys and relation endpoints",
+        )
+
+
+def check_build_identity(index, network_id, relations, mappings, heads, day):
+    """Never submit a known collision to a writer without occurrence keys (#523)."""
+    hits, located, unlocated = {}, [], []
+    for row in relations:
+        ends = [row[role]["mention"] for role in ("subject", "object")]
+        for hit in ends:
+            if hit:
+                hits[_key(hit)] = hit
+        if all(ends):
+            located.append(row)
+        elif any(
+            not row[role]["mention"] and _pattern(row[role]["name"]).search(cite["quote"])
+            for role in ("subject", "object")
+            for cite in row["evidence"]
+        ):
+            # A cited literal without a unique position must not disappear from preflight.
+            unlocated.append(row)
+    candidates = network_candidates(network_id, hits.values(), relations=relations)
+    # #638 screens across libraries. Two occurrences in a single passage can also collide.
+    repeated = len({hit["name"].casefold() for hit in hits.values()}) < len(hits)
+    needs_keys = bool(unlocated or repeated or candidates.evidence or candidates.truncated)
+    libraries = sorted({hit["library_id"] for hit in hits.values()})
+    # Previously confirmed cross-library aliases need not match today's screening clues.
+    if not needs_keys and len(libraries) < 2:
+        return
+
+    with _snapshot(index, network_uuid(network_id)) as (conn, snapshot):
+        snapshot.heads.update(heads)
+        if day != snapshot.day:
+            raise NetworkError("version-changed", "source validity day changed")
+        for mapping in mappings.values():
+            current = _approved_source(index, conn, snapshot, mapping)
+            if not current or current[1] != mapping:
+                raise NetworkError("version-changed", "source admission changed")
+        # The decision table is staged. Missing read access must not authorize a merge.
+        rows = EntityDecisionStore(index).review(network_id, libraries)
+        decisions = [
+            row
+            for row in rows or ()
+            if all(_verified(row[side]["mention"], hits.values()) for side in ("left", "right"))
+        ]
+        if not needs_keys and not any(row["may_link"] for row in decisions):
+            return
+        for row in located + unlocated:
+            library_id = row["evidence"][0]["library_id"]
+            row["article_sources"] = {
+                source: snapshot.admissions[library_id, source] for source in row["article_sources"]
+            }
+        nodes, edges = _project(hits, located, decisions, snapshot.admissions)
+    # Fail before allocating a generation. No safe way to transmit even a confirmed
+    # alias and its two endpoints through POST /documents/text.
+    raise UnsupportedEndpoints(candidates, decisions, nodes, edges, unlocated)
