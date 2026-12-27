@@ -154,7 +154,7 @@ def _roles(path, row, index, passages, hits, failures):
                 )
 
 
-def _article(library, path, article, records, sources, hits, failures):
+def _article(library, path, article, records, sources, hits, failures, *, pending=False):
     check = verify_article(article, lambda p: sources[p][1] if p in sources else None)
     if not check.ok:
         failures.extend(Unlocated(path, error.code, path, error.key) for error in check.errors)
@@ -163,7 +163,8 @@ def _article(library, path, article, records, sources, hits, failures):
                 cite = item.citation
                 failures.append(Unlocated(cite.path, item.code, path, cite.key))
         return
-    changed = compiled_sources_changed(library, path, article, records)
+    # Accepted writes have no Git history until the same publication commits them.
+    changed = False if pending else compiled_sources_changed(library, path, article, records)
     if changed is not False:
         failures.append(Unlocated(path, "stale_article" if changed else "unverified_history", path))
         return
@@ -203,6 +204,10 @@ def library_mentions(
     """
     if name is not None and (not isinstance(name, str) or not name.strip()):
         raise ValueError("name must be nonempty text")
+    return _mentions(library, name, approved, {})
+
+
+def _mentions(library, name, approved, pending):
     hits, failures, sources = [], [], {}
     pattern = _pattern(name) if name is not None else None
     with library.locked():
@@ -246,10 +251,13 @@ def library_mentions(
                 for number, line in enumerate(split_lines(source.body), 1):
                     hits.extend(_hit(ref, number, line, m) for m in _matches(pattern, line))
         statuses = {path: record["status"] for path, record in records.items()}
-        for record in library.articles(unreadable=unreadable):
-            path = record["path"]
+        paths = {record["path"] for record in library.articles(unreadable=unreadable)}
+        for path in sorted(paths | pending.keys()):
+            if path in pending and pending[path] is None:
+                continue
             try:
-                article = parse_article(library.read_bytes(path).decode(), posixpath.dirname(path))
+                data = pending[path] if path in pending else library.read_bytes(path)
+                article = parse_article(data.decode(), posixpath.dirname(path))
             except (LibraryError, UnicodeDecodeError, CitationError, FrontmatterError):
                 failures.append(Unlocated(path, "invalid_article", path))
                 continue
@@ -261,6 +269,6 @@ def library_mentions(
             ):
                 failures.append(Unlocated(path, "stale_article", path))
                 continue
-            _article(library, path, article, records, sources, hits, failures)
+            _article(library, path, article, records, sources, hits, failures, pending=path in pending)
         failures.extend(Unlocated(path, "unreadable") for path in unreadable)
     return hits, failures
