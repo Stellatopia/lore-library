@@ -250,3 +250,60 @@ def test_unsynced_source_change_after_layout_blocks_first_call(saved, monkeypatc
     assert library.revision() == revision
     assert body["grounding_status"] == "insufficient_evidence"
     model.complete.assert_not_called()
+
+
+@pytest.mark.parametrize("change", ["control", "edit", "delete", "expire", "retry"])
+def test_selected_original_changes_while_checking_next_library(saved, monkeypatch, change):
+    from lore_library import files_ask
+
+    client, key, library, ref, _, model = saved
+    query = "北京研究所"
+    other = client.post("/v1/libraries", json={"name": "other"}).json()["id"]
+    sibling = client.app.state.libraries.get(other)
+    other_ref = seed(sibling, "旁库")
+    assert (
+        save_library_alias(
+            sibling, *selection(sibling), query, authorize=lambda *_: True, approved={other_ref}
+        )
+        == "saved"
+    )
+    path = library.path / ref.path
+    revision = library.revision()
+    layout, verify = files_ask._lay_out, files_ask.alias_lines
+    checks = []
+    ready = False
+
+    def mark(*args):
+        nonlocal ready
+        result = layout(*args)
+        ready = True
+        return result
+
+    def during_verification(target, question):
+        if ready:
+            checks.append(target)
+            if target is sibling and len(checks) == (4 if change == "retry" else 2):
+                if change == "delete":
+                    path.unlink()
+                elif change == "expire":
+                    path.write_bytes(
+                        path.read_bytes().replace(b'lore_status: "current"', b'lore_status: "expired"')
+                    )
+                elif change != "control":
+                    path.write_bytes(path.read_bytes().replace("北京研究院".encode(), "修改后机构".encode()))
+        return verify(target, question)
+
+    if change == "retry":
+        model.complete.return_value = ModelResponse("invalid", None, {"outcome": "ok"})
+    monkeypatch.setattr(files_ask, "_lay_out", mark)
+    monkeypatch.setattr(files_ask, "alias_lines", during_verification)
+    body = client.post("/v1/ask", json={"question": query, "library_ids": [key, other]}).json()
+    assert checks == [library, sibling] * (2 if change == "retry" else 1)
+    assert library.revision() == revision
+    if change == "control":
+        assert body["grounding_status"] == "grounded"
+        assert model.complete.call_args.args[0].prompt.count("本库别名") == 2
+    else:
+        assert not alias_matches(library, query)
+        assert body["grounding_status"] == "insufficient_evidence" and not body["references"]
+    assert body["model_calls"] == model.complete.call_count == int(change in {"control", "retry"})

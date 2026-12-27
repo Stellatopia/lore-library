@@ -203,15 +203,19 @@ def alias_matches(library, query, *, approved=None):
 def alias_lines(library, query):
     """Keep distinct reasons even when two objects share one line of evidence."""
     reasons = defaultdict(list)
+    sources = defaultdict(set)
     for alias, row in alias_matches(library, query):
+        mentions = row["left"] + row["right"]
+        binding = {SourceRef(**hit["source"]) for hit in mentions}
         seen = set()
-        for mention in row["left"] + row["right"]:
+        for mention in mentions:
             source = mention["source"]
             key = source["path"], mention["line"], source["content_sha256"]
             if key not in seen:
                 reasons[key].append(f"本库别名「{alias}」匹配原称「{mention['name']}」")
+                sources[key].update(binding)
                 seen.add(key)
-    return {key: "；".join(values) for key, values in reasons.items()}
+    return {key: ("；".join(values), sources[key]) for key, values in reasons.items()}
 
 
 def _valid_alias(name):

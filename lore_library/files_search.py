@@ -606,7 +606,7 @@ def _map_raw_hit(hit, library, wiki_id, library_name, library_title, revision, r
 
 
 def _alias_hits(library, query, top_k):
-    for rank, ((path, line, digest), reason) in enumerate(alias_lines(library, query).items(), 1):
+    for rank, ((path, line, digest), (reason, _)) in enumerate(alias_lines(library, query).items(), 1):
         yield dict(
             filename=path.removeprefix("raw/"),
             line=line,

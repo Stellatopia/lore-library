@@ -27,6 +27,7 @@ from lore_library.clock import today
 from lore_library.files_api import invalid
 from lore_library.files_compile import _json_object, failed_usage, usage_of
 from lore_library.files_decisions import alias_lines
+from lore_library.files_mentions import sources_still_current
 from lore_library.files_relations import relations_of
 from lore_library.files_search import LIBRARY_IDS_MOST, search_library
 from lore_library.frontmatter import FrontmatterError
@@ -583,19 +584,32 @@ def _add_article(
     materials.articles.append(adraft)
 
 
-def _stale_aliases(library, question, refs):
-    """Verify the binding and the exact excerpt once per library, including unsynced edits."""
-    if not refs:
-        return []
-    with library.locked():
-        revision = library.revision()
-        lines = alias_lines(library, question)
-        return [
-            ref
-            for ref in refs
-            if ref["version"] != revision
-            or lines.get((ref["path"], ref["start_line"], ref["content_sha256"])) != ref["alias_match"]
-        ]
+def _check_aliases(library, question, refs):
+    """Return stale excerpts and both sides of each selected, verified binding."""
+    stale, sources = [], set()
+    if refs:
+        with library.locked():
+            revision = library.revision()
+            lines = alias_lines(library, question)
+            for ref in refs:
+                key = ref["path"], ref["start_line"], ref["content_sha256"]
+                match = lines.get(key)
+                if ref["version"] != revision or not match or match[0] != ref["alias_match"]:
+                    stale.append(ref)
+                else:
+                    sources.update(match[1])
+    return stale, sources
+
+
+def _aliases_current(aliases, question):
+    selected = {}
+    for library, refs in aliases.items():
+        stale, sources = _check_aliases(library, question, refs)
+        if stale:
+            return False
+        selected[library] = sources
+    # An editor can bypass the library locks while later libraries are being verified.
+    return all(sources_still_current(lib, sources) for lib, sources in selected.items())
 
 
 def _add_raw(
@@ -1139,7 +1153,7 @@ def _ask_body(
             _add_article(materials, library, library_id, name, title, hit, records, cache, revision)
         raw_hits = [hit for hit in outcome.hits if hit["layer"] == "raw"][:RAW_HITS_MOST]
         refs = [ref for hit in raw_hits for ref in hit["source_refs"] if "alias_match" in ref]
-        stale = _stale_aliases(library, question, refs)
+        stale, _ = _check_aliases(library, question, refs)
         for hit in raw_hits:
             if hit["source_refs"][0] not in stale:
                 _add_raw(materials, library, library_id, name, title, hit, raw_e_list)
@@ -1188,7 +1202,7 @@ def _ask_body(
             with ExitStack() as locks:
                 for library in sorted(aliases, key=lambda lib: lib.wiki_id):
                     locks.enter_context(library.locked())
-                if any(_stale_aliases(lib, question, refs) for lib, refs in aliases.items()):
+                if not _aliases_current(aliases, question):
                     notes.append("stale-alias")
                     payload = None
                     used_e, used_a = [], []
