@@ -1899,7 +1899,7 @@ def wiki_release_states(runtime, review, library_id):
     published = batch.get("published")
     if not published:
         return None
-    networks = {}
+    networks = {member: [] for member in progress["selected_at"]}
     if runtime is not None and runtime.index is not None:
         for member in progress["selected_at"]:
             try:
@@ -1947,6 +1947,46 @@ async def wiki_review_page(
     return html(views.wiki_review_page(review, network_id, item, release))
 
 
+@pages.post("/page/networks/{network_id}/libraries/{library_id}/wiki-changes/{change_id}")
+async def decide_wiki_batch(request: Request, network_id: str, library_id: str, change_id: str):
+    runtime = await run_in_threadpool(network_runtime, request)
+    if runtime is None:
+        return network_unavailable()
+    async with request.form() as form:
+        decision = form.get("decision")
+        required = {"decision", "selected_at"}
+        if decision == "reject":
+            required.add("reason")
+        if (
+            request.query_params
+            or decision not in ("approve", "reject")
+            or set(form) != required
+            or len(form.multi_items()) != len(required)
+            or not all(isinstance(value, str) for value in form.values())
+            or not form["selected_at"]
+        ):
+            raise Problem("invalid-input")
+        selected_at = form["selected_at"]
+        reason = form.get("reason")
+    service = runtime.service
+    runtime_dir = request.app.state.runtime_dir
+    membership = {"runtime_dir": runtime_dir, "selected_at": selected_at}
+    if decision == "reject":
+        await run_in_threadpool(service.reject_wiki, network_id, library_id, change_id, reason, **membership)
+    else:
+        vote = await run_in_threadpool(service.approve_wiki, network_id, library_id, change_id, **membership)
+        if vote["status"] == "approved":
+            # A failed publication leaves the votes in place. The same service safely retries it.
+            await run_in_threadpool(
+                service.publish_wiki,
+                library_id,
+                change_id,
+                runtime_dir=runtime_dir,
+                selected_at=vote["selected_at"],
+            )
+    return RedirectResponse(f"{request.url.path}?{urlencode({'selected_at': selected_at})}", status_code=303)
+
+
 @pages.post("/page/networks/{network_id}/wiki-sync")
 async def wiki_sync_page(request: Request, network_id: str):
     """Retry the release sync of one network; items that already match are never resubmitted."""
@@ -1978,7 +2018,8 @@ async def network_management_page(request: Request, network_id: str):
             wiki_review, request, runtime.service, selected["library_id"], network_id=data["network"]["id"]
         )
         if review:
-            reviews.append(review)
+            release = await run_in_threadpool(wiki_release_states, runtime, review, selected["library_id"])
+            reviews.append((review, release))
     feedback = await run_in_threadpool(
         network_upload_feedback, runtime, data["labels"], network_id, request.query_params
     )
