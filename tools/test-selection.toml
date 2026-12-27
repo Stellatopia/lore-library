@@ -290,6 +290,7 @@
 ]
 
 "lore_library/files_ask.py" = [
+  "tests/network/test_scoped_alias_2.py",
   "tests/files/test_ask.py",
   "tests/files/test_contract.py",
   "tests/files/test_cross_library.py",
@@ -347,6 +348,7 @@
 
 "lore_library/files_candidates.py" = ["tests/files/test_library_entity_2.py"]
 "lore_library/files_decisions.py" = [
+  "tests/network/test_scoped_alias_2.py",
   "tests/files/test_library_entity_3.py",
   "tests/files/test_library_entity_4.py",
   "tests/network/test_scoped_alias_1.py",
@@ -363,6 +365,7 @@
 ]
 
 "lore_library/files_search.py" = [
+  "tests/network/test_scoped_alias_2.py",
   "tests/files/test_ask.py",
   "tests/files/test_cross_library.py",
   "tests/files/test_files_search.py",
@@ -387,6 +390,7 @@
 # -- pages ------------------------------------------------------------------------
 
 "lore_library/page/" = [
+  "tests/network/test_scoped_alias_2.py",
   "tests/files/test_pages.py",
   "tests/files/test_pages_actions.py",
   "tests/files/test_pages_history.py",

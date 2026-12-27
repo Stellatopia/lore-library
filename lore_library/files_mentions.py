@@ -60,6 +60,27 @@ def _available(fields, day):
         return False
 
 
+def sources_still_current(library, refs):
+    """One final work-tree read per selected source after all libraries' slower identity checks."""
+    day = today()
+    for ref in refs:
+        try:
+            data = library.read_bytes(ref.path)
+            record = library.record_from_bytes(ref.path, data)
+            fields = record["frontmatter"]
+            if (
+                record["source_id"] != ref.source_id
+                or record["content_sha256"] != ref.content_sha256
+                or record["stored_sha256"] not in (None, ref.content_sha256)
+                or not _available(fields, day)
+            ):
+                return False
+            library.source_view(ref.path, data, fields)
+        except LibraryError:
+            return False
+    return True
+
+
 def _pattern(name):
     # As in #524, ASCII identifiers have boundaries. Chinese names can be adjacent.
     left = r"(?<![A-Za-z0-9_])" if name[0].isascii() and name[0].isalnum() else ""

@@ -14,6 +14,7 @@ import os
 import re
 import time
 import types
+from contextlib import ExitStack
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -25,6 +26,8 @@ from lore_library.citations import CitationError, check_citation, parse_article,
 from lore_library.clock import today
 from lore_library.files_api import invalid
 from lore_library.files_compile import _json_object, failed_usage, usage_of
+from lore_library.files_decisions import alias_lines
+from lore_library.files_mentions import sources_still_current
 from lore_library.files_relations import relations_of
 from lore_library.files_search import LIBRARY_IDS_MOST, search_library
 from lore_library.frontmatter import FrontmatterError
@@ -338,6 +341,8 @@ def _make_e(
     key = (library_id, excerpt["source_id"], excerpt["start_line"], excerpt["end_line"])
     if key in materials.dedupe:
         existing = materials.dedupe[key]
+        if "alias_match" in excerpt:
+            existing.excerpt["alias_match"] = excerpt["alias_match"]
         for cb in excerpt.get("cited_by", []):
             if cb not in existing.excerpt["cited_by"]:
                 existing.excerpt["cited_by"].append(cb)
@@ -579,6 +584,34 @@ def _add_article(
     materials.articles.append(adraft)
 
 
+def _check_aliases(library, question, refs):
+    """Return stale excerpts and both sides of each selected, verified binding."""
+    stale, sources = [], set()
+    if refs:
+        with library.locked():
+            revision = library.revision()
+            lines = alias_lines(library, question)
+            for ref in refs:
+                key = ref["path"], ref["start_line"], ref["content_sha256"]
+                match = lines.get(key)
+                if ref["version"] != revision or not match or match[0] != ref["alias_match"]:
+                    stale.append(ref)
+                else:
+                    sources.update(match[1])
+    return stale, sources
+
+
+def _aliases_current(aliases, question):
+    selected = {}
+    for library, refs in aliases.items():
+        stale, sources = _check_aliases(library, question, refs)
+        if stale:
+            return False
+        selected[library] = sources
+    # An editor can bypass the library locks while later libraries are being verified.
+    return all(sources_still_current(lib, sources) for lib, sources in selected.items())
+
+
 def _add_raw(
     materials: _Materials,
     library: DiskLibrary,
@@ -590,7 +623,7 @@ def _add_raw(
 ) -> None:
     refs = hit.get("source_refs") or []
     for ref in refs:
-        excerpt = {**ref, "cited_by": [], "version": library.revision()}
+        excerpt = {**ref, "cited_by": []}
         e_fields = _source_fields(library, ref["path"])
         draft = _make_e(materials, library, library_id, name, title, excerpt, e_fields, "raw")
         if draft not in raw_e_list:
@@ -645,6 +678,8 @@ def _render_e(edraft: EDraft, number: int | str, number_of, multi: bool) -> str:
     parts.append(f"文件：{excerpt['path']}")
     parts.append(f"编号：{excerpt['source_id']}")
     parts.append(_loc(excerpt))
+    if "alias_match" in excerpt:
+        parts.append(_neutral_markers(excerpt["alias_match"]))
     attrs = []
     if fields.get("lore_valid_from"):
         attrs.append(f"从 {fields['lore_valid_from']} 起")
@@ -1116,9 +1151,11 @@ def _ask_body(
         wiki_hits = [hit for hit in outcome.hits if hit["layer"] == "wiki"][:articles_limit]
         for hit in wiki_hits:
             _add_article(materials, library, library_id, name, title, hit, records, cache, revision)
-        if outcome.fallback:
-            raw_hits = [hit for hit in outcome.hits if hit["layer"] == "raw"][:RAW_HITS_MOST]
-            for hit in raw_hits:
+        raw_hits = [hit for hit in outcome.hits if hit["layer"] == "raw"][:RAW_HITS_MOST]
+        refs = [ref for hit in raw_hits for ref in hit["source_refs"] if "alias_match" in ref]
+        stale, _ = _check_aliases(library, question, refs)
+        for hit in raw_hits:
+            if hit["source_refs"][0] not in stale:
                 _add_raw(materials, library, library_id, name, title, hit, raw_e_list)
 
     system, prompt, evidence, skipped, e_by_number, a_by_number = _lay_out(
@@ -1155,17 +1192,30 @@ def _ask_body(
     used_e: list[int] = []
     used_a: list[int] = []
     second_no_marker = False
+    aliases = {}
+    for draft in e_by_number.values():
+        if "alias_match" in draft.excerpt:
+            aliases.setdefault(draft.library, []).append(draft.excerpt)
     while True:
-        call_count += 1
         try:
-            response = model.complete(
-                ModelRequest(
-                    system=system,
-                    prompt=current_prompt,
-                    max_output_tokens=MODEL_OUTPUT_TOKENS,
-                    label=label,
+            # Each retry reuses the original prompt, including any now-withdrawn material.
+            with ExitStack() as locks:
+                for library in sorted(aliases, key=lambda lib: lib.wiki_id):
+                    locks.enter_context(library.locked())
+                if not _aliases_current(aliases, question):
+                    notes.append("stale-alias")
+                    payload = None
+                    used_e, used_a = [], []
+                    break
+                call_count += 1
+                response = model.complete(
+                    ModelRequest(
+                        system=system,
+                        prompt=current_prompt,
+                        max_output_tokens=MODEL_OUTPUT_TOKENS,
+                        label=label,
+                    )
                 )
-            )
         except ModelError as error:
             usages.append(failed_usage(error))
             if error.record is not None:

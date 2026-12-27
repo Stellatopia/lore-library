@@ -50,7 +50,7 @@ from lore_library.files_compile import (
     needs_recompile,
     survey,
 )
-from lore_library.files_decisions import review_decision, review_page_data
+from lore_library.files_decisions import edit_library_alias, review_decision, review_page_data
 from lore_library.files_index import status_of
 from lore_library.files_relations import list_relations
 from lore_library.files_search import _search_values, search_route
@@ -824,10 +824,20 @@ async def entity_review_page(request: Request, library_id: str):
 async def submit_entity_review(request: Request, library_id: str):
     form = await form_text(request)
     action = form.get("action")
-    if action not in ("same", "different", "withdraw") or not form.get("pair"):
+    if not form.get("pair"):
         raise Problem("invalid-input")
     library = page_library(request, library_id)
-    await run_in_threadpool(review_decision, library, form_revision(form), form["pair"], action)
+    args = (library, form_revision(form), form["pair"])
+    if action in ("rename_alias", "remove_alias") and form.get("alias"):
+        replacement = form.get("replacement", "") if action == "rename_alias" else None
+        try:
+            await run_in_threadpool(edit_library_alias, *args, form["alias"], replacement)
+        except ValueError:
+            raise Problem("invalid-input") from None
+    elif action in ("same", "different", "withdraw"):
+        await run_in_threadpool(review_decision, *args, action)
+    else:
+        raise Problem("invalid-input")
     return RedirectResponse(f"/page/libraries/{library_id}/entities", status_code=303)
 
 

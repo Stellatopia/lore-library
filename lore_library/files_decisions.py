@@ -7,7 +7,7 @@ from dataclasses import asdict
 from hashlib import sha256
 
 from lore_library.files_candidates import entity_candidates
-from lore_library.files_mentions import SourceRef, _mentions, library_mentions
+from lore_library.files_mentions import SourceRef, _mentions, _pattern, library_mentions
 from lore_library.files_relations import canonical_name
 from lore_library.knowledge.llm import ModelError
 from lore_library.library_git import LibraryError
@@ -168,11 +168,115 @@ def review_page_data(library):
         return revision, [(_pair_token(row, revision), row) for row in rows], lines
 
 
+def alias_matches(library, query, *, approved=None):
+    """Bind a saved spelling only to the verified positions on its own decision."""
+    text = canonical_name(query).casefold()
+    with library.locked():
+        rows = _published(library)["decisions"]
+        matches = {}
+        spans = []
+        for row in rows:
+            if not isinstance(row, dict) or row.get("status") != "same":
+                continue
+            for name in _saved_names(row):
+                key = canonical_name(name).casefold()
+                # Use mention boundaries, but no IGNORECASE beyond the save key's casefold.
+                for match in re.finditer(_pattern(key).pattern, text):
+                    spans.append((match.start(), -match.end(), key))
+                matches[key] = (name, row) if key not in matches else None
+        if not spans:
+            return []
+        current = _current_rows(library, rows, approved)
+        # Prefer the longest spelling at this position. A later independent mention still counts.
+        selected = {}
+        end = 0
+        for start, negative_end, key in sorted(spans):
+            if start < end:
+                continue
+            end = -negative_end
+            item = matches[key]
+            if item and item[1] in current:
+                selected[key] = item
+        return list(selected.values())
+
+
+def alias_lines(library, query):
+    """Keep distinct reasons even when two objects share one line of evidence."""
+    reasons = defaultdict(list)
+    sources = defaultdict(set)
+    for alias, row in alias_matches(library, query):
+        mentions = row["left"] + row["right"]
+        binding = {SourceRef(**hit["source"]) for hit in mentions}
+        seen = set()
+        for mention in mentions:
+            source = mention["source"]
+            key = source["path"], mention["line"], source["content_sha256"]
+            if key not in seen:
+                reasons[key].append(f"本库别名「{alias}」匹配原称「{mention['name']}」")
+                sources[key].update(binding)
+                seen.add(key)
+    return {key: ("；".join(values), sources[key]) for key, values in reasons.items()}
+
+
+def _valid_alias(name):
+    return isinstance(name, str) and name.isprintable() and bool(name) and name == name.strip()
+
+
+def _saved_names(row):
+    names = row.get("saved_aliases", [])
+    if not isinstance(names, list) or not all(_valid_alias(name) for name in names):
+        raise LibraryError("invalid-source-file", PATH)
+    return names
+
+
+def _alias_taken(rows, target, alias):
+    key = canonical_name(alias).casefold()
+    for row in rows:
+        if isinstance(row, dict) and row is not target:
+            if any(canonical_name(name).casefold() == key for name in _saved_names(row)):
+                return True
+    return False
+
+
+def edit_library_alias(library, revision, token, alias, replacement, *, approved=None):
+    """Trusted local review page. None removes just this spelling, preserving the verdict."""
+    if replacement is not None and not _valid_alias(replacement):
+        raise ValueError("invalid alias")
+    with library.locked():
+        if revision != library.revision():
+            raise LibraryError("stale-revision")
+        snapshot = _published(library)
+        rows = snapshot["decisions"]
+        for row in _current_rows(library, rows, approved):
+            if row["status"] != "same" or _pair_token(row, revision) != token:
+                continue
+            names = _saved_names(row)
+            if alias not in names:
+                break
+            if replacement is None:
+                names.remove(alias)
+                if not names:
+                    del row["saved_aliases"]
+            else:
+                key = canonical_name(replacement).casefold()
+                if _alias_taken(rows, row, replacement) or any(
+                    name != alias and canonical_name(name).casefold() == key for name in names
+                ):
+                    raise LibraryError("stale-revision")
+                if alias == replacement:
+                    return
+                names[names.index(alias)] = replacement
+            data = json.dumps(snapshot, ensure_ascii=False, sort_keys=True).encode()
+            library.apply({PATH: data}, "review", "Edit personal entity alias")
+            return
+        raise LibraryError("stale-revision")
+
+
 def save_library_alias(library, revision, token, alias, *, authorize, approved):
     """Save only the selected text. A trusted caller checks write and disclosure rights
     for this library, review token and exact spelling, and supplies current source approvals.
     """
-    if not isinstance(alias, str) or not alias.isprintable() or not alias or alias != alias.strip():
+    if not _valid_alias(alias):
         raise ValueError("invalid alias")
     with library.locked():
         if authorize(library.wiki_id, token, alias) is not True:
@@ -187,18 +291,9 @@ def save_library_alias(library, revision, token, alias, *, authorize, approved):
             return "stale"
         # Even a hidden binding must not be overwritten. Never return the other object's data.
         key = canonical_name(alias).casefold()
-        exists = False
-        for row in rows:
-            if not isinstance(row, dict):
-                continue
-            names = row.get("saved_aliases", [])
-            if not isinstance(names, list) or not all(isinstance(name, str) for name in names):
-                raise LibraryError("invalid-source-file", PATH)
-            if any(canonical_name(name).casefold() == key for name in names):
-                if row is not target:
-                    return "conflict"
-                exists = True
-        if exists:
+        if _alias_taken(rows, target, alias):
+            return "conflict"
+        if any(canonical_name(name).casefold() == key for name in _saved_names(target)):
             return "exists"
         if library.revision() != revision:
             return "stale"
