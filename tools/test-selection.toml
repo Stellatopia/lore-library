@@ -526,6 +526,7 @@
   "tests/network/test_entity_decisions_store.py",
   "tests/network/test_entity_graph.py",
   "tests/network/test_entity_refresh.py",
+  "tests/network/test_network_consistency_3.py",
 ]
 
 "lore_library/network_migrate.py" = [
