@@ -1,8 +1,8 @@
 """Read the isolated #527 graph against current evidence. Never publish or infer a decision."""
 
 from lore_library.network.entity_decision import _verified
-from lore_library.network.entity_decisions_store import _snapshot
-from lore_library.network.entity_graph import _collect, _key, _project
+from lore_library.network.entity_decisions_store import _snapshot, mention_key
+from lore_library.network.entity_graph import _collect, _project
 from lore_library.network.rebuild import network_uuid
 
 
@@ -10,7 +10,7 @@ def _match(hit, hits):
     if not isinstance(hit, dict):
         return None
     try:
-        key = _key(hit)
+        key = mention_key(hit)
     except (KeyError, TypeError):
         return None
     if key in hits and _verified(hit, [hits[key]]):
