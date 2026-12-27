@@ -9,6 +9,7 @@ from unittest.mock import patch
 import psycopg
 import pytest
 from test_admission import (
+    SOURCE_EXPIRE,
     CompileScript,
     attach_network,
     compile_plan,
@@ -393,7 +394,7 @@ def test_precondition_old_version_missing_vote_and_rejection_are_distinct(propos
 
 
 @pytest.mark.parametrize("changed", ["create", "update", "remove", "missing", "readd", "revoked"])
-def test_precondition_one_conflict_blocks_mixed_batch(proposal, changed):
+def test_precondition_one_conflict_blocks_mixed_batch(proposal, changed, files):
     service, store, a, b, key, _ = proposal
     library = store.library
     update, remove, create = PATHS[:3]
@@ -407,7 +408,15 @@ def test_precondition_one_conflict_blocks_mixed_batch(proposal, changed):
         assert [i["action"] for i in batch["items"]] == ["update", "remove", *(["create"] * 6)]
     if changed == "revoked":
         source = batch["sources"][RAW]
-        service.reject(a, key, source["source_id"], source["version"], "withdrawn")
+        # The effective approval refuses the rejection (issue #509): nothing changes.
+        with pytest.raises(NetworkError, match="source-approved"):
+            service.reject(a, key, source["source_id"], source["version"], "withdrawn")
+        assert store.library.record(source["source_id"])["status"] == "current"
+        assert service.wiki_vote_progress(key, change, runtime_dir=store.runtime_dir)["status"] == "approved"
+        # The existing expiry entry is the way to withdraw the evidence for real.
+        expired = files.post(SOURCE_EXPIRE.format(library_id=key, source_id=source["source_id"]), json={})
+        assert expired.status_code == 200, expired.text
+        assert store.library.record(source["source_id"])["status"] == "expired"
     elif changed == "readd":
         library.apply({RAW: None}, "update", "delete")
         library.apply({RAW: DATA}, "upload", "same bytes")
@@ -419,7 +428,17 @@ def test_precondition_one_conflict_blocks_mixed_batch(proposal, changed):
     assert service.wiki_vote_progress(key, change, runtime_dir=store.runtime_dir)["status"] == "approved"
     with pytest.raises(NetworkError, match="version-changed"), checked(mixed, members):
         pytest.fail("no subset can pass")
-    assert library.read_bytes(RELATIONS) == b"[]\n"
+    if changed == "revoked":
+        # The expiry entry marked the two pre-existing articles; nothing of the batch released.
+        rows = relation_rows(library)
+        assert {row["article"] for row in rows} <= {update, remove}
+        assert all(
+            row.get("source_status", "expired") == "expired"
+            and all(evidence["source_status"] == "expired" for evidence in row.get("evidence", []))
+            for row in rows
+        )
+    else:
+        assert library.read_bytes(RELATIONS) == b"[]\n"
 
 
 @pytest.mark.parametrize("change", ["expired", "edited", "deleted"])
