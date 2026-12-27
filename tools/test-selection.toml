@@ -522,6 +522,7 @@
   "tests/network/test_depth.py",
   "tests/network/test_path_inference.py",
   "tests/network/test_query_candidates.py",
+  "tests/network/test_query_confirmation_1.py",
 ]
 
 "lore_library/network_migrate.py" = [
