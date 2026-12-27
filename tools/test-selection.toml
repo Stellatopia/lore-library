@@ -365,6 +365,8 @@
   "tests/files/test_versions_remove.py",
 ]
 
+"lore_library/files_source_reading.py" = ["tests/files/test_source_reading.py"]
+
 "lore_library/files_versions.py" = [
   "tests/files/test_pages_history.py",
   "tests/files/test_pages_sources.py",
