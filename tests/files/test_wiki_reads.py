@@ -6,11 +6,17 @@ design lays them out; nothing is compiled. Real Git in a temporary directory, no
 model.
 """
 
+import json
+from dataclasses import replace
+
 import jsonschema
+import pytest
 from library_tools import git
 
 from files.files_tools import files_client  # noqa: F401 - the fixture, imported for pytest
-from lore_library import frontmatter
+from lore_library import files_compile, frontmatter
+from lore_library.files_source_reading import read_source
+from lore_library.source_view import ReadingGap
 
 ITEM = "/v1/libraries/{library_id}"
 WIKI = ITEM + "/wiki"
@@ -317,3 +323,155 @@ def _schema_of(document, path):
         return node
 
     return deref(schema)
+
+
+# Planning with fixed readings, before the compile and publication steps.
+@pytest.fixture
+def planning(files_client):
+    library = seeded(files_client)
+    body = ("考勤八小时", "加班两小时", "仅留索引", "未摘取的正文")
+    (library.path / RAW3).write_text(raw_file("考勤制度", "2026-12-21", body), encoding="utf-8")
+    uncovered, _, _, readable, records, _ = files_compile._survey(library, "incremental", [])
+    replies = iter(
+        [
+            [{"kind": "claim", "line": 3, "quote": HOURS}],
+            [{"kind": "topic", "line": 1, "quote": body[0]}, {"kind": "claim", "line": 2, "quote": body[1]}],
+        ]
+    )
+    readings = {
+        path: read_source(library, records[path], lambda *_: json.dumps(next(replies)), 500, admission=None)
+        for path in (RAW1, RAW3)
+    }
+    sizes = {path: len(files_compile._shown_text(library, path)[0]) for path in readings}
+    return dict(
+        library=library,
+        readings=readings,
+        uncovered=uncovered,
+        forced=set(),
+        readable=readable,
+        records=records,
+        shown_chars=sizes,
+        limit=100,
+    )
+
+
+def _range_plan():
+    return {
+        "articles": [
+            dict(
+                slug="attendance",
+                action="update",
+                category="reference",
+                title="考勤",
+                sources=[RAW1, RAW3],
+                ranges={RAW1: [[3, 3]], RAW3: [[1, 1], [1, 1]]},
+                reason="合并两份考勤规定",
+            ),
+            dict(
+                slug="overtime",
+                action="create",
+                category="topic",
+                title="加班",
+                sources=[RAW3],
+                ranges={RAW3: [[2, 2]]},
+                reason="独立说明加班时长",
+            ),
+        ],
+        "drop": [],
+        "not_covered": [dict(path=RAW3, start_line=3, end_line=4, reason="明细仅留索引")],
+    }
+
+
+def test_planning_uses_clues_and_both_library_guides(planning):
+    prompts = [
+        files_compile.plan_prompt(f"Scope: {scope}", f"Compile Guidance: {guide}", **planning)
+        for scope, guide in [("考勤", "合写"), ("加班", "单列")]
+    ]
+    assert prompts[0] != prompts[1]
+    assert "Scope: 考勤" in prompts[0] and "Compile Guidance: 合写" in prompts[0]
+    assert "Scope: 加班" in prompts[1] and "Compile Guidance: 单列" in prompts[1]
+    for prompt in prompts:
+        assert "attendance" in prompt and HOURS in prompt
+        assert "L1 topic" in prompt and "考勤八小时" in prompt and "加班两小时" in prompt
+        assert "未摘取的正文" not in prompt and RAW2 not in prompt
+        assert "ranges" in prompt and "not_covered" in prompt
+
+
+def test_planning_merges_two_sources_and_reuses_one_at_exact_display_budget(planning):
+    plan = _range_plan()
+    limit = len(f"L3|{HOURS}\nL1|考勤八小时\n")
+    assert files_compile._check_plan(plan, **dict(planning, limit=limit)) == []
+    errors = files_compile._check_plan(plan, **dict(planning, limit=limit - 1))
+    assert errors == [
+        dict(path="articles[0].sources", code="input-too-large", detail=f"attendance: {limit} characters")
+    ]
+    detail = files_compile._plan_fault_lines(
+        errors, plan, planning["records"], planning["shown_chars"], limit - 1
+    )
+    assert "缩小取材范围" in detail and "拆成" not in detail
+    assert plan["not_covered"][0]["start_line"] == 3
+    assert len({item["slug"] for item in plan["articles"]}) == 2
+    del plan["articles"][0]["ranges"]
+    assert (
+        files_compile._check_plan(plan, **dict(planning, limit=sum(planning["shown_chars"].values()))) == []
+    )
+    assert files_compile._check_plan(plan, **dict(planning, limit=limit))[0]["code"] == "input-too-large"
+
+
+@pytest.mark.parametrize("ranges", [[], [[0, 1]], [[1, 5]], [[2, 1]], [[True, 1]], [[1]], [[1, "2"]]])
+def test_planning_refuses_invalid_ranges(planning, ranges):
+    plan = _range_plan()
+    plan["articles"][1]["ranges"][RAW3] = ranges
+    assert files_compile._check_plan(plan, **planning)[0]["code"] == "invalid-range"
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        {"library_id": "other"},
+        {"version": -1},
+        {"content_sha256": "changed"},
+        {"ranges": ((1, 2), (4, 4))},
+        {"gaps": (ReadingGap(3, 3, None, "invalid_reply"),)},
+    ],
+)
+def test_incomplete_or_foreign_readings_cannot_enter_planning(planning, change):
+    readings = planning["readings"]
+    readings[RAW3] = replace(readings[RAW3], **change)
+    with pytest.raises(ValueError, match="reading"):
+        files_compile.plan_prompt("", "", **planning)
+    assert files_compile._check_plan(_range_plan(), **planning)[0]["code"] == "invalid-reading"
+
+
+def test_planning_refuses_omission_foreign_paths_and_unexplained_remainders(planning):
+    plan = _range_plan()
+    plan["articles"] = []
+    plan["not_covered"] = []
+    assert files_compile._check_plan(plan, **planning)[0]["code"] == "uncovered-source-missing"
+    plan["not_covered"] = [dict(path="raw/other.md", reason="暂缓")]
+    assert files_compile._check_plan(plan, **planning)[0]["code"] == "invalid-plan"
+    plan = _range_plan()
+    plan["not_covered"][0]["reason"] = " "
+    assert files_compile._check_plan(plan, **planning)[0]["code"] == "invalid-plan"
+    plan["not_covered"][0].update(reason="暂缓", end_line=5)
+    assert files_compile._check_plan(plan, **planning)[0]["code"] == "invalid-range"
+    plan = _range_plan()
+    plan["articles"][1].update(sources=["raw/other.md"], ranges={"raw/other.md": [[1, 1]]})
+    assert files_compile._check_plan(plan, **planning)[0]["code"] == "source-not-found"
+
+
+def test_partial_deferral_cannot_hide_an_omitted_clue(planning):
+    plan = _range_plan()
+    plan["articles"].pop()
+    assert files_compile._check_plan(plan, **planning) == [
+        dict(path="not_covered", code="unassigned-clue", detail=f"{RAW3}: L2")
+    ]
+    plan["not_covered"][0]["start_line"] = 2
+    assert files_compile._check_plan(plan, **planning) == []
+
+
+def test_deferring_only_the_identified_topics_needs_no_article(planning):
+    plan = dict(articles=[], drop=[], not_covered=[dict(path=RAW3, start_line=1, end_line=2, reason="暂缓")])
+    assert files_compile._check_plan(plan, **planning) == []
+    plan["not_covered"][0]["end_line"] = 1
+    assert files_compile._check_plan(plan, **planning)[0]["code"] == "unassigned-clue"
