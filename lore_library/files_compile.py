@@ -1028,6 +1028,11 @@ def _check_article(library, text, article_dir, shown):
     return article, errors
 
 
+def _source_stamp(path, record, versions):
+    """Bind an article to the source it used, independently of the disposable reading cache."""
+    return f"{versions.get(path)}:{record['content_sha256']}:{path}"
+
+
 def _assemble(
     library,
     planned,
@@ -1125,11 +1130,14 @@ def _assemble(
     if not isinstance(volatility, str) or volatility not in VOLATILITY:
         volatility = "warm" if given.get("volatility") is None else given.get("volatility")
         # what is not a string stays what it is: the check refuses it and the repair asks again
+    versions = library.source_versions()
+    stamps = [_source_stamp(path, records[path], versions) for path in cited if path in records]
     if existing_text is None:  # a new article: the front matter is made whole
         fields = {
             "title": str(given.get("title") or slug),
             "category": category,
             "sources": cited,
+            "lore_source_versions": stamps,
             "created": str(today()),
             "updated": str(today()),
             "tags": [str(tag) for tag in (given.get("tags") or [])],
@@ -1149,6 +1157,7 @@ def _assemble(
             "title": str(given.get("title") or slug),
             "category": category,
             "sources": cited,
+            "lore_source_versions": stamps,
             "updated": str(today()),
             "tags": [str(tag) for tag in (given.get("tags") or [])],
             "aliases": [str(alias) for alias in (given.get("aliases") or [])],
@@ -1429,18 +1438,33 @@ def compile_library(library: DiskLibrary, scope: CompileScope, runtime: CompileR
         return report
 
 
+def _article_sources(held):
+    """Include old evidence even if a hand-edited source list omits a footnote."""
+    paths = set(held["article"].sources_section)
+    paths.update(c.path for c in held["article"].citations)
+    header = held["fields"].get("sources")
+    if isinstance(header, list):
+        paths.update(header)
+    return paths
+
+
 def _include_changed_sources(library, readable, records, stale, uncovered):
-    """A path can stay covered while its cited sentence changes. Only inspect admitted sources."""
+    """Compare with the last publication. Older articles without stamps use citation checks."""
+    versions = library.source_versions()
     changed = set()
     sources = {}
     for slug, held in readable.items():
+        stamps = held["fields"].get("lore_source_versions")
         for citation in held["article"].citations:
             path = citation.path
             if path not in records or records[path]["status"] != "current":
                 continue
             if path not in sources:
                 sources[path] = library.read_source(path)
-            if not check_citation(citation, sources[path]).ok:
+            changed_version = (
+                isinstance(stamps, list) and _source_stamp(path, records[path], versions) not in stamps
+            )
+            if changed_version or not check_citation(citation, sources[path]).ok:
                 stale.add(slug)
                 changed.add(path)
     uncovered.extend(sorted(changed.difference(uncovered)))
@@ -1464,11 +1488,7 @@ def _compile(library, hooks, scope, report, call, env, admission=None, *, profil
         records = {path: record for path, record in records.items() if path not in blocked}
         uncovered = [path for path in uncovered if path not in blocked]
         for slug, held in readable.items():
-            header = held["fields"].get("sources")
-            cited = set(held["article"].sources_section)
-            if isinstance(header, list):
-                cited.update(header)
-            if cited & blocked:
+            if _article_sources(held) & blocked:
                 stale.add(slug)
     if scope == "incremental":
         _include_changed_sources(library, readable, records, stale, uncovered)
@@ -1584,7 +1604,8 @@ def _compile(library, hooks, scope, report, call, env, admission=None, *, profil
     vocabulary = vocabulary_of(schema)
 
     def can_write(item):
-        denied = _blocked_sources(library, {path: records[path] for path in item["sources"]}, admission)
+        inputs = {path: records[path] for path in item["input_paths"]}
+        denied = _blocked_sources(library, inputs, admission)
         conflict = _article_conflict(library, item, readable, baseline, denied)
         if conflict:
             report["skipped"].append({"slug": item["slug"], **conflict})
@@ -1592,6 +1613,11 @@ def _compile(library, hooks, scope, report, call, env, admission=None, *, profil
         return True
 
     for item in plan["articles"]:
+        # An update also shows the old article, even when the new plan cites different sources.
+        held = readable.get(item["slug"])
+        evidence = _article_sources(held) if held else set()
+        item["show_existing"] = bool(held) and evidence <= records.keys()
+        item["input_paths"] = sorted(set(item["sources"]) | (evidence if item["show_existing"] else set()))
         if not can_write(item):
             continue
         paths = item["sources"]
@@ -1618,7 +1644,7 @@ def _compile(library, hooks, scope, report, call, env, admission=None, *, profil
         if result is None:
             continue
         if result["ok"]:
-            result["sources"] = paths
+            result["input_paths"] = item["input_paths"]
             accepted.append(result)
             report["notes"].extend(result["notes"])
         else:
@@ -1756,7 +1782,7 @@ def _write_article(
     existing = None
     if planned["action"] == "update":
         held = readable.get(slug)
-        if held and not any(c.path in blocked for c in held["article"].citations):
+        if held and planned.get("show_existing"):
             existing = _read_text(library, held["path"])
     blocks = {path: _shown_blocks(shown[path]) for path in planned["sources"]}
     shown_ranges = {path: tuple(parts) for path, parts in blocks.items()}
@@ -1916,7 +1942,7 @@ def _article_conflict(library, item, readable, baseline, denied):
             return {"path": target, "code": "changed-during-compile"}
     elif baseline.get(target) != _digest_of(library, target):
         return {"path": target, "code": "changed-during-compile"}
-    for path in item["sources"]:
+    for path in item["input_paths"]:
         if baseline[path] != _digest_of(library, path):
             return {"path": path, "code": "changed-during-compile"}
         if path in denied:
@@ -2046,6 +2072,21 @@ def _publish(
         f"{len(sources)} sources -> {created} new, {len(kept) - created} updated, "
         f"{len(not_accepted) + len(report['skipped'])} not accepted"
     )
+    # Relations and backlinks now describe one prepared change set. If an input
+    # lost approval during that work, the set can no longer be committed safely.
+    if admission is not None:
+        inputs = {path: records[path] for item in kept for path in item["input_paths"]}
+        revoked = _blocked_sources(library, inputs, admission)
+        if revoked:
+            for item in kept:
+                for path in sorted(revoked.intersection(item["input_paths"])):
+                    skipped_here(item["slug"], path, "source-not-effective")
+            report.update(
+                status="failed",
+                failure_reason="library-changed",
+                failure_detail="提交前来源授权已变化，请重试。",
+            )
+            return
     try:
         library.apply(changes, "compile", summary)
     except LibraryError as error:

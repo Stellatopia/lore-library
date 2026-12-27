@@ -3322,3 +3322,84 @@ def test_new_material_can_reuse_old_evidence_without_backfill(compiled, cached):
     assert "全职员工" in model.prompts[f"write:{SLUG}"]
     assert report["articles"][0]["citations"] == 3
     assert generate(client, library_id).json()["model_calls"] == 0
+
+
+@pytest.mark.parametrize("stage", ["plan", "repair", "publish", "commit", "allowed"])
+def test_old_article_evidence_is_checked_through_publication(compiled, stage, monkeypatch):
+    client, library_id, model, paths = compiled
+    library = compile_single_article(client, library_id, model, paths)
+    target = f"wiki/references/{SLUG}.md"
+    original = library.read_bytes(target)
+    new = upload_source(client, library_id, "leave.md", "请假要提前一天申请。\n")
+    ids = source_ids(client, library_id)
+    stub = StubNetwork(set(ids.values()))
+    client.app.state.network = SimpleNamespace(service=stub)
+    plan = json.loads(plan_reply([new]))
+    plan["articles"][0]["action"] = "update"
+    write = f"write:{SLUG}"
+    valid = one_article_reply(new, "请假要提前一天申请。")
+    model.replies = {
+        "plan": json.dumps(plan),
+        write: "bad" if stage == "repair" else valid,
+        f"{write}:repair": valid,
+    }
+    model.prompts.clear()
+    if stage == "commit":
+        hooks = client.app.state.hooks
+        relations = hooks.relations_bytes
+
+        def revoke_after_relations(*args, **kwargs):
+            result = relations(*args, **kwargs)
+            stub.effective.remove(ids[paths[1]])
+            return result
+
+        monkeypatch.setattr(hooks, "relations_bytes", revoke_after_relations)
+    elif stage != "allowed":
+        model.hand["plan" if stage == "plan" else write] = lambda: stub.effective.remove(ids[paths[1]])
+    report = generate(client, library_id).json()
+    if stage == "allowed":
+        assert OVERTIME.strip() in model.prompts[write]
+        assert report["published"] and library.read_bytes(target) != original
+        return
+    if stage == "plan":
+        assert write not in model.prompts
+    if stage == "repair":
+        assert f"{write}:repair" not in model.prompts
+    assert not report["published"]
+    assert report["skipped"] == [{"slug": SLUG, "code": "source-not-effective", "path": paths[1]}]
+    assert library.read_bytes(target) == original
+
+
+def test_uncited_line_retry_keeps_last_published_baseline(compiled):
+    client, library_id, model, paths = compiled
+    library = compile_single_article(client, library_id, model, paths)
+    target = f"wiki/references/{SLUG}.md"
+    original = library.read_bytes(target)
+    raw = library.path / paths[0]
+    raw.write_text(raw.read_text().replace("两小时", "三小时"))
+    model.labels.clear()
+    model.replies = {"plan": "{}"}
+    assert not generate(client, library_id).json()["published"]
+    assert model.labels == ["read-source", "plan"]
+    assert library.read_bytes(target) == original
+    model.labels.clear()
+    plan = json.loads(plan_reply(paths))
+    plan["articles"][0]["action"] = "update"
+    model.replies = {"plan": json.dumps(plan), f"write:{SLUG}": write_reply(paths)}
+    assert generate(client, library_id).json()["published"]
+    assert model.labels == ["plan", f"write:{SLUG}"]
+    assert generate(client, library_id).json()["model_calls"] == 0
+
+
+def test_article_without_source_versions_does_not_trigger_backfill(compiled):
+    client, library_id, model, paths = compiled
+    library = compile_single_article(client, library_id, model, paths)
+    target = f"wiki/references/{SLUG}.md"
+    text = library.read_bytes(target).decode()
+    legacy = frontmatter.replace(text, {"lore_source_versions": None})
+    assert legacy != text
+    overwrite(library, target, legacy)
+    model.labels.clear()
+    report = generate(client, library_id).json()
+    assert report["status"] == "completed" and model.labels == []
+    assert library.read_bytes(target).decode() == legacy

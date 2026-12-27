@@ -632,3 +632,48 @@ def test_upload_and_raw_search_do_not_analyze(env):
     assert hits[0]["layer"] == "raw"
     assert "全职" in hits[0]["source_refs"][0]["text"]
     assert model.labels == []
+
+
+@pytest.mark.parametrize("entry", ["page", "api"])
+def test_incremental_uncited_line_change(env, entry):
+    import hashlib
+
+    client, library_id, library, _, model = env
+    paths = [
+        upload(client, library_id, "attendance.md", SOURCE_TEXT),
+        upload(client, library_id, "overtime.md", OVERTIME),
+    ]
+
+    def compile_now():
+        model.labels.clear()
+        if entry == "page":
+            response = post(client, f"/page/libraries/{library_id}/compile")
+        else:
+            response = client.post(f"/v1/libraries/{library_id}/wiki/generate", json={})
+        assert response.status_code == 200
+
+    model.replies = scenario_replies("normal", paths)
+    compile_now()
+    assert library.revision() == 4
+    raw = library.path / paths[0]
+    changed = SOURCE_TEXT.replace("两小时", "三小时")
+    raw.write_text(
+        raw.read_text()
+        .replace(SOURCE_TEXT, changed)
+        .replace(
+            hashlib.sha256(SOURCE_TEXT.encode()).hexdigest(), hashlib.sha256(changed.encode()).hexdigest()
+        )
+    )
+    plan = json.loads(plan_reply(paths))
+    plan["articles"][0]["action"] = "update"
+    model.replies = {
+        "plan": json.dumps(plan),
+        f"write:{SLUG}": write_reply(paths).replace("考勤制度", "新版考勤制度"),
+    }
+    compile_now()
+    assert model.labels == ["read-source", "plan", f"write:{SLUG}"], library.revision()
+    assert "三小时" in model.prompts["read-source"]
+    assert library.revision() == 6
+    assert "新版考勤制度" in library.read_bytes(f"wiki/references/{SLUG}.md").decode()
+    compile_now()
+    assert model.labels == [] and library.revision() == 6
