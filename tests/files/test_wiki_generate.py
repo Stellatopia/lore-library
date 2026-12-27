@@ -904,6 +904,27 @@ def test_repair_locates_only_shown_lines(table_writer, visible):
     assert ("实际在来源正文的 L5" in hint) == visible
 
 
+@pytest.mark.parametrize("case", ["path", "key", "line"])
+def test_excerpt_repair_hides_rejected_details(table_writer, case):
+    write, source, _, _, row, hidden = table_writer
+    first = json.loads(one_article_reply(source.path, row, start_line=5))
+    citation = first["citations"][0]
+    if case == "path":
+        citation["path"] = f"../{hidden}"
+    elif case == "key":
+        citation["key"] = hidden
+        first["body"] = f"营业收入为120。[^{hidden}]"
+    else:
+        citation.update(start_line=3, end_line=3)
+
+    result, prompts = write(json.dumps(first), one_article_reply(source.path, row, start_line=5))
+    assert result["ok"] and result["attempts"] == 2
+    assert result["article"].citations[0].start_line == 5
+    assert "L3" not in prompts[1]
+    if case == "line":
+        assert "实际在来源正文的 L5" in prompts[1]
+
+
 def test_malformed_reply_cannot_echo_hidden_text_or_bypass_the_scope(table_writer):
     write, source, _, _, _, hidden = table_writer
     result, _ = write(hidden, one_article_reply(source.path, hidden, start_line=6))

@@ -1363,7 +1363,7 @@ def _citation_entry(given, key):
     return None
 
 
-def _quote_hint(blocks, given, error):
+def _quote_hint(blocks, given, error, *, full):
     """The extra sentence of a ``quote_not_found`` error: where the quote of the reply lies in
     the body of its source, by the numbers the L labels carry, and what to change."""
     entry = _citation_entry(given, error.get("key"))
@@ -1393,9 +1393,12 @@ def _quote_hint(blocks, given, error):
     if location.contiguous:
         first, last = numbers[0], numbers[-1]
         where = f"L{first}" if first == last else f"L{first}–L{last}"
+        reported = ""
+        if full:
+            reported = f"（回复里标的是 L{entry.get('start_line')}–L{entry.get('end_line')}）"
         return (
-            f"{note}；这条 quote 实际在来源正文的 {where}（回复里标的是 L{entry.get('start_line')}–"
-            f"L{entry.get('end_line')}）；把 start_line、end_line 改成实际行号，quote 照抄这一段"
+            f"{note}；这条 quote 实际在来源正文的 {where}{reported}；"
+            "把 start_line、end_line 改成实际行号，quote 照抄这一段"
         )
     named = "、".join(f"L{line}" for line in numbers)
     return (
@@ -1405,14 +1408,19 @@ def _quote_hint(blocks, given, error):
     )
 
 
-def _repair_detail(blocks, given, errors):
+def _repair_detail(blocks, given, errors, *, full):
     """One line per error of a reply to repair; a ``quote_not_found`` names the lines of the
     source the quote it gave actually lies on, and what to write there instead."""
     lines = []
     for error in errors:
-        line = f"{error['key'] or '-'}: {error['code']}，{error['detail']}"
+        key = error["key"] or "-"
+        if not full and (not isinstance(key, str) or not CITATION_KEY.fullmatch(key)):
+            key = "-"
+        line = f"{key}: {error['code']}"
+        if full:
+            line += f"，{error['detail']}"
         if error["code"] == "quote_not_found":
-            line += _quote_hint(blocks, given, error)
+            line += _quote_hint(blocks, given, error, full=full)
         lines.append(line)
     return "\n".join(lines)
 
@@ -1459,10 +1467,11 @@ def _write_article(
     if given is None:
         asked_again = True  # the asking again is a repair, and counts in ``attempts``
         last = f"\n\n# 上一次的回复\n{reply}" if full else ""
+        reason = f"：{why}" if full else ""
         reply = call(
             f"write:{slug}:repair",
             SYSTEM,
-            prompt + last + f"\n\n上一次不是一个 JSON 对象：{why}。只回一个 JSON 对象。",
+            prompt + last + f"\n\n上一次不是一个 JSON 对象{reason}。只回一个 JSON 对象。",
             variant=LOW,
             max_output_tokens=WRITE_MAX_OUTPUT_TOKENS,
         )
@@ -1507,9 +1516,10 @@ def _write_article(
         attempts += 1
         if attempts > WRITE_ATTEMPTS:
             break
-        detail = _repair_detail(blocks, given, errors)
+        detail = _repair_detail(blocks, given, errors, full=full)
         last = f"\n\n# 上一次的回复\n{json.dumps(given, ensure_ascii=False)}" if full else ""
-        guidance = f"\n\n# 正确格式\n{CITATION_KEY_RULE}\n{_relation_instruction(_citation_keys_of(given))}"
+        keys = _citation_keys_of(given) if full else ()
+        guidance = f"\n\n# 正确格式\n{CITATION_KEY_RULE}\n{_relation_instruction(keys)}"
         ask = (
             f"\n\n# 错误清单\n{detail}\n把每一个错误改掉，再回一个 JSON 对象。"
             "对每一个被拒的引用，按上面来源的 L<行号>| 重新对照行号和 quote："
