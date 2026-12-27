@@ -16,6 +16,7 @@ from lore_library.files_api import json_body, problem_for
 from lore_library.library_disk import LibraryError
 from lore_library.network.page_runtime import network_runtime
 from lore_library.network.service import NetworkError
+from lore_library.network.wiki_review import batch_preview, pending_batches
 from lore_library.problems import Problem
 
 COLLECTION = "/v1/networks"
@@ -117,7 +118,31 @@ async def get_network(request: Request, network_id: str):
 @networks_router.get(ITEM + "/pending", operation_id="listNetworkPending")
 async def list_network_pending(request: Request, network_id: str):
     network = runtime_of(request).service
+    kind = request.query_params.get("type", "source")
+    if kind == "wiki":
+        return {
+            "items": await run_in_threadpool(
+                pending_batches, network, request.app.state.runtime_dir, network_id
+            )
+        }
+    if kind != "source":
+        raise Problem("invalid-input")
     return {"items": await run_in_threadpool(network.pending_items, network_id)}
+
+
+@networks_router.get(
+    LIBRARIES + "/{library_id}/wiki-changes/{change_id}", operation_id="getNetworkWikiPreview"
+)
+async def get_network_wiki_preview(
+    request: Request, network_id: str, library_id: str, change_id: str, path: str | None = None
+):
+    network = runtime_of(request).service
+    preview = await run_in_threadpool(
+        batch_preview, network, request.app.state.runtime_dir, network_id, library_id, change_id, path
+    )
+    if preview is None:
+        raise Problem("wiki-not-found")
+    return preview
 
 
 @networks_router.post(APPROVE, operation_id="approveNetworkSource")

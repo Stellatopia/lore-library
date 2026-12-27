@@ -27,6 +27,7 @@ from lore_library.config import FILES
 from lore_library.files_api import served_contract
 from lore_library.knowledge.llm import ModelError
 from lore_library.network.page_runtime import NetworkRuntime
+from lore_library.wiki_candidates import WikiCandidates
 
 CONTRACTS = pathlib.Path(__file__).resolve().parents[2] / "specs/contracts/files"
 DOCUMENTS = [
@@ -201,6 +202,8 @@ def test_every_operation_answers_the_fields_its_contract_declares(tmp_path, monk
         # The files service fixture forbids PostgreSQL connections; the real network storage is
         # exercised in tests/network/test_api.py, and this holds the network answers to their schema.
         class Networks:
+            libraries = client.app.state.libraries
+
             network = {
                 "id": "95c4f9df-1fbe-49d9-8275-f330287cc956",
                 "name": "attendance",
@@ -215,6 +218,17 @@ def test_every_operation_answers_the_fields_its_contract_declares(tmp_path, monk
 
             def pending_items(self, network_id):
                 return []
+
+            def wiki_vote_progress(self, library_id, change_id, *, runtime_dir):
+                member = self.network["id"]
+                return {
+                    "selected_at": {member: self.network["created_at"]},
+                    "status": "pending",
+                    "waiting": [member],
+                    "approved": [],
+                    "rejected_by": None,
+                    "reason": None,
+                }
 
             def source_admission(self, library_id, source_id):
                 return {
@@ -277,6 +291,14 @@ def test_every_operation_answers_the_fields_its_contract_declares(tmp_path, monk
             call("getNetwork", "GET", f"/v1/networks/{network['id']}")
             call("getNetworkIndex", "GET", f"/v1/networks/{network['id']}/index")
             call("listNetworkPending", "GET", f"/v1/networks/{network['id']}/pending")
+            store = WikiCandidates(client.app.state.runtime_dir, client.app.state.libraries.get(library_id))
+            batch = store.register({"wiki/topics/example.md": b"---\ntitle: Example\n---\nCandidate"}, {})
+            call(
+                "getNetworkWikiPreview",
+                "GET",
+                f"{memberships}/{library_id}/wiki-changes/{batch['change_id']}",
+            )
+
             call(
                 "approveNetworkSource",
                 "POST",

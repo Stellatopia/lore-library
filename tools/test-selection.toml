@@ -304,6 +304,7 @@
   "tests/files/test_wiki_candidates.py",
   "tests/network/test_wiki_votes.py",
   "tests/network/test_wiki_preview.py",
+  "tests/network/test_wiki_review_api.py",
   "tests/network/test_wiki_publish.py",
   "tests/network/test_wiki_visibility.py",
 ]
@@ -522,6 +523,7 @@
 # -- knowledge network (phase 2) ------------------------------------------------------
 
 "lore_library/network/" = [
+  "tests/network/test_wiki_review_api.py",
   "tests/network/test_api.py",
   "tests/network/test_wiki_votes.py",
   "tests/network/test_wiki_preview.py",
