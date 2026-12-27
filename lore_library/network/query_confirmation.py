@@ -38,6 +38,7 @@ def plan_confirmation(
     allowed: Collection[SourceRef],
     required: tuple[Collection[Mention], Collection[Mention]] | None,
     decisions: Mapping[frozenset[Position], Decision],
+    include_local: bool = False,
 ) -> Confirmation:
     """The caller supplies current scope and effective decisions for this question.
 
@@ -69,14 +70,18 @@ def plan_confirmation(
         x, y = key
         if x in right_positions:
             x, y = y, x
-        if x in left_positions and y in right_positions and x[0].library_id != y[0].library_id:
+        if (
+            x in left_positions
+            and y in right_positions
+            and (include_local or x[0].library_id != y[0].library_id)
+        ):
             confirmed.append(Candidate(tuple(by_position[x]), tuple(by_position[y]), ("decision:same",)))
 
     candidates = entity_candidates(relevant, changed={m.source for m in relevant})
     pending = []
     for pair in candidates.pairs:
         a, b = pair.left[0], pair.right[0]
-        if a.source.library_id == b.source.library_id:
+        if not include_local and a.source.library_id == b.source.library_id:
             continue
         x, y = position(a), position(b)
         # Both endpoints are relevant and the two groups are disjoint.

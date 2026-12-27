@@ -289,7 +289,10 @@
   "tests/files/test_startup.py"
 ]
 
+"lore_library/files_confirmation.py" = ["tests/network/test_query_confirmation_2.py"]
+
 "lore_library/files_ask.py" = [
+  "tests/network/test_query_confirmation_2.py",
   "tests/files/test_ask.py",
   "tests/files/test_contract.py",
   "tests/files/test_cross_library.py",
@@ -525,6 +528,7 @@
   "tests/network/test_path_inference.py",
   "tests/network/test_query_candidates.py",
   "tests/network/test_query_confirmation_1.py",
+  "tests/network/test_query_confirmation_2.py",
 ]
 
 "lore_library/network_migrate.py" = [

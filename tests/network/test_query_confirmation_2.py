@@ -1,0 +1,325 @@
+"""#647. Real files ask routes and layout, fixed retrieval, in-memory raw files."""
+
+import json
+from dataclasses import asdict
+from pathlib import Path
+from threading import RLock
+from types import SimpleNamespace
+from unittest.mock import Mock
+
+import jsonschema
+import pytest
+from fastapi import FastAPI
+from fastapi.testclient import TestClient
+
+from lore_library import files_ask
+from lore_library.files_decisions import PATH
+from lore_library.files_mentions import Mention, SourceRef
+from lore_library.files_search import SearchOutcome
+from lore_library.knowledge.llm import ModelResponse
+from lore_library.library_disk import DiskLibrary
+
+QUESTION = "项目和金额能否归给同一家机构？"
+LEFT = "星河院编号A7，项目：探月。"
+RIGHT = "远山社编号A7，金额十万元。"
+
+
+class Library(DiskLibrary):
+    def __init__(self, name, lines):
+        self._lock = RLock()
+        self._wiki_id = name
+        self.path = Path(name)
+        self.data = {f"raw/notes/{i}.md": line.encode() for i, line in enumerate(lines)}
+        self.git = SimpleNamespace(
+            tracked=lambda path: path in self.data,
+            head=lambda: "head",
+            content=lambda _, path: self.data[path],
+        )
+        self.hits = []
+        self.mentions = []
+        for i, record in enumerate(self.sources()):
+            path = record["path"]
+            line = lines[i]
+            ref = SourceRef(name, record["source_id"], i + 1, record["content_sha256"], path)
+            excerpt = dict(
+                asdict(ref),
+                title="材料",
+                type="notes",
+                status="current",
+                text=line,
+                start_line=1,
+                end_line=1,
+                page=None,
+                file_line_start=1,
+            )
+            self.hits.append(dict(layer="raw", source_refs=[excerpt]))
+            self.mentions.append(asdict(Mention(ref, line[:3], 1, 1, 4, line, 0)))
+
+    def config(self):
+        return {"wiki_id": self.wiki_id}
+
+    def revision(self):
+        return 9
+
+    def source_versions(self):
+        return {path: i + 1 for i, path in enumerate(self.data)}
+
+    def read_bytes(self, path):
+        return self.data[path]
+
+    def sources(self):
+        return [self.record_from_bytes(p, b) for p, b in self.data.items() if p.startswith("raw/")]
+
+    def decide(self, *choices):
+        a, b = self.mentions[:2]
+        rows = [
+            dict(left=[b], right=[a], origin=origin, status=status, reason="review")
+            for origin, status in choices
+        ]
+        self.data[PATH] = json.dumps(dict(decisions=rows, truncated=False)).encode()
+
+
+@pytest.fixture
+def ask(tmp_path, monkeypatch):
+    contract = (
+        Path(__file__).resolve().parents[2] / "specs/contracts/files/library-search-and-ask.openapi.json"
+    )
+    schemas = json.loads(contract.read_text())["components"]["schemas"]
+    app = FastAPI()
+    app.include_router(files_ask.ask_router)
+    app.state.runtime_dir = tmp_path
+    app.state.qmd = object()
+    app.state.qmd_home = None
+    app.state.model = Mock()
+    app.state.model.complete.return_value = ModelResponse(
+        text=json.dumps(dict(status="answered", answer="探月 [E1]", missing=None)),
+        usage=dict(input_tokens=10, output_tokens=5, reasoning_tokens=0, cached_tokens=None),
+        record=dict(label="ask"),
+    )
+    monkeypatch.setattr(
+        files_ask, "search_library", lambda library, *_: SearchOutcome(library.hits, {}, True, [])
+    )
+
+    def post(*libraries, question=QUESTION):
+        app.state.libraries = {lib.wiki_id: lib for lib in libraries}
+        body = {"question": question}
+        url = f"/v1/libraries/{libraries[0].wiki_id}/ask"
+        if len(libraries) > 1:
+            body["library_ids"] = list(app.state.libraries)
+            url = "/v1/ask"
+        original = [lib.data.copy() for lib in libraries]
+        response = client.post(url, json=body)
+        assert response.status_code == 200, response.text
+        assert original == [lib.data for lib in libraries]
+        result = response.json()
+        jsonschema.validate(
+            result, {"$ref": "#/components/schemas/Answer", "components": {"schemas": schemas}}
+        )
+        calls = app.state.model.complete.call_args_list
+        assert [call.args[0].label for call in calls] == ["ask"] * result["model_calls"]
+        app.state.model.complete.reset_mock()
+        return result
+
+    with TestClient(app) as client:
+        yield post
+
+
+@pytest.mark.parametrize("right,reason", [(RIGHT, "identifier:a7"), ("星河院，金额十万元。", "name:星河院")])
+def test_multi(ask, right, reason):
+    a, b = Library("a", [LEFT]), Library("b", [right])
+    result = ask(a, b)
+    assert result["grounding_status"] == "pending_confirmation"
+    assert result["model_calls"] == 0
+    pair = result["confirmation"]
+    assert reason in pair["reasons"]
+    for side, lib, marker in (("left", a, "E1"), ("right", b, "E2")):
+        hit = pair[side]
+        assert hit["evidence_id"] == marker
+        assert hit["source"]["version"] == 1 != lib.revision()
+        for field in ("source", "name", "line", "column", "end_column", "context"):
+            assert hit[field] == lib.mentions[0][field]
+    assert pair["pair_ref"] != ask(a, b)["confirmation"]["pair_ref"]
+
+
+def test_local_decision_only_covers_original_pair(ask):
+    lib = Library("a", [LEFT, RIGHT])
+    assert ask(lib)["grounding_status"] == "pending_confirmation"
+    lib.decide(("compile", "different"), ("human", "same"))
+    result = ask(lib)
+    assert result["confirmation"]["status"] == "same"
+    assert result["confirmation"]["origin"] == "human"
+    assert result["grounding_status"] == "grounded"
+    lib.hits.pop()
+    assert ask(lib, Library("b", [RIGHT]))["grounding_status"] == "pending_confirmation"
+
+
+@pytest.mark.parametrize("status", ["different", "revoked", "blocked"])
+def test_restricted(ask, status):
+    lib = Library("a", [LEFT, RIGHT])
+    lib.decide(("compile", "same"), ("human", status))
+    result = ask(lib)
+    assert result["confirmation"]["status"] == status
+    assert len(result["confirmation"]["independent"]) == 2
+    assert result["model_calls"] == 0
+    assert "pair_ref" not in result["confirmation"]
+
+
+def test_missing_and_unrelated(ask):
+    lib = Library("a", [LEFT])
+    result = ask(lib)
+    assert result["grounding_status"] == "insufficient_evidence"
+    assert result["missing"] and [m["context"] for m in result["confirmation"]["independent"]] == [LEFT]
+    assert result["model_calls"] == 0
+    ordinary = ask(lib, question="有哪些项目？")
+    assert ordinary["grounding_status"] == "grounded" and ordinary["model_calls"] == 1
+    assert "confirmation" not in ordinary
+
+
+@pytest.mark.parametrize(
+    "field,value",
+    [
+        ("version", 9),
+        ("content_sha256", "0" * 64),
+        ("source_id", "unrelated"),
+        ("name", "别家院"),
+        ("context", "别家院，金额十万元。"),
+        ("context_offset", 1),
+        ("column", 2),
+        ("line", 2),
+        ("end_column", 5),
+        ("path", "raw/notes/other.md"),
+        ("library_id", "other"),
+    ],
+)
+def test_old_or_unrelated_decision_never_links(ask, field, value):
+    lib = Library("a", [LEFT, RIGHT])
+    hit = lib.mentions[1]
+    (hit["source"] if field in hit["source"] else hit)[field] = value
+    lib.decide(("human", "same"))
+    result = ask(lib)
+    assert result["confirmation"]["status"] in ("blocked", "pending")
+    assert result["model_calls"] == 0
+    if field == "version":
+        assert result["confirmation"]["status"] == "blocked"
+
+
+def test_current_source_required_and_no_hidden_sentence(ask):
+    lib = Library("a", ["旁注。" + LEFT + "私人备注。", RIGHT])
+    pair = ask(lib)["confirmation"]
+    assert pair["left"]["column"] == 4
+    assert pair["left"]["context"] == LEFT
+    lib.data["raw/notes/1.md"] = "新版本".encode()
+    result = ask(lib)
+    assert result["confirmation"]["status"] == "insufficient"
+    assert RIGHT not in str(result) and "新版本" not in str(result)
+    assert result["model_calls"] == 0
+
+
+def test_corrupt_record_is_a_failure_not_a_question(ask):
+    lib = Library("a", [LEFT, RIGHT])
+    lib.data[PATH] = b"{"
+    result = ask(lib)
+    assert result["grounding_status"] == "failed"
+    assert result["failure_reason"] == "internal-error"
+    assert "confirmation" not in result and result["model_calls"] == 0
+
+
+def test_conflicting_manual_and_incomplete_compilation_do_not_grant_identity(ask):
+    lib = Library("a", [LEFT, RIGHT])
+    lib.decide(("human", "same"), ("human", "different"))
+    assert ask(lib)["confirmation"]["status"] == "blocked"
+    lib = Library("a", [LEFT + "补" * 70, RIGHT])
+    lib.mentions[0]["context"] = lib.mentions[0]["context"][:67]
+    lib.decide(("compile", "same"))
+    assert ask(lib)["confirmation"]["status"] == "blocked"
+
+
+def test_explicit_names_and_separate_question(ask):
+    lib = Library("a", [LEFT, RIGHT])
+    assert ask(lib, question="星河院和远山社是否为同一家机构？")["confirmation"]["status"] == "pending"
+    result = ask(lib, question="分别列出项目和金额")
+    assert result["model_calls"] == 1 and "confirmation" not in result
+    lib.decide(("compile", "pending"))
+    assert ask(lib)["confirmation"]["status"] == "pending"
+    lib.decide(("compile", "same"))
+    assert ask(lib)["confirmation"]["status"] == "same"
+
+
+def test_wiki_hit_uses_only_cited_original_lines(ask):
+    lib = Library("a", [LEFT, RIGHT])
+    path = "wiki/references/entry.md"
+    lib.data[path] = "概述中的别名不作为原文。".encode()
+    refs = [hit["source_refs"][0] for hit in lib.hits]
+    for i, ref in enumerate(refs, 1):
+        ref["cited_by"] = [dict(path=path, key=f"k{i}")]
+    lib.hits = [dict(layer="wiki", filename=path, title="概述", match_line=1, source_refs=refs)]
+    result = ask(lib)
+    assert result["evidence_layer"] == "wiki"
+    assert result["confirmation"]["left"]["context"] == LEFT
+    assert result["confirmation"]["right"]["context"] == RIGHT
+    assert "概述" not in str(result) and result["model_calls"] == 0
+
+
+def test_no_shared_clue_and_no_joint_inference_from_industry(ask):
+    a = Library("a", ["星河院，行业：光学，项目：探月。"])
+    b = Library("b", ["远山社，行业：光学，金额十万元。"])
+    result = ask(a, b)
+    assert result["confirmation"]["status"] == "insufficient"
+    assert len(result["confirmation"]["independent"]) == 2
+    assert result["model_calls"] == 0
+
+
+def test_no_decision_from_untracked_file_or_hidden_source(ask):
+    lib = Library("a", [LEFT, RIGHT])
+    lib.decide(("human", "same"))
+    lib.git.tracked = lambda _: []
+    assert ask(lib)["confirmation"]["status"] == "pending"
+    lib.data["raw/notes/1.md"] = b"---\nlore_status: expired\n---\n" + RIGHT.encode()
+    result = ask(lib)
+    assert result["confirmation"]["status"] == "insufficient"
+    assert RIGHT not in str(result)
+    assert result["model_calls"] == 0
+
+
+def test_budget_does_not_reintroduce_skipped_side(ask, monkeypatch):
+    monkeypatch.setenv("LORE_LIBRARY_ASK_EVIDENCE_CHARS", "1000")
+    lib = Library("a", [LEFT, RIGHT + "长" * 1100])
+    result = ask(lib)
+    assert result["confirmation"]["status"] == "insufficient"
+    assert len(result["confirmation"]["independent"]) == 1
+    assert RIGHT not in str(result)
+
+
+def test_same_line_different_positions_from_compilation(ask):
+    a, b = "银河天文研究院", "银河天文研究所"
+    line = f"{a}与{b}是不同机构。"
+    lib = Library("a", [line])
+    source = SourceRef(**lib.mentions[0]["source"])
+    lib.mentions = []
+    for name in (a, b):
+        offset = line.index(name)
+        lib.mentions.append(
+            asdict(Mention(source, name, 1, offset + 1, offset + 1 + len(name), line, offset))
+        )
+    lib.decide(("compile", "different"))
+    result = ask(lib, question=f"{a}与{b}是同一家机构吗？")
+    assert result["confirmation"]["status"] == "different"
+    assert [m["column"] for m in result["confirmation"]["independent"]] == [1, len(a) + 2]
+    assert len(result["references"]) == 1
+    assert result["model_calls"] == 0
+
+
+def test_two_hits_on_one_named_side_cannot_substitute_for_missing_name(ask):
+    lib = Library("a", [LEFT, "星河院，金额十万元。"])
+    result = ask(lib, question="星河院和远山社是否为同一家机构？")
+    assert result["confirmation"]["status"] == "insufficient"
+    assert result["model_calls"] == 0
+
+
+def test_direct_statement_does_not_send_unresolved_alternative_to_model(ask):
+    direct = "星河院，项目：探月，金额十万元。"
+    result = ask(Library("a", [direct]), Library("b", [RIGHT]))
+    assert result["model_calls"] == 0
+    assert result["grounding_status"] == "grounded"
+    assert [ref["text"] for ref in result["references"]] == [direct]
+    assert RIGHT not in str(result)
