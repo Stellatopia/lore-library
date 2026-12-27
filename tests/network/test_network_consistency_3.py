@@ -40,6 +40,10 @@ def edge(library, verb, target, *, period="2020", scope="全机构", unique="tru
     return {"source": "confirmed", "target": target, "properties": row}
 
 
+def different(a, b):
+    return [(a["properties"]["object"]["mention"], b["properties"]["object"]["mention"], "different")]
+
+
 @pytest.mark.parametrize(
     "verb,targets,changes,status,reason",
     [
@@ -57,14 +61,15 @@ def test_relationships(verb, targets, changes, status, reason):
     a = edge("east", verb, targets[0])
     b = edge("west", verb, targets[1], **changes)
     original = deepcopy([a, b])
-    (result,) = compare_facts(NET, [a, b])
-    assert compare_facts(NET, [b, a]) == [result]
+    decisions = different(a, b) if verb == "belongs-to" else []
+    (result,) = compare_facts(NET, [a, b], target_decisions=decisions)
+    assert compare_facts(NET, [b, a], target_decisions=decisions) == [result]
     assert result["status"] == status and reason in result["reason"]
     assert result["left"] == a and result["right"] == b
     assert [a, b] == original
     assert compare_facts(OTHER, [a, b]) == []
     b["source"] = "unconfirmed"
-    assert compare_facts(NET, [a, b]) == []
+    assert compare_facts(NET, [a, b], target_decisions=decisions) == []
 
 
 @pytest.mark.parametrize(
@@ -88,6 +93,43 @@ def test_measure(changes, status):
     assert compare_facts(NET, [b, a]) == [result]
 
 
+def test_alias_decisions_on_same_originals():
+    a = edge("east", "belongs-to", "甲局")
+    b = edge("west", "belongs-to", "甲局全称")
+    pair = [e["properties"]["object"]["mention"] for e in (a, b)]
+    (unjudged,) = compare_facts(NET, [a, b])
+    assert unjudged["status"] == "pending"
+    for decision, expected in (("pending", "pending"), ("different", "potential-conflict")):
+        decisions = [(*pair, decision)]
+        (result,) = compare_facts(NET, [a, b], target_decisions=decisions)
+        assert result["status"] == expected and result["reason"]
+        assert result["left"] == a and result["right"] == b
+        assert compare_facts(NET, [b, a, a], target_decisions=decisions) == [result]
+    assert compare_facts(NET, [a, b], target_decisions=[*decisions, (*pair, "pending")]) == [unjudged]
+    stale = {**pair[0], "version": 2}
+    assert compare_facts(NET, [a, b], target_decisions=[(stale, pair[1], "different")]) == [unjudged]
+    b["target"] = a["target"]
+    assert compare_facts(NET, [a, b])[0]["status"] == "consistent"
+
+
+@pytest.mark.parametrize(
+    "target,unit,status",
+    [
+        ("收入", None, "pending"),
+        ("收入", "kg", "pending"),
+        ("支出", "元", "pending"),
+        ("收入", "万元", "explainable"),
+    ],
+)
+def test_cross_year_measure(target, unit, status):
+    a = edge("east", "income", "收入", value="1", unit="元")
+    b = edge("west", "income", target, value="2", unit=unit, period="2021")
+    (result,) = compare_facts(NET, [a, b])
+    assert result["status"] == status and result["reason"]
+    assert result["left"] == a and result["right"] == b
+    assert compare_facts(NET, [b, a]) == [result]
+
+
 def test_unresolved_target_and_inconsistent_year_fields():
     a = edge("east", "belongs-to", "甲局")
     b = edge("west", "belongs-to", "甲局")
@@ -101,11 +143,11 @@ def test_unresolved_target_and_inconsistent_year_fields():
 def test_missing_basis_on_both_sides_and_foreign_evidence():
     a = edge("east", "belongs-to", "甲局", scope=None)
     b = edge("west", "belongs-to", "乙局", scope=None)
-    (result,) = compare_facts(NET, [a, b])
+    (result,) = compare_facts(NET, [a, b], target_decisions=different(a, b))
     assert result["status"] == "pending" and "scope" in result["reason"]
     for row in (a, b):
         row["properties"]["qualifiers"]["scope"] = "全机构"
-    assert compare_facts(NET, [a, b])[0]["status"] == "potential-conflict"
+    assert compare_facts(NET, [a, b], target_decisions=different(a, b))[0]["status"] == "potential-conflict"
     b["properties"]["evidence"][0]["network_id"] = OTHER
     assert compare_facts(NET, [a, b]) == []
 

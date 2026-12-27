@@ -34,7 +34,11 @@ def _amount(row):
     return None, None
 
 
-def _compare(left, right):
+def _pair(a, b):
+    return frozenset(json.dumps(hit, sort_keys=True) for hit in (a, b))
+
+
+def _compare(left, right, decisions):
     a, b = left["properties"], right["properties"]
     x, y = a.get("qualifiers", {}), b.get("qualifiers", {})
     if a["subject"]["type"] != b["subject"]["type"] or a["object"]["type"] != b["object"]["type"]:
@@ -68,16 +72,17 @@ def _compare(left, right):
         return "pending", "missing scope"
     if not _year(x.get("period")) or not _year(y.get("period")):
         return "pending", "missing or unsupported period"
-    if x["period"] != y["period"]:
-        return "explainable", "different periods"
     if verb in ("belongs-to", "partner-of"):
         if any(row.get("value") or row.get("unit") for row in (a, b)):
             return "pending", "unsupported relationship value"
+        if x["period"] != y["period"]:
+            return "explainable", "different periods"
         if left["target"] == right["target"]:
             return "consistent", "same verified target"
         if verb == "partner-of":
             return "explainable", "partners can coexist"
-        if a["object"]["name"] == b["object"]["name"]:
+        pair = _pair(a["object"]["mention"], b["object"]["mention"])
+        if decisions.get(pair) != {"different"}:
             return "pending", "unresolved affiliation target"
         if x.get("unique") == y.get("unique") == "true":
             return "potential-conflict", "exclusive affiliation in the same period"
@@ -91,6 +96,8 @@ def _compare(left, right):
     other_dimension, other_amount = _amount(b)
     if not dimension or dimension != other_dimension:
         return "pending", "invalid value or incompatible units"
+    if x["period"] != y["period"]:
+        return "explainable", "different periods"
     if amount == other_amount:
         return "consistent", "equal after unit conversion"
     if x.get("unique") == y.get("unique") == "true":
@@ -98,9 +105,17 @@ def _compare(left, right):
     return "pending", "single-valued measure not established"
 
 
-def compare_facts(network_id, edges):
-    """Compare only located edges from this network, retaining both original records."""
-    groups = defaultdict(list)
+def compare_facts(network_id, edges, *, target_decisions=()):
+    """Compare current located edges, retaining both records.
+
+    Supply effective (left mention, right mention, decision) triples from the same
+    verified snapshot. Only explicit, unopposed "different" supports exclusive
+    affiliation conflicts. Confirmed sameness must already be reflected in the projection.
+    """
+    decisions = defaultdict(set)
+    for a, b, decision in target_decisions:
+        decisions[_pair(a, b)].add(decision)
+    groups = defaultdict(dict)
     for edge in edges:
         row = edge["properties"]
         if not edge["source"] or not edge["target"] or not row["evidence"]:
@@ -114,13 +129,11 @@ def compare_facts(network_id, edges):
             for role in ("subject", "object")
         ):
             continue
-        groups[edge["source"], row["verb"]].append(edge)
+        groups[edge["source"], row["verb"]][json.dumps(edge, sort_keys=True)] = edge
     results = []
     for key in sorted(groups):
-        ordered = sorted(groups[key], key=lambda edge: json.dumps(edge, sort_keys=True))
+        ordered = [groups[key][record] for record in sorted(groups[key])]
         for left, right in combinations(ordered, 2):
-            if left == right:
-                continue
-            status, reason = _compare(left, right)
+            status, reason = _compare(left, right, decisions)
             results.append({"left": left, "right": right, "status": status, "reason": reason})
     return results
