@@ -50,6 +50,7 @@ from lore_library.files_compile import (
     needs_recompile,
     survey,
 )
+from lore_library.files_decisions import review_decision, review_page_data
 from lore_library.files_index import status_of
 from lore_library.files_relations import list_relations
 from lore_library.files_search import _search_values, search_route
@@ -810,6 +811,24 @@ def form_revision(form):
     if not raw.isdigit():
         raise Problem("invalid-input")
     return int(raw)
+
+
+@pages.get("/page/libraries/{library_id}/entities")
+async def entity_review_page(request: Request, library_id: str):
+    library = page_library(request, library_id)
+    data = await run_in_threadpool(review_page_data, library)
+    return html(views.entity_review_page(library_id, *data))
+
+
+@pages.post("/page/libraries/{library_id}/entities")
+async def submit_entity_review(request: Request, library_id: str):
+    form = await form_text(request)
+    action = form.get("action")
+    if action not in ("same", "different", "withdraw") or not form.get("pair"):
+        raise Problem("invalid-input")
+    library = page_library(request, library_id)
+    await run_in_threadpool(review_decision, library, form_revision(form), form["pair"], action)
+    return RedirectResponse(f"/page/libraries/{library_id}/entities", status_code=303)
 
 
 @pages.post("/page/libraries/{library_id}/settings")
