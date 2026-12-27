@@ -335,9 +335,16 @@ def test_direct_statement_does_not_send_unresolved_alternative_to_model(ask):
         "星河院 与 远山社 ， 是否为 不同机构 ？ 并请分别列出依据。",
         "星河院 和 远山社 是否相同 ？ 请分列依据。",
         "星河院 跟 远山社 是否不同？",
+        "星河院和远山社是否不同 请分别列出依据。",
+        "星河院 与 远山社 是否 相同 并请分别列出依据。",
+        "星河院 和 远山社 属于 同一家机构 吗？",
+        "星河院和远山社 属于 同一 机构 吗？",
+        "星河院和远山社是否不同：请分别列出依据。",
         "星河院 ， 远山社 是否不同？",
         "星河院 和 远山社 同一家机构吗？请分列依据。",
         "星河院的项目和远山社的金额能否归给同一家？请分别列出依据。",
+        "项目和金额是否归同一家？并请分别列出依据。",
+        "星河院的项目与远山社的金额是否归属同一机构 请分别列出依据。",
         "星河院的项目和远山社的金额。能否归给同一家？",
     ],
 )
@@ -359,6 +366,8 @@ def test_separate_evidence_still_requires_identity(ask, revoked, question):
     [
         "星河院的项目和远山社的金额是否属于同一家机构？",
         "星河院和远山社是否为同一家机构？请分别列出项目和金额。",
+        "星河院和远山社属于同一家机构吗？",
+        "星河院 与 远山社 是否 不同 并请分别列出项目和金额。",
         "星河院和远山社是否为同一家机构？并请分别列出项目和金额。",
         "星河院 和 远山社 ， 是否为 不同机构 ？ 并请分别列出项目和金额。",
         "星河院 与 远山社 是否相同 ？ 再说明项目和金额。",
@@ -409,7 +418,19 @@ def test_named_subject_with_both_facts_cannot_replace_other_subject(ask):
     assert result["model_calls"] == 0
 
 
-@pytest.mark.parametrize("predicate", ["是否为不同机构", "是否为同一家机构", "相同吗", "不同吗"])
+@pytest.mark.parametrize(
+    "predicate",
+    [
+        "是否为不同机构",
+        "是否为同一家机构",
+        "相同吗",
+        "不同吗",
+        "是否相同",
+        "是否不同",
+        "属于同一家机构吗",
+        "是否属于同一家机构",
+    ],
+)
 def test_shared_intent_binds_two_names_before_output_instructions(predicate):
     question = f"星河院和远山社{predicate}"
     intent = parse_attribution(question)
@@ -417,6 +438,8 @@ def test_shared_intent_binds_two_names_before_output_instructions(predicate):
     assert not intent.facts
     assert parse_attribution(f"星河院 和 远山社 ， {predicate} ？ 并请给出项目和金额。") == intent
     assert parse_attribution(question + "？另附双方收支。") == intent
+    assert parse_attribution(question + " 请分别列出项目和金额。") == intent
+    assert parse_attribution(question + " 并请分别列出依据。") == intent
 
 
 def test_shared_intent_preserves_reversed_fact_owners():
@@ -428,3 +451,19 @@ def test_shared_intent_preserves_reversed_fact_owners():
     assert not project.matches("远山社", "项目：探月")
     assert not amount.matches("云舟所", "金额九元")
     assert parse_attribution("不同机构 的 金额 与 项目 分别 是什么？") is None
+
+
+@pytest.mark.parametrize("predicate", ["是否相同？", "是否不同 请分别列出依据。"])
+def test_attribute_comparison_keeps_the_original_answer_path(ask, predicate):
+    lib = Library("a", ["星河院编号A7，金额五万元。", RIGHT])
+    question = "星河院 的 金额 与 远山社 的 金额 " + predicate
+    assert parse_attribution(question) is None
+    result = ask(lib, question=question)
+    assert result["model_calls"] == 1 and "confirmation" not in result
+
+
+def test_unbound_identity_question_keeps_only_named_evidence(ask):
+    result = ask(Library("a", [LEFT]), Library("b", [RIGHT]), question="星河院与谁是否相同？请分别列出依据。")
+    assert result["model_calls"] == 0 and result["missing"]
+    assert result["confirmation"]["status"] == "insufficient"
+    assert [hit["name"] for hit in result["confirmation"]["independent"]] == ["星河院"]

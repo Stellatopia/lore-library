@@ -5,14 +5,15 @@ from dataclasses import dataclass
 
 _FACTS = (("项目", "金额|款项|经费|资金|预算|投资额"), ("收入", "支出"))
 _TARGET = r"(?:机构|公司|单位|组织|实体|对象|人|主体)"
-_SAME = rf"(?:(?<!不)同(?:一?(?:家|个)?{_TARGET}|一家)|(?<!同)一家{_TARGET})"
+_SAME = rf"(?:(?<!不)同(?:一?(?:\s*[家个])?\s*{_TARGET}|一\s*家)|(?<!同)一家\s*{_TARGET})"
+_LINK = r"(?:属于|归(?:属于?|[给于到为])?|是|为)"
 # "不同机构" alone describes a group. Only a comparison predicate asks us
 # to decide identity. Its end also bounds the request, regardless of how
 # the user introduces a subsequent instruction about the form of the answer.
 _COMPARISON = re.compile(
-    rf"(?:{_SAME}|相同|不同(?:的?{_TARGET})?)[吗么]|"
-    r"(?:是否|是不是|能否|是|为)(?:为|是|属于|归给|归于|归到)?"
-    rf"(?:{_SAME}|(?:相同|不同)(?:的?{_TARGET}|(?=[吗么？?，,。；;或]|$)))"
+    rf"(?:{_SAME}|相同|不同(?:的?{_TARGET})?)\s*[吗么]|"
+    rf"(?:(?:是否|是不是|能否)(?:\s*{_LINK})?|{_LINK})\s*"
+    rf"(?:{_SAME}|(?:相同|不同)(?:(?:\s*的)?\s*{_TARGET}|(?=[\W吗么或]|(?:并)?请|$)))"
 )
 _NAMES = re.compile(r"(?:请问)?([\w·-]{2,40}?)[与和跟、，,]([\w·-]{2,40})")
 
@@ -35,12 +36,20 @@ class AttributionIntent:
 
 def parse_attribution(question: str) -> AttributionIntent | None:
     """Return a named comparison or two required fact roles. None means separate use."""
-    text = re.sub(r"\s+", "", question)
-    comparison = _COMPARISON.search(text)
+    # Locate the whole predicate before removing spaces: a space may be
+    # the only boundary between the comparison and a formatting request.
+    comparison = _COMPARISON.search(question)
     if comparison:
-        subjects = text[: comparison.start()].rstrip("，,。；;")
-        main = subjects + comparison[0]
+        subjects = re.sub(r"\s+", "", question[: comparison.start()]).rstrip("，,。；;")
+        predicate = re.sub(r"\s+", "", comparison[0])
+        # Comparing an attribute does not ask to link its owners.
+        if re.search(r"(?:相同|不同)[吗么]?$", predicate) and any(
+            re.search(rf"(?:{field})$", subjects) for pair in _FACTS for field in pair
+        ):
+            return None
+        main = subjects + predicate
     else:
+        text = re.sub(r"\s+", "", question)
         if re.search("分别|各自|分列|不要合并", text):
             return None
         if not re.search(
@@ -60,8 +69,6 @@ def parse_attribution(question: str) -> AttributionIntent | None:
             return AttributionIntent(main, facts=tuple(facts))
     if comparison:
         names = _NAMES.fullmatch(subjects)
-        # A bare comparison of a value (e.g. 金额是否相同) is not a pair.
-        if not names and re.search(r"(?:相同|不同)[吗么]?$", comparison[0]):
-            return None
+        # An unresolved subject still requires evidence, never a model decision.
         return AttributionIntent(main, names.groups() if names else ())
     return None
