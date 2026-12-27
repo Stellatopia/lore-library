@@ -128,6 +128,7 @@ def world(files, database, members=(A, B)):
         "0009_incremental_submission",
         "0011_reinstated_admission",
         "0013_network_delete_cleanup",
+        "0014_network_index_naming_version",
     ]
     service = NetworkService(database.runtime_dsn, files.app.state.libraries)
     runtime = RecordingRuntime(service, None)

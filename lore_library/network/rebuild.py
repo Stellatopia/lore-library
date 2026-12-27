@@ -102,7 +102,7 @@ UNSET = object()
 CLEANUP_SELECT = (
     "network_id::text, generation, item_key, kind, library_id, source_id, path, "
     "content_sha256, file_source, track_id, document_id, status, error, cleanup_error, "
-    "incremental_attempt, build_id::text, recorded_at"
+    "incremental_attempt, build_id::text, recorded_at, naming_version"
 )
 
 
@@ -618,11 +618,16 @@ class NetworkIndexService:
                 else:
                     key = previous_key
         name = file_source(network, f"{key}:{version}:{digest}", build[1])
+        # The raw copy's flat name mixes the approved version into the derivation (issue
+        # #486): record it, so the deleted network's cleanup can recompute the name exactly.
+        # A derived item names the literal ``derived`` as its version basis and needs no
+        # column; a rebuild-form copy derives without any version at all.
+        naming_version = version if kind == "raw" else None
         fresh = conn.execute(
             "INSERT INTO public.network_index_document "
             "(build_id, network_id, generation, item_key, kind, "
-            "library_id, source_id, path, content_sha256, file_source, status) "
-            "VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, 'pending') "
+            "library_id, source_id, path, content_sha256, file_source, status, naming_version) "
+            "VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, 'pending', %s) "
             "ON CONFLICT (build_id, item_key) DO NOTHING RETURNING item_key",
             (
                 build[0],
@@ -635,6 +640,7 @@ class NetworkIndexService:
                 path,
                 digest,
                 name,
+                naming_version,
             ),
         ).fetchone()
         if fresh:
@@ -1149,6 +1155,7 @@ class NetworkIndexService:
             "incremental_attempt": row[14],
             "build_id": row[15],
             "recorded_at": _instant(row[16]),
+            "naming_version": row[17],
         }
 
     def cleanup_deleted_network(self, network_id):
@@ -1249,27 +1256,28 @@ class NetworkIndexService:
         }
 
     def _check_cleanup_binding(self, network, document):
-        """The recorded ``file_source`` must be a name this network's recorder derives.
+        """The recorded ``file_source`` must be exactly derivable from this item.
 
         A full rebuild copy derives its flat name from the network, the item key and the
-        generation; a derived incremental copy from the item key, the literal ``derived``
-        version basis and the content digest. A raw incremental copy mixes its version
-        into the derivation and the version is not part of the preserved row, so only the
-        recorder's name shape can be checked here; its identity is then proven remotely by
-        the header and recorded identities in ``_delete_remote``. Recomputing that form
-        would need a preserved version column (reported for planning, no migration added).
-        A name derived from another network or another generation is never this item's.
+        generation. A derived incremental copy derives from the item key, the literal
+        ``derived`` version basis and the content digest. A raw incremental copy mixes the
+        approved version into the derivation; the version recorded with the copy (issue
+        #486, migration 0014) makes that derivation exact too. Anything else is not this
+        item's name — a name derived from another network or another generation included —
+        and is refused without a delete request, never guessed away.
         """
         name = document["file_source"]
+        key = document["item_key"]
         generation = document["generation"]
-        if name == file_source(network, document["item_key"], generation):
+        digest = document["content_sha256"]
+        if name == file_source(network, key, generation):
             return
-        if name == file_source(
-            network, f"{document['item_key']}:derived:{document['content_sha256']}", generation
-        ):
+        if name == file_source(network, f"{key}:derived:{digest}", generation):
             return
-        if not name.startswith(ITEM_PREFIX) or not name.endswith(f"-g{generation}"):
-            raise LightRAGError("the recorded file_source is not derived from this network's cleanup item")
+        version = document["naming_version"]
+        if version is not None and name == file_source(network, f"{key}:{version}:{digest}", generation):
+            return
+        raise LightRAGError("the recorded file_source is not derived from this network's cleanup item")
 
     def _check_cleanup_claimant(self, network, document):
         """Refuse a pending copy whose remote identity a live network's record still claims.

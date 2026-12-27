@@ -55,14 +55,24 @@ def seed_remote_copy(fake, file_source):
 
 
 def seed_document(
-    conn, build_id, network_id, generation, item_key, *, file_source, track=None, doc=None, attempt=None
+    conn,
+    build_id,
+    network_id,
+    generation,
+    item_key,
+    *,
+    file_source,
+    track=None,
+    doc=None,
+    attempt=None,
+    naming_version=None,
 ):
     """One undeleted recorded index copy of ``network_id`` in one existing build."""
     conn.execute(
         "INSERT INTO public.network_index_document (build_id, network_id, generation, item_key, "
         "kind, library_id, source_id, path, content_sha256, file_source, track_id, document_id, "
-        "status, incremental_attempt) VALUES (%s, %s, %s, %s, 'raw', 'seed-library', %s, "
-        "'notes/seed.md', %s, %s, %s, %s, 'processed', %s::jsonb)",
+        "status, incremental_attempt, naming_version) VALUES (%s, %s, %s, %s, 'raw', "
+        "'seed-library', %s, 'notes/seed.md', %s, %s, %s, %s, 'processed', %s::jsonb, %s)",
         (
             build_id,
             network_id,
@@ -74,6 +84,7 @@ def seed_document(
             track,
             doc,
             None if attempt is None else json.dumps(attempt),
+            naming_version,
         ),
     )
 
@@ -92,7 +103,7 @@ def test_cleanup_deletes_only_proven_copies_and_keeps_everything_else(world, net
     recorded remote identity is refused without any delete request and keeps its failure
     reason. The surviving network sharing the library keeps its own copy, and a network
     recreated under the same name is unaffected."""
-    assert network_db.migrate()[-1] == "0013_network_delete_cleanup"
+    assert network_db.migrate()[-1] == "0014_network_index_naming_version"
     service = NetworkService(network_db.runtime_dsn, world.client.app.state.libraries)
     doomed = service.create_network("cleanup-run-net")
     kept = service.create_network("cleanup-kept-net")
@@ -100,9 +111,9 @@ def test_cleanup_deletes_only_proven_copies_and_keeps_everything_else(world, net
     service.select_library(doomed["id"], library_id)
     service.select_library(kept["id"], library_id)
 
-    deletable = "stellatopia-item-deletable0000000000000000-g1"
-    unknown = "stellatopia-item-unknown00000000000000000-g1"
-    kept_source = "stellatopia-item-keptdoc000000000000000000-g1"
+    deletable = file_source(doomed["id"], "raw:deletable", 1)
+    unknown = file_source(doomed["id"], "raw:unknown", 1)
+    kept_source = file_source(kept["id"], "raw:kept-copy", 1)
     track, doc_id = seed_remote_copy(fake_lightrag, deletable)
     seed_remote_copy(fake_lightrag, unknown)
     kept_track, kept_doc = seed_remote_copy(fake_lightrag, kept_source)
@@ -187,13 +198,13 @@ def test_cleanup_deletes_only_proven_copies_and_keeps_everything_else(world, net
 def test_cleanup_failure_is_recorded_and_the_retry_after_a_restart_succeeds(world, network_db, fake_lightrag):  # noqa: F811
     """A busy remote records the failure instead of claiming success; after the remote
     recovers, a restarted service retries and deletes the one remaining copy."""
-    assert network_db.migrate()[-1] == "0013_network_delete_cleanup"
+    assert network_db.migrate()[-1] == "0014_network_index_naming_version"
     service = NetworkService(network_db.runtime_dsn, world.client.app.state.libraries)
     doomed = service.create_network("cleanup-retry-net")
     library_id = world.libraries["a"]["id"]
     service.select_library(doomed["id"], library_id)
 
-    name = "stellatopia-item-retrycopy00000000000000000-g1"
+    name = file_source(doomed["id"], "raw:retry", 1)
     track, doc_id = seed_remote_copy(fake_lightrag, name)
     build = uuid4()
     with network_db.admin_connect() as conn:
@@ -237,7 +248,7 @@ def test_a_copy_a_live_network_still_records_is_refused_without_a_delete(world, 
     """When a surviving network's recorded index document claims the same remote identity,
     the pending copy is refused: attribution is unclear, so no delete request is sent and
     the surviving network stays searchable."""
-    assert network_db.migrate()[-1] == "0013_network_delete_cleanup"
+    assert network_db.migrate()[-1] == "0014_network_index_naming_version"
     service = NetworkService(network_db.runtime_dsn, world.client.app.state.libraries)
     doomed = service.create_network("cleanup-claimed-net")
     kept = service.create_network("cleanup-holder-net")
@@ -245,7 +256,7 @@ def test_a_copy_a_live_network_still_records_is_refused_without_a_delete(world, 
     service.select_library(doomed["id"], library_id)
     service.select_library(kept["id"], library_id)
 
-    name = "stellatopia-item-claimed000000000000000000-g1"
+    name = file_source(doomed["id"], "raw:claimed", 1)
     track, doc_id = seed_remote_copy(fake_lightrag, name)
     build = uuid4()
     with network_db.admin_connect() as conn:
@@ -269,7 +280,7 @@ def test_a_copy_a_live_network_still_records_is_refused_without_a_delete(world, 
             kept["id"],
             1,
             "raw:holder",
-            file_source="stellatopia-item-holderdoc00000000000000000-g1",
+            file_source=file_source(kept["id"], "raw:holder", 1),
             track=track,
             doc=doc_id,
         )
@@ -308,11 +319,12 @@ def count_remote_deletes(fake):
     return counter
 
 
-def seed_network_and_copy(database, storage, fake, name, *, item_key="raw:seed", generation=1):
-    """One network whose build holds one undeleted recorded copy of ``name``."""
+def seed_network_and_copy(database, storage, fake, *, item_key="raw:seed", generation=1):
+    """One network whose build holds one undeleted recorded copy of its own item."""
     service = NetworkService(database.runtime_dsn, storage.client.app.state.libraries)
     doomed = service.create_network(f"cleanup-{uuid4().hex[:8]}")
     service.select_library(doomed["id"], storage.libraries["a"]["id"])
+    name = file_source(doomed["id"], item_key, generation)
     track, doc_id = seed_remote_copy(fake, name)
     build = uuid4()
     with database.admin_connect() as conn:
@@ -334,17 +346,22 @@ def seed_network_and_copy(database, storage, fake, name, *, item_key="raw:seed",
     return service, doomed, track, doc_id
 
 
-def test_incremental_named_copies_delete_but_foreign_names_are_refused(world, network_db, fake_lightrag):  # noqa: F811
-    """A copy whose flat name is the incremental derivation of this network's own item key
-    and content digest still gets its delete request. A name derived from another network
-    and another generation is refused: it is not bound to this cleanup item."""
-    assert network_db.migrate()[-1] == "0013_network_delete_cleanup"
+def test_incremental_named_copies_delete_but_same_generation_foreign_names_are_refused(
+    world,  # noqa: F811 - pytest fixtures
+    network_db,  # noqa: F811 - pytest fixtures
+    fake_lightrag,  # noqa: F811 - pytest fixtures
+):
+    """A copy whose flat name is the exact incremental derivation of this network's own
+    item key, version basis and content digest still gets its delete request. A name that
+    differs only in the network UUID — same generation, same key, same digest, remote
+    identity fully matching, no live conflict — is refused: it is not this item's."""
+    assert network_db.migrate()[-1] == "0014_network_index_naming_version"
     service = NetworkService(network_db.runtime_dsn, world.client.app.state.libraries)
     doomed = service.create_network("cleanup-binding-net")
     service.select_library(doomed["id"], world.libraries["a"]["id"])
 
-    shifted = file_source(doomed["id"], f"raw:seed:7:{SHA}", 1)
-    foreign = file_source(uuid4(), "raw:foreign", 2)
+    shifted = file_source(doomed["id"], f"raw:shifted:7:{SHA}", 1)
+    foreign = file_source(uuid4(), f"raw:shifted:7:{SHA}", 1)
     shifted_track, shifted_doc = seed_remote_copy(fake_lightrag, shifted)
     foreign_track, foreign_doc = seed_remote_copy(fake_lightrag, foreign)
     build = uuid4()
@@ -363,6 +380,7 @@ def test_incremental_named_copies_delete_but_foreign_names_are_refused(world, ne
             file_source=shifted,
             track=shifted_track,
             doc=shifted_doc,
+            naming_version=7,
         )
         seed_document(
             conn,
@@ -373,21 +391,25 @@ def test_incremental_named_copies_delete_but_foreign_names_are_refused(world, ne
             file_source=foreign,
             track=foreign_track,
             doc=foreign_doc,
+            naming_version=7,
         )
     assert service.delete_network(doomed["id"]) == {"network_id": doomed["id"], "deleted": True}
 
     index = make_index(network_db, world, fake_lightrag)
+    counter = count_remote_deletes(fake_lightrag)
     result = index.cleanup_deleted_network(doomed["id"])
     by_key = {item["item_key"]: item for item in result["items"]}
-    # The incrementally named copy of this item is proven and deleted.
+    # The exactly derived copy of this item is proven and deleted.
     assert by_key["raw:shifted"]["status"] == "deleted"
+    assert counter["deletes"] == 1
     assert fake_lightrag.deleted == [shifted_doc]
-    # The foreign name is not bound to this item: refused, no delete request, still remote.
+    # Only the network UUID differs: still refused, zero requests, still remote.
     assert by_key["raw:foreign"]["status"] == "failed"
     assert "not derived" in by_key["raw:foreign"]["error"]
     assert foreign_doc in fake_lightrag.docs
     remaining = dict(cleanup_rows(network_db, doomed["id"]))
     assert set(remaining) == {"raw:foreign"}
+    assert counter["deletes"] == 1
 
 
 def test_an_acknowledged_deletion_is_remembered_and_the_retry_finalizes_without_repeating(
@@ -399,9 +421,8 @@ def test_an_acknowledged_deletion_is_remembered_and_the_retry_finalizes_without_
     recorded failure, and the acknowledgement is persisted on the pending row itself. A
     restarted retry verifies the remote is clean and finalizes the row without issuing a
     second delete request."""
-    assert network_db.migrate()[-1] == "0013_network_delete_cleanup"
-    name = "stellatopia-item-ackcopy00000000000000000-g1"
-    service, doomed, track, doc_id = seed_network_and_copy(network_db, world, fake_lightrag, name)
+    assert network_db.migrate()[-1] == "0014_network_index_naming_version"
+    service, doomed, track, doc_id = seed_network_and_copy(network_db, world, fake_lightrag)
     assert service.delete_network(doomed["id"]) == {"network_id": doomed["id"], "deleted": True}
 
     # The remote acknowledges the deletion but keeps listing the document: the poll times out.
@@ -451,14 +472,14 @@ def test_delete_network_runs_the_cleanup_once_after_the_commit(world, network_db
     """The service entry deletes the network and then runs its recorded cleanup once. A
     refused delete is rolled back and issues no remote request at all; a failed cleanup
     never revives the deleted network, and its items stay listed for the retry."""
-    assert network_db.migrate()[-1] == "0013_network_delete_cleanup"
+    assert network_db.migrate()[-1] == "0014_network_index_naming_version"
     service = NetworkService(network_db.runtime_dsn, world.client.app.state.libraries)
     doomed = service.create_network("cleanup-entry-net")
     library_id = world.libraries["a"]["id"]
     service.select_library(doomed["id"], library_id)
 
-    clean = "stellatopia-item-entryclean000000000000000-g1"
-    busy = "stellatopia-item-entrybusy0000000000000000-g1"
+    clean = file_source(doomed["id"], "raw:entry-clean", 1)
+    busy = file_source(doomed["id"], "raw:entry-busy", 1)
     clean_track, clean_doc = seed_remote_copy(fake_lightrag, clean)
     busy_track, busy_doc = seed_remote_copy(fake_lightrag, busy)
     build = uuid4()
@@ -554,3 +575,52 @@ def test_delete_network_runs_the_cleanup_once_after_the_commit(world, network_db
     with pytest.raises(NetworkError) as still_gone:
         service.get_network(doomed["id"])
     assert still_gone.value.reason == "network-not-found"
+
+
+def test_a_genuine_incremental_copy_is_deleted_and_its_version_basis_is_preserved(
+    world,  # noqa: F811 - pytest fixtures
+    network_db,  # noqa: F811 - pytest fixtures
+    fake_lightrag,  # noqa: F811 - pytest fixtures
+):
+    """A raw copy created by the real incremental flow is named from the approved version
+    basis; that version is recorded with the copy, the deleting transaction keeps it on
+    the pending row, and the cleanup recomputes the name exactly and deletes it."""
+    assert network_db.migrate()[-1] == "0014_network_index_naming_version"
+    service = NetworkService(network_db.runtime_dsn, world.client.app.state.libraries)
+    doomed = service.create_network("cleanup-genuine-net")
+    library_id = world.libraries["a"]["id"]
+    service.select_library(doomed["id"], library_id)
+    source = world.sources["a"]["shared-notes.md"]
+    mapping = next(
+        m
+        for m in service.list_mappings(doomed["id"], library_id=library_id, status="approved")
+        if m["source_id"] == source["id"]
+    )
+
+    index = make_index(network_db, world, fake_lightrag)
+    published = index.index_source(doomed["id"], library_id, source["id"], mapping)
+    assert published["status"] == "processed"
+    name = published["file_source"]
+    assert name == file_source(
+        doomed["id"],
+        f"raw:{library_id}:{source['id']}:{mapping['version']}:{mapping['content_sha256']}",
+        published["generation"],
+    )
+    with network_db.admin_connect() as conn:
+        recorded = conn.execute(
+            "SELECT naming_version FROM public.network_index_document WHERE network_id = %s::uuid",
+            (doomed["id"],),
+        ).fetchone()
+    assert recorded[0] == mapping["version"]
+
+    assert service.delete_network(doomed["id"]) == {"network_id": doomed["id"], "deleted": True}
+    pending = index.pending_cleanup(doomed["id"])
+    assert [(row["item_key"], row["naming_version"]) for row in pending] == [
+        (published["item_key"], mapping["version"])
+    ]
+
+    result = index.cleanup_deleted_network(doomed["id"])
+    assert [item["status"] for item in result["items"]] == ["deleted"]
+    assert fake_lightrag.deleted == ["doc-" + hashlib.md5(name.encode()).hexdigest()]
+    assert cleanup_rows(network_db, doomed["id"]) == []
+    assert index.pending_cleanup(doomed["id"]) == []

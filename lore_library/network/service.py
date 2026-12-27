@@ -359,10 +359,10 @@ class NetworkService:
                 INSERT INTO public.network_index_cleanup
                     (network_id, generation, build_id, item_key, kind, library_id, source_id,
                      path, content_sha256, file_source, track_id, document_id, status, error,
-                     cleanup_error, incremental_attempt, recorded_at)
+                     cleanup_error, incremental_attempt, naming_version, recorded_at)
                 SELECT network_id, generation, build_id, item_key, kind, library_id, source_id,
                        path, content_sha256, file_source, track_id, document_id, status, error,
-                       cleanup_error, incremental_attempt, recorded_at
+                       cleanup_error, incremental_attempt, naming_version, recorded_at
                 FROM public.network_index_document
                 WHERE network_id = %s AND (deleted_at IS NULL OR cleanup_error IS NOT NULL)
                 ON CONFLICT (network_id, generation, item_key) DO NOTHING

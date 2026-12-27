@@ -300,6 +300,7 @@ def test_selecting_two_libraries_maps_existing_sources_once_and_scopes_same_name
         "0009_incremental_submission",
         "0011_reinstated_admission",
         "0013_network_delete_cleanup",
+        "0014_network_index_naming_version",
     ]
     service = world.service(network_db)
     network = service.create_network("synthetic-net")
@@ -427,6 +428,7 @@ def test_mapping_survives_restart_and_new_sources_stay_pending(world, network_db
         "0009_incremental_submission",
         "0011_reinstated_admission",
         "0013_network_delete_cleanup",
+        "0014_network_index_naming_version",
     ]
     service = world.service(network_db)
     network = service.create_network("restart-net")
@@ -527,6 +529,7 @@ def test_invalid_and_archived_libraries_are_refused_and_expired_sources_are_excl
         "0009_incremental_submission",
         "0011_reinstated_admission",
         "0013_network_delete_cleanup",
+        "0014_network_index_naming_version",
     ]
     service = world.service(network_db)
     network = service.create_network("boundary-net")
@@ -607,6 +610,7 @@ def test_network_migration_is_isolated_from_phase_one_storage_and_startup(networ
         "0009_incremental_submission",
         "0011_reinstated_admission",
         "0013_network_delete_cleanup",
+        "0014_network_index_naming_version",
     ]
     assert migrate.applied(network_db.admin_dsn) == phase_versions
     assert network_migrate.apply(network_db.admin_dsn) == []
@@ -636,6 +640,7 @@ def test_network_migration_is_isolated_from_phase_one_storage_and_startup(networ
         "0009_incremental_submission",
         "0011_reinstated_admission",
         "0013_network_delete_cleanup",
+        "0014_network_index_naming_version",
     ]
     assert {
         "network",
@@ -755,6 +760,7 @@ def test_upgrade_from_existing_network_schema_keeps_data_and_has_no_default(worl
         "0009_incremental_submission",
         "0011_reinstated_admission",
         "0013_network_delete_cleanup",
+        "0014_network_index_naming_version",
     ]
     assert network_migrate.apply(network_db.admin_dsn) == []
     with network_db.admin_connect() as conn:
@@ -835,6 +841,7 @@ def test_source_pending_marker_migration_upgrades_default_upload_schema(world, n
         "0009_incremental_submission",
         "0011_reinstated_admission",
         "0013_network_delete_cleanup",
+        "0014_network_index_naming_version",
     ]
     assert network_migrate.apply(network_db.admin_dsn) == []
     service = world.service(network_db)
@@ -862,6 +869,7 @@ def test_default_upload_library_is_one_by_stable_id_across_restarts_renames_and_
         "0009_incremental_submission",
         "0011_reinstated_admission",
         "0013_network_delete_cleanup",
+        "0014_network_index_naming_version",
     ]
     service = world.service(network_db)
     first_net = service.create_network("default-net-a")
@@ -944,6 +952,7 @@ def test_concurrent_default_registration_leaves_exactly_one_library(world, netwo
         "0009_incremental_submission",
         "0011_reinstated_admission",
         "0013_network_delete_cleanup",
+        "0014_network_index_naming_version",
     ]
     service = world.service(network_db)
     network = service.create_network("race-net")
@@ -1006,6 +1015,7 @@ def test_first_upload_creates_one_ordinary_library_and_reuses_it(world, network_
         "0009_incremental_submission",
         "0011_reinstated_admission",
         "0013_network_delete_cleanup",
+        "0014_network_index_naming_version",
     ]
     service = world.service(network_db)
     network = service.create_network("upload-net")
@@ -1081,6 +1091,7 @@ def test_browsing_selection_and_invalid_requests_do_not_create_a_library(world, 
         "0009_incremental_submission",
         "0011_reinstated_admission",
         "0013_network_delete_cleanup",
+        "0014_network_index_naming_version",
     ]
     service = world.service(network_db)
     network = service.create_network("no-create-net")
@@ -1144,6 +1155,7 @@ def test_concurrent_first_uploads_create_and_reuse_one_library(world, network_db
         "0009_incremental_submission",
         "0011_reinstated_admission",
         "0013_network_delete_cleanup",
+        "0014_network_index_naming_version",
     ]
     service = world.service(network_db)
     network = service.create_network("concurrent-upload-net")
@@ -1190,6 +1202,7 @@ def test_archived_default_upload_library_is_refused_and_restored_by_same_id(worl
         "0009_incremental_submission",
         "0011_reinstated_admission",
         "0013_network_delete_cleanup",
+        "0014_network_index_naming_version",
     ]
     service = world.service(network_db)
     network = service.create_network("archive-upload-net")
@@ -1229,6 +1242,7 @@ def test_a_stale_default_binding_is_refused_without_creating_or_redirecting(worl
         "0009_incremental_submission",
         "0011_reinstated_admission",
         "0013_network_delete_cleanup",
+        "0014_network_index_naming_version",
     ]
     service = world.service(network_db)
     network = service.create_network("stale-upload-net")
@@ -1260,6 +1274,7 @@ def test_failed_registration_names_the_created_library_and_records_no_default(wo
         "0009_incremental_submission",
         "0011_reinstated_admission",
         "0013_network_delete_cleanup",
+        "0014_network_index_naming_version",
     ]
     service = world.service(network_db)
     network = service.create_network("failed-registration-net")
@@ -1311,6 +1326,7 @@ def test_removing_own_default_upload_library_is_refused_with_zero_changes(world,
         "0009_incremental_submission",
         "0011_reinstated_admission",
         "0013_network_delete_cleanup",
+        "0014_network_index_naming_version",
     ]
     service = world.service(network_db)
     network_a = service.create_network("default-refuse-a")
@@ -1445,6 +1461,7 @@ def test_removing_one_library_membership_clears_only_its_mapping(world, network_
         "0009_incremental_submission",
         "0011_reinstated_admission",
         "0013_network_delete_cleanup",
+        "0014_network_index_naming_version",
     ]
     service = world.service(network_db)
     network_a = service.create_network("unlink-net-a")
@@ -1532,6 +1549,7 @@ def test_remove_library_clears_only_this_network_mappings_and_keeps_default(worl
         "0009_incremental_submission",
         "0011_reinstated_admission",
         "0013_network_delete_cleanup",
+        "0014_network_index_naming_version",
     ]
     service = world.service(network_db)
     network_a = service.create_network("remove-net-a")
@@ -1701,6 +1719,7 @@ def test_removing_last_non_default_library_leaves_empty_network(world, network_d
         "0009_incremental_submission",
         "0011_reinstated_admission",
         "0013_network_delete_cleanup",
+        "0014_network_index_naming_version",
     ]
     service = world.service(network_db)
     network = service.create_network("last-library-net")
@@ -1759,6 +1778,7 @@ def test_removing_network_a_record_at_database_layer_clears_only_its_rows(world,
         "0009_incremental_submission",
         "0011_reinstated_admission",
         "0013_network_delete_cleanup",
+        "0014_network_index_naming_version",
     ]
     service = world.service(network_db)
     network_a = service.create_network("delete-record-net-a")
@@ -2103,6 +2123,7 @@ def test_deleting_an_empty_network_removes_it_durable_and_recreate_gets_new_id(w
         "0009_incremental_submission",
         "0011_reinstated_admission",
         "0013_network_delete_cleanup",
+        "0014_network_index_naming_version",
     ]
     service = world.service(network_db)
     network = service.create_network("empty-delete-net")
@@ -2155,6 +2176,7 @@ def test_deleting_a_building_network_is_refused_before_any_change(world, network
         "0009_incremental_submission",
         "0011_reinstated_admission",
         "0013_network_delete_cleanup",
+        "0014_network_index_naming_version",
     ]
     service = world.service(network_db)
     network = service.create_network("guarded-delete-net")
@@ -2212,6 +2234,7 @@ def test_deleting_a_linked_network_unlinks_libraries_and_releases_once(world, ne
         "0009_incremental_submission",
         "0011_reinstated_admission",
         "0013_network_delete_cleanup",
+        "0014_network_index_naming_version",
     ]
     service = attach_network(world, network_db)
     shared, solo = world.libraries["a"]["id"], world.libraries["b"]["id"]
@@ -2317,6 +2340,7 @@ def test_a_failing_library_rolls_the_whole_delete_back(world, network_db):
         "0009_incremental_submission",
         "0011_reinstated_admission",
         "0013_network_delete_cleanup",
+        "0014_network_index_naming_version",
     ]
     service = attach_network(world, network_db)
     doomed = service.create_network("rollback-delete-net")
@@ -2393,6 +2417,7 @@ def test_a_membership_added_during_the_delete_refuses_and_the_retry_settles_it(w
         "0009_incremental_submission",
         "0011_reinstated_admission",
         "0013_network_delete_cleanup",
+        "0014_network_index_naming_version",
     ]
     service = attach_network(world, network_db)
     shared, late = world.libraries["a"]["id"], world.libraries["b"]["id"]
@@ -2484,6 +2509,7 @@ def test_deleting_a_network_with_unclean_copies_records_the_pending_cleanup(worl
         "0009_incremental_submission",
         "0011_reinstated_admission",
         "0013_network_delete_cleanup",
+        "0014_network_index_naming_version",
     ]
     service = world.service(network_db)
     doomed = service.create_network("cleanup-record-net")
@@ -2683,6 +2709,7 @@ def test_deleting_is_refused_while_any_generation_is_still_running(world, networ
         "0009_incremental_submission",
         "0011_reinstated_admission",
         "0013_network_delete_cleanup",
+        "0014_network_index_naming_version",
     ]
     service = world.service(network_db)
     network = service.create_network("two-generation-delete-net")
@@ -2732,6 +2759,7 @@ def test_create_network_after_a_concurrent_delete_returns_a_live_network(world, 
         "0009_incremental_submission",
         "0011_reinstated_admission",
         "0013_network_delete_cleanup",
+        "0014_network_index_naming_version",
     ]
     service = world.service(network_db)
     name = "recreate-after-delete-net"
