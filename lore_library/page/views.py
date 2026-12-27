@@ -404,6 +404,7 @@ def library_page(
     )
     reads = _link("积压清单", f"{base}/backlog")
     reads += f"　{_link('关系', f'{base}/relations')}"
+    reads += f"　{_link('实体核对', f'{base}/entities')}"
     reads += f"　{_link('索引状态', f'{base}/index')}"
     actions = (
         '<section class="actions">\n'
@@ -1127,6 +1128,39 @@ RELATION_SECTIONS = (
     ("concept-relation", "概念关系"),
     ("source-supersedes", "来源取代"),
 )
+
+
+def entity_review_page(library_id, revision, pairs, lines):
+    base = f"/page/libraries/{escape(library_id)}"
+    parts = ["<h1>实体核对</h1>", _link("回到库", base)]
+    if not pairs:
+        parts.append("<p>没有可核对的有效配对。</p>")
+    for token, row in pairs:
+        status = {"same": "同一", "different": "不同", "pending": "待核"}[row["status"]]
+        origin = {"compile": "编译", "human": "人工"}[row["origin"]]
+        parts.append(f"<section><h2>{status} · {origin}</h2><p>{escape(row['reason'])}</p>")
+        for side in ("left", "right"):
+            hit = row[side][0]
+            source = hit["source"]
+            path, number = source["path"], hit["line"]
+            href = view_url(library_id, path, start=number, end=number)
+            parts.append(
+                f"<h3>{escape(hit['name'])}</h3><p>{_link(path, href)} · 版本 {escape(source['version'])} "
+                f"· 第 {escape(number)} 行 · 第 {escape(hit['column'])} 列起</p>"
+                f"<pre>{escape(lines[path, number])}</pre>"
+            )
+            for evidence in row[side]:
+                parts.append(f"<p>{escape(evidence['article'])} · 引文 {escape(evidence['citation'])}</p>")
+        parts.append(
+            f'<form method="post" action="{base}/entities">'
+            f'<input type="hidden" name="revision" value="{escape(revision)}">'
+            f'<input type="hidden" name="pair" value="{escape(token)}">'
+            '<button name="action" value="same">确认同一</button> '
+            '<button name="action" value="different">确认不同</button> '
+            '<button name="action" value="withdraw">撤销并转待核</button>'
+            "</form></section>"
+        )
+    return document("实体核对", "\n".join(parts))
 
 
 def relations_page(library_id, relations):

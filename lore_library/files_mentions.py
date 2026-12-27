@@ -214,7 +214,7 @@ def library_mentions(
     return _mentions(library, name, approved, {})
 
 
-def _mentions(library, name, approved, pending, *, incomplete=None):
+def _mentions(library, name, approved, pending, *, incomplete=None, current_sources=None):
     hits, failures, sources = [], [], {}
     pattern = _pattern(name) if name is not None else None
     with library.locked():
@@ -254,6 +254,8 @@ def _mentions(library, name, approved, pending, *, incomplete=None):
                 failures.append(Unlocated(path, error.reason))
                 continue
             sources[path] = ref, source
+            if current_sources is not None:
+                current_sources.add(ref)
             if pattern is not None:
                 for number, line in enumerate(split_lines(source.body), 1):
                     hits.extend(_hit(ref, number, line, m) for m in _matches(pattern, line))
