@@ -13,7 +13,7 @@ import jsonschema
 import pytest
 
 from files.files_tools import service
-from lore_library import frontmatter
+from lore_library import files_search, frontmatter
 from lore_library.files_search import split_query
 
 SEARCH = "/v1/libraries/{library_id}/search"
@@ -494,6 +494,118 @@ def test_raw_fallback_gives_the_lines_around_the_match_and_a_header_takes_twenty
     assert header["source_refs"][0]["start_line"] == 1
     assert header["source_refs"][0]["end_line"] == 20
     assert len(header["source_refs"][0]["text"].split("\n")) == 20
+
+
+def test_raw_scope_controls_words_hits_and_record(searched, monkeypatch):
+    client, library_id, library, fake, paths = searched
+    collection = f"raw-{library_id}"
+    query = "年假，星河密令？"
+    kept = paths[0]
+    line = offset_of(library, kept) + 1
+    hit = replay(collection, kept.removeprefix("raw/"), line, line, 1, body=LEAVE.splitlines()[0])
+    fake.results[collection, "年假"] = [hit]
+    allowed = {r["source_id"] for r in library.sources()}
+
+    def approval(wiki_id, source_id, version):
+        assert wiki_id == library_id and version > 0
+        return {"effective": source_id in allowed}
+
+    monkeypatch.setattr(files_search, "search_admission", lambda request: approval)
+    clean = search(client, library_id, query)
+    assert clean["queries"] == [query, "年假"]
+    assert clean["hits"][0]["source_refs"][0]["start_line"] == 1
+    assert clean["hits"][0]["source_refs"][0]["text"] == LEAVE.rstrip()
+
+    excluded = [
+        upload(client, library_id, f"{state}.md", f"星河密令 {state} private-copy\n")
+        for state in ("pending", "rejected", "revoked")
+    ]
+    broken = "raw/notes/broken-private.md"
+    write_article(library, broken, "---\ninvalid: [\n---\n星河密令\n")
+    excluded.extend([broken, "raw/notes/deleted-private.md"])
+    stale = [replay(collection, path.removeprefix("raw/"), 1, 1, 1, body="private-copy") for path in excluded]
+    fake.results[collection, "年假"] = [*stale, hit]
+    fake.searches.clear()
+    mixed = search(client, library_id, query, top_k=10)
+    record = json.loads(
+        (client.app.state.settings.runtime_dir / "runs" / f"search-{mixed['run_id']}.json").read_text()
+    )
+    raw = record["retrieval"]["libraries"][0]["raw"]
+    assert mixed["query"] == record["query"] == query
+    assert [word for name, word, _ in fake.searches if name == collection] == clean["queries"]
+    assert mixed["queries"] == record["queries"] == raw["queries"] == clean["queries"]
+    assert record["retrieval"]["warnings"] == []
+    assert raw["hits"] == 1
+    assert [h["document"]["filename"] for h in mixed["hits"]] == [kept]
+    # Uploads advance the library revision even when the admitted original stays the same.
+    expected = clean["hits"][0]["source_refs"][0]
+    assert mixed["hits"][0]["source_refs"] == [{**expected, "version": library.revision()}]
+    assert mixed["hits"][0]["snippet"] == LEAVE.splitlines()[0]
+    for forbidden in [*excluded, "private-copy"]:
+        assert forbidden not in json.dumps([mixed, record])
+
+
+def test_raw_damaged_and_deleted_paths_stay_out_of_warnings(searched, monkeypatch):
+    client, library_id, library, fake, paths = searched
+    collection = f"raw-{library_id}"
+    broken = "raw/notes/broken-private.md"
+    write_article(library, broken, "---\ninvalid: [\n---\n正文\n")
+    fake.results[collection, "正文"] = [
+        replay(collection, name, 1, 1, 1) for name in ("notes/broken-private.md", "notes/deleted.md")
+    ]
+    monkeypatch.setattr(files_search, "search_admission", lambda request: lambda *args: {"effective": False})
+    body = search(client, library_id, "正文")
+    assert body["hits"] == []
+    assert body_retrieval_warnings(client, body) == []
+
+
+def test_raw_same_name_is_scoped_to_each_library(searched, monkeypatch):
+    client, library_id, library, fake, paths = searched
+    other_id = client.post("/v1/libraries", json={"name": "other", "title": "另一库"}).json()["id"]
+    other_path = upload(client, other_id, "leave.md", "年假 private-copy\n")
+    assert other_path == paths[0]
+    for uid, snippet in [(library_id, "年假"), (other_id, "private-copy")]:
+        collection = f"raw-{uid}"
+        fake.results[collection, "年假"] = [
+            replay(collection, other_path.removeprefix("raw/"), 1, 1, 1, body=snippet)
+        ]
+
+    def approval(wiki_id, source_id, version):
+        return {"effective": wiki_id == library_id}
+
+    monkeypatch.setattr(files_search, "search_admission", lambda request: approval)
+    response = client.post("/v1/search", json={"query": "年假", "library_ids": [other_id, library_id]})
+    assert response.status_code == 200
+    assert [hit["library_id"] for hit in response.json()["hits"]] == [library_id]
+    assert "private-copy" not in response.text
+
+
+def test_raw_admission_failure_stops_search(searched, monkeypatch):
+    client, library_id, library, fake, paths = searched
+
+    def unavailable(*args):
+        raise RuntimeError("approval lookup failed")
+
+    monkeypatch.setattr(files_search, "search_admission", lambda request: unavailable)
+    response = client.post(SEARCH.format(library_id=library_id), json={"query": "年假？"})
+    assert response.status_code == 500
+    assert "approval lookup failed" not in response.text
+    assert not list(client.app.state.runtime_dir.glob("runs/search-*.json"))
+
+
+def test_raw_stale_snippet_at_an_admitted_path(searched, monkeypatch):
+    client, library_id, library, fake, paths = searched
+    collection = f"raw-{library_id}"
+    line = offset_of(library, paths[0]) + 1
+    fake.results[collection, "年假"] = [
+        replay(collection, paths[0].removeprefix("raw/"), line, line, 1, body="private-copy")
+    ]
+    monkeypatch.setattr(files_search, "search_admission", lambda request: lambda *args: {"effective": True})
+    body = search(client, library_id)
+    assert body["hits"][0]["source_refs"][0]["text"] == LEAVE.rstrip()
+    record = (client.app.state.runtime_dir / "runs" / f"search-{body['run_id']}.json").read_text()
+    assert "private-copy" not in json.dumps(body)
+    assert "private-copy" not in record
 
 
 def test_a_raw_file_that_cannot_be_read_is_skipped_with_a_warning(searched):

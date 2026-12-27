@@ -168,9 +168,9 @@ def split_query(query: str, corpus: str) -> list[str]:
     return [word for word, _ in kept[:3]]
 
 
-def _corpus(library: DiskLibrary, layer: str) -> str:
-    """The full text of every ``.md`` file of one layer in the work tree. A file that cannot be
-    read is skipped: one bad file does not sink the query (LL-188-5)."""
+def _corpus(library: DiskLibrary, layer: str, gate=None) -> str:
+    """Only admitted files may contribute words to a scoped raw search.
+    A file that cannot be read is skipped (LL-188-5)."""
     root = library.path / layer
     texts = []
     if root.is_dir():
@@ -178,8 +178,11 @@ def _corpus(library: DiskLibrary, layer: str) -> str:
             relative = path.relative_to(root)
             if any(part.startswith(".") for part in relative.parts[:-1]):
                 continue
+            filename = f"{layer}/{relative}"
+            if gate is not None and not gate(filename):
+                continue
             try:
-                texts.append(library.read_bytes(f"{layer}/{relative}").decode("utf-8"))
+                texts.append(library.read_bytes(filename).decode("utf-8"))
             except (LibraryError, OSError, UnicodeDecodeError):
                 continue
     return "\n".join(texts)
@@ -292,16 +295,16 @@ def _merge(columns, top_k):
     return merged
 
 
-def _layer_hits(call, query, collection, top_k, library, layer):
+def _layer_hits(call, query, collection, top_k, library, layer, gate=None):
     """The hits of one layer by the three steps, and the words actually searched."""
+    # Raw ranges come from the admitted source, so QMD need not read files to clamp its ranges.
+    root = library.path if layer == "wiki" else None
     found = [
-        hit
-        for hit in qmd_search(call, query, [collection], top_k, library.path)
-        if not _is_index(hit["filename"])
+        hit for hit in qmd_search(call, query, [collection], top_k, root) if not _is_index(hit["filename"])
     ]
     if found:
         return [{**hit, "original_rank": rank} for rank, hit in enumerate(found, start=1)], [query]
-    words = split_query(query, _corpus(library, layer))
+    words = split_query(query, _corpus(library, layer, gate))
     if not words:
         return [], [query]
     columns, queries = [], [query]
@@ -309,9 +312,7 @@ def _layer_hits(call, query, collection, top_k, library, layer):
         if word not in queries:
             queries.append(word)
         hits = [
-            hit
-            for hit in qmd_search(call, word, [collection], top_k, library.path)
-            if not _is_index(hit["filename"])
+            hit for hit in qmd_search(call, word, [collection], top_k, root) if not _is_index(hit["filename"])
         ]
         columns.append([{**hit, "original_rank": rank} for rank, hit in enumerate(hits, start=1)])
     return _merge(columns, top_k), queries
@@ -548,6 +549,8 @@ def _map_wiki_hit(
 
 def _map_raw_hit(hit, library, wiki_id, library_name, library_title, revision, records, warnings, gate):
     filename = f"raw/{hit['filename']}"
+    if gate is not None and not gate(filename):
+        return None
     try:
         source = library.read_source(filename)
     except (LibraryError, OSError, ValueError, SourceFileError):
@@ -556,8 +559,6 @@ def _map_raw_hit(hit, library, wiki_id, library_name, library_title, revision, r
     record = records.get(filename)
     if record is None:
         warnings.append(f"{filename}: 文件头读不了，跳过")
-        return None
-    if not gate(filename):
         return None
     total = len(split_lines(source.body))
     match_line = hit["match_line"]
@@ -590,6 +591,10 @@ def _map_raw_hit(hit, library, wiki_id, library_name, library_title, revision, r
     }
     if lines and lines[0].source_line is not None:
         excerpt["source_line"] = lines[0].source_line
+    # A stale index can still supply another version's text at an admitted path.
+    snippet = hit["snippet"]
+    if gate is not None and snippet not in source.body:
+        snippet = ""
     return {
         "layer": "raw",
         "original_rank": hit["original_rank"],
@@ -601,7 +606,7 @@ def _map_raw_hit(hit, library, wiki_id, library_name, library_title, revision, r
         "category": None,
         "updated": None,
         "needs_recompile": None,
-        "snippet": hit["snippet"],
+        "snippet": snippet,
         "filename": filename,
         "start_line": excerpt["file_line_start"],
         "end_line": lines[-1].file_line if lines else excerpt["file_line_start"],
@@ -735,7 +740,8 @@ def _search_built(
     raw_mapped, raw_queries = [], []
     if fallback:
         if ensure_current(call, home, library, "raw"):
-            raw_raw, raw_queries = _layer_hits(call, query, raw_name, top_k, library, "raw")
+            raw_gate = gate if admission is not None else None
+            raw_raw, raw_queries = _layer_hits(call, query, raw_name, top_k, library, "raw", raw_gate)
             for hit in raw_raw:
                 mapped = _map_raw_hit(
                     hit,
@@ -746,7 +752,7 @@ def _search_built(
                     revision,
                     records,
                     found["warnings"],
-                    gate,
+                    raw_gate,
                 )
                 if mapped is not None:
                     raw_mapped.append(mapped)
