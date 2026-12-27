@@ -10,37 +10,13 @@ from lore_library.clock import today
 from lore_library.files_decisions import PATH, _position
 from lore_library.files_mentions import SourceRef, _available, _hit, _pattern
 from lore_library.network.query_confirmation import plan_confirmation, position
+from lore_library.network.query_intent import parse_attribution
 
-# A joint question does not turn every name in a paragraph into a candidate.
-_FACTS = (("项目", "金额|款项|经费|资金|预算|投资额"), ("收入", "支出"))
-_IDENTITY = re.compile(
-    r"(?<!不)同(?:一家|一?(?:家|个)?(?:机构|公司|单位|组织|实体|对象|人|主体))|(?<!同)一家(?:机构|公司|单位)"
-)
-_NAMES = re.compile(r"^(?:请问)?([\w·-]{2,40}?)[与和跟、]([\w·-]{2,40}?)(?=是否|是不是|是同|为同)")
 _SENTENCE = re.compile(r"[^。！？；;!?]+[。！？；;!?]?")
 _SUBJECT = re.compile(
     r"[\w·-]{2,40}?(?=机构编号|编号|代码|登记号|注册号|[，,（(：:]|简称|承担|负责|参与|获得|"
     r"承接|开展|的?项目|的?金额|收入|支出|经费|预算|投资额|资金|款项)"
 )
-
-
-def _roles(question):
-    identity = _IDENTITY.search(question)
-    # A request to list the supporting quotes separately can accompany
-    # an explicit identity question.
-    if not identity and re.search("分别|各自|分列|不要合并", question):
-        return None
-    for left, right in _FACTS:
-        if (left in question and re.search(right, question)) or (left == "收入" and "收支" in question):
-            if identity or re.search(
-                "合并归属|归给|归于|归属|归到|总计|合计|汇总|收支|该机构|这家|其项目", question
-            ):
-                return left, right
-    # Explicit identity questions without fact labels need exactly two
-    # named occurrences. Never split a larger pool by retrieval rank.
-    if identity and re.search("是否|是不是|是同|为同|同一.+[吗么]", question):
-        return ()
-    return None
 
 
 def _occurrences(library, excerpt, version, names):
@@ -120,28 +96,10 @@ def _decisions(library, hits):
 
 
 def attribution(question, drafts, run_id):
-    # Bind names and facts to the same request. A separate output instruction
-    # must neither cancel that request nor introduce new fact roles.
-    question = re.sub(r"\s*([与和跟、])\s*", r"\1", question.strip())
-    main = re.split(
-        r"[。！？；;!?，,\s]\s*(?=(?:请)?(?:分别|各自|分列|列出|给出|说明|提供))", question, maxsplit=1
-    )[0]
-    roles = _roles(main)
-    if roles is not None:
-        question = main
-    elif main != question:
-        roles = _roles(question)
-    if roles is None:
+    intent = parse_attribution(question)
+    if intent is None:
         return None
-    names = ()
-    if not roles and (match := _NAMES.match(question)):
-        names = tuple(_pattern(name) for name in match.groups())
-    # Bind each fact independently before looking for direct evidence.
-    # A third subject cannot supply either of two explicitly named roles.
-    owners = []
-    for role in roles:
-        owner = re.search(rf"(?:^|[与和跟、，])(?:请问)?([^与和跟、，。？\s]{{2,40}})的(?:{role})", question)
-        owners.append(owner[1] if owner else None)
+    names = tuple(_pattern(name) for name in intent.names)
     left, right = [], []
     by_library = defaultdict(list)
     for number, draft in drafts.items():
@@ -156,19 +114,16 @@ def attribution(question, drafts, run_id):
                 for hit, sentence, line in _occurrences(library, excerpt, version, names):
                     if hit in visible:
                         continue
-                    if roles:
+                    if intent.facts:
                         facts = sentence[len(hit.name) :]
-                        a, b = (
-                            (owner is None or owner == hit.name) and re.search(role, facts)
-                            for role, owner in zip(roles, owners, strict=True)
-                        )
+                        a, b = (role.matches(hit.name, facts) for role in intent.facts)
                         if not (a or b):
                             continue
                         if a:
                             left.append(hit)
                         if b:
                             right.append(hit)
-                    elif not names and hit.name not in question:
+                    elif not names and hit.name not in intent.main:
                         continue
                     hits[hit] = line
                     visible[hit] = dict(
@@ -184,7 +139,7 @@ def attribution(question, drafts, run_id):
     decisions = {key: state for key, (state, _) in local.items()}
     if names and names[0] != names[1]:
         left, right = ([hit for hit in visible if name.fullmatch(hit.name)] for name in names)
-    elif not roles and len(visible) == 2:
+    elif not intent.facts and len(visible) == 2:
         a, b = visible
         left, right = [a], [b]
     # A direct statement needs no link. Keep other, unresolved alternatives

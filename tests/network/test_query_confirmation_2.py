@@ -18,6 +18,7 @@ from lore_library.files_mentions import Mention, SourceRef
 from lore_library.files_search import SearchOutcome
 from lore_library.knowledge.llm import ModelResponse
 from lore_library.library_disk import DiskLibrary
+from lore_library.network.query_intent import parse_attribution
 
 QUESTION = "项目和金额能否归给同一家机构？"
 LEFT = "星河院编号A7，项目：探月。"
@@ -330,6 +331,12 @@ def test_direct_statement_does_not_send_unresolved_alternative_to_model(ask):
     "question",
     [
         "星河院和远山社是否为同一家机构？请分别列出依据。",
+        "星河院和远山社是否为不同机构？",
+        "星河院 与 远山社 ， 是否为 不同机构 ？ 并请分别列出依据。",
+        "星河院 和 远山社 是否相同 ？ 请分列依据。",
+        "星河院 跟 远山社 是否不同？",
+        "星河院 ， 远山社 是否不同？",
+        "星河院 和 远山社 同一家机构吗？请分列依据。",
         "星河院的项目和远山社的金额能否归给同一家？请分别列出依据。",
         "星河院的项目和远山社的金额。能否归给同一家？",
     ],
@@ -352,6 +359,10 @@ def test_separate_evidence_still_requires_identity(ask, revoked, question):
     [
         "星河院的项目和远山社的金额是否属于同一家机构？",
         "星河院和远山社是否为同一家机构？请分别列出项目和金额。",
+        "星河院和远山社是否为同一家机构？并请分别列出项目和金额。",
+        "星河院 和 远山社 ， 是否为 不同机构 ？ 并请分别列出项目和金额。",
+        "星河院 与 远山社 是否相同 ？ 再说明项目和金额。",
+        "星河院 的 项目 与 远山社 的 金额 是否 属于 同一家机构 ？ 并请列出依据。",
         "星河院 与 远山社是否为同一家机构，请分列项目和金额。",
         "星河院和远山社是否为同一家机构 请分别列出项目和金额。",
         "星河院的项目 和 远山社的金额是否属于同一家机构？",
@@ -377,6 +388,10 @@ def test_each_requested_fact_stays_with_its_named_subject(ask, include_right, qu
     [
         "项目和金额这两个字段是否必须合并为一列？",
         "不同机构的项目和金额分别是什么？",
+        "不同机构 的 项目 和 金额 ， 分别 是什么 ？",
+        "不同机构的项目和金额有哪些？",
+        "两家机构的金额是否相同？",
+        "请分别列出 星河院 和 远山社 的收入和支出。",
         "不同公司的项目和金额请各自列出。",
     ],
 )
@@ -392,3 +407,24 @@ def test_named_subject_with_both_facts_cannot_replace_other_subject(ask):
     assert result["confirmation"]["status"] == "pending"
     assert result["confirmation"]["right"]["name"] == "远山社"
     assert result["model_calls"] == 0
+
+
+@pytest.mark.parametrize("predicate", ["是否为不同机构", "是否为同一家机构", "相同吗", "不同吗"])
+def test_shared_intent_binds_two_names_before_output_instructions(predicate):
+    question = f"星河院和远山社{predicate}"
+    intent = parse_attribution(question)
+    assert intent is not None and intent.names == ("星河院", "远山社")
+    assert not intent.facts
+    assert parse_attribution(f"星河院 和 远山社 ， {predicate} ？ 并请给出项目和金额。") == intent
+    assert parse_attribution(question + "？另附双方收支。") == intent
+
+
+def test_shared_intent_preserves_reversed_fact_owners():
+    intent = parse_attribution("远山社 的 金额 与 星河院 的 项目 是否 属于 同一家机构 ？ 另列收入与支出。")
+    project, amount = intent.facts
+    assert not intent.names
+    assert project.owner == "星河院" and amount.owner == "远山社"
+    assert project.matches("星河院", "项目：探月") and amount.matches("远山社", "金额十万元")
+    assert not project.matches("远山社", "项目：探月")
+    assert not amount.matches("云舟所", "金额九元")
+    assert parse_attribution("不同机构 的 金额 与 项目 分别 是什么？") is None
