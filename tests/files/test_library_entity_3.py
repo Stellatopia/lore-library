@@ -13,8 +13,8 @@ from test_wiki_generate import (
 )
 
 from lore_library.files_candidates import entity_candidates
-from lore_library.files_decisions import _judge
-from lore_library.files_mentions import Mention, SourceRef
+from lore_library.files_decisions import _judge, review_page_data, save_library_alias
+from lore_library.files_mentions import Mention, SourceRef, library_mentions
 from lore_library.knowledge.llm import ModelError
 from lore_library.library_git import LibraryError
 
@@ -263,3 +263,31 @@ def test_concurrent_review_cannot_be_overwritten(compiled):
     result = generate(client, library_id, "all").json()
     assert not result["published"] and result["failure_reason"] == "library-changed"
     assert library.revision() == before + 1 and library.read_bytes(PATH) == reviewed
+
+
+def test_saved_alias_survives_only_the_same_verified_pair(compiled):
+    library = prepare(compiled)
+    row = publish(compiled)
+    revision, [(token, _)], _ = review_page_data(library)
+    refs = {SourceRef(**row[side][0]["source"]) for side in ("left", "right")}
+    options = dict(authorize=lambda *_: True, approved=refs)
+    # The same article also cites two background sources. Partial approval must fail.
+    assert save_library_alias(library, revision, token, "京研", **options) == "stale"
+    assert library.revision() == revision
+    refs.update(hit.source for name in ("全职员工", "加班") for hit in library_mentions(library, name)[0])
+    assert save_library_alias(library, revision, token, "京研", **options) == "saved"
+    _, _, model, paths = compiled
+    plan = json.loads(model.replies["plan"])
+    plan["articles"][0]["action"] = "update"
+    model.replies["plan"] = json.dumps(plan)
+    assert publish(compiled) == dict(row, saved_aliases=["京研"])
+    revision, [(token, _)], _ = review_page_data(library)
+    raw = paths[-1]
+    data = library.read_bytes(raw)
+    library.apply({raw: None}, "ingest", "remove")
+    library.apply({raw: data}, "ingest", "readd")
+    before = library.revision(), library.read_bytes(PATH)
+    assert save_library_alias(library, revision, token, "京研", **options) == "stale"
+    assert before == (library.revision(), library.read_bytes(PATH))
+    updated = publish(compiled)
+    assert updated["status"] == "same" and "saved_aliases" not in updated
