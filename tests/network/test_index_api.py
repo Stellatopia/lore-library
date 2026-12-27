@@ -7,6 +7,7 @@ from uuid import uuid4
 
 import jsonschema
 import pytest
+from psycopg.types.json import Jsonb
 from test_rebuild import (
     fake_lightrag,  # noqa: F401
     incremental,  # noqa: F401
@@ -271,5 +272,39 @@ def test_replaced_remote_copy_keeps_the_source_unavailable(incremental, fake_lig
     assert remote_evidence(index, fake_lightrag, a, a, [doc["document_id"]]) == {kept[2]}
     state = read(files, a, library_id=lib, source_id=x[2])["source"]
     assert state["state"] == "failed" and not state["available"]
+    other = read(files, a, library_id=lib, source_id=kept[2])["source"]
+    assert other["state"] == "indexed" and other["available"]
+
+
+def test_pending_deletion_keeps_the_source_unavailable(incremental, fake_lightrag):
+    files, index, a, b, lib = incremental
+    x = submit_source(files, index, a, b, lib, "xdelay")
+    kept = submit_source(files, index, a, b, lib, "ykept")
+    index.index_source(*x)
+    index.index_source(*kept)
+    url = f"/v1/libraries/{lib}/sources/{x[2]}"
+    doc = expire_with_unconfirmed_cleanup(files, index, a, fake_lightrag, url, x[2])
+
+    # A deletion_started acknowledgement arrived but its confirmation timed out: the recorded
+    # attempt is deleting while the old copy is still visible on the remote.
+    index._mark_document(
+        doc["build_id"],
+        doc["item_key"],
+        incremental_attempt=Jsonb({"receipt": doc["track_id"], "deleting": doc["track_id"]}),
+    )
+    assert files.post(url + "/reinstate", json={}).status_code == 200
+    version = files.get(url).json()["version"]
+    files.app.state.network.retry_update(a, lib, x[2], version)
+    pending = read(files, a, library_id=lib, source_id=x[2])["source"]
+    assert pending["state"] == "failed" and not pending["available"]
+    other = read(files, a, library_id=lib, source_id=kept[2])["source"]
+    assert other["state"] == "indexed" and other["available"]
+
+    # The original deletion then finishes; neither the status nor a retry may report it.
+    del fake_lightrag.docs[doc["document_id"]]
+    assert remote_evidence(index, fake_lightrag, a, a, [doc["document_id"]]) == {kept[2]}
+    files.app.state.network.retry_update(a, lib, x[2], version)
+    finished = read(files, a, library_id=lib, source_id=x[2])["source"]
+    assert finished["state"] == "failed" and not finished["available"]
     other = read(files, a, library_id=lib, source_id=kept[2])["source"]
     assert other["state"] == "indexed" and other["available"]

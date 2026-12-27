@@ -396,19 +396,30 @@ class NetworkIndexService:
             if doc["status"] == "processed":
                 if doc["cleanup_error"]:
                     # The local checks alone cannot forgive a recorded cleanup failure: the
-                    # remote copy may be gone (an unacknowledged deletion) or replaced. Ask the
-                    # remote: only the one processed, identity-matching original copy allows
-                    # clearing the stale error; a pending deletion or a conflict keeps it.
-                    rows = self.lightrag.track_status(
-                        doc["track_id"], file_source=name, header=index_header(name)
+                    # remote copy may be gone (an unacknowledged deletion), replaced, or a
+                    # recorded deletion may still be unfinished. Honor the pending deletion
+                    # marker and ask the remote: only the one processed, identity-matching
+                    # original copy without an unfinished deletion allows clearing the stale
+                    # error; a pending deletion or a conflict keeps it.
+                    recorded = (
+                        conn.execute(
+                            "SELECT incremental_attempt FROM public.network_index_document "
+                            "WHERE build_id = %s AND item_key = %s",
+                            (build_id, key),
+                        ).fetchone()[0]
+                        or {}
                     )
-                    if len(rows) == 1 and rows[0]["status"] == TERMINAL_PROCESSED:
-                        with connect_database(self.conninfo) as conn, conn.transaction():
-                            conn.execute(
-                                "UPDATE public.network_index_document SET cleanup_error = NULL "
-                                "WHERE build_id = %s AND item_key = %s AND deleted_at IS NULL",
-                                (build_id, key),
-                            )
+                    if not recorded.get("deleting"):
+                        rows = self.lightrag.track_status(
+                            doc["track_id"], file_source=name, header=index_header(name)
+                        )
+                        if len(rows) == 1 and rows[0]["status"] == TERMINAL_PROCESSED:
+                            with connect_database(self.conninfo) as conn, conn.transaction():
+                                conn.execute(
+                                    "UPDATE public.network_index_document SET cleanup_error = NULL "
+                                    "WHERE build_id = %s AND item_key = %s AND deleted_at IS NULL",
+                                    (build_id, key),
+                                )
                 if item:
                     self._cleanup_other_versions(conn, doc)
                 return doc
