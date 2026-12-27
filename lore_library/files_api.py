@@ -45,7 +45,7 @@ from lore_library.library_git import LibraryError
 from lore_library.library_hub import HUB, STATUSES, TOPICS, LibraryHub
 from lore_library.pdf_extract import PDF_MAGIC, PdfRejected, extract_pdf
 from lore_library.problems import Problem
-from lore_library.source_view import page_around, read_lines
+from lore_library.source_view import page_around, page_number, read_lines, textless_pages_of
 from lore_library.sources import FORMATS, MAX_BYTES, check_text, count_lines, validate_name
 
 LIBRARY_CONTRACT = "library-and-sources.openapi.json"
@@ -970,24 +970,6 @@ def held_source(library, digest):
     return next((record for record in library.sources() if record["source_id"] == digest), None)
 
 
-def textless_pages_of(fields):
-    """The page numbers of ``textless_pages`` in a front matter; a malformed field or entry is
-    skipped rather than failing the read."""
-    value = fields.get("textless_pages", [])
-    if not isinstance(value, list):
-        return []
-    return sorted(page for item in value if (page := _page_number(item)) is not None)
-
-
-def _page_number(item):
-    if isinstance(item, bool):
-        return None
-    try:
-        return int(item)
-    except (TypeError, ValueError):
-        return None
-
-
 def source_body(library_id, record, versions, revision):
     """The source of one raw file in a response: what ``postgres`` says of one, and what ``files``
     says besides.
@@ -1033,7 +1015,7 @@ def source_body(library_id, record, versions, revision):
         superseded_by=fields.get("lore_superseded_by") or None,
     )
     if said["format"] == "pdf" and "page_count" in record["frontmatter"]:
-        count = _page_number(record["frontmatter"]["page_count"])
+        count = page_number(record["frontmatter"]["page_count"])
         if count is not None and count >= 1:
             said["page_count"] = count  # a PDF says the pages it has
         said["textless_pages"] = textless_pages_of(record["frontmatter"])  # the pages without text
