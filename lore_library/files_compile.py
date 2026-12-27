@@ -374,8 +374,15 @@ def _reading_error(library, readings, uncovered, records):
             or reading.content_sha256 != record["content_sha256"]
             or reading.version != versions.get(path, library.revision())
             or record["status"] not in ("current", "")
-            or library.record(reading.source_id) != record
         ):
+            return f"reading identity mismatch: {path}"
+        try:
+            current = library.record(reading.source_id)
+        except LibraryError as error:
+            if error.reason != "source-not-found":
+                raise
+            return f"source-not-found: {path}"
+        if current != record:
             return f"reading identity mismatch: {path}"
         end = 0
         for first, last in reading.ranges:
@@ -623,12 +630,13 @@ def _check_plan(
     if readings is not None and not errors:
         # Only identified clues need a disposition. Unmentioned lines need not be
         # classified, and a full-text plan keeps its original source-level contract.
-        for path, intervals in assigned.items():
+        for path, reading in readings.items():
             if path in not_covered or any(
                 path in item["sources"] and "ranges" not in item for item in plan["articles"]
             ):
                 continue
-            for line in sorted({clue.line for clue in readings[path].clues}):
+            intervals = assigned.get(path, ())
+            for line in sorted({clue.line for clue in reading.clues}):
                 if not any(first <= line <= last for first, last in intervals):
                     errors.append(
                         {"path": "not_covered", "code": "unassigned-clue", "detail": f"{path}: L{line}"}

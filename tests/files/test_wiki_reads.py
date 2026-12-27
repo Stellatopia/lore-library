@@ -472,6 +472,42 @@ def test_partial_deferral_cannot_hide_an_omitted_clue(planning):
 
 def test_deferring_only_the_identified_topics_needs_no_article(planning):
     plan = dict(articles=[], drop=[], not_covered=[dict(path=RAW3, start_line=1, end_line=2, reason="暂缓")])
+    plan["not_covered"].append(dict(path=RAW1, reason="保留既有文章"))
     assert files_compile._check_plan(plan, **planning) == []
     plan["not_covered"][0]["end_line"] = 1
     assert files_compile._check_plan(plan, **planning)[0]["code"] == "unassigned-clue"
+
+
+def test_deleted_source_invalidates_previous_reading(planning):
+    library = planning["library"]
+    (library.path / RAW3).unlink()
+    library.sync()
+    errors = files_compile._check_plan(_range_plan(), **planning)
+    assert errors[0]["code"] == "invalid-reading" and RAW3 in errors[0]["detail"]
+    with pytest.raises(ValueError, match=RAW3):
+        files_compile.plan_prompt("", "", **planning)
+
+
+def test_storage_failures_remain_visible(planning, monkeypatch):
+    def fail(source_id):
+        raise files_compile.LibraryError("invalid-source-file")
+
+    monkeypatch.setattr(planning["library"], "record", fail)
+    with pytest.raises(files_compile.LibraryError, match="invalid-source-file"):
+        files_compile._check_plan(_range_plan(), **planning)
+
+
+def test_omitted_existing_source_needs_a_disposition(planning):
+    plan = _range_plan()
+    article = plan["articles"][0]
+    article["sources"].remove(RAW1)
+    del article["ranges"][RAW1]
+    assert files_compile._check_plan(plan, **planning) == [
+        dict(path="not_covered", code="unassigned-clue", detail=f"{RAW1}: L3")
+    ]
+    plan["not_covered"].append(dict(path=RAW1, reason="已有文章保留"))
+    assert files_compile._check_plan(plan, **planning) == []
+    plan["not_covered"].pop()
+    article["sources"].append(RAW1)
+    del article["ranges"]
+    assert files_compile._check_plan(plan, **planning) == []
