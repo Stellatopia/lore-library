@@ -1248,9 +1248,10 @@ def _wiki_review_url(batch, network_id, selected_at, path=None):
     return f"{url}?{urlencode(query)}" if query else url
 
 
-def _wiki_progress(progress, names):
+def _wiki_progress(progress, names, published):
     states = {"pending": "待审", "approved": "全体已批准，等待发布", "rejected": "已拒绝"}
-    parts = [f"<p>未正式发布 · {states[progress['status']]}</p>", "<ul>"]
+    status = "已发布" if published else f"未正式发布 · {states[progress['status']]}"
+    parts = [f"<p>{status}</p>", "<ul>"]
     members = list(progress["selected_at"])
     refused = progress["rejected_by"]
     if refused and refused not in members:
@@ -1273,6 +1274,30 @@ def _article_version(item):
     return sha256(item["text"].encode()).hexdigest() if item["text"] is not None else item["base_sha256"]
 
 
+def _wiki_decision_forms(batch, progress, network_id):
+    if not network_id or batch.get("published") or progress["status"] == "rejected":
+        return ""
+    waiting = network_id in progress["waiting"]
+    if not waiting and progress["status"] != "approved":
+        return ""
+    action = escape(_wiki_review_url(batch, network_id, None))
+    selected = escape(progress["selected_at"][network_id])
+    form = (
+        f'<form method="post" action="{action}" class="form">'
+        f'<input type="hidden" name="selected_at" value="{selected}">'
+    )
+    label = "批准整批" if waiting else "重试整批发布"
+    approve = form + f'<button type="submit" name="decision" value="approve">{label}</button></form>'
+    if not waiting:
+        return approve
+    return (
+        approve
+        + form
+        + '<label>拒绝原因 <input name="reason" maxlength="1000" required></label>'
+        + '<button type="submit" name="decision" value="reject">拒绝整批</button></form>'
+    )
+
+
 def wiki_batch_section(review, network_id=None, release=None):
     batch, progress, names = review
     since = progress["selected_at"].get(network_id)
@@ -1280,7 +1305,7 @@ def wiki_batch_section(review, network_id=None, release=None):
     parts = [
         '<section class="wiki-batch">',
         f"<h3>{_link('Wiki 变更批次 ' + batch['change_id'], url)}</h3>",
-        _wiki_progress(progress, names),
+        _wiki_progress(progress, names, batch.get("published")),
         _wiki_release_states(batch, progress, names, release),
         f"<details><summary>变更清单（{len(batch['items'])} 篇）</summary><ul>",
     ]
@@ -1290,7 +1315,7 @@ def wiki_batch_section(review, network_id=None, release=None):
             f"<li>{_WIKI_ACTION[item['action']]} · {_link(item['path'], href)}"
             f" · 文章版本 <code>{escape(_article_version(item))}</code></li>"
         )
-    parts.append("</ul></details>")
+    parts.extend(("</ul></details>", _wiki_decision_forms(batch, progress, network_id)))
     return "".join(parts) + "</section>"
 
 
@@ -1336,18 +1361,16 @@ def _wiki_release_states(batch, progress, names, release):
                 text = states[entry["state"]]
             parts.append(f"<li>{escape(actions[entry['action']])} · {label}：{text}</li>")
         parts.append("</ul>")
-        parts.append(
-            "<form method='post' action='"
-            + escape(f"/page/networks/{member}/wiki-sync")
-            + "'>"
-            + "<input type='hidden' name='library_id' value='"
-            + escape(batch["library_id"])
-            + "'>"
-            + "<input type='hidden' name='change_id' value='"
-            + escape(batch["change_id"])
-            + "'>"
-            + "<button type='submit'>重试未完成的同步</button></form>"
-        )
+        if any(
+            entry["state"] in {"failed", "waiting", "waiting-removal", "pending", "missing"}
+            for entry in items
+        ):
+            parts.append(
+                f'<form method="post" action="/page/networks/{escape(member)}/wiki-sync">'
+                f'<input type="hidden" name="library_id" value="{escape(batch["library_id"])}">'
+                f'<input type="hidden" name="change_id" value="{escape(batch["change_id"])}">'
+                '<button type="submit">重试未完成的同步</button></form>'
+            )
         parts.append("</div>")
     return "".join(parts)
 
@@ -1389,7 +1412,7 @@ def wiki_review_page(review, network_id, item, release=None):
                     "返回整批", _wiki_review_url(batch, network_id, progress["selected_at"].get(network_id))
                 ),
                 f"<p>批次版本：{escape(batch['change_id'])} · {_WIKI_ACTION[item['action']]}</p>",
-                _wiki_progress(progress, names),
+                _wiki_progress(progress, names, batch.get("published")),
                 _wiki_release_states(batch, progress, names, release),
                 f"<h2>编译时的已发布版本</h2><code>{escape(item['base_sha256'] or '无')}</code>",
                 _wiki_article_snapshot(path, item["before"]),
@@ -2141,7 +2164,7 @@ def network_page(
             '<span id="network-rebuild-waiting" class="waiting"></span>\n'
             "</form>"
         )
-    batches = "".join(wiki_batch_section(review, network_id) for review in wiki_reviews)
+    batches = "".join(wiki_batch_section(review, network_id, release) for review, release in wiki_reviews)
     content = (
         f"<h1>知识网：{escape(network['name'])}</h1>\n"
         f'<p class="network-id">编号：{escape(network_id)}</p>\n'
