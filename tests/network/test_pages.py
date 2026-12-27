@@ -234,7 +234,7 @@ def publish_graph_from_docs(fake):
 
 
 def test_network_page_builds_selects_approves_rebuilds_and_a_new_client_reads_the_same(tmp_path, network_db):
-    assert network_db.migrate() == ["0001_network", "0002_network_index"]
+    assert network_db.migrate() == ["0001_network", "0002_network_index", "0010_network_wiki_file_sha256"]
     fake = FakeLightRAG().start()
     root, runtime = tmp_path / "libraries", tmp_path / "runtime"
     try:
@@ -398,7 +398,7 @@ def test_network_page_builds_selects_approves_rebuilds_and_a_new_client_reads_th
 
 
 def test_graph_page_limits_expands_links_back_and_distinguishes_the_states(tmp_path, network_db):
-    assert network_db.migrate() == ["0001_network", "0002_network_index"]
+    assert network_db.migrate() == ["0001_network", "0002_network_index", "0010_network_wiki_file_sha256"]
     fake = FakeLightRAG().start()
     root, runtime = tmp_path / "libraries", tmp_path / "runtime"
     try:
@@ -665,7 +665,7 @@ def test_graph_page_limits_expands_links_back_and_distinguishes_the_states(tmp_p
 
 
 def test_network_pages_refuse_bad_input_and_cross_origin_requests(tmp_path, network_db):
-    assert network_db.migrate() == ["0001_network", "0002_network_index"]
+    assert network_db.migrate() == ["0001_network", "0002_network_index", "0010_network_wiki_file_sha256"]
     fake = FakeLightRAG().start()
     root, runtime = tmp_path / "libraries", tmp_path / "runtime"
     try:
@@ -735,7 +735,7 @@ def test_network_pages_refuse_bad_input_and_cross_origin_requests(tmp_path, netw
 
 
 def test_graph_page_shows_entity_type_instead_of_a_repeated_node_name_label(tmp_path, network_db):
-    assert network_db.migrate() == ["0001_network", "0002_network_index"]
+    assert network_db.migrate() == ["0001_network", "0002_network_index", "0010_network_wiki_file_sha256"]
     fake = FakeLightRAG().start()
     root, runtime = tmp_path / "libraries", tmp_path / "runtime"
     try:
@@ -789,7 +789,7 @@ def test_graph_page_shows_entity_type_instead_of_a_repeated_node_name_label(tmp_
 
 
 def test_graph_page_joins_sep_text_and_keeps_sep_source_paths(tmp_path, network_db):
-    assert network_db.migrate() == ["0001_network", "0002_network_index"]
+    assert network_db.migrate() == ["0001_network", "0002_network_index", "0010_network_wiki_file_sha256"]
     fake = FakeLightRAG().start()
     root, runtime = tmp_path / "libraries", tmp_path / "runtime"
     try:
@@ -1341,7 +1341,7 @@ def test_graph_assembly_rejects_mixed_source_lists_with_any_bad_segment():
 
 
 def test_graph_page_real_response_hides_mixed_untrusted_segments_and_keeps_valid_ones(tmp_path, network_db):
-    assert network_db.migrate() == ["0001_network", "0002_network_index"]
+    assert network_db.migrate() == ["0001_network", "0002_network_index", "0010_network_wiki_file_sha256"]
     fake = FakeLightRAG().start()
     root, runtime = tmp_path / "libraries", tmp_path / "runtime"
     try:

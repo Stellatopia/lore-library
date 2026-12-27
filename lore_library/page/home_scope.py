@@ -16,6 +16,7 @@ from dataclasses import dataclass
 MENTION_END = ",，。？?！!：:；;、"
 BETWEEN = " \t\r\n,，、;；"
 BODY_LEAD = " \t\r\n,，。？?！!：:；;、"
+EFFORT_HOPS = {"minimal": 0, "low": 1, "medium": 2, "high": 3}
 
 
 class ScopeError(Exception):
@@ -258,3 +259,22 @@ def resolve_choice(value, libraries, networks):
     if not hits:
         raise ScopeError("scope-invalid", f"没有这个范围：{value}")
     return _selection(wanted, hits)
+
+
+def hops_for_effort(effort, max_hops):
+    """Retrieval hops for a Thinking Effort tier, capped by the validated service limit.
+
+    ``effort`` is ``None`` for the default ``Low``, or one of ``Minimal``, ``Low``,
+    ``Medium`` and ``High``; case and surrounding whitespace do not matter. ``max_hops``
+    is the already validated non-negative service limit. An unknown tier raises
+    ``ScopeError``; it is never treated as a higher tier.
+    """
+    if effort is None:
+        tier = "low"
+    elif isinstance(effort, str):
+        tier = effort.strip().casefold()
+    else:
+        tier = None
+    if tier not in EFFORT_HOPS:
+        raise ScopeError("effort-invalid", f"检索档位只能是 Minimal、Low、Medium、High：{effort!r}")
+    return min(EFFORT_HOPS[tier], max_hops)

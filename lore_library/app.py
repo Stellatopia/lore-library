@@ -131,6 +131,7 @@ def create_app(
     runtime_dir=None,
     max_upload_bytes=None,
     page_context_pages=None,
+    network_max_hops=None,
     connect=None,
     knowledge=None,
     libraries=None,
@@ -141,9 +142,10 @@ def create_app(
     """The application of one storage.
 
     ``storage``: None reads ``LORE_LIBRARY_STORAGE``; a test passes ``"files"`` or ``"postgres"``.
-    ``library_root``, ``runtime_dir`` and ``max_upload_bytes``: None reads ``LORE_LIBRARY_ROOT``,
-    ``LORE_LIBRARY_RUNTIME_DIR`` and ``LORE_LIBRARY_MAX_UPLOAD_BYTES``; a test passes temporary
-    directories and a limit (``files`` only).
+    ``library_root``, ``runtime_dir``, ``max_upload_bytes`` and ``network_max_hops``: None reads
+    ``LORE_LIBRARY_ROOT``, ``LORE_LIBRARY_RUNTIME_DIR``, ``LORE_LIBRARY_MAX_UPLOAD_BYTES`` and
+    ``LORE_LIBRARY_NETWORK_MAX_HOPS``; a test passes temporary directories and limits (``files``
+    only).
     ``knowledge``: None reads the runtime settings from the environment, False disables them.
     ``connect``: the connection factory of the repository (``postgres`` only).
     ``libraries``: what routes take an open library from (``files`` only); None makes one.
@@ -165,6 +167,7 @@ def create_app(
                 libraries=libraries,
                 max_upload_bytes=max_upload_bytes,
                 page_context_pages=page_context_pages,
+                network_max_hops=network_max_hops,
                 model=model,
                 hooks=hooks,
                 qmd=qmd,
