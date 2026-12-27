@@ -1,0 +1,141 @@
+"""#649: real personal files and HTTP, fixed QMD responses and answer."""
+
+from datetime import date
+from unittest.mock import Mock
+
+import pytest
+from network.test_scoped_alias_1 import ARTICLE, seed, selection
+
+from files.files_tools import service
+from files.test_files_search import SearchQmd, replay, search
+from lore_library.files_decisions import PATH, alias_matches, library_decisions, save_library_alias
+from lore_library.files_index import collection_names
+from lore_library.knowledge.llm import ModelResponse
+from lore_library.library_disk import raw_file
+
+HEADERS = {"Host": "localhost", "Sec-Fetch-Site": "same-origin"}
+
+
+@pytest.fixture
+def saved(tmp_path, monkeypatch):
+    fake, model = SearchQmd(), Mock()
+    model.complete.return_value = ModelResponse(
+        '{"status":"answered","answer":"北京研究院。[E1]","missing":null}', None, {"outcome": "ok"}
+    )
+    with service(monkeypatch, tmp_path, qmd=fake, model=model) as client:
+        key = client.post("/v1/libraries", json={"name": "selected"}).json()["id"]
+        library = client.app.state.libraries.get(key)
+        ref = seed(library, "北京", first="研究院")
+        for index, alias in [(0, "北京研究所"), (1, "另一个")]:
+            assert (
+                save_library_alias(
+                    library, *selection(library, index), alias, authorize=lambda *_: True, approved={ref}
+                )
+                == "saved"
+            )
+        yield client, key, library, ref, fake, model
+
+
+def test_alias_to_exact_line_and_answer(saved):
+    client, key, library, ref, fake, model = saved
+    path, data = raw_file("other.md", "同名的北京研究院不相关。".encode(), ingested=date(2026, 1, 1))
+    library.apply({path: data}, "upload", "other object")
+    before = library.revision()
+    _, raw = collection_names(key)
+    fake.results[raw, "北京研究院"] = [replay(raw, ref.path[4:], 1, 1, 1)]
+    (direct,) = search(client, key, "北京研究院")["hits"]
+    assert direct["source_refs"][0]["path"] == ref.path
+    question = "北京研究所在哪里？"
+    (hit,) = search(client, key, question)["hits"]
+    assert "本库别名" in hit["snippet"] and "北京研究院" in hit["snippet"]
+    (source,) = hit["source_refs"]
+    assert (source["path"], source["start_line"], source["end_line"]) == (ref.path, 2, 2)
+    assert source["text"].startswith("北京研究院") and "研究所" not in source["text"]
+    body = client.post(f"/v1/libraries/{key}/ask", json={"question": question}).json()
+    assert body["grounding_status"] == "grounded"
+    assert body["references"][0]["alias_match"] == source["alias_match"]
+    prompt = model.complete.call_args.args[0].prompt
+    assert "本库别名" in prompt and "北京研究院" in prompt and "不相关" not in prompt
+    fake.results[raw, question] = [replay(raw, path[4:], 1, 1, 1)]
+    mixed = search(client, key, question)["hits"]
+    assert [item["score"]["semantics"] for item in mixed] == ["alias", "bm25"]
+    assert [item["source_refs"][0]["path"] for item in mixed] == [ref.path, path]
+    assert len(search(client, key, question, top_k=1)["hits"]) == 1
+    assert library.revision() == before
+
+
+def test_wiki_and_alias_share_verified_evidence(saved):
+    client, key, library, ref, fake, model = saved
+    query = "北京研究所"
+    assert not alias_matches(library, query, approved=set())
+    assert alias_matches(library, query, approved={ref})
+    wiki, _ = collection_names(key)
+    fake.results[wiki, query] = [replay(wiki, ARTICLE.removeprefix("wiki/"), 1, 1, 1)]
+    result = search(client, key, query)
+    assert not result["fallback"]
+    assert [hit["layer"] for hit in result["hits"]] == ["wiki", "raw"]
+    body = client.post(f"/v1/libraries/{key}/ask", json={"question": query}).json()
+    (reference,) = body["references"]
+    assert reference["cited_by"] and "北京研究所" in reference["alias_match"]
+    assert model.complete.call_args.args[0].prompt.count("本库别名") == 1
+
+
+def test_manage_alias_independently(saved):
+    client, key, library, ref, fake, _ = saved
+    other = client.post("/v1/libraries", json={"name": "other"}).json()["id"]
+    sibling = client.app.state.libraries.get(other)
+    seed(sibling, "未选")
+    before = sibling.revision(), sibling.read_bytes(PATH)
+    url = f"/page/libraries/{key}/entities"
+    assert "北京研究所" in client.get(url, headers=HEADERS).text
+    revision, token = selection(library)
+    data = dict(
+        revision=revision, pair=token, action="rename_alias", alias="北京研究所", replacement="另一个"
+    )
+
+    def submit(status):
+        assert client.post(url, headers=HEADERS, data=data, follow_redirects=False).status_code == status
+
+    submit(412)
+    data["replacement"] = " "
+    submit(422)
+    data["replacement"] = "新称"
+    submit(303)
+    submit(412)
+    assert not search(client, key, "北京研究所")["hits"]
+    assert search(client, key, "新称")["hits"]
+    assert not search(client, other, "新称")["hits"]
+    revision, token = selection(library)
+    data.update(revision=revision, pair=token, action="remove_alias", alias="新称")
+    submit(303)
+    first, second = library_decisions(library)
+    assert first["status"] == "same" and "saved_aliases" not in first
+    assert second["saved_aliases"] == ["另一个"]
+    assert not search(client, key, "新称")["hits"]
+    answer = client.post(f"/v1/libraries/{key}/ask", json={"question": "新称"}).json()
+    assert answer["grounding_status"] == "insufficient_evidence" and answer["model_calls"] == 0
+    _, raw = collection_names(key)
+    fake.results[raw, "北京研究院"] = [replay(raw, ref.path[4:], 1, 1, 1)]
+    assert search(client, key, "北京研究院")["hits"][0]["source_refs"][0]["path"] == ref.path
+    assert before == (sibling.revision(), sibling.read_bytes(PATH))
+
+
+@pytest.mark.parametrize("change", ["delete", "replace", "readd"])
+def test_old_evidence_cannot_be_reused(saved, change):
+    client, key, library, ref, _, _ = saved
+    revision, token = selection(library)
+    assert search(client, key, "北京研究所")["hits"]
+    old = library.read_bytes(ref.path)
+    if change == "replace":
+        (library.path / ref.path).write_bytes(old.replace("记录".encode(), "修订".encode()))
+        library.sync()
+        assert library.read_source(ref.path).body.startswith("修订")
+    else:
+        library.apply({ref.path: None}, "delete", "deleted")
+        if change == "readd":
+            library.apply({ref.path: old}, "upload", "same bytes")
+    before = library.revision()
+    assert not search(client, key, "北京研究所")["hits"]
+    data = dict(revision=revision, pair=token, action="remove_alias", alias="北京研究所")
+    assert client.post(f"/page/libraries/{key}/entities", headers=HEADERS, data=data).status_code == 412
+    assert library.revision() == before

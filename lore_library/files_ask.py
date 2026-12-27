@@ -338,6 +338,8 @@ def _make_e(
     key = (library_id, excerpt["source_id"], excerpt["start_line"], excerpt["end_line"])
     if key in materials.dedupe:
         existing = materials.dedupe[key]
+        if "alias_match" in excerpt:
+            existing.excerpt["alias_match"] = excerpt["alias_match"]
         for cb in excerpt.get("cited_by", []):
             if cb not in existing.excerpt["cited_by"]:
                 existing.excerpt["cited_by"].append(cb)
@@ -645,6 +647,8 @@ def _render_e(edraft: EDraft, number: int | str, number_of, multi: bool) -> str:
     parts.append(f"文件：{excerpt['path']}")
     parts.append(f"编号：{excerpt['source_id']}")
     parts.append(_loc(excerpt))
+    if "alias_match" in excerpt:
+        parts.append(_neutral_markers(excerpt["alias_match"]))
     attrs = []
     if fields.get("lore_valid_from"):
         attrs.append(f"从 {fields['lore_valid_from']} 起")
@@ -1116,10 +1120,9 @@ def _ask_body(
         wiki_hits = [hit for hit in outcome.hits if hit["layer"] == "wiki"][:articles_limit]
         for hit in wiki_hits:
             _add_article(materials, library, library_id, name, title, hit, records, cache, revision)
-        if outcome.fallback:
-            raw_hits = [hit for hit in outcome.hits if hit["layer"] == "raw"][:RAW_HITS_MOST]
-            for hit in raw_hits:
-                _add_raw(materials, library, library_id, name, title, hit, raw_e_list)
+        raw_hits = [hit for hit in outcome.hits if hit["layer"] == "raw"][:RAW_HITS_MOST]
+        for hit in raw_hits:
+            _add_raw(materials, library, library_id, name, title, hit, raw_e_list)
 
     system, prompt, evidence, skipped, e_by_number, a_by_number = _lay_out(
         question, materials, raw_e_list, evidence_chars, len(pairs) > 1

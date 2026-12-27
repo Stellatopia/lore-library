@@ -23,6 +23,7 @@ from fastapi import APIRouter, Depends, Request
 from lore_library import frontmatter
 from lore_library.citations import CitationError, check_citation, parse_article, split_lines
 from lore_library.files_api import opened_library
+from lore_library.files_decisions import alias_matches
 from lore_library.frontmatter import FrontmatterError
 from lore_library.library_disk import DiskLibrary, valid_name
 from lore_library.library_git import LibraryError
@@ -540,13 +541,17 @@ def _map_raw_hit(hit, library, wiki_id, library_name, library_title, revision, r
         warnings.append(f"{filename}: 文件头读不了，跳过")
         return None
     total = len(split_lines(source.body))
-    match_line = hit["match_line"]
-    if match_line > source.line_offset and total:
-        body_line = min(match_line - source.line_offset, total)
-        start = max(1, body_line - RAW_CONTEXT_LINES)
-        end = min(total, body_line + RAW_CONTEXT_LINES)
+    if "alias_match" in hit:
+        start = end = hit["line"]
+        match_line = source.line_offset + start
     else:
-        start, end = 1, min(RAW_HEADER_LINES, total)
+        match_line = hit["match_line"]
+        if match_line > source.line_offset and total:
+            body_line = min(match_line - source.line_offset, total)
+            start = max(1, body_line - RAW_CONTEXT_LINES)
+            end = min(total, body_line + RAW_CONTEXT_LINES)
+        else:
+            start, end = 1, min(RAW_HEADER_LINES, total)
     if start > end:
         start, end = 1, 0
     lines = read_lines(source, start, end) if start <= end else []
@@ -572,6 +577,8 @@ def _map_raw_hit(hit, library, wiki_id, library_name, library_title, revision, r
         "content_sha256": hashlib.sha256(source.body.encode("utf-8")).hexdigest(),
         "cited_by": [],
     }
+    if "alias_match" in hit:
+        excerpt["alias_match"] = hit["alias_match"]
     if lines and lines[0].source_line is not None:
         excerpt["source_line"] = lines[0].source_line
     return {
@@ -594,6 +601,27 @@ def _map_raw_hit(hit, library, wiki_id, library_name, library_title, revision, r
         "source_count": 1,
         "source_refs": [excerpt],
     }
+
+
+def _alias_hits(library, query, top_k):
+    seen = set()
+    for alias, row in alias_matches(library, query):
+        for mention in row["left"] + row["right"]:
+            path, line = mention["source"]["path"], mention["line"]
+            if (path, line) in seen:
+                continue
+            seen.add((path, line))
+            reason = f"本库别名「{alias}」匹配原称「{mention['name']}」"
+            yield dict(
+                filename=path.removeprefix("raw/"),
+                line=line,
+                original_rank=len(seen),
+                score=1,
+                snippet=reason,
+                alias_match=reason,
+            )
+            if len(seen) == top_k:
+                return
 
 
 # -- the search of one library -----------------------------------------------------------------
@@ -663,16 +691,24 @@ def _search_built(
         for hit in wiki_hits
     ]
     fallback = not mapped_wiki or all(not hit["source_refs"] for hit in mapped_wiki)
-    raw_mapped, raw_queries = [], []
-    if fallback:
-        if ensure_current(call, home, library, "raw"):
-            raw_raw, raw_queries = _layer_hits(call, query, raw_name, top_k, library, "raw")
-            for hit in raw_raw:
-                mapped = _map_raw_hit(
-                    hit, library, wiki_id, library_name, library_title, revision, records, found["warnings"]
-                )
-                if mapped is not None:
-                    raw_mapped.append(mapped)
+    raw_hits, raw_queries = [], []
+    if fallback and ensure_current(call, home, library, "raw"):
+        raw_hits, raw_queries = _layer_hits(call, query, raw_name, top_k, library, "raw")
+    raw_mapped = []
+    with library.locked():
+        try:
+            aliases = list(_alias_hits(library, query, top_k))
+        except LibraryError:
+            found["warnings"].append("无法核对本库别名，已跳过别名匹配")
+            aliases = []
+        for hit in aliases + raw_hits:
+            mapped = _map_raw_hit(
+                hit, library, wiki_id, library_name, library_title, revision, records, found["warnings"]
+            )
+            if mapped is not None:
+                raw_mapped.append(mapped)
+                if len(raw_mapped) == top_k:
+                    break
     queries = list(wiki_queries)
     for word in raw_queries:
         if word not in queries:
@@ -683,8 +719,11 @@ def _search_built(
         "verified_refs": found["verified_refs"],
     }
     library_entry = {"library_id": wiki_id, "wiki": wiki_entry}
+    alias_count = sum("alias_match" in hit["source_refs"][0] for hit in raw_mapped)
+    if alias_count:
+        library_entry["alias_hits"] = alias_count
     if fallback and raw_queries:
-        library_entry["raw"] = {"queries": raw_queries, "hits": len(raw_mapped)}
+        library_entry["raw"] = {"queries": raw_queries, "hits": len(raw_mapped) - alias_count}
     retrieval = {
         "libraries": [library_entry],
         "rejected": found["rejected"],
@@ -807,10 +846,11 @@ async def multi_search_request(request: Request) -> dict:
 
 
 def _public_hit(position, hit):
+    alias = any("alias_match" in ref for ref in hit["source_refs"])
     return {
-        "hit_id": f"qmd:{position}",
+        "hit_id": f"alias:{position}" if alias else f"qmd:{position}",
         "original_rank": hit["original_rank"],
-        "score": {"value": hit["score"], "semantics": "bm25"},
+        "score": {"value": hit["score"], "semantics": "alias" if alias else "bm25"},
         "layer": hit["layer"],
         "library_id": hit["library_id"],
         "library_name": hit["library_name"],

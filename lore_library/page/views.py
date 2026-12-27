@@ -1151,11 +1151,21 @@ def entity_review_page(library_id, revision, pairs, lines):
             )
             for evidence in row[side]:
                 parts.append(f"<p>{escape(evidence['article'])} · 引文 {escape(evidence['citation'])}</p>")
-        parts.append(
+        form = (
             f'<form method="post" action="{base}/entities">'
             f'<input type="hidden" name="revision" value="{escape(revision)}">'
             f'<input type="hidden" name="pair" value="{escape(token)}">'
-            '<button name="action" value="same">确认同一</button> '
+        )
+        for alias in row.get("saved_aliases", []):
+            parts.append(
+                form + f'<input type="hidden" name="alias" value="{escape(alias)}">'
+                f"<label>本库别名 · {escape(alias)} "
+                f'<input name="replacement" value="{escape(alias)}"></label>'
+                '<button name="action" value="rename_alias">改名</button> '
+                '<button name="action" value="remove_alias">撤销别名</button></form>'
+            )
+        parts.append(
+            form + '<button name="action" value="same">确认同一</button> '
             '<button name="action" value="different">确认不同</button> '
             '<button name="action" value="withdraw">撤销并转待核</button>'
             "</form></section>"
@@ -1333,6 +1343,8 @@ def _references_html(references, library_titles, default_library_id=None):
             css = escape(reference["status"])
             text = "被取代" if reference["status"] == "superseded" else "过期"
             badge = f' <span class="badge {css}">{text}</span>'
+        if reference.get("alias_match"):
+            badge += " · " + escape(reference["alias_match"])
         title = reference.get("title") or path.rsplit("/", 1)[-1]
         title_html = _link(title, href) if href else escape(title)
         where = f"{escape(library_title)} · " if library_title else ""

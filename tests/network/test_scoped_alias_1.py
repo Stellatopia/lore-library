@@ -13,8 +13,8 @@ from lore_library.files_mentions import library_mentions
 from lore_library.library_disk import DiskLibrary, raw_file
 
 
-def seed(library, label):
-    names = [label + name for name in ("甲院", "甲所", "乙院", "乙所")]
+def seed(library, label, *, first="甲院"):
+    names = [label + name for name in (first, "甲所", "乙院", "乙所")]
     quote = "、".join(names) + "。"
     path, data = raw_file(f"{label}.md", f"记录\n{quote}\n".encode(), ingested=date(2026, 1, 1))
     library.apply({path: data}, "upload", "synthetic source")

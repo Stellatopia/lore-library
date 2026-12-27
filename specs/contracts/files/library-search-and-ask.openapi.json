@@ -568,13 +568,13 @@
         "type": "object",
         "description": "One hit of a search: a Wiki article or a raw source.",
         "properties": {
-          "hit_id": {"type": "string", "description": "qmd:<position in the final result, from 1>."},
+          "hit_id": {"type": "string", "description": "qmd: or alias: followed by the final position from 1."},
           "original_rank": {"type": "integer", "minimum": 1, "description": "The rank of the hit in its own column."},
           "score": {
             "type": "object",
             "properties": {
               "value": {"type": "number"},
-              "semantics": {"type": "string", "const": "bm25"}
+              "semantics": {"type": "string", "enum": ["bm25", "alias"]}
             },
             "required": ["value", "semantics"],
             "additionalProperties": false
@@ -628,6 +628,7 @@
           "source_line": {"type": ["integer", "null"], "minimum": 1, "description": "The line of the original HTML source of the first line; absent for other sources."},
           "text": {"type": "string", "description": "The lines, joined by line breaks."},
           "content_sha256": {"type": "string", "description": "The sha256 of the body of the raw file."},
+          "alias_match": {"type": "string", "description": "Verified personal alias and original name, separate from the quote."},
           "cited_by": {
             "type": "array",
             "items": {
@@ -780,6 +781,7 @@
             "type": "string",
             "description": "The sha256 of the body of the raw file."
           },
+          "alias_match": {"type": "string", "description": "Verified personal alias and original name, separate from the quote."},
           "cited_by": {
             "type": "array",
             "items": {
