@@ -272,10 +272,14 @@ class NetworkService:
     personal library for the first upload of a network.
     """
 
-    def __init__(self, conninfo, libraries):
+    def __init__(self, conninfo, libraries, runtime_dir=None):
         self.conninfo = conninfo
         self.libraries = libraries
         self.hub = getattr(libraries, "hub", None)
+        # Where a whole-batch candidate record lives. A membership change uses it to claim a
+        # release the change completed (issue #540); without it, votes and publications keep
+        # working through the explicit calls that name the directory.
+        self.runtime_dir = runtime_dir
 
     # -- reads of the library -------------------------------------------------------------
 
@@ -420,6 +424,11 @@ class NetworkService:
         library earlier cannot publish it after the removal commits. Remaining unanimous votes
         claim their release in this transaction; on_activated receives each result after commit.
         At the last unlink the release is personal only, with no network indexing target.
+        A still-pending whole-batch Wiki candidate the removal makes unanimous is claimed after
+        the commit stands, under a fresh membership rejudgement (issue #540 rework): a removal
+        whose commit fails leaves the round waiting, publishes nothing, and a retry claims the
+        release exactly once. At the last unlink the empty electorate releases the valid
+        pending batch ordinarily. A departed network is never a sync target of that release.
         """
         network = _network_uuid(network_id)
         library_id = _library_id(library_id)
@@ -485,6 +494,13 @@ class NetworkService:
         if on_activated is not None:
             for release in releases:
                 on_activated(release)
+        # The whole-batch Wiki claim runs only after the removal commit stands: a commit that
+        # fails here leaves the round exactly as it was, waiting on the remaining votes (issue
+        # #540 rework). The per-network sync of a claimed release runs after it, isolated per
+        # network (issues #540, #544).
+        wiki_release = self._claim_pending_wiki_after_removal(library_id, library) if library else None
+        if wiki_release is not None:
+            self._sync_release(wiki_release)
         return {
             "network_id": str(network),
             "library_id": library_id,
@@ -883,28 +899,7 @@ class NetworkService:
                 selected_at = members
             if not batch or not members or members != selected_at:
                 raise NetworkError("version-changed", "stale Wiki candidate or membership")
-            _verify_release(conn, library_id, library, store, batch, members)
-            changes = release_changes(library, batch["items"])
-            relations = relations_bytes(library, changes, [])
-            if relations is not None:
-                changes[RELATIONS_FILE] = relations
-            actions = [item["action"] for item in batch["items"]]
-            summary = (
-                f"wiki release {change_id}: {actions.count('create')} new, "
-                f"{actions.count('update')} updated, {actions.count('remove')} removed"
-            )
-            try:
-                revision, commit = library.apply(changes, "wiki-release", summary)
-            except LibraryError as error:
-                if error.reason == "commit-outcome-unknown":
-                    # The commit may exist: settle it against the history before any retry.
-                    raise NetworkError("commit-outcome-unknown", str(error)) from error
-                raise NetworkError("version-changed", f"the release did not commit: {error}") from error
-            try:
-                saved = store.record_publication(change_id, commit, revision)
-            except OSError:
-                # The commit stands on its own; a later call repairs the record from the history.
-                saved = dict(batch, published={"commit": commit, "revision": revision})
+            saved = self._release_wiki_batch(conn, library_id, library, store, batch, members)
             published = _published_result(library_id, change_id, saved)
         # Past the membership lock and the database transaction, so no remote call can ever run
         # inside them: the release commit stands on its own, and each network that approved the
@@ -912,18 +907,94 @@ class NetworkService:
         published["sync"] = self._sync_release(saved)
         return published
 
-    def _sync_release(self, saved):
-        """One incremental sync per approving network; a failure is reported, never raised.
+    def _release_wiki_batch(self, conn, library_id, library, store, batch, members):
+        """Commit one whole batch under the held membership lock and save the release record.
 
-        The sync runs after the publication transaction and outside the membership lock. A
-        network whose index is not configured or whose sync fails is named on the result; the
-        page retry per network resumes exactly what failed.
+        The caller has already judged the batch and the memberships (issue #538). The release
+        is the reviewed texts with the backlinks between them, every link to a dropped article
+        taken out and the rebuilt ``lore/relations.jsonl`` — one ``library.apply``, so no
+        partial switch can appear. The ordinary release path and the release that a membership
+        change claims (issue #540) share this core.
+        """
+        change_id = batch["change_id"]
+        _verify_release(conn, library_id, library, store, batch, members)
+        changes = release_changes(library, batch["items"])
+        relations = relations_bytes(library, changes, [])
+        if relations is not None:
+            changes[RELATIONS_FILE] = relations
+        actions = [item["action"] for item in batch["items"]]
+        summary = (
+            f"wiki release {change_id}: {actions.count('create')} new, "
+            f"{actions.count('update')} updated, {actions.count('remove')} removed"
+        )
+        try:
+            revision, commit = library.apply(changes, "wiki-release", summary)
+        except LibraryError as error:
+            if error.reason == "commit-outcome-unknown":
+                # The commit may exist: settle it against the history before any retry.
+                raise NetworkError("commit-outcome-unknown", str(error)) from error
+            raise NetworkError("version-changed", f"the release did not commit: {error}") from error
+        try:
+            return store.record_publication(change_id, commit, revision)
+        except OSError:
+            # The commit stands on its own; a later call repairs the record from the history.
+            return dict(batch, published={"commit": commit, "revision": revision})
+
+    def _claim_pending_wiki_after_removal(self, library_id, library):
+        """Claim a whole-batch release that the committed removal completed (issue #540 rework).
+
+        Runs after the removal transaction committed, in the same lock order as a manual vote:
+        the library lock first (reentrant when the caller already holds it), then the membership
+        lock, with the pending candidate, the members right now and the reviewed evidence read
+        and rejudged inside both. The old order — membership first, the library again for the
+        candidate record — starved against a vote holding the library lock and waiting for the
+        membership one. The remote sync of a claimed release belongs to the caller, outside
+        both locks. A batch the removal made unanimous — or the valid pending batch at the last
+        unlink, where the empty electorate judges it ordinarily — commits exactly once. A
+        rejected, published, stale or unverifiable candidate is left standing: nothing revives
+        it, and if the removal itself failed, this is never reached and the round keeps waiting
+        on the remaining votes.
+        """
+        if self.runtime_dir is None:
+            # A service assembled without the candidate directory leaves the rejudgement to the
+            # explicit vote and publication calls, as before this entry existed.
+            return None
+        store = WikiCandidates(self.runtime_dir, library)
+        with library.locked(), connect_database(self.conninfo) as conn, conn.transaction():
+            try:
+                batch = store.pending()
+                if batch is None:
+                    return None
+                members = _vote_members(conn, library_id)
+                if _wiki_approvals(batch, members) != members.keys():
+                    return None
+                return self._release_wiki_batch(conn, library_id, library, store, batch, members)
+            except (NetworkError, LibraryError, ValueError):
+                # An expired original or broken evidence is not revived by a membership change.
+                return None
+
+    def _sync_release(self, saved):
+        """One incremental sync per approving member network; a failure is reported, never raised.
+
+        The sync runs after the publication transaction and outside the membership lock. Only
+        networks that are members right now are updated (issue #540): an approval a network
+        carried before it departed is history, not a target. A network whose index is not
+        configured or whose sync fails is named on the result; the page retry per network
+        resumes exactly what failed.
         """
         index = getattr(self, "index", None)
         if index is None:
             return None
+        with connect_database(self.conninfo) as conn:
+            members = {
+                row[0]
+                for row in conn.execute(
+                    "SELECT network_id::text FROM public.network_library WHERE library_id = %s",
+                    (saved["library_id"],),
+                ).fetchall()
+            }
         results = {}
-        for network in sorted(saved.get("approvals") or {}):
+        for network in sorted((saved.get("approvals") or {}).keys() & members):
             try:
                 results[network] = index.sync_wiki_release(network, saved["library_id"])
             except (LightRAGError, NetworkError, LibraryError, psycopg.Error) as error:

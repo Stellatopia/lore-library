@@ -236,11 +236,11 @@ class NetworkIndexService:
     ``lightrag`` is a configured ``LightRAGClient``.
     """
 
-    def __init__(self, conninfo, libraries, lightrag):
+    def __init__(self, conninfo, libraries, lightrag, runtime_dir=None):
         self.conninfo = conninfo
         self.libraries = libraries
         self.lightrag = lightrag
-        self.network = NetworkService(conninfo, libraries)
+        self.network = NetworkService(conninfo, libraries, runtime_dir)
         # The release publisher reaches the per-network incremental sync through this
         # back-reference; a NetworkService built alone publishes without syncing.
         self.network.index = self
