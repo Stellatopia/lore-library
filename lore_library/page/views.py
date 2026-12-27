@@ -1621,8 +1621,96 @@ def _node_anchor(node_id):
     return "node-" + quote(node_id, safe="")
 
 
-def networks_page(networks):
-    """The knowledge networks: one row each, and the form that makes a new one."""
+def network_delete_confirm_page(network, libraries):
+    """The confirmation of deleting one knowledge network (issue #487): what is lost, what is
+    kept, what happens to the pending sources, the affected libraries, the confirm form and
+    the way back."""
+    base = f"/page/networks/{escape(network['id'])}"
+    if libraries:
+        items = "\n".join(f"<li>{escape(one['label'])}</li>" for one in libraries)
+        affected = (
+            '<p class="delete-libraries">受影响的关联库：</p>\n'
+            f'<ul class="delete-libraries-list">\n{items}\n</ul>'
+        )
+    else:
+        affected = '<p class="delete-libraries">本网没有关联个人库。</p>'
+    content = (
+        f"<h1>删除知识网：{escape(network['name'])}</h1>\n"
+        f'<p class="network-id">编号：{escape(network["id"])}</p>\n'
+        '<section class="delete-confirm">\n'
+        '<ul class="delete-warning">\n'
+        "<li>删除不可恢复：本网从列表和首页候选消失，原来的链接不能再访问；之后新建同名知识网不会承接它的历史。</li>\n"
+        "<li>个人库里的原件全部保留。</li>\n"
+        "<li>本网的待审来源随删除释放；如果这是最后一个关联的知识网，待审件会在个人库自动生效，不再等待批准。</li>\n"
+        "</ul>\n"
+        f"{affected}\n"
+        f'<form method="post" action="{base}/delete" class="form" data-waiting="#network-delete-waiting">\n'
+        f'<input type="hidden" name="network_id" value="{escape(network["id"])}">\n'
+        '<label><input type="checkbox" name="confirm" value="yes" required> '
+        "我确认删除这个知识网</label>\n"
+        '<button type="submit">确认删除</button>\n'
+        '<span id="network-delete-waiting" class="waiting"></span>\n'
+        "</form>\n"
+        f'<p class="back-row">{_link("取消，回到知识网", base)}</p>\n'
+        "</section>"
+    )
+    return document(f"删除知识网：{network['name']}", content)
+
+
+def _networks_deleted_section(feedbacks):
+    """Every deleted network that still has pending cleanup, from the persistent record (issue #487).
+
+    Only a network whose row is gone and whose ``network_index_cleanup`` rows still exist is
+    listed, so nothing here claims an outcome from the query. Each failed item keeps its
+    reason and one retry entry scoped to the deleted network's id, the generation and the
+    item key. A feedback that also carries a ``run`` — the redirect of the delete or retry
+    that just ran — states that call's trusted item count and ``elapsed_ms`` once.
+    """
+    if not feedbacks:
+        return ""
+    sections = []
+    for feedback in feedbacks:
+        pending = feedback["pending"]
+        failed = [one for one in pending if one["cleanup_error"]]
+        run = feedback["run"]
+        lines = [f'<p class="deleted-summary">知识网 {escape(feedback["network_id"])} 已删除。</p>']
+        if run is not None:
+            lines.append(
+                f'<p class="deleted-run">本次清理处理了 {escape(run["items"])} 项，'
+                f"耗时合计 {escape(run['elapsed_ms'])} ms。</p>"
+            )
+        if pending:
+            lines.append(
+                f'<p class="deleted-remaining">剩余待清理 {escape(len(pending))} 项，'
+                f"其中清理失败 {escape(len(failed))} 项。</p>"
+            )
+            for one in failed:
+                retry = (
+                    f'<form method="post" action="/page/networks/deleted/'
+                    f'{escape(feedback["network_id"])}/cleanup" class="form">\n'
+                    f'<input type="hidden" name="generation" value="{escape(one["generation"])}">\n'
+                    f'<input type="hidden" name="item_key" value="{escape(one["item_key"])}">\n'
+                    '<button type="submit">重试这一项</button>\n</form>'
+                )
+                lines.append(
+                    '<div class="deleted-failed">\n'
+                    f'<p class="deleted-failed-item">{escape(one["path"])}'
+                    f"（{escape(one['cleanup_error'])}）</p>\n{retry}\n</div>"
+                )
+            lines.append('<p class="form-note">重试只处理指名的这一项，不会影响其他知识网或其他残留项。</p>')
+        elif run is not None:
+            lines.append('<p class="deleted-done">本次清理后已无剩余待清理项。</p>')
+        sections.append(
+            '<section class="networks-deleted">\n<h2>已删除知识网的清理状态</h2>\n'
+            + "\n".join(lines)
+            + "\n</section>"
+        )
+    return "\n".join(sections)
+
+
+def networks_page(networks, deleted_feedbacks=None):
+    """The knowledge networks: one row each, the form that makes a new one and, from the
+    persistent record alone, the pending cleanup of every deleted network (issue #487)."""
     rows = []
     for network in networks:
         href = f"/page/networks/{escape(network['id'])}"
@@ -1635,6 +1723,7 @@ def networks_page(networks):
         if not rows
         else '<ul class="networks">\n' + "\n".join(rows) + "\n</ul>"
     )
+    deleted = _networks_deleted_section(deleted_feedbacks)
     create_form = (
         '<section class="create-network">\n<h2>新建知识网</h2>\n'
         '<form method="post" action="/page/networks" class="form" data-waiting="#network-waiting">\n'
@@ -1648,7 +1737,7 @@ def networks_page(networks):
     )
     return document(
         "知识网",
-        f"<h1>知识网</h1>\n{listing}\n{create_form}",
+        f"<h1>知识网</h1>\n{deleted}\n{listing}\n{create_form}",
     )
 
 
@@ -1972,7 +2061,8 @@ def network_page(
         f"{pending_section}\n"
         f"{approved_section}\n"
         '<section class="network-index">\n<h2>索引更新</h2>\n'
-        f"{_network_index_summary(status, index_error)}\n{rebuild}\n</section>"
+        f"{_network_index_summary(status, index_error)}\n{rebuild}\n</section>\n"
+        f'<p class="network-delete-row">{_link("删除知识网", f"{base}/delete")}</p>'
     )
     return document(f"知识网：{network['name']}", content)
 

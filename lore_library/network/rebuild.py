@@ -1206,6 +1206,48 @@ class NetworkIndexService:
         result["cleanup"] = self.cleanup_deleted_network(network)["items"]
         return result
 
+    def deleted_network_cleanups(self):
+        """The pending cleanup record of every deleted network, oldest first (issue #487).
+
+        Only a network whose row is already gone is listed: a live network's rows, whatever
+        they hold, are never reported here, and a deleted network with no pending row is not
+        listed at all. The read survives restarts — the record is the only source, not any
+        query the page may have been given.
+        """
+        with connect_database(self.conninfo) as conn:
+            rows = conn.execute(
+                f"SELECT {CLEANUP_SELECT} FROM public.network_index_cleanup c "
+                "WHERE NOT EXISTS (SELECT 1 FROM public.network n WHERE n.id = c.network_id) "
+                "ORDER BY c.network_id, c.generation, c.item_key"
+            ).fetchall()
+        grouped = {}
+        for row in rows:
+            grouped.setdefault(row[0], []).append(self._cleanup_document(row))
+        return [{"network_id": network_id, "pending": pending} for network_id, pending in grouped.items()]
+
+    def cleanup_deleted_network_item(self, network_id, generation, item_key):
+        """Clean up one pending copy of a deleted network, named by id, generation and key (issue #487).
+
+        The single item is processed through exactly the per-item path of a full run
+        (issue #486): the same binding and claimant checks, the same identity-checked remote
+        deletion. Nothing else is processed: a network that still exists, or a name that
+        matches no pending row of this network — a stale, forged or already finished key —
+        is refused whole, so a retry can never widen its scope beyond the original task's
+        one recorded item.
+        """
+        network = network_uuid(network_id)
+        with connect_database(self.conninfo) as conn:
+            if conn.execute("SELECT 1 FROM public.network WHERE id = %s", (network,)).fetchone():
+                raise NetworkError("network-not-deleted", str(network))
+            row = conn.execute(
+                f"SELECT {CLEANUP_SELECT} FROM public.network_index_cleanup "
+                "WHERE network_id = %s AND generation = %s AND item_key = %s",
+                (network, generation, item_key),
+            ).fetchone()
+        if row is None:
+            raise NetworkError("cleanup-item-not-found", f"{network}:{generation}:{item_key}")
+        return self._cleanup_pending_item(network, row)
+
     def _cleanup_pending_item(self, network, row):
         document = self._cleanup_document(row)
         started = time.monotonic()

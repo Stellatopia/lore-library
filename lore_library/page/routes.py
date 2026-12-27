@@ -17,6 +17,7 @@ from pathlib import Path
 from tempfile import SpooledTemporaryFile
 from typing import cast
 from urllib.parse import urlencode, urlsplit
+from uuid import uuid4
 
 import psycopg
 from fastapi import APIRouter, Request
@@ -142,6 +143,8 @@ NETWORK_STATUS = {
     "library-unavailable": 503,
     "index-paused": 409,
     "index-untrusted": 502,
+    "network-not-deleted": 409,
+    "cleanup-item-not-found": 404,
 }
 
 
@@ -1794,7 +1797,170 @@ async def networks_page(request: Request):
     if runtime is None:
         return network_unavailable()
     networks = await run_in_threadpool(runtime.service.list_networks)
-    return html(views.networks_page(networks))
+    deleted = await run_in_threadpool(network_deleted_feedbacks, runtime, request)
+    return html(views.networks_page(networks, deleted_feedbacks=deleted))
+
+
+def network_deleted_feedbacks(runtime, request):
+    """Every deleted network that still has pending cleanup, from the persistent record (issue #487).
+
+    The page shows the section with or without any query parameter: the record
+    (``network_index_cleanup`` rows of networks whose row is gone) is the only source, so a
+    plain revisit lists the same failed reasons and remaining items. The query never states
+    an outcome. The only exception is the redirect of a delete or retry that just ran: it
+    carries an opaque token that names a run result held in this process's memory — the
+    trusted ``elapsed_ms`` of that one call — never a number from the URL itself. The token
+    is consumed on first read, so a refresh or a forged value shows nothing.
+    """
+    if runtime.index is None:
+        return []
+    try:
+        groups = runtime.index.deleted_network_cleanups()
+    except NetworkError:
+        return []
+    feedbacks = [
+        {"network_id": group["network_id"], "pending": group["pending"], "run": None} for group in groups
+    ]
+    run = pop_cleanup_run(request, request.query_params.get("run"))
+    if run is not None:
+        try:
+            runtime.service.get_network(run["network_id"])
+        except NetworkError:
+            entry = next((one for one in feedbacks if one["network_id"] == run["network_id"]), None)
+            if entry is None:
+                entry = {"network_id": run["network_id"], "pending": [], "run": None}
+                feedbacks.insert(0, entry)
+            entry["run"] = run
+    return feedbacks
+
+
+RUN_TOKEN = re.compile(r"\A[0-9a-f]{32}\Z")
+
+
+def pop_cleanup_run(request, token):
+    """The remembered outcome of the delete or retry this page was redirected from, once.
+
+    Only a token this process handed out names anything; the URL number itself is never
+    trusted, and the entry is removed when read, so a refresh repeats nothing.
+    """
+    if not token or not RUN_TOKEN.fullmatch(token):
+        return None
+    runs = getattr(request.app.state, "network_cleanup_runs", None)
+    if runs is None:
+        return None
+    return runs.pop(token, None)
+
+
+def remember_cleanup_run(request, network_id, items):
+    """Hold the outcome of one cleanup call for its redirect, keyed by an opaque token."""
+    runs = getattr(request.app.state, "network_cleanup_runs", None)
+    if runs is None:
+        runs = request.app.state.network_cleanup_runs = {}
+    if len(runs) > 64:
+        runs.clear()
+    token = uuid4().hex
+    runs[token] = {
+        "network_id": network_id,
+        "items": len(items),
+        "elapsed_ms": sum(item["elapsed_ms"] for item in items),
+    }
+    return token
+
+
+@pages.post("/page/networks/deleted/{network_id}/cleanup")
+async def network_deleted_cleanup_page(request: Request, network_id: str):
+    """Retry the cleanup of one pending copy a deleted network left behind (issue #487).
+
+    The form names the item with the deleted network's id, the generation and the item key,
+    and the service processes exactly that one recorded row through the per-item path of a
+    full run (issue #486), binding and claimant checks included. A missing or unmatched
+    name — a stale, forged or already finished key — or a network that still exists is
+    refused whole, so a retry never widens its scope.
+    """
+    runtime = await run_in_threadpool(network_runtime, request)
+    if runtime is None:
+        return network_unavailable()
+    if runtime.index is None:
+        return _lightrag_unavailable()
+    form = await form_text(request)
+    raw_generation = (form.get("generation") or "").strip()
+    item_key = (form.get("item_key") or "").strip()
+    if not raw_generation.isdigit() or not item_key:
+        raise Problem("invalid-input")
+    try:
+        item = await run_in_threadpool(
+            runtime.index.cleanup_deleted_network_item,
+            network_id,
+            int(raw_generation),
+            item_key,
+        )
+    except NetworkError as error:
+        return network_problem_response(error)
+    query = urlencode(
+        {
+            "deleted": network_id,
+            "run": remember_cleanup_run(request, network_id, [item]),
+        }
+    )
+    return RedirectResponse(f"/page/networks?{query}", status_code=303)
+
+
+@pages.get("/page/networks/{network_id}/delete")
+async def network_delete_confirm_page(request: Request, network_id: str):
+    """The confirmation of deleting one knowledge network (issue #487)."""
+    runtime = await run_in_threadpool(network_runtime, request)
+    if runtime is None:
+        return network_unavailable()
+    network = await run_in_threadpool(runtime.service.get_network, network_id)
+    members = await run_in_threadpool(runtime.service.list_libraries, network_id)
+    labels = await run_in_threadpool(
+        library_labels, request.app.state.hub, [one["library_id"] for one in members]
+    )
+    libraries = [
+        {"library_id": one["library_id"], "label": labels.get(one["library_id"], one["library_id"])}
+        for one in members
+    ]
+    return html(views.network_delete_confirm_page(network, libraries))
+
+
+@pages.post("/page/networks/{network_id}/delete")
+async def network_delete_page(request: Request, network_id: str):
+    """Delete one knowledge network through the index service, then report its cleanup (issue #487).
+
+    The submission carries the network id again and the service locks and verifies that exact
+    row, so a repeated submission, a stale form or a recreated same-named network is refused
+    with ``network-not-found`` instead of deleting anything else. The server also demands the
+    explicit ``confirm=yes`` itself: a missing or other value is refused with
+    ``invalid-input`` before anything runs. Only after the delete
+    transaction commits does the service run the recorded cleanup, whose per-item outcome is
+    reported on the list page.
+    """
+    runtime = await run_in_threadpool(network_runtime, request)
+    if runtime is None:
+        return network_unavailable()
+    if runtime.index is None:
+        return _lightrag_unavailable()
+    form = await form_text(request)
+    if (form.get("network_id") or "") != network_id or (form.get("confirm") or "") != "yes":
+        raise Problem("invalid-input")
+    updates = BackgroundTasks()
+    try:
+        result = await run_in_threadpool(
+            runtime.index.delete_network,
+            network_id,
+            on_activated=lambda release: updates.add_task(runtime.update_activated, release),
+        )
+    except NetworkError as error:
+        return network_problem_response(error)
+    # The list page finds the pending cleanup in the persistent record; the redirect's token
+    # only names this call's outcome, held in memory, never a number from the URL.
+    query = urlencode(
+        {
+            "deleted": network_id,
+            "run": remember_cleanup_run(request, network_id, result.get("cleanup") or []),
+        }
+    )
+    return RedirectResponse(f"/page/networks?{query}", status_code=303, background=updates)
 
 
 @pages.post("/page/networks")
