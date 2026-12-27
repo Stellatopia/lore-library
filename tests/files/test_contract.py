@@ -235,6 +235,16 @@ def test_every_operation_answers_the_fields_its_contract_declares(tmp_path, monk
                     "progress": self.source_admission(library_id, source_id),
                 }
 
+            def reject(self, network_id, library_id, source_id, version, reason):
+                return {
+                    "library_id": library_id,
+                    "source_id": source_id,
+                    "version": version,
+                    "network_id": self.network["id"],
+                    "reason": reason,
+                    "decided_at": "2026-12-22T01:02:03.000000Z",
+                }
+
             def select_library(self, network_id, library_id):
                 return {"network_id": network_id, "library_id": library_id, "first": True, "added": []}
 
@@ -272,6 +282,12 @@ def test_every_operation_answers_the_fields_its_contract_declares(tmp_path, monk
                 "POST",
                 f"/v1/networks/{network['id']}/approve",
                 json={"library_id": library_id, "source_id": "example", "version": 1},
+            )
+            call(
+                "rejectNetworkSource",
+                "POST",
+                f"/v1/networks/{network['id']}/reject",
+                json={"library_id": library_id, "source_id": "example", "version": 1, "reason": "不相关"},
             )
             call("getSourceAdmission", "GET", f"/v1/libraries/{library_id}/sources/example/admission")
         from test_library_hub_adopt import wiki  # noqa: PLC0415 - the llm-wiki layout helper
