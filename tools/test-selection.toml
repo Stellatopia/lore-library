@@ -300,6 +300,7 @@
 ]
 
 "lore_library/files_compile.py" = [
+  "tests/files/test_library_entity_3.py",
   "tests/files/test_ask.py",
   "tests/files/test_citations_verify.py",
   "tests/files/test_contract.py",
@@ -343,6 +344,10 @@
   "tests/files/test_versions_remove.py",
   "tests/files/test_wiki_generate.py"
 ]
+
+"lore_library/files_candidates.py" = ["tests/files/test_library_entity_2.py"]
+"lore_library/files_decisions.py" = ["tests/files/test_library_entity_3.py", "tests/files/test_library_entity_4.py"]
+"lore_library/files_mentions.py" = ["tests/files/test_library_entity_1.py", "tests/files/test_library_entity_3.py"]
 
 "lore_library/files_relations.py" = [
   "tests/files/test_ask.py",
@@ -523,6 +528,7 @@
   "tests/network/test_entity_decisions_store.py",
   "tests/network/test_entity_graph.py",
   "tests/network/test_entity_refresh.py",
+  "tests/network/test_scoped_alias_3.py",
 ]
 
 "lore_library/network_migrate.py" = [

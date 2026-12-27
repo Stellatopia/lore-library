@@ -231,13 +231,56 @@ def _schema_state(library, report):
     return schema
 
 
-def _stale_of(article, records):
-    """The sources this article cites that are expired or superseded now, by path."""
-    return {
-        path
-        for path in article.sources_section
-        if path in records and records[path]["status"] in ("expired", "superseded")
-    }
+def stale_sources_changed(fields, paths, statuses):
+    """Compare the article's recorded stale sources with the current source statuses."""
+    held = fields.get("lore_stale_sources", [])
+    now = {path for path in paths if statuses.get(path) in STALE_STATUSES}
+    return set(held if isinstance(held, list) else []) != now
+
+
+def compiled_sources_changed(library, path, article, records):
+    """Return None when Git cannot establish which source bodies supported this evidence.
+
+    A compile can change backlinks in an otherwise untouched article. Only a change to
+    the cited evidence itself establishes a new snapshot, never the latest commit alone.
+    """
+
+    def evidence(item):
+        fields = item.frontmatter
+        return fields.get("aliases"), fields.get("lore_relations"), item.citations
+
+    expected = evidence(article)
+    if not expected[0] and not expected[1]:
+        return False
+    try:
+        log = library.git.run("log", "--format=%H%x00%s", "--", path)
+        snapshot = None
+        for line in log.split("\n"):
+            if not line:
+                continue
+            commit, _, subject = line.partition("\0")
+            text = library.git.content(commit, path).decode("utf-8")
+            previous = parse_article(text, posixpath.dirname(path))
+            if evidence(previous) != expected:
+                break
+            snapshot = commit if subject.startswith("compile: ") else None
+        if snapshot is None:
+            return None
+        original_versions = library.source_versions(at=snapshot)
+        current_versions = library.source_versions()
+        for cite in article.citations:
+            current = records.get(cite.path)
+            if current is None or cite.path not in original_versions or cite.path not in current_versions:
+                return None
+            if original_versions[cite.path] != current_versions[cite.path]:
+                return True
+            data = library.git.content(snapshot, cite.path)
+            original = library.record_from_bytes(cite.path, data)
+            if any(original[key] != current[key] for key in ("source_id", "content_sha256")):
+                return True
+    except (LibraryError, CitationError, FrontmatterError, UnicodeDecodeError):
+        return None
+    return False
 
 
 def _survey(library, scope, warnings):
@@ -247,6 +290,7 @@ def _survey(library, scope, warnings):
     citation at all, is no article: it enters no list, and its path is said in ``warnings``."""
     library.sync()
     records = {record["path"]: record for record in library.sources()}
+    statuses = {path: record["status"] for path, record in records.items()}
     covered, flagged, stale, readable = set(), set(), set(), {}
     article_paths, unreadable_articles = [], []
     for record in library.articles(unreadable=unreadable_articles):
@@ -263,10 +307,9 @@ def _survey(library, scope, warnings):
         readable[record["slug"]] = {"path": path, "fields": fields, "article": article}
         header_sources = fields.get("sources")
         covered.update(header_sources if isinstance(header_sources, list) else article.sources_section)
-        if str(fields.get("lore_needs_recompile", "")) == "true":
+        if needs_recompile(fields) or compiled_sources_changed(library, path, article, records):
             flagged.add(record["slug"])
-        held = fields.get("lore_stale_sources", [])
-        if set(held if isinstance(held, list) else []) != _stale_of(article, records):
+        if stale_sources_changed(fields, article.sources_section, statuses):
             stale.add(record["slug"])
     uncovered = [
         record["path"]
@@ -1249,7 +1292,17 @@ def _compile(library, hooks, scope, report, call, env):
     report["not_accepted"] = not_accepted
     # -- step 4: publish -----------------------------------------------------------------------
     _publish(
-        library, hooks, report, accepted, not_accepted, drops, readable, records, categories_of, baseline
+        library,
+        hooks,
+        report,
+        accepted,
+        not_accepted,
+        drops,
+        readable,
+        records,
+        categories_of,
+        baseline,
+        call,
     )
 
 
@@ -1432,7 +1485,7 @@ def _path_of(result, readable):
 
 
 def _publish(
-    library, hooks, report, accepted, not_accepted, drops, readable, records, categories_of, baseline
+    library, hooks, report, accepted, not_accepted, drops, readable, records, categories_of, baseline, call
 ):
     """One commit with everything that passed, one ``apply``. What changed while the compile ran
     is not touched: it is said in ``skipped``, and the rest is published all the same. ``baseline``
@@ -1440,6 +1493,7 @@ def _publish(
     digest is another one now moved during the compile, however the second ``sync`` has committed
     the move already."""
     library.sync()  # the second sync; what moved since the survey is left out below
+    revision = library.revision()
 
     def moved(path):
         return baseline.get(path) != _digest_of(library, path)
@@ -1550,8 +1604,16 @@ def _publish(
         f"{len(sources)} sources -> {created} new, {len(kept) - created} updated, "
         f"{len(not_accepted) + len(report['skipped'])} not accepted"
     )
+    from lore_library.files_decisions import prepare_decisions
+
+    accepted_paths = {_path_of(result, readable) for result in kept}
+    pending = {path: changes[path] for path in accepted_paths | {drop["path"] for drop in drops}}
+    prepare_decisions(library, pending, changes, call, report)
     try:
-        library.apply(changes, "compile", summary)
+        with library.locked():
+            if library.revision() != revision:
+                raise LibraryError("dirty-tree", "library changed during identity review")
+            library.apply(changes, "compile", summary)
     except LibraryError as error:
         report.update(status="failed", published=False)
         if error.reason == "commit-outcome-unknown":
@@ -1790,13 +1852,14 @@ def survey(library):
     """The three lists a compile starts from, as the ``backlog`` answers them.
 
     ``uncovered``: a source that is current and is named in the ``sources`` field of no article.
-    ``flagged``: an article whose ``lore_needs_recompile`` is ``true``. ``stale``: an article the
+    ``flagged``: an article marked for recompile or citing a changed body. ``stale``: an article the
     stale sources of which, computed now from the statuses the raw files carry, are not the ones
     its ``lore_stale_sources`` records — a hand edit of a status, or a library adopted as it is,
     shows here.
     """
     articles, warnings = readable_articles(library)
-    statuses = {record["path"]: record["status"] for record in library.sources()}
+    records = {record["path"]: record for record in library.sources()}
+    statuses = {path: record["status"] for path, record in records.items()}
     covered = {path for item in articles for path in (item["frontmatter"].get("sources") or [])}
     uncovered = [
         {"path": record["path"], "title": record["title"], "type": record["type"]}
@@ -1811,10 +1874,11 @@ def survey(library):
             "title": item["title"],
             "path": item["path"],
         }
-        if needs_recompile(fields):
+        if needs_recompile(fields) or compiled_sources_changed(
+            library, item["path"], item["article"], records
+        ):
             flagged.append(entry)
-        now = {path for path in (fields.get("sources") or []) if statuses.get(path) in STALE_STATUSES}
-        if now != set(fields.get("lore_stale_sources") or []):
+        if stale_sources_changed(fields, fields.get("sources") or [], statuses):
             stale.append(entry)
     return {"uncovered": uncovered, "flagged": flagged, "stale": stale, "warnings": warnings}
 
