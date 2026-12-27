@@ -87,10 +87,10 @@ def network_runtime(request):
     except LightRAGError as failure:
         error = str(failure)
     else:
-        index = NetworkIndexService(conninfo, state.libraries, client)
+        index = NetworkIndexService(conninfo, state.libraries, client, state.runtime_dir)
         runtime = NetworkRuntime(index.network, index, error)
         state.network = runtime
         return runtime
-    runtime = NetworkRuntime(NetworkService(conninfo, state.libraries), None, error)
+    runtime = NetworkRuntime(NetworkService(conninfo, state.libraries, state.runtime_dir), None, error)
     state.network = runtime
     return runtime
