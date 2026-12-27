@@ -26,7 +26,7 @@ def pair(build, monkeypatch):
     b = build._prepare_mentions(NET, "财报")[0][1]
     refs = decisions._pair(a, b)[1]
     rows = {UUID(net): (*refs, "same", "user", "甲", "乙", None, None, False, 0) for net in (NET, OTHER)}
-    approved = {ref["library_id"] for ref in refs}
+    approved = {ref["library_id"]: "1" for ref in refs}
     conn = Mock()
     monkeypatch.setattr(decisions, "connect_database", lambda _: nullcontext(conn))
     build.network.list_libraries.side_effect = lambda net: [
@@ -58,7 +58,7 @@ def pair(build, monkeypatch):
                     None,
                     "approved",
                     datetime(2026, 1, 1, tzinfo=UTC),
-                    "1",
+                    approved[library],
                 )
                 if library in approved
                 else None
@@ -91,11 +91,12 @@ def pair(build, monkeypatch):
         else:
             net = params[0]
             if net not in rows:
+                result.fetchall.return_value = []
                 result.fetchone.return_value = None
                 return result
             row = rows[net]
             if "ANY" in sql:
-                result.fetchall.return_value = [row] if approved == {"east", "west"} else []
+                result.fetchall.return_value = [row] if approved.keys() == {"east", "west"} else []
             else:
                 assert params[1].hex() == pair_key(a, b)
                 result.fetchone.return_value = row if "SELECT left_ref" in sql else row[2:]
@@ -159,7 +160,7 @@ def test_lost_side_disables_both_names(pair, change):
     store, a, b, rows, approved = pair
     saved = act(store, a, b, "save_alias")
     if change == "unlink":
-        approved.remove("west")
+        approved.pop("west")
     else:
         lib = store.index.libraries["west"]
         data = lib.read_bytes(b["path"])
@@ -327,5 +328,28 @@ def test_upgrade_preserves_existing_pair_and_requires_explicit_save(pair, tmp_pa
     with pytest.raises(NetworkError, match="version-changed"):
         store.act(NET, pair_key(a, b), "save_alias", expected=review_state(old))
     saved = act(store, b, a, "save_alias")
+    for name in (a["name"], b["name"]):
+        assert store.lookup_alias(NET, name) == [saved]
+
+
+@pytest.mark.parametrize("library", ["east", "west"])
+def test_reselection_invalidates_old_confirmation(pair, library):
+    store, a, b, rows, approved = pair
+    initial = store.get(NET, b, a)
+    old = review_state(initial)
+    approved.pop(library)
+    previous = rows.pop(UUID(NET))
+    assert not store.lookup_alias(NET, a["name"])
+    approved[library] = "2"
+    rows[UUID(NET)] = previous
+    current = store.get(NET, a, b)
+    assert old != review_state(current)
+    before = rows.copy()
+    with pytest.raises(NetworkError, match="version-changed"):
+        store.act(NET, pair_key(a, b), "save_alias", expected=old)
+    assert rows == before
+    assert not store.lookup_alias(NET, b["name"])
+    assert review_state(current) == review_state(store.get(NET, b, a))
+    saved = store.act(NET, pair_key(a, b), "save_alias", expected=review_state(current))
     for name in (a["name"], b["name"]):
         assert store.lookup_alias(NET, name) == [saved]

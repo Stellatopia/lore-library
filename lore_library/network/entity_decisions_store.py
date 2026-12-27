@@ -77,6 +77,8 @@ def review_state(result):
         second["meaning"],
         result["searchable"],
         result["alias_revision"],
+        first["admission"],
+        second["admission"],
     )
 
 
@@ -100,7 +102,7 @@ def _pair(left, right):
     return key, refs, reverse
 
 
-def _result(row, left, right, reverse=False):
+def _result(snapshot, row, left, right, reverse=False):
     if row is None:
         return None
     decision, source, a, b, first, second, searchable, revision = row
@@ -112,8 +114,18 @@ def _result(row, left, right, reverse=False):
         "may_link": decision == "same",
         "searchable": searchable,
         "alias_revision": revision,
-        "left": {"mention": left, "alias": a, "meaning": first},
-        "right": {"mention": right, "alias": b, "meaning": second},
+        "left": {
+            "mention": left,
+            "alias": a,
+            "meaning": first,
+            "admission": snapshot.admissions[left["library_id"], left["source_id"]],
+        },
+        "right": {
+            "mention": right,
+            "alias": b,
+            "meaning": second,
+            "admission": snapshot.admissions[right["library_id"], right["source_id"]],
+        },
     }
 
 
@@ -225,12 +237,12 @@ def _decision(result, sides):
     raise NetworkError("invalid-input", "explicit user or verified model decision required")
 
 
-def _read(conn, network, key, left, right, reverse):
+def _read(conn, snapshot, key, left, right, reverse):
     row = conn.execute(
         f"SELECT {FIELDS} FROM public.network_entity_decision WHERE network_id=%s AND pair_key=%s",
-        (network, key),
+        (snapshot.network, key),
     ).fetchone()
-    return _result(row, left, right, reverse)
+    return _result(snapshot, row, left, right, reverse)
 
 
 class EntityDecisionStore:
@@ -243,7 +255,7 @@ class EntityDecisionStore:
             if not _check(self.index, conn, snapshot, left, right):
                 return None
             key, _, reverse = _pair(left, right)
-            return _read(conn, network, key, left, right, reverse)
+            return _read(conn, snapshot, key, left, right, reverse)
 
     def register(self, network_id, result):
         """Accept a #525 result or an explicit user verdict. A retry cannot replace a user verdict."""
@@ -293,7 +305,7 @@ class EntityDecisionStore:
                    WHERE d.source <> 'user' OR excluded.source = 'user'""",
                 (network, key, Jsonb(refs[0]), Jsonb(refs[1]), *aliases, *meanings, decision, source),
             )
-            return _read(conn, network, key, left, right, reverse)
+            return _read(conn, snapshot, key, left, right, reverse)
 
     def act(self, network_id, key, action, *, expected, left_alias=None, right_alias=None):
         """Apply one review action to a stored pair of this network.
@@ -319,8 +331,6 @@ class EntityDecisionStore:
             if row is None:
                 raise NetworkError("invalid-input", "entity pair not found in this network")
             left_ref, right_ref, *stored = row
-            if expected != _state(str(network), key, *stored):
-                raise NetworkError("version-changed", "entity pair changed; reload the page")
             hits = []
             for ref in (left_ref, right_ref):
                 hit = next(
@@ -332,7 +342,8 @@ class EntityDecisionStore:
                 hits.append(hit)
             # Lock after the source admissions, in the same order as retry registration.
             locked = conn.execute(select + " FOR UPDATE", (network, pair)).fetchone()
-            if locked != row:
+            current = _result(snapshot, stored, *hits)
+            if locked != row or pair_key(*hits) != key or expected != review_state(current):
                 raise NetworkError("version-changed", "entity pair changed; reload the page")
             decision, source = locked[2], locked[3]
             revision = ", alias_revision=alias_revision+1" if locked[9] is not None else ""
@@ -362,14 +373,14 @@ class EntityDecisionStore:
                     raise NetworkError("invalid-input", "no verdict to withdraw")
                 verdict = "pending" if action == "withdraw" else action
                 if (decision, source) == (verdict, "user"):
-                    return _result(stored, *hits)
+                    return current
                 clear = ", searchable=false" if revision else ""
                 conn.execute(
                     f"UPDATE public.network_entity_decision SET decision=%s, source='user'{clear}{revision} "
                     "WHERE network_id=%s AND pair_key=%s",
                     (verdict, network, pair),
                 )
-            return _read(conn, network, pair, hits[0], hits[1], False)
+            return _read(conn, snapshot, pair, hits[0], hits[1], False)
 
     def withdraw(self, network_id, left, right):
         """Return an existing decision to pending on the user's behalf.
@@ -383,7 +394,7 @@ class EntityDecisionStore:
             if not _check(self.index, conn, snapshot, left, right):
                 raise NetworkError("invalid-input", "two distinct current mentions required")
             key, _, reverse = _pair(left, right)
-            current = _read(conn, network, key, left, right, reverse)
+            current = _read(conn, snapshot, key, left, right, reverse)
             if not current:
                 return None
             clear = (
@@ -397,7 +408,7 @@ class EntityDecisionStore:
                 "WHERE network_id = %s AND pair_key = %s AND (decision, source) <> ('pending', 'user')",
                 (network, key),
             ).rowcount
-            return _read(conn, network, key, left, right, reverse) if changed else None
+            return _read(conn, snapshot, key, left, right, reverse) if changed else None
 
     def affected(self, network_id, library_id, source_id, version):
         """Read only pairs involving this source version. Reconstruct both sides from current originals."""
@@ -463,7 +474,7 @@ class EntityDecisionStore:
                     cache[key] = _hits(self.index, conn, snapshot, ref)
                 pair.append(next((hit for hit in cache[key] if _ref(hit) == ref), None))
             if all(pair):
-                results.append(_result(row, *pair))
+                results.append(_result(snapshot, row, *pair))
         return results
 
     def invalidate(self, network_id, library_id, source_id, version):
