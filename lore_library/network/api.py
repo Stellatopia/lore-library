@@ -9,6 +9,7 @@ format; the database error text and configuration stay out of responses.
 import psycopg
 from fastapi import APIRouter, Depends, Request
 from fastapi.responses import JSONResponse
+from starlette.background import BackgroundTask
 from starlette.concurrency import run_in_threadpool
 
 from lore_library.files_api import json_body, problem_for
@@ -20,7 +21,19 @@ from lore_library.problems import Problem
 COLLECTION = "/v1/networks"
 ITEM = COLLECTION + "/{network_id}"
 LIBRARIES = ITEM + "/libraries"
+APPROVE = ITEM + "/approve"
 UNAVAILABLE_DETAIL = "knowledge network storage is not configured"
+
+# Refusals of the single-network vote: a mapping or membership that is not there is a
+# missing source; the other states mean this exact version can no longer be confirmed.
+APPROVAL_NOT_FOUND = {"mapping-not-found", "library-not-selected"}
+APPROVAL_REFUSED = {
+    "source-rejected",
+    "version-changed",
+    "source-moved",
+    "source-changed",
+    "source-registration-pending",
+}
 
 
 async def network_api_errors():
@@ -28,8 +41,10 @@ async def network_api_errors():
     try:
         yield
     except NetworkError as error:
-        if error.reason == "source-not-current":
+        if error.reason == "source-not-current" or error.reason in APPROVAL_REFUSED:
             raise Problem("invalid-source-state") from None
+        if error.reason in APPROVAL_NOT_FOUND:
+            raise Problem("source-not-found") from None
         if error.reason in {"invalid-input", "network-not-found"}:
             raise Problem(error.reason, detail=str(error)) from None
         raise Problem("persistence-unavailable") from None
@@ -101,6 +116,34 @@ async def get_network(request: Request, network_id: str):
 async def list_network_pending(request: Request, network_id: str):
     network = runtime_of(request).service
     return {"items": await run_in_threadpool(network.pending_items, network_id)}
+
+
+@networks_router.post(APPROVE, operation_id="approveNetworkSource")
+async def approve_network_source(request: Request, network_id: str):
+    """Cast this network's vote on one pending original at one named version.
+
+    The body takes only ``library_id``, ``source_id`` and ``version``; the service validates
+    the values, and its answer carries the recorded mapping status and the overall decision
+    and member progress of the source from the same transaction; approval alone does not make
+    the source retrievable. When
+    this vote completes the snapshot, the incremental update of every member network runs
+    once, in the response background, exactly as after a page approval.
+    """
+    values = await json_body(
+        request, {"library_id", "source_id", "version"}, {"library_id", "source_id", "version"}
+    )
+    runtime = runtime_of(request)
+    result = await run_in_threadpool(
+        runtime.service.approve_with_result,
+        network_id,
+        values["library_id"],
+        values["source_id"],
+        values["version"],
+    )
+    # The progress report is part of the vote's own transaction: a failure there rolls the
+    # vote back, so a retry records it once, and the committed vote always answers.
+    background = BackgroundTask(runtime.update_activated, result) if result["activated_network_ids"] else None
+    return JSONResponse({**result["progress"], "status": result["mapping"]["status"]}, background=background)
 
 
 @networks_router.get(
