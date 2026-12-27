@@ -35,6 +35,7 @@ from lore_library.clock import today
 from lore_library.files_api import integer, invalid, network_service, opened_library, said
 from lore_library.files_compile import remove_links_to_deleted
 from lore_library.files_relations import RELATIONS_FILE
+from lore_library.files_source_reading import discard_reading
 from lore_library.frontmatter import FrontmatterError
 from lore_library.library_disk import ARTICLE_CATEGORIES, LORE, WIKI, DiskLibrary
 from lore_library.library_git import LibraryError
@@ -601,6 +602,7 @@ def expire_source_with(
             summary += f" until {valid_until}"
         if clean_reason is not None:
             summary += f": {clean_reason}"
+        discard_reading(library, source_id)
         library.apply(_with_relations(request, library, changes, warnings), "expire", summary)
         result = _answer(
             library, library_id, library.record_from_bytes(path, changes[path]), affected, warnings
@@ -727,6 +729,7 @@ def update_source_validity_with(request, library_id, source_id, library, parsed:
             f"{path} validity: valid_from {final['valid_from'] or 'none'}, "
             f"valid_until {final['valid_until'] or 'none'}, reason {shown_reason}"
         )
+        discard_reading(library, source_id)
         library.apply(_with_relations(request, library, changes, warnings), "validity", summary)
         return _answer(
             library, library_id, library.record_from_bytes(path, changes[path]), affected, warnings
@@ -1025,6 +1028,7 @@ def remove_source_with(request, library_id, source_id, library, *, reason=None) 
         clean_reason = reason.replace("\n", " ") if reason is not None else None
         if clean_reason is not None:
             summary += f": {clean_reason}"
+        discard_reading(library, source_id)
         library.apply(_with_relations(request, library, changes, warnings), "remove-source", summary)
         result = _answer(
             library,

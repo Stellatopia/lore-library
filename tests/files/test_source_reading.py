@@ -226,3 +226,224 @@ def test_source_disappears_between_record_and_body_read(compiled, monkeypatch, r
     else:
         with pytest.raises(LibraryError, match=reason):
             read_source(library, record, pytest.fail, 23, admission=None)
+
+
+def test_reopen_after_new_source_and_pruned_run(compiled, tmp_path, monkeypatch):
+    from lore_library import runs
+    from lore_library.library_disk import DiskLibrary
+
+    client, library_id, _, paths = compiled
+    library = client.app.state.libraries.get(library_id)
+    record = next(r for r in library.sources() if r["path"] == paths[0])
+    calls = []
+
+    def call(label, system, prompt):
+        calls.append(prompt)
+        return json.dumps([clue("topic", 1, "全职")])
+
+    monkeypatch.setattr(runs, "KEPT", 1)
+    run = new_run(tmp_path / "runtime", "compile", library_id)
+    first = read_source(library, record, call, 100, admission=None, profile="fixed")
+    assert first.complete
+    run.finish({})
+    new_run(run.runtime_dir, "compile", library_id).finish({})
+    assert read_run(run.runtime_dir, run.run_id) is None
+    upload_source(client, library_id, "attendance.md", "另一个主题")
+    assert library.revision() > first.version
+    with DiskLibrary.open(library.path) as reopened:
+        assert read_source(reopened, record, call, 100, admission=None, profile="fixed") == first
+    assert len(calls) == 1
+
+
+def test_retry_only_missing_range_after_model_error(compiled):
+    from lore_library.knowledge.llm import ModelError
+
+    client, library_id, _, paths = compiled
+    library = client.app.state.libraries.get(library_id)
+    record = next(r for r in library.sources() if r["path"] == paths[0])
+    prompts = []
+
+    def call(label, system, prompt):
+        prompts.append(prompt)
+        if len(prompts) == 2:
+            raise ModelError("timeout", "interrupted")
+        item = clue("topic", 1, "全职") if prompt.startswith("L1|") else clue("claim", 3, "加班")
+        return json.dumps([item])
+
+    with pytest.raises(ModelError):
+        read_source(library, record, call, 23, admission=None, profile="fixed")
+    result = read_source(library, record, call, 23, admission=None, profile="fixed")
+    assert result.complete and [c.line for c in result.clues] == [1, 3]
+    assert prompts == [
+        "L1|全职员工每个工作日工作八小时。\nL2|\n",
+        "L3|加班每天不超过两小时。\n",
+        "L3|加班每天不超过两小时。\n",
+    ]
+
+
+@pytest.mark.parametrize("action", ["remove", "expire", "revoke"])
+def test_cleanup_is_scoped_to_one_source(compiled, action):
+    client, library_id, _, paths = compiled
+    library = client.app.state.libraries.get(library_id)
+    records = {r["path"]: r for r in library.sources()}
+    first, second = (records[p] for p in paths)
+    directory = library.path / ".git/lore-readings"
+
+    def call(label, system, prompt):
+        return json.dumps([clue("topic", 1, "全职" if "全职" in prompt else "加班")])
+
+    assert read_source(library, first, call, 100, admission=None, profile="fixed").complete
+    (first_file,) = directory.iterdir()
+    other = read_source(library, second, call, 100, admission=None, profile="fixed")
+    assert other.complete and len(list(directory.iterdir())) == 2
+    if action != "revoke":
+        url = f"/v1/libraries/{library_id}/sources/{first['source_id']}/{action}"
+        assert client.post(url, json={}).status_code == 200
+        assert not first_file.exists()
+
+    def admission(wiki, source, version):
+        return source != first["source_id"]
+
+    assert read_source(library, first, pytest.fail, 100, admission=admission, profile="fixed") is None
+    assert not first_file.exists()
+    assert read_source(library, second, pytest.fail, 100, admission=admission, profile="fixed") == other
+
+
+def test_corruption_and_changed_conditions_force_fresh_analysis(compiled, monkeypatch):
+    from lore_library import files_source_reading
+
+    client, library_id, _, paths = compiled
+    library = client.app.state.libraries.get(library_id)
+    record = next(r for r in library.sources() if r["path"] == paths[0])
+    calls = []
+
+    def call(label, system, prompt):
+        calls.append(prompt)
+        return json.dumps([clue("topic", 1, "全职")])
+
+    def read(profile):
+        return read_source(library, record, call, 100, admission=None, profile=profile)
+
+    assert read("one").complete
+    (cache,) = (library.path / ".git/lore-readings").iterdir()
+    cache.write_bytes(cache.read_bytes().replace(b"topic", b"claim"))
+    assert read("one").clues[0].kind == "topic"
+    assert len(calls) == 2
+    assert read("two").complete
+    assert len(calls) == 3
+    monkeypatch.setattr(files_source_reading, "SYSTEM", "changed")
+    assert read("two").complete
+    assert len(calls) == 4
+
+
+def test_cross_library_copy_and_changed_body_are_not_reused(compiled):
+    client, library_id, _, paths = compiled
+    library = client.app.state.libraries.get(library_id)
+    first = next(r for r in library.sources() if r["path"] == paths[0])
+    calls = []
+
+    def call(label, system, prompt):
+        calls.append(prompt)
+        return json.dumps([clue("topic", 1, "全职")])
+
+    assert read_source(library, first, call, 100, admission=None, profile="fixed").complete
+    other_id = client.post("/v1/libraries", json={"name": "other"}).json()["id"]
+    other = client.app.state.libraries.get(other_id)
+    path = upload_source(client, other_id, "attendance.md", library.read_source(paths[0]).body)
+    record = next(r for r in other.sources() if r["path"] == path)
+    assert record["content_sha256"] == first["content_sha256"]
+    (cache,) = (library.path / ".git/lore-readings").iterdir()
+    copied = other.path / ".git/lore-readings" / cache.name
+    copied.parent.mkdir()
+    copied.write_bytes(cache.read_bytes())
+    assert read_source(other, record, call, 100, admission=None, profile="fixed").library_id == other_id
+    assert len(calls) == 2
+    raw = library.path / paths[0]
+    raw.write_text(raw.read_text().replace("八小时", "七小时"))
+    library.sync()
+    assert read_source(library, first, pytest.fail, 100, admission=None, profile="fixed") is None
+    changed = next(r for r in library.sources() if r["path"] == paths[0])
+    assert read_source(library, changed, call, 100, admission=None, profile="fixed").complete
+    assert len(calls) == 3 and "七小时" in calls[-1]
+
+
+def test_corrupt_segment_only_retries_that_segment(compiled):
+    client, library_id, _, paths = compiled
+    library = client.app.state.libraries.get(library_id)
+    record = next(r for r in library.sources() if r["path"] == paths[0])
+    calls = []
+
+    def call(label, system, prompt):
+        calls.append(prompt)
+        item = clue("topic", 1, "全职") if prompt.startswith("L1|") else clue("claim", 3, "加班")
+        return json.dumps([item])
+
+    first = read_source(library, record, call, 23, admission=None, profile="fixed")
+    assert first.complete and len(calls) == 2
+    (cache,) = (library.path / ".git/lore-readings").iterdir()
+    cache.write_bytes(cache.read_bytes().replace(b"claim", b"topic"))
+    assert read_source(library, record, call, 23, admission=None, profile="fixed") == first
+    assert len(calls) == 3 and calls[-1] == calls[1]
+
+
+def test_failed_cache_write_stops_compile_before_publication(compiled, monkeypatch):
+    from lore_library import library_disk
+
+    client, library_id, model, paths = compiled
+    library = client.app.state.libraries.get(library_id)
+    revision = library.revision()
+    model.replies["read-source"] = json.dumps([clue("topic", 1, "全职")])
+
+    def fail(root, path, data):
+        raise OSError("simulated disk failure")
+
+    def one_source(library, hooks, scope, report, call, env, admission):
+        record = files_compile._survey(library, scope, [])[4][paths[0]]
+        monkeypatch.setattr(library_disk, "_store", fail)
+        read_source(library, record, call, 100, admission=admission, profile="fixed")
+
+    monkeypatch.setattr(files_compile, "_compile", one_source)
+    report = files_compile.generate(library, model, None, "incremental")
+    assert report["status"] == "failed" and not report["published"]
+    assert report["model_calls"] == 1
+    assert library.revision() == revision and not library.articles()
+
+
+def test_compile_filter_discards_denied_reading_only(compiled):
+    from test_wiki_generate import StubNetwork, compile_effective, source_ids
+
+    client, library_id, model, paths = compiled
+    library = client.app.state.libraries.get(library_id)
+    ids = source_ids(client, library_id)
+    first, second = (library.record(ids[path]) for path in reversed(paths))
+    directory = library.path / ".git/lore-readings"
+
+    def call(label, system, prompt):
+        return json.dumps([clue("topic", 1, "全职" if "全职" in prompt else "加班")])
+
+    assert read_source(library, first, call, 100, admission=None, profile="fixed").complete
+    (denied,) = directory.iterdir()
+    other = read_source(library, second, call, 100, admission=None, profile="fixed")
+    stub = StubNetwork({second["source_id"]})
+    report = compile_effective(client, library_id, model, stub, [paths[0]])
+    assert report["published"] is True
+    assert all("加班需要部门负责人批准" not in prompt for prompt in model.prompts.values())
+    assert not denied.exists()
+    assert read_source(library, second, pytest.fail, 100, admission=None, profile="fixed") == other
+
+
+@pytest.mark.parametrize("options", [{}, {"profile": ""}, {"profile": "  "}])
+def test_unknown_profile_never_reuses_another_model(compiled, options):
+    client, library_id, _, paths = compiled
+    library = client.app.state.libraries.get(library_id)
+    record = next(r for r in library.sources() if r["path"] == paths[0])
+
+    def read(kind):
+        def call(label, system, prompt):
+            return json.dumps([clue(kind, 1, "全职")])
+
+        return read_source(library, record, call, 100, admission=None, **options)
+
+    assert read("topic").clues[0].kind == "topic"
+    assert read("claim").clues[0].kind == "claim"
+    assert not (library.path / ".git/lore-readings").exists()
