@@ -511,3 +511,28 @@ def test_omitted_existing_source_needs_a_disposition(planning):
     article["sources"].append(RAW1)
     del article["ranges"]
     assert files_compile._check_plan(plan, **planning) == []
+
+
+def test_source_deleted_during_range_read_invalidates_plan(planning, monkeypatch):
+    library = planning["library"]
+    read = library.read_source
+
+    def delete_before_read(path):
+        if path == RAW3:
+            (library.path / path).unlink()
+            library.sync()
+        return read(path)
+
+    monkeypatch.setattr(library, "read_source", delete_before_read)
+    assert files_compile._check_plan(_range_plan(), **planning) == [
+        dict(path="articles[0].ranges", code="invalid-reading", detail=RAW3)
+    ]
+
+
+def test_range_read_preserves_other_storage_errors(planning, monkeypatch):
+    def fail(path):
+        raise files_compile.LibraryError("invalid-source-file")
+
+    monkeypatch.setattr(planning["library"], "read_source", fail)
+    with pytest.raises(files_compile.LibraryError, match="invalid-source-file"):
+        files_compile._check_plan(_range_plan(), **planning)

@@ -553,6 +553,10 @@ def _check_plan(
                 try:
                     total += _range_size(library, path, ranges[path], records[path], shown_chars[path])
                     assigned.setdefault(path, []).extend(ranges[path])
+                except LibraryError as error:
+                    if error.reason != "source-not-found":
+                        raise
+                    return [{"path": f"{where}.ranges", "code": "invalid-reading", "detail": path}]
                 except ValueError as error:
                     errors.append(
                         {"path": f"{where}.ranges", "code": "invalid-range", "detail": f"{path}: {error}"}
