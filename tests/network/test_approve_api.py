@@ -9,11 +9,44 @@ from concurrent.futures import ThreadPoolExecutor
 from uuid import uuid4
 
 import pytest
-from test_admission import files as files
-from test_admission import network_db as network_db
-from test_admission import shared_submission
+from test_admission import (
+    OCTET,
+    SAMPLE_DATE,
+    attach_network,
+    created_library,
+    shared_submission,
+)
+from test_admission import SOURCES as SOURCES
+from test_admission import (
+    files as files,
+)
+from test_admission import (
+    network_db as network_db,
+)
+
+from lore_library import clock
+from lore_library.network.service import NetworkError
 
 APPROVE = "/v1/networks/{network_id}/approve"
+
+
+def submitted_until(files, network_db, until):
+    """Two networks over one library whose only original carries a ``valid_until``."""
+    network_db.migrate()
+    service = attach_network(files, network_db)
+    library = created_library(files, "validity-lab")["id"]
+    networks = [service.create_network(f"validity-{n}")["id"] for n in range(2)]
+    for network in networks:
+        service.select_library(network, library)
+    uploaded = files.post(
+        SOURCES.format(library_id=library),
+        params={"filename": "dated.md", "valid_until": until},
+        content=b"# Dated\n\nA synthetic observation.\n",
+        headers=OCTET,
+    )
+    assert uploaded.status_code == 201, uploaded.text
+    original = uploaded.json()
+    return service, networks, (library, original["id"], original["version"])
 
 
 def approve(client, network, library_id, source_id, version):
@@ -148,11 +181,64 @@ def test_concurrent_last_votes_trigger_the_update_exactly_once(files, network_db
     with ThreadPoolExecutor(max_workers=2) as pool:
         futures = [pool.submit(vote, network) for network in ((b, b) if same_last else (a, b))]
         responses = [future.result(timeout=15) for future in futures]
+    decisions = []
     for response in responses:
         assert response.status_code == 200, response.text
-        assert response.json()["decision"] == "approved"
         assert response.json()["status"] == "approved"
+        decisions.append(response.json()["decision"])
+    # Each request reports the progress of its own transaction: the vote that completes the
+    # snapshot answers approved, the racing one may still have read its own vote as pending.
+    assert "approved" in decisions
     assert calls == [sorted([a, b])]
     assert service.source_approval(lib, source_id, version)["network_ids"] == sorted([a, b])
     with network_db.admin_connect() as conn:
         assert conn.execute("SELECT count(*) FROM network_index_build").fetchone() == (0,)
+
+
+def test_a_failed_progress_report_rolls_the_vote_back_and_the_retry_delivers_once(
+    files, network_db, monkeypatch
+):
+    """The progress report is read inside the vote's transaction: if it fails, the vote is
+    not committed, so the retry records it once, and neither attempt resends the update."""
+    service, (a, b), source = shared_submission(files, network_db)
+    lib, source_id, version = source
+    calls = trigger_counts(files)
+    monkeypatch.setattr(
+        service,
+        "_admission_progress",
+        lambda *args: (_ for _ in ()).throw(NetworkError("admission-read-failed")),
+    )
+    failed = approve(files, a, lib, source_id, version)
+    assert failed.status_code == 503
+    assert failed.json()["type"].endswith(":persistence-unavailable")
+    assert recorded_votes(network_db) == 0
+    assert calls == []
+    monkeypatch.undo()
+    assert approve(files, a, lib, source_id, version).status_code == 200
+    assert approve(files, b, lib, source_id, version).json()["decision"] == "approved"
+    assert calls == [sorted([a, b])]
+    assert service.source_approval(lib, source_id, version)["network_ids"] == sorted([a, b])
+
+
+def test_an_original_past_its_own_valid_until_is_no_longer_approved(files, network_db, monkeypatch):
+    """The last valid day still accepts votes; from the next day on the shared pending list
+    hides the original and neither page nor API can approve it into the networks."""
+    service, (a, b), source = submitted_until(files, network_db, SAMPLE_DATE.isoformat())
+    lib, source_id, version = source
+    monkeypatch.setattr(clock, "today", lambda: SAMPLE_DATE)
+    last_day = approve(files, a, lib, source_id, version)
+    assert last_day.status_code == 200, last_day.text
+    assert last_day.json()["status"] == "approved"
+
+    monkeypatch.setattr(clock, "today", lambda: SAMPLE_DATE.replace(day=SAMPLE_DATE.day + 1))
+    assert files.get(f"/v1/networks/{b}/pending").json()["items"] == []
+    late = approve(files, b, lib, source_id, version)
+    assert late.status_code == 409
+    assert late.json()["type"].endswith(":invalid-source-state")
+    assert service.source_approval(lib, source_id, version) == {
+        "effective": False,
+        "network_ids": [],
+    }
+    with network_db.admin_connect() as conn:
+        votes = conn.execute("SELECT count(*) FROM network_source WHERE explicit_vote").fetchone()[0]
+    assert votes == 1  # only the vote of the last valid day stands

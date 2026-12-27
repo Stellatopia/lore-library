@@ -232,6 +232,7 @@ def test_every_operation_answers_the_fields_its_contract_declares(tmp_path, monk
                     "mapping": {"status": "approved"},
                     "effective": False,
                     "activated_network_ids": [],
+                    "progress": self.source_admission(library_id, source_id),
                 }
 
             def select_library(self, network_id, library_id):

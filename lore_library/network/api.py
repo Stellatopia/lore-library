@@ -123,8 +123,9 @@ async def approve_network_source(request: Request, network_id: str):
     """Cast this network's vote on one pending original at one named version.
 
     The body takes only ``library_id``, ``source_id`` and ``version``; the service validates
-    the values. The answer carries the recorded mapping status and the overall decision and
-    member progress of the source; approval alone does not make the source retrievable. When
+    the values, and its answer carries the recorded mapping status and the overall decision
+    and member progress of the source from the same transaction; approval alone does not make
+    the source retrievable. When
     this vote completes the snapshot, the incremental update of every member network runs
     once, in the response background, exactly as after a page approval.
     """
@@ -139,11 +140,10 @@ async def approve_network_source(request: Request, network_id: str):
         values["source_id"],
         values["version"],
     )
-    progress = await run_in_threadpool(
-        runtime.service.source_admission, values["library_id"], values["source_id"]
-    )
+    # The progress report is part of the vote's own transaction: a failure there rolls the
+    # vote back, so a retry records it once, and the committed vote always answers.
     background = BackgroundTask(runtime.update_activated, result) if result["activated_network_ids"] else None
-    return JSONResponse({**progress, "status": result["mapping"]["status"]}, background=background)
+    return JSONResponse({**result["progress"], "status": result["mapping"]["status"]}, background=background)
 
 
 @networks_router.get(

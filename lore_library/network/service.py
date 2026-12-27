@@ -41,6 +41,7 @@ from uuid import UUID, uuid4
 import psycopg
 from psycopg.types.json import Jsonb
 
+from lore_library import clock
 from lore_library.config import connect_database
 from lore_library.library_disk import LibraryError
 
@@ -156,6 +157,14 @@ def _mapping(row):
         "recorded_at": _instant(row[12]),
         "joined_via": row[13],
     }
+
+
+def _past_validity(record):
+    """Whether the original's own ``lore_valid_until`` fell before today. A file can still say
+    ``current`` on the day after its validity ended, and it is then no current source either.
+    """
+    until = record["frontmatter"].get("lore_valid_until")
+    return isinstance(until, str) and until < clock.today().isoformat()
 
 
 def _mapped_source(record, version):
@@ -848,7 +857,9 @@ class NetworkService:
 
     def approve_with_result(self, network_id, library_id, source_id, version):
         """Record this network's vote. Only the transaction completing the snapshot returns
-        networks to update. The mapping retains the local decision used by management callers.
+        networks to update. The mapping retains the local decision used by management callers,
+        and ``progress`` is the overall decision and member progress read from the same
+        transaction, so the vote commits or the caller sees neither.
         """
         network = _network_uuid(network_id)
         library_id = _library_id(library_id)
@@ -897,7 +908,12 @@ class NetworkService:
             # A newly associated network's first-selection grant cannot stand in for a
             # manual vote on a still pending source. Its explicit approval can confirm it.
             if not changed and (before["effective"] or str(network) in before["voters"]):
-                return {"mapping": mapping, "effective": before["effective"], "activated_network_ids": []}
+                return {
+                    "mapping": mapping,
+                    "effective": before["effective"],
+                    "activated_network_ids": [],
+                    "progress": self._admission_progress(library_id, source_id, version, before),
+                }
             self._track_approval(conn, library_id, live)
             updated = conn.execute(
                 "UPDATE public.network_source SET version = %s, content_sha256 = %s, "
@@ -921,7 +937,39 @@ class NetworkService:
             mapping = _mapping(updated)
             state = self._approval_state(conn, library_id, live)
             activate = [] if before["effective"] else self._claim_activation(conn, library_id, live, state)
-            return {"mapping": mapping, "effective": state["effective"], "activated_network_ids": activate}
+            return {
+                "mapping": mapping,
+                "effective": state["effective"],
+                "activated_network_ids": activate,
+                "progress": self._admission_progress(library_id, source_id, version, state),
+            }
+
+    @staticmethod
+    def _admission_progress(library_id, source_id, version, state):
+        """The overall decision and member progress of the source, from the same transaction
+        snapshot as the vote: approval is not retrieval, and a rejection cannot be reached here
+        because the vote refuses one first.
+        """
+        networks, waiting = [], []
+        accepted = set(state["accepted"])
+        for member in state["members"]:
+            if state["effective"] or member in accepted:
+                status = "approved"
+            else:
+                status = "pending"
+                waiting.append(member)
+            networks.append({"network_id": member, "status": status})
+        return {
+            "library_id": library_id,
+            "source_id": source_id,
+            "version": version,
+            "decision": ("approved" if state["members"] else "not_required")
+            if state["effective"]
+            else "pending",
+            "networks": networks,
+            "pending_network_ids": waiting,
+            "rejection": None,
+        }
 
     @staticmethod
     def _save_activation(conn, library_id, live):
@@ -1034,8 +1082,8 @@ class NetworkService:
     @staticmethod
     def _live_source(library, source_id):
         record = library.record(source_id)
-        if record["status"] != "current":
-            raise NetworkError("source-not-current", f"{record['path']}: {record['status']}")
+        if record["status"] != "current" or _past_validity(record):
+            raise NetworkError("source-not-current", record["path"])
         version = library.source_versions().get(record["path"], library.revision())
         return _mapped_source(record, version)
 
