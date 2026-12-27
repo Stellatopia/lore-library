@@ -24,6 +24,7 @@ from test_pdf_upload import (
 
 from files.files_tools import files_client, service  # noqa: F401 - the fixture, imported for pytest
 from lore_library.frontmatter import split
+from lore_library.source_view import reading_ranges
 
 FOUR_PAGES = [
     text((72, HELVETICA, ["Annual Report", "Fiscal Year 2026"])),
@@ -151,6 +152,11 @@ def test_a_pdf_uploaded_before_the_field_existed_is_answered_an_empty_list(files
         SOURCES.format(library_id=library["id"]) + f"/{source['id']}",
     ).json()
     assert got["textless_pages"] == []
+    original = files_client.app.state.libraries.get(library["id"]).read_source(source["path"])
+    ranges, gaps = reading_ranges(original, 1000)
+    assert not gaps
+    assert [(r.start_line, r.end_line) for r in ranges] == [(1, 9)]
+    assert ranges[0].text.count(NOTE) == 2
 
 
 @pytest.mark.parametrize(

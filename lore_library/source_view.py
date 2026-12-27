@@ -20,7 +20,6 @@ from dataclasses import dataclass
 from lore_library import frontmatter
 from lore_library.citations import HEADING, RawSource, split_lines
 from lore_library.frontmatter import FrontmatterError
-from lore_library.pdf_extract import TEXTLESS_PAGE
 from lore_library.sources import count_lines
 
 
@@ -61,6 +60,24 @@ class PageMap(Mapping):
     def starts(self):
         """The first line of every page, as the position map recorded them."""
         return self._starts
+
+
+def textless_pages_of(fields):
+    """The page numbers of ``textless_pages`` in a front matter; a malformed field or entry is
+    skipped rather than failing the read."""
+    value = fields.get("textless_pages", [])
+    if not isinstance(value, list):
+        return []
+    return sorted(page for item in value if (page := page_number(item)) is not None)
+
+
+def page_number(item):
+    if isinstance(item, bool):
+        return None
+    try:
+        return int(item)
+    except (TypeError, ValueError):
+        return None
 
 
 def make_raw_source(
@@ -110,6 +127,7 @@ def make_raw_source(
         page_of_line,
         tuple(page_starts) if page_starts is not None else None,
         source_line_of_line,
+        textless_pages=tuple(textless_pages_of(fields)) if page_starts else (),
     )
 
 
@@ -223,13 +241,14 @@ def reading_ranges(source: RawSource, budget: int) -> tuple[list[ReadingRange], 
     pages = set(starts)
     if starts and starts[0] != 1:
         raise ValueError("invalid page starts")
+    textless = set(source.textless_pages)
     missing = {}
     for page, first in enumerate(starts, 1):
         stop = starts[page] if page < len(starts) else count + 1
         if not first < stop <= count + 1:
             raise ValueError("invalid page starts")
-        # The extractor puts one placeholder under the marker of a page without text.
-        if stop == first + 2 and lines[first].text == TEXTLESS_PAGE:
+        # The placeholder can also occur verbatim in readable text. Only the recorded pages count.
+        if page in textless:
             missing[first] = ReadingGap(first, stop - 1, page, "textless_page")
 
     ranges, gaps = [], []

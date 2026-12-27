@@ -8,7 +8,7 @@ pages of three lines each, so every page is four lines of body with its ``## Pag
 """
 
 import pytest
-from test_pdf_extract import HELVETICA, blank, pdf, text
+from test_pdf_extract import HELVETICA, SONG, blank, pdf, text
 
 from files.files_tools import files_client, service  # noqa: F401 - the fixture, imported for pytest
 from lore_library.files_api import StartupRefused
@@ -355,9 +355,8 @@ def test_a_textless_page_is_a_gap_and_the_next_page_keeps_its_numbers():
     extracted = extract_pdf(pdf(THREE_LINES, blank, THREE_LINES, blank))
     assert extracted.textless_pages == (2, 4)
     starts = extracted.page_starts
-    source = make_raw_source(
-        "pages.md", ("---\ntitle: Pages\n---\n\n" + extracted.text).encode(), PageMap(starts, 12), starts
-    )
+    head = '---\ntitle: Pages\ntextless_pages: ["2", "4"]\n---\n\n'
+    source = make_raw_source("pages.md", (head + extracted.text).encode(), PageMap(starts, 12), starts)
     ranges, gaps = reading_ranges(source, 1000)
     assert [(r.start_line, r.end_line) for r in ranges] == [(1, 4), (7, 10)]
     assert [(g.start_line, g.end_line, g.page, g.reason) for g in gaps] == [
@@ -381,3 +380,30 @@ def test_a_line_too_long_on_a_mapped_page_is_located_even_without_a_page_callbac
     ranges, gaps = reading_ranges(source, 1)
     assert not ranges
     assert [(g.start_line, g.page) for g in gaps] == [(1, 1), (2, 1), (3, 2), (4, 2), (5, 2)]
+
+
+@pytest.mark.parametrize("empty_page", [1, 2, None])
+def test_only_a_recorded_textless_page_is_a_gap(files_client, empty_page):
+    library = made(files_client)
+    literal = text((72, SONG, [TEXTLESS_PAGE]))
+    data = pdf(*(blank if page == empty_page else literal for page in (1, 2)))
+    expected = [empty_page] if empty_page else []
+    assert extract_pdf(data).textless_pages == tuple(expected)
+    record = ingested(files_client, library["id"], "pages.pdf", data)
+    assert record["textless_pages"] == expected
+    source = files_client.app.state.libraries.get(library["id"]).read_source(record["path"])
+    assert source.page_starts == (1, 3)
+    assert source.body == f"## Page 1\n{TEXTLESS_PAGE}\n## Page 2\n{TEXTLESS_PAGE}"
+
+    ranges, gaps = reading_ranges(source, 1000)
+    assert [gap.page for gap in gaps] == expected
+    if empty_page is None:
+        assert [(r.start_line, r.end_line) for r in ranges] == [(1, 4)]
+    else:
+        first = 2 * empty_page - 1
+        assert [(g.start_line, g.end_line, g.reason) for g in gaps] == [(first, first + 1, "textless_page")]
+        readable = (3, 4) if empty_page == 1 else (1, 2)
+        assert [(r.start_line, r.end_line) for r in ranges] == [readable]
+    assert "".join(r.text for r in ranges) == "".join(
+        f"L{line.line}|{line.text}\n" for line in read_lines(source, 1, 4) if line.page != empty_page
+    )

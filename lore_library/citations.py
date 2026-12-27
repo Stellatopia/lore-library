@@ -96,6 +96,7 @@ class RawSource:
     page_of_line: Callable[[int], int | None] | None = None
     page_starts: tuple[int, ...] | None = None  # of a PDF: the first line of every page
     source_line_of_line: Callable[[int], int | None] | None = None  # of an HTML source
+    textless_pages: tuple[int, ...] = ()  # PDF pages recorded as having no extractable text
 
 
 @dataclass(frozen=True)
