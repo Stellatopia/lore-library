@@ -6,6 +6,8 @@ configuration is needed to create, list or read a network. Failures keep the pub
 format; the database error text and configuration stay out of responses.
 """
 
+from uuid import UUID
+
 import psycopg
 from fastapi import APIRouter, Depends, Request
 from fastapi.responses import JSONResponse
@@ -16,7 +18,7 @@ from lore_library.files_api import json_body, problem_for
 from lore_library.library_disk import LibraryError
 from lore_library.network.page_runtime import network_runtime
 from lore_library.network.service import NetworkError
-from lore_library.network.wiki_review import batch_preview, pending_batches
+from lore_library.network.wiki_review import batch_preview, decide_batch, pending_batches
 from lore_library.problems import Problem
 
 COLLECTION = "/v1/networks"
@@ -145,21 +147,67 @@ async def get_network_wiki_preview(
     return preview
 
 
+async def decision_body(request, *, reject=False):
+    if request.query_params:
+        raise Problem("invalid-input")
+    shared = {"library_id", "version"}
+    if reject:
+        shared.add("reason")
+    source = shared | {"source_id"}
+    wiki = shared | {"type", "change_id", "selected_at"}
+    values = await json_body(request, source | wiki, shared)
+    if set(values) == source:
+        return values
+    if set(values) != wiki or values["type"] != "wiki":
+        raise Problem("invalid-input")
+    # In particular, a missing selection must never bind a delayed vote to a new membership.
+    for value in values.values():
+        if not isinstance(value, str) or not value.strip():
+            raise Problem("invalid-input")
+        try:
+            value.encode("utf-8")
+        except UnicodeEncodeError:
+            raise Problem("invalid-input") from None
+    try:
+        UUID(values["change_id"])
+        UUID(values["version"])
+    except ValueError:
+        raise Problem("invalid-input") from None
+    if values["change_id"] != values["version"]:
+        raise Problem("invalid-wiki-state")
+    return values
+
+
+async def wiki_decision(request, runtime, network_id, values):
+    try:
+        return await run_in_threadpool(
+            decide_batch, runtime, request.app.state.runtime_dir, network_id, values
+        )
+    except NetworkError as error:
+        if error.reason == "library-not-selected":
+            raise Problem("wiki-not-found") from None
+        if error.reason in {
+            "version-changed",
+            "already-approved",
+            "wiki-rejected",
+            "wiki-published",
+            "wiki-votes-pending",
+        }:
+            raise Problem("invalid-wiki-state") from None
+        if error.reason == "commit-outcome-unknown":
+            raise Problem(error.reason) from None
+        raise
+    except LibraryError as error:
+        raise Problem(problem_for(error).kind) from None
+
+
 @networks_router.post(APPROVE, operation_id="approveNetworkSource")
 async def approve_network_source(request: Request, network_id: str):
-    """Cast this network's vote on one pending original at one named version.
-
-    The body takes only ``library_id``, ``source_id`` and ``version``; the service validates
-    the values, and its answer carries the recorded mapping status and the overall decision
-    and member progress of the source from the same transaction; approval alone does not make
-    the source retrievable. When
-    this vote completes the snapshot, the incremental update of every member network runs
-    once, in the response background, exactly as after a page approval.
-    """
-    values = await json_body(
-        request, {"library_id", "source_id", "version"}, {"library_id", "source_id", "version"}
-    )
+    """Approve the requested original or the explicit whole Wiki batch for this network."""
+    values = await decision_body(request)
     runtime = runtime_of(request)
+    if "change_id" in values:
+        return await wiki_decision(request, runtime, network_id, values)
     result = await run_in_threadpool(
         runtime.service.approve_with_result,
         network_id,
@@ -175,20 +223,11 @@ async def approve_network_source(request: Request, network_id: str):
 
 @networks_router.post(REJECT, operation_id="rejectNetworkSource")
 async def reject_network_source(request: Request, network_id: str):
-    """Reject the source named by ``library_id`` and ``source_id`` at one named version.
-
-    The body takes ``library_id``, ``source_id``, ``version`` and the required ``reason``; the
-    same single-network rejection service as the knowledge network pages validates the values
-    and records the decision, and its answer carries the saved rejection with its reason and
-    rejecting network. A rejection that is already recorded is answered unchanged, so a repeat
-    or a late call cannot overwrite the first reason.
-    """
-    values = await json_body(
-        request,
-        {"library_id", "source_id", "version", "reason"},
-        {"library_id", "source_id", "version", "reason"},
-    )
+    """Reject the requested original or whole Wiki batch, keeping the first reason."""
+    values = await decision_body(request, reject=True)
     runtime = runtime_of(request)
+    if "change_id" in values:
+        return await wiki_decision(request, runtime, network_id, values)
     return await run_in_threadpool(
         runtime.service.reject,
         network_id,

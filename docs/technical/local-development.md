@@ -253,3 +253,26 @@ Record the candidate commit as the full SHA printed by the script (`候选提交
 with the worktree state (`工作区干净`) and the binding line. Run it on a separate clean detached
 worktree of the candidate merge, not on another branch. Keep the summary and exit code with
 that SHA in the final acceptance record or pull request comment.
+
+## 用通用 API 决定一批 Wiki 变更
+
+在隔离测试库准备同一候选批次和两个关联网络。将 `API` 设为测试实例根地址，`A`、`B` 设为两个网络 ID，`LIB`、`CHANGE` 设为管理预览确认过的库和候选版本。两个网络分别使用各自在查看时取得的 `selected_at`。以下示例使用 Bash、curl 和 jq。
+
+```bash
+ticket() {
+  curl -fsS "$API/v1/networks/$1/pending?type=wiki" |
+    jq -ce --arg lib "$LIB" --arg change "$CHANGE" '
+      .items[] | select(.library_id == $lib and .change_id == $change)
+      | {type,library_id,change_id,version,selected_at}'
+}
+a=$(ticket "$A") && b=$(ticket "$B") || exit 1
+curl -fsS --json "$a" "$API/v1/networks/$A/approve" | jq .
+curl -fsS --json "$b" "$API/v1/networks/$B/approve" | jq .
+```
+
+A 的响应列出仍待批的 B。B 的末票返回发布提交和逐网索引进度，重复提交同一票可读取进度。若要验证拒绝，在另一待审批次预览后重新取得票据，以以下调用替代 B 的批准。返回值保留首个拒绝原因，旧版 Wiki 继续可读。
+
+```bash
+curl -fsS --json "$(jq -c '. + {reason:"引文需要补充"}' <<< "$b")" \
+  "$API/v1/networks/$B/reject" | jq .
+```

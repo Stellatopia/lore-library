@@ -183,14 +183,26 @@
       ],
       "post": {
         "operationId": "approveNetworkSource",
-        "summary": "Approve one pending original for this network at one named version",
-        "description": "Cast this network's vote on the original named by library_id and source_id at the version the caller confirms; the same single-network approval service as the knowledge network pages records it, and the request needs no cookie or application identity. The answer carries this network's mapping status and the overall decision and member progress of the source; approval is not retrieval and does not describe indexing. A missing or extra field is 422 invalid-input; a version that is not a positive whole number, or a value that is not text, is 422 invalid-input. The source, or its library, no longer belonging to this network is 404 source-not-found. A source that was rejected, that has moved to another version, whose content changed without a new version, whose registration is still pending, or whose named version does not match the current one is 409 invalid-source-state. Repeating an already recorded vote answers the same progress and changes nothing. When the vote completes the approval, every member network's incremental update runs once afterwards, so repeated and concurrent votes do not resend it.",
+        "summary": "Approve an original or an entire Wiki batch on this network",
+        "description": "Cast this network's vote on the original named by library_id and source_id at the version the caller confirms; the same single-network approval service as the knowledge network pages records it, and the request needs no cookie or application identity. The answer carries this network's mapping status and the overall decision and member progress of the source; approval is not retrieval and does not describe indexing. A missing or extra field is 422 invalid-input; a version that is not a positive whole number, or a value that is not text, is 422 invalid-input. The source, or its library, no longer belonging to this network is 404 source-not-found. A source that was rejected, that has moved to another version, whose content changed without a new version, whose registration is still pending, or whose named version does not match the current one is 409 invalid-source-state. Repeating an already recorded vote answers the same progress and changes nothing. When the vote completes the approval, every member network's incremental update runs once afterwards, so repeated and concurrent votes do not resend it. For a Wiki batch, submit type=wiki with library_id, change_id, the identical immutable version and the selected_at observed in this network’s Wiki pending item or preview. Query parameters, article selectors and mixed request shapes are invalid. A stale batch, selection or conflicting decision returns 409 invalid-wiki-state. A departed membership returns 404 wiki-not-found.",
         "requestBody": {
           "required": true,
           "content": {
             "application/json": {
               "schema": {
-                "$ref": "#/components/schemas/ApproveNetworkSource"
+                "oneOf": [
+                  {
+                    "$ref": "#/components/schemas/ApproveNetworkSource"
+                  },
+                  {
+                    "allOf": [
+                      {
+                        "$ref": "#/components/schemas/WikiDecisionTicket"
+                      }
+                    ],
+                    "unevaluatedProperties": false
+                  }
+                ]
               },
               "example": {
                 "library_id": "4bff7c04-ac7e-4885-aaee-a8cfab747f98",
@@ -202,11 +214,18 @@
         },
         "responses": {
           "200": {
-            "description": "The vote recorded, with the overall decision and member progress of the source",
+            "description": "The vote recorded, with the overall decision and member progress of the source; for a Wiki batch, its vote progress, release commit and per-network index states",
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/NetworkApproval"
+                  "oneOf": [
+                    {
+                      "$ref": "#/components/schemas/NetworkApproval"
+                    },
+                    {
+                      "$ref": "#/components/schemas/WikiDecisionResult"
+                    }
+                  ]
                 },
                 "example": {
                   "library_id": "4bff7c04-ac7e-4885-aaee-a8cfab747f98",
@@ -365,14 +384,39 @@
       ],
       "post": {
         "operationId": "rejectNetworkSource",
-        "summary": "Reject one original for this network at one named version with a reason",
-        "description": "Reject the original named by library_id and source_id at the version the caller names; the same single-network rejection service as the knowledge network pages records it, and the request needs no cookie or application identity. The reason is required. One rejection ends the approval of the whole source for every network: the votes already cast stop counting, every mapping of the source becomes rejected and no incremental update runs. The answer carries the saved rejection with its reason and rejecting network; repeating the call, or calling after another network rejected the source, answers the first saved reason and changes nothing. A missing or extra field is 422 invalid-input; an empty or overlong reason, or a version that is not a positive whole number, is 422 invalid-input. The source, or its library, not belonging to this network is 404 source-not-found; a named version that does not match the current one, a body that changed under the same version, or an approval the votes have already completed is 409 invalid-source-state; a completed approval keeps its recorded decision. This decision does not describe indexing and does not make the original retrievable.",
+        "summary": "Reject an original or an entire Wiki batch on this network",
+        "description": "Reject the original named by library_id and source_id at the version the caller names; the same single-network rejection service as the knowledge network pages records it, and the request needs no cookie or application identity. The reason is required. One rejection ends the approval of the whole source for every network: the votes already cast stop counting, every mapping of the source becomes rejected and no incremental update runs. The answer carries the saved rejection with its reason and rejecting network; repeating the call, or calling after another network rejected the source, answers the first saved reason and changes nothing. A missing or extra field is 422 invalid-input; an empty or overlong reason, or a version that is not a positive whole number, is 422 invalid-input. The source, or its library, not belonging to this network is 404 source-not-found; a named version that does not match the current one, a body that changed under the same version, or an approval the votes have already completed is 409 invalid-source-state; a completed approval keeps its recorded decision. This decision does not describe indexing and does not make the original retrievable. For a Wiki batch, submit type=wiki with library_id, change_id, the identical immutable version and the selected_at observed in this network’s Wiki pending item or preview. Query parameters, article selectors and mixed request shapes are invalid. A stale batch, selection or conflicting decision returns 409 invalid-wiki-state. A departed membership returns 404 wiki-not-found.",
         "requestBody": {
           "required": true,
           "content": {
             "application/json": {
               "schema": {
-                "$ref": "#/components/schemas/RejectNetworkSource"
+                "oneOf": [
+                  {
+                    "$ref": "#/components/schemas/RejectNetworkSource"
+                  },
+                  {
+                    "allOf": [
+                      {
+                        "$ref": "#/components/schemas/WikiDecisionTicket"
+                      },
+                      {
+                        "type": "object",
+                        "required": [
+                          "reason"
+                        ],
+                        "properties": {
+                          "reason": {
+                            "type": "string",
+                            "minLength": 1,
+                            "maxLength": 1000
+                          }
+                        }
+                      }
+                    ],
+                    "unevaluatedProperties": false
+                  }
+                ]
               },
               "example": {
                 "library_id": "4bff7c04-ac7e-4885-aaee-a8cfab747f98",
@@ -385,11 +429,18 @@
         },
         "responses": {
           "200": {
-            "description": "The rejection recorded, with its reason and rejecting network",
+            "description": "The rejection recorded, with its reason and rejecting network; for a Wiki batch, its vote progress, release commit and per-network index states",
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/NetworkRejection"
+                  "oneOf": [
+                    {
+                      "$ref": "#/components/schemas/NetworkRejection"
+                    },
+                    {
+                      "$ref": "#/components/schemas/WikiDecisionResult"
+                    }
+                  ]
                 },
                 "example": {
                   "library_id": "4bff7c04-ac7e-4885-aaee-a8cfab747f98",
@@ -1398,6 +1449,154 @@
               "string",
               "null"
             ]
+          }
+        }
+      },
+      "WikiDecisionTicket": {
+        "type": "object",
+        "required": [
+          "type",
+          "library_id",
+          "change_id",
+          "version",
+          "selected_at"
+        ],
+        "properties": {
+          "type": {
+            "type": "string",
+            "const": "wiki"
+          },
+          "library_id": {
+            "type": "string"
+          },
+          "change_id": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "version": {
+            "type": "string",
+            "format": "uuid",
+            "description": "The immutable batch version is its change_id. New content gets a new UUID."
+          },
+          "selected_at": {
+            "type": "string",
+            "format": "date-time",
+            "description": "The requesting network's current selection as observed at review."
+          }
+        }
+      },
+      "WikiDecisionResult": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "type",
+          "library_id",
+          "change_id",
+          "version",
+          "progress",
+          "publication",
+          "index"
+        ],
+        "properties": {
+          "type": {
+            "type": "string",
+            "const": "wiki"
+          },
+          "library_id": {
+            "type": "string"
+          },
+          "change_id": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "version": {
+            "type": "string",
+            "format": "uuid",
+            "description": "The immutable batch version is its change_id. New content gets a new UUID."
+          },
+          "progress": {
+            "$ref": "#/components/schemas/WikiReviewProgress"
+          },
+          "publication": {
+            "oneOf": [
+              {
+                "type": "null"
+              },
+              {
+                "type": "object",
+                "additionalProperties": false,
+                "required": [
+                  "commit",
+                  "revision"
+                ],
+                "properties": {
+                  "commit": {
+                    "type": "string"
+                  },
+                  "revision": {
+                    "type": "integer"
+                  }
+                }
+              }
+            ]
+          },
+          "index": {
+            "type": "object",
+            "description": "Empty before publication. Afterwards keyed by approving network. Each item reports the current released content, including the relations document when present.",
+            "additionalProperties": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": [
+                "state",
+                "items"
+              ],
+              "properties": {
+                "state": {
+                  "type": "string",
+                  "enum": [
+                    "reported",
+                    "unavailable"
+                  ]
+                },
+                "items": {
+                  "type": "array",
+                  "items": {
+                    "type": "object",
+                    "additionalProperties": false,
+                    "required": [
+                      "path",
+                      "action",
+                      "state"
+                    ],
+                    "properties": {
+                      "path": {
+                        "type": "string"
+                      },
+                      "action": {
+                        "type": "string",
+                        "enum": [
+                          "create",
+                          "update",
+                          "remove"
+                        ]
+                      },
+                      "state": {
+                        "type": "string",
+                        "enum": [
+                          "removed",
+                          "failed",
+                          "waiting-removal",
+                          "missing",
+                          "unchanged",
+                          "pending",
+                          "waiting"
+                        ]
+                      }
+                    }
+                  }
+                }
+              }
+            }
           }
         }
       }

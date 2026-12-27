@@ -1,10 +1,13 @@
-"""Management reads of the current Wiki batch, using its fixed manifest and existing vote service."""
+"""Management review of the current Wiki batch, using its fixed manifest and existing vote service."""
 
 import posixpath
 from dataclasses import asdict
 
+import psycopg
+
 from lore_library.citations import parse_article
 from lore_library.library_disk import LibraryError
+from lore_library.network.service import NetworkError
 from lore_library.wiki_candidates import WikiCandidates
 
 
@@ -30,6 +33,10 @@ def current_review(libraries, service, runtime_dir, library_id, *, change_id=Non
     return batch, progress
 
 
+def vote_summary(progress):
+    return {key: progress[key] for key in ("status", "approved", "waiting", "rejected_by", "reason")}
+
+
 def _batch_item(batch, progress, network_id, articles):
     return {
         "type": "wiki",
@@ -39,9 +46,7 @@ def _batch_item(batch, progress, network_id, articles):
         "selected_at": progress["selected_at"][network_id],
         "article_count": len(batch["items"]),
         "published": bool(batch.get("published")),
-        "progress": {
-            key: progress[key] for key in ("status", "approved", "waiting", "rejected_by", "reason")
-        },
+        "progress": vote_summary(progress),
         "articles": articles,
     }
 
@@ -91,3 +96,56 @@ def batch_preview(service, runtime_dir, network_id, library_id, change_id, path)
     if not articles:
         return None
     return _batch_item(batch, progress, member, articles)
+
+
+def _release_index(runtime, runtime_dir, library_id, change_id, members):
+    reports = {member: {"state": "unavailable", "items": []} for member in members}
+    if runtime.index is None:
+        return reports
+    try:
+        store = WikiCandidates(runtime_dir, runtime.service.libraries.get(library_id))
+        batch = store.preview(change_id)
+    except (LibraryError, OSError):
+        return reports
+    if batch is None:
+        return reports
+    for member in reports:
+        try:
+            current = runtime.index.release_states(member, library_id, batch["items"])
+        except (NetworkError, LibraryError, psycopg.Error):
+            continue
+        reports[member] = {
+            "state": "reported",
+            "items": [{key: row[key] for key in ("path", "action", "state")} for row in current["items"]],
+        }
+    return reports
+
+
+def decide_batch(runtime, runtime_dir, network_id, values):
+    service = runtime.service
+    library_id, change_id = values["library_id"], values["change_id"]
+    selection = {"selected_at": values["selected_at"], "runtime_dir": runtime_dir}
+    if "reason" in values:
+        vote = service.reject_wiki(network_id, library_id, change_id, values["reason"], **selection)
+    else:
+        vote = service.approve_wiki(network_id, library_id, change_id, **selection)
+    publication = None
+    index = {}
+    if vote["status"] == "approved":
+        # A retry may be the first call after the last vote committed. The publisher rechecks
+        # the snapshot and returns the existing commit if another request already published it.
+        release = service.publish_wiki(
+            library_id, change_id, runtime_dir=runtime_dir, selected_at=vote["selected_at"]
+        )
+        publication = {key: release[key] for key in ("commit", "revision")}
+        members = vote["selected_at"].keys() & set(release["approved"])
+        index = _release_index(runtime, runtime_dir, library_id, change_id, members)
+    return {
+        "type": "wiki",
+        "library_id": library_id,
+        "change_id": change_id,
+        "version": change_id,
+        "progress": vote_summary(vote),
+        "publication": publication,
+        "index": index,
+    }

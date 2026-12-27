@@ -26,6 +26,7 @@ PROBLEMS = {
     "invalid-source-file": (422, "Invalid source file"),
     "duplicate-library-name": (409, "Duplicate library name"),
     "storage-failure": (503, "Storage failure"),
+    "invalid-wiki-state": (409, "Invalid Wiki batch state"),
     "invalid-source-state": (409, "Invalid source state"),
     "remove-blocked": (409, "Remove blocked"),
     "library-referenced": (409, "Library still referenced by a knowledge network"),
