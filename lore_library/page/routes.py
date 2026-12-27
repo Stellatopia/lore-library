@@ -69,9 +69,15 @@ from lore_library.frontmatter import FrontmatterError
 from lore_library.library_disk import ARTICLE_CATEGORIES, RAW_TYPES, valid_name
 from lore_library.library_git import LibraryError
 from lore_library.network import graph as network_graph
+from lore_library.network.entity_decisions_store import (
+    EntityDecisionStore,
+    pair_key,
+    review_state,
+)
 from lore_library.network.lightrag import LightRAGError
 from lore_library.network.page_runtime import NetworkRuntime
 from lore_library.network.query import NetworkQueryService
+from lore_library.network.rebuild import NetworkIndexService
 from lore_library.network.service import NetworkError
 from lore_library.page import home_scope, render, views
 from lore_library.problems import Problem
@@ -1135,6 +1141,8 @@ def view_file(
     start: str | None = None,
     end: str | None = None,
     back: str | None = None,
+    column: int | None = None,
+    end_column: int | None = None,
 ):
     library = request.app.state.libraries.get(library_id)
     path = checked_path(path)
@@ -1144,7 +1152,8 @@ def view_file(
     sidebar = views.sidebar_html(library_id, snapshot.paths, marks_of(snapshot))
     back = safe_back(back)
     if path.startswith("raw/") and path.endswith(".md"):
-        title, content = source_view(snapshot, library, library_id, path, start, end)
+        columns = (column, end_column) if column is not None and end_column is not None else None
+        title, content = source_view(snapshot, library, library_id, path, start, end, columns)
     elif path.startswith("wiki/") and path.endswith(".md"):
         title, content = wiki_view(snapshot, library_id, path)
     elif path.endswith(".md"):
@@ -1154,7 +1163,7 @@ def view_file(
     return html(views.view_page(title, content, sidebar=sidebar, back=back))
 
 
-def source_view(snapshot, library, library_id, path, start, end):
+def source_view(snapshot, library, library_id, path, start, end, columns=None):
     source = raw_source_of(snapshot, path)
     text = snapshot.text(path)
     head, _ = frontmatter.split(text)
@@ -1164,7 +1173,9 @@ def source_view(snapshot, library, library_id, path, start, end):
         fields = {}  # a head that cannot be read costs the meta block alone, not the body
     count = len(split_lines(source.body))
     highlight = line_range(start, end, count)
-    body_html = render.source_body_html(source.body, line_offset=source.line_offset, highlight=highlight)
+    body_html = render.source_body_html(
+        source.body, line_offset=source.line_offset, highlight=highlight, columns=columns
+    )
     title = source.title or path.rsplit("/", 1)[-1]
     page = views.source_page(head, body_html, title=title, status=source.status, fields=fields)
     try:
@@ -1583,7 +1594,6 @@ def network_runtime(request):
     if not conninfo:
         return None
     from lore_library.network.lightrag import LightRAGClient
-    from lore_library.network.rebuild import NetworkIndexService
     from lore_library.network.service import NetworkService
 
     service = NetworkService(conninfo, state.libraries)
@@ -1653,6 +1663,18 @@ def network_page_data(runtime, hub, network_id):
         for item in selected_records
     ]
     active, _warnings = hub.libraries("active")
+    # Source verification needs the local collector only, even when no engine is configured.
+    index = runtime.index or NetworkIndexService(runtime.service.conninfo, runtime.service.libraries, None)
+    pairs = EntityDecisionStore(index).review(network_id, [item["id"] for item in active])
+    if pairs is not None:
+        pairs = [
+            {
+                **pair,
+                "key": pair_key(pair["left"]["mention"], pair["right"]["mention"]),
+                "state": review_state(pair),
+            }
+            for pair in pairs
+        ]
     selected_ids = {item["library_id"] for item in selected_records}
     choices = [
         {"id": record["id"], "title": record.get("title") or record["name"], "name": record["name"]}
@@ -1663,6 +1685,8 @@ def network_page_data(runtime, hub, network_id):
         "network": network,
         "labels": labels,
         "selected": selected,
+        "pairs": pairs,
+        "offsets": {(m["library_id"], m["source_id"]): m["line_offset"] for m in mappings},
         "choices": choices,
         "pending": pending,
         "status": status,
@@ -1791,6 +1815,8 @@ async def network_management_page(request: Request, network_id: str):
             data["choices"],
             data["pending"],
             data["status"],
+            pairs=data["pairs"],
+            offsets=data["offsets"],
             index_error=runtime.lightrag_error if runtime.index is None else None,
         )
     )
@@ -1812,6 +1838,27 @@ async def network_refresh_page(request: Request, network_id: str):
     if runtime is None:
         return network_unavailable()
     await run_in_threadpool(runtime.service.refresh, network_id)
+    return RedirectResponse(f"/page/networks/{network_id}", status_code=303)
+
+
+@pages.post("/page/networks/{network_id}/entity-pairs/{action}")
+async def network_entity_pair_page(request: Request, network_id: str, action: str):
+    runtime = await run_in_threadpool(network_runtime, request)
+    if runtime is None:
+        return network_unavailable()
+    if action not in ("same", "different", "aliases", "withdraw"):
+        raise Problem("path-not-found")
+    form = await form_text(request)
+    index = runtime.index or NetworkIndexService(runtime.service.conninfo, runtime.service.libraries, None)
+    await run_in_threadpool(
+        EntityDecisionStore(index).act,
+        network_id,
+        form.get("pair") or "",
+        action,
+        expected=form.get("state") or "",
+        left_alias=form.get("left_alias"),
+        right_alias=form.get("right_alias"),
+    )
     return RedirectResponse(f"/page/networks/{network_id}", status_code=303)
 
 

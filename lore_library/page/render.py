@@ -90,7 +90,14 @@ def article_html(body, *, citation_for, wikilink_for, link_for):
     return rendered
 
 
-def source_body_html(body, *, line_offset=0, highlight=None):
+def marked_text(text, start, end):
+    """Escape the original, marking only this occurrence (zero-based, half-open)."""
+    if not 0 <= start < end <= len(text):
+        return escape(text)
+    return f"{escape(text[:start])}<mark>{escape(text[start:end])}</mark>{escape(text[end:])}"
+
+
+def source_body_html(body, *, line_offset=0, highlight=None, columns=None):
     """The lines of a source body as HTML: one line of HTML per body line, each with the line an
     editor shows and an anchor ``id="L<n>"``, the highlight class on the lines of ``highlight`` (a
     range of body lines, counted from 1), and a ``## Page N`` line of a PDF as a separator."""
@@ -107,9 +114,14 @@ def source_body_html(body, *, line_offset=0, highlight=None):
                 f'<span class="page-label">第 {int(page[1])} 页</span></div>'
             )
         else:
+            # #524 uses one-based, half-open columns for repeated names on one line.
+            if columns and highlight == (number, number):
+                content = marked_text(text, columns[0] - 1, columns[1] - 1)
+            else:
+                content = escape(text)
             parts.append(
                 f'<div class="{classes}" id="L{file_line}">'
                 f'<span class="line-no">{file_line}</span>'
-                f'<span class="line-text">{escape(text)}</span></div>'
+                f'<span class="line-text">{content}</span></div>'
             )
     return "\n".join(parts)

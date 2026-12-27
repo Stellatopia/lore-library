@@ -38,8 +38,10 @@ from uuid import UUID, uuid4
 from psycopg.types.json import Jsonb
 
 from lore_library.citations import parse_article, verify_article
+from lore_library.clock import today
 from lore_library.config import connect_database
 from lore_library.library_disk import LibraryError
+from lore_library.network.entity_mentions import library_mentions, valid_on
 from lore_library.network.lightrag import LightRAGError
 from lore_library.network.service import NetworkError, NetworkService
 
@@ -402,24 +404,56 @@ class NetworkIndexService:
 
     # -- what is fed --------------------------------------------------------------------------
 
-    def _collect(self, network_id):
+    def _selected_libraries(self, network_id):
         selected = self.network.list_libraries(network_id)
         approved = self.network.list_mappings(network_id, status="approved")
         by_library = {}
         for mapping in approved:
-            by_library.setdefault(mapping["library_id"], []).append(mapping)
-        items = []
-        skipped = []
-        for selected_library in selected:
-            library_id = selected_library["library_id"]
-            self._collect_library(library_id, by_library.get(library_id, []), items, skipped)
+            if mapping["network_id"] == network_id and mapping["status"] == "approved":
+                by_library.setdefault(mapping["library_id"], []).append(mapping)
+        for selection in selected:
+            if selection["network_id"] != network_id:
+                continue
+            library_id = selection["library_id"]
+            try:
+                library = self.libraries.get(library_id)
+            except LibraryError as error:
+                raise NetworkError("library-unavailable", f"{library_id}: {error.reason}") from None
+            yield library_id, library, by_library.get(library_id, [])
+
+    def _collect(self, network_id):
+        items, skipped = [], []
+        for library_id, library, mappings in self._selected_libraries(network_id):
+            paths, sources, articles = self._collect_library(library, library_id, mappings, items, skipped)
+            self._collect_relations(library, library_id, articles, paths, sources, items, skipped)
         return items, skipped
 
-    def _collect_library(self, library_id, mappings, items, skipped):
-        try:
-            library = self.libraries.get(library_id)
-        except LibraryError as error:
-            raise NetworkError("library-unavailable", f"{library_id}: {error.reason}") from None
+    def _prepare_mentions(self, network_id, name):
+        """Prepare one supplied collision name before indexing, without building a graph or pairing hits."""
+        network_id = str(network_uuid(network_id))
+        if not isinstance(name, str) or not name.strip() or "\n" in name:
+            raise NetworkError("invalid-input", "a single-line entity name is required")
+        mentions, relations = [], []
+        day = today()
+        for library_id, library, mappings in self._selected_libraries(network_id):
+            if not mappings:
+                continue
+            versions = library.source_versions()
+            revision = library.revision()
+            live = [m for m in mappings if versions.get(m["path"], revision) == m["version"]]
+            if not live:
+                continue
+            items = []
+            paths, _, articles = self._collect_library(library, library_id, live, items, [], as_of=day)
+            if library.revision() != revision:
+                raise NetworkError("version-changed", f"{library_id}: library changed during collection")
+            raw = {item.path: item.text for item in items if item.kind == "raw"}
+            hits, pairs = library_mentions(name, paths, raw, articles, revision, day)
+            mentions.extend(hits)
+            relations.extend(pairs)
+        return mentions, relations
+
+    def _collect_library(self, library, library_id, mappings, items, skipped, *, as_of=None):
         unreadable = []
         records = library.sources(unreadable=unreadable)
         for path in unreadable:
@@ -448,6 +482,8 @@ class NetworkIndexService:
                 continue
             if record["status"] != "current":
                 skip_unverified(mapping, f"source status is {record['status']}")
+                continue
+            if as_of is not None and not valid_on(record["frontmatter"], as_of):
                 continue
             try:
                 body = library.source(mapping["source_id"])
@@ -481,9 +517,7 @@ class NetworkIndexService:
         included_articles = self._collect_articles(
             library, library_id, approved_by_path, records_by_path, items, skipped
         )
-        self._collect_relations(
-            library, library_id, included_articles, approved_by_path, approved_by_source, items, skipped
-        )
+        return approved_by_path, approved_by_source, included_articles
 
     def _collect_articles(self, library, library_id, approved_by_path, records_by_path, items, skipped):
         included = {}
@@ -566,7 +600,7 @@ class NetworkIndexService:
                     {"library_id": library_id, "kind": "wiki", "path": path, "reason": "empty_article"}
                 )
                 continue
-            included[path] = article
+            included[path] = (article, hashlib.sha256(full_text.encode("utf-8")).hexdigest())
             items.append(Item(f"wiki:{library_id}:{path}", "wiki", library_id, None, path, text))
         for path in unreadable:
             skipped.append(
