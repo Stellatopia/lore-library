@@ -3324,16 +3324,20 @@ def test_new_material_can_reuse_old_evidence_without_backfill(compiled, cached):
     assert generate(client, library_id).json()["model_calls"] == 0
 
 
-def revoke_at_commit(client, monkeypatch, stub, source_id):
+def after_relations(client, monkeypatch, change):
     hooks = client.app.state.hooks
     relations = hooks.relations_bytes
 
-    def revoke_after_relations(*args, **kwargs):
+    def change_after_relations(*args, **kwargs):
         result = relations(*args, **kwargs)
-        stub.effective.remove(source_id)
+        change()
         return result
 
-    monkeypatch.setattr(hooks, "relations_bytes", revoke_after_relations)
+    monkeypatch.setattr(hooks, "relations_bytes", change_after_relations)
+
+
+def revoke_at_commit(client, monkeypatch, stub, source_id):
+    after_relations(client, monkeypatch, lambda: stub.effective.remove(source_id))
 
 
 @pytest.mark.parametrize("stage", ["plan", "repair", "publish", "commit", "allowed"])
@@ -3437,17 +3441,31 @@ def test_superseded_old_evidence_in_update_and_repair(compiled, network):
     assert generate(client, library_id).json()["model_calls"] == 0
 
 
-@pytest.mark.parametrize("mode", ["revoked", "superseded", "mixed", "concurrent", "missing"])
+@pytest.mark.parametrize(
+    "mode",
+    ["revoked", "superseded", "mixed", "concurrent", "missing", "link", "backlink", "inline", "metadata"],
+)
 def test_network_plan_handles_hidden_article_by_temporary_target(compiled, mode):
     client, library_id, model, paths = compiled
     secret = OVERTIME.strip()
     hidden = "overtime-rules"
     target = f"wiki/references/{hidden}.md"
     write = f"write:{SLUG}"
+    first = json.loads(write_reply(paths[:1]))
+    second = json.loads(one_article_reply(paths[1], secret, title=secret, summary=secret))
+    if mode == "link":
+        first["see_also"] = [{"slug": hidden, "note": "链接文本", "back_note": "正向注释"}]
+    if mode == "backlink":
+        second["see_also"] = [{"slug": SLUG, "note": "考勤", "back_note": "反链注释"}]
+    if mode == "metadata":
+        first["summary"] = f"[[{hidden}|链接文本]]"
+        first["title"] = f"[链接文本](../references/{hidden}.md)"
+    if mode == "inline":
+        first["body"] += f"[[{hidden}|链接文本]]"
     model.replies = {
         "plan": json.dumps(two_article_plan(paths)),
-        write: write_reply(paths[:1]),
-        f"write:{hidden}": one_article_reply(paths[1], secret, title=secret, summary=secret),
+        write: json.dumps(first),
+        f"write:{hidden}": json.dumps(second),
     }
     assert generate(client, library_id).json()["published"]
     library = library_of(client, library_id)
@@ -3461,6 +3479,9 @@ def test_network_plan_handles_hidden_article_by_temporary_target(compiled, mode)
         text = library.read_bytes(target).decode()
         overwrite(library, target, frontmatter.replace(text, {"sources": paths[:1]}))
     original = library.read_bytes(target)
+    linked = mode in ("link", "backlink", "inline", "metadata")
+    if linked:
+        assert hidden in library.read_bytes(f"wiki/references/{SLUG}.md").decode()
     tokens = []
 
     def reply_to_plan():
@@ -3486,6 +3507,9 @@ def test_network_plan_handles_hidden_article_by_temporary_target(compiled, mode)
     for label, prompt in model.prompts.items():
         assert all(value not in prompt for value in (secret, hidden, paths[1]))
         assert prompt.count(tokens[0]) == int(label.startswith("plan"))
+        assert all(text not in prompt for text in ("链接文本", "正向注释", "反链注释"))
+        if label.startswith("write"):
+            assert ("# 现有文章的全文" in prompt) == (not linked)
     if mode == "missing":
         assert not report["published"] and library.read_bytes(target) == original
         assert report["errors"][0]["code"] == "flagged-article-missing"
@@ -3561,3 +3585,56 @@ def test_network_rewrites_mixed_article_from_admitted_source_only(compiled):
     text = library.read_bytes(f"wiki/references/{SLUG}.md").decode()
     assert tokens[0] not in text and paths[1] not in text
     assert frontmatter.load(frontmatter.split(text)[0])["sources"] == paths[:1]
+
+
+@pytest.mark.parametrize("mixed", [False, True])
+@pytest.mark.parametrize("stage", ["allow", "plan", "plan:retry", "commit", "version", "commit-version"])
+def test_network_drop_requires_the_plan_inputs_through_commit(compiled, monkeypatch, mixed, stage):
+    client, library_id, model, paths = compiled
+    library = compile_pair(client, library_id, model, paths)
+    target = f"wiki/references/{SLUG}.md"
+    other = "wiki/references/overtime-rules.md"
+    original = flag_article(library, target)
+    before = library.read_bytes(other)
+    ids = source_ids(client, library_id)
+    stub = StubNetwork(set(ids.values()))
+    client.app.state.network = SimpleNamespace(service=stub)
+    secret = "加班的批准。"
+    plan = {"articles": [], "drop": [{"slug": SLUG, "reason": secret}], "not_covered": []}
+    if mixed:
+        item = two_article_plan(paths)["articles"][1]
+        item["action"] = "update"
+        plan["articles"].append(item)
+    model.labels.clear()
+    model.replies = {
+        "plan": "bad" if stage == "plan:retry" else json.dumps(plan),
+        "plan:retry": json.dumps(plan),
+        "write:overtime-rules": one_article_reply(paths[1], OVERTIME.strip()),
+    }
+    if stage == "commit":
+        revoke_at_commit(client, monkeypatch, stub, ids[paths[1]])
+    elif stage in ("version", "commit-version"):
+        versions = library.source_versions()
+        monkeypatch.setattr(library, "source_versions", lambda: versions.copy())
+
+        def change_version():
+            versions[paths[1]] += 1
+
+        if stage == "version":
+            model.hand["plan"] = change_version
+        else:
+            after_relations(client, monkeypatch, change_version)
+    elif stage != "allow":
+        model.hand[stage] = lambda: stub.effective.remove(ids[paths[1]])
+    report = generate(client, library_id).json()
+    assert secret in model.prompts["plan"]
+    if stage == "allow":
+        assert report["published"] and not (library.path / target).exists()
+        assert bool(report["articles"]) == mixed
+        return
+    assert not report["published"] and not report["dropped"]
+    assert report["failure_reason"] != "internal-error"
+    assert secret not in json.dumps(report, ensure_ascii=False)
+    assert library.read_bytes(target).decode() == original and library.read_bytes(other) == before
+    if not stage.startswith("commit"):
+        assert model.labels == (["plan", "plan:retry"] if stage == "plan:retry" else ["plan"])

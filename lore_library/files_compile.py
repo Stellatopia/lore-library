@@ -1478,6 +1478,11 @@ def compile_library(library: DiskLibrary, scope: CompileScope, runtime: CompileR
         return report
 
 
+# Only ordinary source references are safe to carry over without proving an
+# article link's target and the provenance of its label and backlink note.
+_ARTICLE_LINK = re.compile(r"\[\[|\]\((?!<?(?:\.\./)+raw/)")
+
+
 def _article_sources(held):
     """Include old evidence even if a hand-edited source list omits a footnote."""
     paths = set(held["article"].sources_section)
@@ -1523,6 +1528,7 @@ def _compile(library, hooks, scope, report, call, env, admission=None, *, profil
     # The sources the admission holds back (#557) leave the compile's world: not candidates, not
     # shown to the model, and no basis for a citation or a relation. Articles citing one are
     # stale, so the rewrite drops the citation.
+    versions = library.source_versions() if admission is not None else {}
     blocked = _blocked_sources(library, records, admission)
     visible = readable
     withheld = {}
@@ -1534,7 +1540,11 @@ def _compile(library, hooks, scope, report, call, env, admission=None, *, profil
         for slug, held in readable.items():
             evidence = _article_sources(held)
             if evidence <= records.keys():
-                visible[slug] = held
+                fields = held["fields"].copy()
+                for key in ("title", "summary"):
+                    if _ARTICLE_LINK.search(str(fields.get(key))):
+                        fields.pop(key)
+                visible[slug] = {**held, "fields": fields}
                 catalog_sources.update(evidence)
             else:
                 stale.add(slug)
@@ -1575,18 +1585,41 @@ def _compile(library, hooks, scope, report, call, env, admission=None, *, profil
 
     # -- step 2: the plan ----------------------------------------------------------------------
     plan_inputs = {path: records[path] for path in catalog_sources | readings.keys()}
+    plan = None
 
     def can_plan():
-        if (
-            _blocked_sources(library, plan_inputs, admission)
-            or any(_digest_of(library, path) != baseline[path] for path in catalog_sources)
-            or _reading_error(library, readings, uncovered, records)
-        ):
-            report.update(
-                status="failed", failure_reason="compile-plan-invalid", failure_detail="来源已变化，请重试。"
-            )
+        if report["status"] == "failed":
             return False
-        return True
+        denied = _blocked_sources(library, plan_inputs, admission)
+        current = library.source_versions() if admission is not None else {}
+        changed = {
+            path
+            for path in plan_inputs
+            if admission is not None
+            and (current.get(path) != versions.get(path) or _digest_of(library, path) != baseline[path])
+        }
+        if not denied and not changed and not _reading_error(library, readings, uncovered, records):
+            return True
+        # Preserve the per-article conflict diagnostic without echoing model prose.
+        targets = plan.get("articles") if plan else None
+        if (denied or changed) and isinstance(targets, list):
+            path = min(denied or changed)
+            code = "source-not-effective" if denied else "changed-during-compile"
+            for item in targets:
+                slug = item.get("slug") if isinstance(item, dict) else None
+                if isinstance(slug, str) and SLUG.fullmatch(slug):
+                    entry = {"slug": slug, "code": code, "path": path}
+                    if entry not in report["skipped"]:
+                        report["skipped"].append(entry)
+        report.update(
+            status="failed",
+            failure_reason="compile-plan-invalid",
+            failure_detail="来源已变化，请重试。",
+            not_covered=[],
+            not_accepted=[],
+            notes=[],
+        )
+        return False
 
     if not can_plan():
         return
@@ -1615,6 +1648,8 @@ def _compile(library, hooks, scope, report, call, env, admission=None, *, profil
             prompt + previous + f"\n\n上一次不是一个 JSON 对象：{why}。只回一个 JSON 对象。",
         )
         plan, why = _json_object(reply)
+    if admission is not None and not can_plan():
+        return
     errors = []
     if plan is not None:
         if withheld:
@@ -1662,7 +1697,9 @@ def _compile(library, hooks, scope, report, call, env, admission=None, *, profil
     vocabulary = vocabulary_of(schema)
 
     def can_write(item):
-        inputs = {path: records[path] for path in item["input_paths"]}
+        if admission is not None and not can_plan():
+            return False
+        inputs = {path: records[path] for path in item["input_paths"] if path not in plan_inputs}
         denied = _blocked_sources(library, inputs, admission)
         conflict = _article_conflict(library, item, readable, baseline, denied)
         if conflict:
@@ -1702,6 +1739,7 @@ def _compile(library, hooks, scope, report, call, env, admission=None, *, profil
             vocabulary,
             blocked,
             can_write=can_write,
+            network=admission is not None,
         )
         if result is None:
             continue
@@ -1719,6 +1757,8 @@ def _compile(library, hooks, scope, report, call, env, admission=None, *, profil
                 }
             )
             report["notes"].extend(result["notes"])
+    if admission is not None and not can_plan():
+        return
     drops = [
         {
             "slug": item["slug"],
@@ -1744,6 +1784,7 @@ def _compile(library, hooks, scope, report, call, env, admission=None, *, profil
         baseline,
         admission,
         blocked,
+        can_commit=can_plan,
     )
 
 
@@ -1834,6 +1875,7 @@ def _write_article(
     blocked=(),
     *,
     can_write=None,
+    network=False,
 ):
     """Write and check one article in at most two calls.
 
@@ -1851,7 +1893,9 @@ def _write_article(
     # A rejected draft can itself contain an unshown passage. For excerpts, repair from the
     # original prompt and diagnostics alone, including when the first reply was malformed.
     full = all(ranges == ((1, records[path]["line_count"]),) for path, ranges in shown_ranges.items())
-    prompt = write_prompt(config, schema, planned, readable, records, shown, existing)
+    # Keep the original locally for front matter preservation, even when rewriting from sources.
+    prior = None if network and existing and _ARTICLE_LINK.search(existing) else existing
+    prompt = write_prompt(config, schema, planned, readable, records, shown, prior)
     _assemble.notes = []
     if can_write and not can_write(planned):
         return None
@@ -2025,6 +2069,8 @@ def _publish(
     baseline,
     admission=None,
     blocked=(),
+    *,
+    can_commit,
 ):
     """One commit with everything that passed, one ``apply``. What changed while the compile ran
     is not touched: it is said in ``skipped``, and the rest is published all the same. ``baseline``
@@ -2139,6 +2185,9 @@ def _publish(
     if admission is not None:
         inputs = {path: records[path] for item in kept for path in item["input_paths"]}
         revoked = _blocked_sources(library, inputs, admission)
+        # A drop, too, depends on the catalog and readings seen by the planner.
+        if not can_commit():
+            return
         if revoked:
             for item in kept:
                 for path in sorted(revoked.intersection(item["input_paths"])):
