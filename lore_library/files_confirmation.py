@@ -13,7 +13,9 @@ from lore_library.network.query_confirmation import plan_confirmation, position
 
 # A joint question does not turn every name in a paragraph into a candidate.
 _FACTS = (("项目", "金额|款项|经费|资金|预算|投资额"), ("收入", "支出"))
-_IDENTITY = re.compile(r"同一?(?:家|个)?(?:机构|公司|单位|组织|实体|对象|人|主体)|一家(?:机构|公司|单位)")
+_IDENTITY = re.compile(
+    r"(?<!不)同(?:一家|一?(?:家|个)?(?:机构|公司|单位|组织|实体|对象|人|主体))|(?<!同)一家(?:机构|公司|单位)"
+)
 _NAMES = re.compile(r"^(?:请问)?([\w·-]{2,40}?)[与和跟、]([\w·-]{2,40}?)(?=是否|是不是|是同|为同)")
 _SENTENCE = re.compile(r"[^。！？；;!?]+[。！？；;!?]?")
 _SUBJECT = re.compile(
@@ -31,7 +33,7 @@ def _roles(question):
     for left, right in _FACTS:
         if (left in question and re.search(right, question)) or (left == "收入" and "收支" in question):
             if identity or re.search(
-                "同一家|合并归属|归给|归于|归属|归到|总计|合计|汇总|收支|该机构|这家|其项目", question
+                "合并归属|归给|归于|归属|归到|总计|合计|汇总|收支|该机构|这家|其项目", question
             ):
                 return left, right
     # Explicit identity questions without fact labels need exactly two
@@ -118,7 +120,17 @@ def _decisions(library, hits):
 
 
 def attribution(question, drafts, run_id):
-    roles = _roles(question)
+    # Bind names and facts to the same request. A separate output instruction
+    # must neither cancel that request nor introduce new fact roles.
+    question = re.sub(r"\s*([与和跟、])\s*", r"\1", question.strip())
+    main = re.split(
+        r"[。！？；;!?，,\s]\s*(?=(?:请)?(?:分别|各自|分列|列出|给出|说明|提供))", question, maxsplit=1
+    )[0]
+    roles = _roles(main)
+    if roles is not None:
+        question = main
+    elif main != question:
+        roles = _roles(question)
     if roles is None:
         return None
     names = ()

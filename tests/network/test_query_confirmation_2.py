@@ -326,24 +326,42 @@ def test_direct_statement_does_not_send_unresolved_alternative_to_model(ask):
 
 
 @pytest.mark.parametrize("revoked", [False, True])
-def test_separate_evidence_still_requires_identity(ask, revoked):
+@pytest.mark.parametrize(
+    "question",
+    [
+        "星河院和远山社是否为同一家机构？请分别列出依据。",
+        "星河院的项目和远山社的金额能否归给同一家？请分别列出依据。",
+        "星河院的项目和远山社的金额。能否归给同一家？",
+    ],
+)
+def test_separate_evidence_still_requires_identity(ask, revoked, question):
     if revoked:
         lib = Library("a", [LEFT, RIGHT])
         lib.decide(("human", "revoked"))
         libraries = [lib]
     else:
         libraries = [Library("a", [LEFT]), Library("b", [RIGHT])]
-    result = ask(*libraries, question="星河院和远山社是否为同一家机构？请分别列出依据。")
+    result = ask(*libraries, question=question)
     assert result["model_calls"] == 0
     assert result["confirmation"]["status"] == ("revoked" if revoked else "pending")
 
 
 @pytest.mark.parametrize("include_right", [False, True])
-def test_each_requested_fact_stays_with_its_named_subject(ask, include_right):
+@pytest.mark.parametrize(
+    "question",
+    [
+        "星河院的项目和远山社的金额是否属于同一家机构？",
+        "星河院和远山社是否为同一家机构？请分别列出项目和金额。",
+        "星河院 与 远山社是否为同一家机构，请分列项目和金额。",
+        "星河院和远山社是否为同一家机构 请分别列出项目和金额。",
+        "星河院的项目 和 远山社的金额是否属于同一家机构？",
+    ],
+)
+def test_each_requested_fact_stays_with_its_named_subject(ask, include_right, question):
     libraries = [Library("x", ["云舟所，项目：造船，金额九元。"]), Library("a", [LEFT])]
     if include_right:
         libraries.append(Library("b", [RIGHT]))
-    result = ask(*libraries, question="星河院的项目和远山社的金额是否属于同一家机构？")
+    result = ask(*libraries, question=question)
     assert result["model_calls"] == 0 and "云舟所" not in str(result)
     pair = result["confirmation"]
     if include_right:
@@ -354,8 +372,16 @@ def test_each_requested_fact_stays_with_its_named_subject(ask, include_right):
         assert [hit["name"] for hit in pair["independent"]] == ["星河院"]
 
 
-def test_column_merge_is_not_an_identity_request(ask):
-    result = ask(Library("a", [LEFT, RIGHT]), question="项目和金额这两个字段是否必须合并为一列？")
+@pytest.mark.parametrize(
+    "question",
+    [
+        "项目和金额这两个字段是否必须合并为一列？",
+        "不同机构的项目和金额分别是什么？",
+        "不同公司的项目和金额请各自列出。",
+    ],
+)
+def test_independent_questions_do_not_request_identity(ask, question):
+    result = ask(Library("a", [LEFT, RIGHT]), question=question)
     assert result["model_calls"] == 1 and "confirmation" not in result
 
 
