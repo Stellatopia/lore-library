@@ -344,6 +344,8 @@
   "tests/files/test_wiki_generate.py"
 ]
 
+"lore_library/files_mentions.py" = ["tests/files/test_library_entity_1.py"]
+
 "lore_library/files_relations.py" = [
   "tests/files/test_ask.py",
   "tests/files/test_pages_reads.py",
