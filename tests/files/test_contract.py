@@ -26,6 +26,7 @@ from lore_library.app import create_app
 from lore_library.config import FILES
 from lore_library.files_api import served_contract
 from lore_library.knowledge.llm import ModelError
+from lore_library.network.page_runtime import NetworkRuntime
 
 CONTRACTS = pathlib.Path(__file__).resolve().parents[2] / "specs/contracts/files"
 DOCUMENTS = [
@@ -196,6 +197,99 @@ def test_every_operation_answers_the_fields_its_contract_declares(tmp_path, monk
         library = call("createLibrary", "POST", "/v1/libraries", json={"name": "attendance"})
         library_id = library["id"]
         call("listLibraries", "GET", "/v1/libraries")
+
+        # The files service fixture forbids PostgreSQL connections; the real network storage is
+        # exercised in tests/network/test_api.py, and this holds the network answers to their schema.
+        class Networks:
+            network = {
+                "id": "95c4f9df-1fbe-49d9-8275-f330287cc956",
+                "name": "attendance",
+                "created_at": "2026-12-22T01:02:03.000000Z",
+            }
+
+            def create_network(self, name):
+                return dict(self.network)
+
+            def list_networks(self):
+                return [dict(self.network)]
+
+            def pending_items(self, network_id):
+                return []
+
+            def source_admission(self, library_id, source_id):
+                return {
+                    "library_id": library_id,
+                    "source_id": source_id,
+                    "version": 1,
+                    "decision": "not_required",
+                    "networks": [],
+                    "pending_network_ids": [],
+                    "rejection": None,
+                }
+
+            def approve_with_result(self, network_id, library_id, source_id, version):
+                return {
+                    "mapping": {"status": "approved"},
+                    "effective": False,
+                    "activated_network_ids": [],
+                    "progress": self.source_admission(library_id, source_id),
+                }
+
+            def reject(self, network_id, library_id, source_id, version, reason):
+                return {
+                    "library_id": library_id,
+                    "source_id": source_id,
+                    "version": version,
+                    "network_id": self.network["id"],
+                    "reason": reason,
+                    "decided_at": "2026-12-22T01:02:03.000000Z",
+                }
+
+            def select_library(self, network_id, library_id):
+                return {"network_id": network_id, "library_id": library_id, "first": True, "added": []}
+
+            def list_libraries(self, network_id):
+                return [
+                    {
+                        "network_id": network_id,
+                        "library_id": library_id,
+                        "selected_at": self.network["created_at"],
+                        "is_default": False,
+                    }
+                ]
+
+            def get_network(self, network_id):
+                return dict(self.network)
+
+        class Index:
+            def status(self, network_id):
+                return {"network_id": network_id, "state": "paused", "generation": None, "latest_build": None}
+
+        with monkeypatch.context() as network_context:
+            network_context.setattr(
+                client.app.state, "network", NetworkRuntime(Networks(), Index()), raising=False
+            )
+            network = call("createNetwork", "POST", "/v1/networks", json={"name": "attendance"})
+            call("listNetworks", "GET", "/v1/networks")
+            memberships = f"/v1/networks/{network['id']}/libraries"
+            call("selectNetworkLibrary", "POST", memberships, json={"library_id": library_id})
+            call("listNetworkLibraries", "GET", memberships)
+            call("getNetwork", "GET", f"/v1/networks/{network['id']}")
+            call("getNetworkIndex", "GET", f"/v1/networks/{network['id']}/index")
+            call("listNetworkPending", "GET", f"/v1/networks/{network['id']}/pending")
+            call(
+                "approveNetworkSource",
+                "POST",
+                f"/v1/networks/{network['id']}/approve",
+                json={"library_id": library_id, "source_id": "example", "version": 1},
+            )
+            call(
+                "rejectNetworkSource",
+                "POST",
+                f"/v1/networks/{network['id']}/reject",
+                json={"library_id": library_id, "source_id": "example", "version": 1, "reason": "不相关"},
+            )
+            call("getSourceAdmission", "GET", f"/v1/libraries/{library_id}/sources/example/admission")
         from test_library_hub_adopt import wiki  # noqa: PLC0415 - the llm-wiki layout helper
 
         wiki(client.app.state.hub.path, "adopted")
