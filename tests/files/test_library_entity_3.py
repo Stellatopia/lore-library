@@ -175,6 +175,76 @@ def test_near_name_and_explicit_difference():
         assert _judge(pair, reply, "identity:1") == expected
 
 
+def boundary_registration():
+    tail = "，市登记处唯一机构代码：BJ-37，项目：星河。"
+    tail = tail.replace("BJ-37", "BJ-37" + "A" * (64 - len(tail)))
+    assert len(tail) == 64
+    return "北京研究院" + tail, "北京研究所" + tail
+
+
+@pytest.mark.parametrize("suffix", ["", "上句编号为误录，实际编号为BJ-99。"])
+def test_registration_at_context_boundary(compiled, suffix):
+    left, right = boundary_registration()
+    prepare(compiled, right, left + suffix)
+    model = compiled[2]
+
+    def respond():
+        passages = {side: value["passage"] for side, value in json.loads(model.prompts["identity:1"]).items()}
+        assert set(passages.values()) == {left, right}
+        model.replies["identity:1"] = json.dumps(dict(status="same", **passages))
+
+    model.hand["identity:1"] = respond
+    row = publish(compiled)
+    if suffix:
+        assert (row["status"], row["reason"]) == ("pending", "incomplete_context")
+        assert "identity:1" not in model.labels
+    else:
+        assert row["status"] == "same"
+        assert model.labels[-1] == "identity:1"
+
+
+@pytest.mark.parametrize("suffix", ["", "上句有误，实为同一机构。"])
+def test_explicit_difference_at_context_boundary(compiled, suffix):
+    stem = "银河" + "甲" * 52
+    first, second = stem + "研究院", stem + "研究所"
+    sentence = f"{first}与{second}是不同机构。"
+    assert len(sentence) - len(first) == 64
+    prepare(compiled, right="其他材料另行登记备案。", left=sentence + suffix)
+    model = compiled[2]
+    reply = json.loads(model.replies[f"write:{SLUG}"])
+    reply["aliases"] = [first, second]
+    reply["citations"][-2]["quote"] = f"{first}与{second}"
+    reply["body"] = reply["body"].replace("北京研究所。", "其他材料另行登记备案。")
+    model.replies[f"write:{SLUG}"] = json.dumps(reply)
+    model.hand.pop("identity:1")
+    model.replies["identity:1"] = json.dumps(dict(status="different", left=sentence, right=sentence))
+    row = publish(compiled)
+    if suffix:
+        assert (row["status"], row["reason"]) == ("pending", "incomplete_context")
+        assert "identity:1" not in model.labels
+    else:
+        assert row["status"] == "different"
+
+
+def test_incremental_rechecks_retained_automatic_decisions(compiled):
+    left, right = boundary_registration()
+    library = prepare(compiled, right, left + "上句编号为误录，实际编号为BJ-99。")
+    row = publish(compiled)
+    row.update(status="same", reason="shared_unique_registration")
+    library.apply({PATH: json.dumps({"decisions": [row], "truncated": False}).encode()}, "compile", "old")
+    client, library_id, model, _ = compiled
+    new = upload_source(client, library_id, "new.md", "独立材料另行登记备案。\n")
+    plan = json.loads(plan_reply([new]))
+    plan["articles"][0]["slug"] = "other"
+    reply = json.loads(write_reply([new]))
+    reply["citations"][0]["quote"] = "独立材料另行登记备案。"
+    reply["body"] = "独立材料另行登记备案。[^k1]\n"
+    model.replies = {"plan": json.dumps(plan), "write:other": json.dumps(reply)}
+    assert generate(client, library_id).json()["published"]
+    retained = json.loads(library.read_bytes(PATH))["decisions"][0]
+    assert (retained["status"], retained["reason"]) == ("pending", "incomplete_context")
+
+
 def test_concurrent_review_cannot_be_overwritten(compiled):
     library = prepare(compiled)
     previous = publish(compiled)

@@ -106,16 +106,20 @@ def prepare_decisions(library, pending, changes, call, report):
     with library.locked():
         original = library.read_bytes(PATH) if library.git.tracked(PATH) else None
         previous = json.loads(original) if original is not None else {"decisions": [], "truncated": False}
-        hits, failures = _mentions(library, None, None, pending)
+        incomplete = set()
+        hits, failures = _mentions(library, None, None, pending, incomplete=incomplete)
     for error in failures:
         report["notes"].append({"code": "identity-unlocated", "detail": f"{error.path}: {error.reason}"})
     changed = {hit.source for hit in hits if hit.article in pending}
     candidates = entity_candidates(hits, changed=changed)
     positions = {json.dumps(_position(asdict(hit)), sort_keys=True) for hit in hits}
+    clipped = {json.dumps(_position(asdict(hit)), sort_keys=True) for hit in incomplete}
     held = defaultdict(list)
     for row in previous["decisions"]:
         key = _key(row["left"], row["right"])
         if len(key) == 2 and key <= positions:
+            if row["origin"] == "compile" and key & clipped:
+                row = dict(row, status="pending", reason="incomplete_context")
             held[key].append(row)
 
     for index, pair in enumerate(candidates.pairs, 1):
@@ -137,7 +141,10 @@ def prepare_decisions(library, pending, changes, call, report):
             else:
                 held[key] = manual
             continue
-        status, reason = _judge(pair, call, f"identity:{index}")
+        if key & clipped:
+            status, reason = "pending", "incomplete_context"
+        else:
+            status, reason = _judge(pair, call, f"identity:{index}")
         held[key] = [dict(left=left, right=right, origin="compile", status=status, reason=reason)]
 
     decisions = [row for rows in held.values() for row in rows]

@@ -154,7 +154,7 @@ def _roles(path, row, index, passages, hits, failures):
                 )
 
 
-def _article(library, path, article, records, sources, hits, failures, *, pending=False):
+def _article(library, path, article, records, sources, hits, failures, *, pending=False, incomplete=None):
     check = verify_article(article, lambda p: sources[p][1] if p in sources else None)
     if not check.ok:
         failures.extend(Unlocated(path, error.code, path, error.key) for error in check.errors)
@@ -178,6 +178,7 @@ def _article(library, path, article, records, sources, hits, failures, *, pendin
         else:
             passages[cite.key] = ref, passage
 
+    start = len(hits)
     aliases = article.frontmatter.get("aliases")
     if isinstance(aliases, list):
         for name in dict.fromkeys(a for a in aliases if isinstance(a, str) and a.strip()):
@@ -192,6 +193,12 @@ def _article(library, path, article, records, sources, hits, failures, *, pendin
             failures.append(Unlocated(path, "relation-invalid", path, errors[0]["key"]))
         elif all(key in passages for key in row["evidence"]):
             _roles(path, row, index, passages, hits, failures)
+    if incomplete is not None:
+        # Compare with the verified raw line, not the quote or the 64-character window.
+        for hit in hits[start:]:
+            _, (_, line, _, _) = passages[hit.citation]
+            if hit.context != line:
+                incomplete.add(hit)
 
 
 def library_mentions(
@@ -207,7 +214,7 @@ def library_mentions(
     return _mentions(library, name, approved, {})
 
 
-def _mentions(library, name, approved, pending):
+def _mentions(library, name, approved, pending, *, incomplete=None):
     hits, failures, sources = [], [], {}
     pattern = _pattern(name) if name is not None else None
     with library.locked():
@@ -269,6 +276,16 @@ def _mentions(library, name, approved, pending):
             ):
                 failures.append(Unlocated(path, "stale_article", path))
                 continue
-            _article(library, path, article, records, sources, hits, failures, pending=path in pending)
+            _article(
+                library,
+                path,
+                article,
+                records,
+                sources,
+                hits,
+                failures,
+                pending=path in pending,
+                incomplete=incomplete,
+            )
         failures.extend(Unlocated(path, "unreadable") for path in unreadable)
     return hits, failures
