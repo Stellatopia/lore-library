@@ -1,0 +1,280 @@
+"""Read-only, single-network attribution for the verified hits of one question."""
+
+import re
+from itertools import product
+from uuid import uuid4
+
+import psycopg
+
+from lore_library import files_ask
+from lore_library.files_mentions import SourceRef
+from lore_library.library_disk import LibraryError
+from lore_library.network import entity_decisions_store as store
+from lore_library.network.query_confirmation import plan_confirmation, plan_prepared, position
+from lore_library.network.rebuild import NetworkIndexService, network_uuid
+from lore_library.network.service import NetworkError
+
+_IDENTITY = re.compile(r"同一?(?:家|个)?(?:机构|公司|单位|组织|实体|对象|人|主体)|一家(?:机构|公司|单位)")
+_FACTS = (("项目", "金额|款项|经费|资金|预算|投资额"), ("收入", "支出"))
+
+
+def _roles(question):
+    identity = _IDENTITY.search(question)
+    if not identity and (
+        re.search("分别|各自|分列|不要合并", question)
+        or not re.search("同一家|合并归属|归给|归于|归属|归到|合计|汇总|收支|该机构|这家|其项目", question)
+    ):
+        return None
+    for first, second in _FACTS:
+        if first in question and re.search(second, question) or first == "收入" and "收支" in question:
+            return first, second
+    if identity and re.search("是否|是不是|是同|为同|同一.+[吗么]", question):
+        return ()
+    return None
+
+
+def _groups(question, roles, hits):
+    if not roles:
+        named = [hit for hit in hits if hit.name in question]
+        match = re.match(
+            r"^(?:请问)?([\w·-]{2,40}?)[与和跟、]([\w·-]{2,40}?)(?=是否|是不是|是同|为同)", question
+        )
+        if match and match[1] != match[2]:
+            return [[m for m in named if m.name == name] for name in match.groups()]
+        return [[named[0]], [named[1]]] if len(named) == 2 else [[], []]
+    groups = []
+    for role in roles:
+        owner = re.search(rf"(?:^|[与和跟、，])(?:请问)?([^与和跟、，。？\s]{{2,40}})的(?:{role})", question)
+        group = []
+        for hit in hits:
+            if owner and owner[1] != hit.name:
+                continue
+            after = hit.context[hit.context_offset + len(hit.name) :]
+            clause = re.split(r"[。！？；;!?\n]", after, maxsplit=1)[0]
+            # A second subject in the same sentence may own the other fact.
+            for other in hits:
+                if other.source == hit.source and other.line == hit.line and other.column >= hit.end_column:
+                    clause = clause[: other.column - hit.end_column]
+            if re.search(role, clause):
+                group.append(hit)
+        groups.append(group)
+    return groups
+
+
+def _original(index, conn, snapshot, hit):
+    source = hit.source
+    ref = dict(
+        network_id=str(snapshot.network),
+        library_id=source.library_id,
+        source_id=source.source_id,
+        path=source.path,
+        version=source.version,
+        content_sha256=source.content_sha256,
+        name=hit.name,
+        line=hit.line,
+        column=hit.column,
+        end_column=hit.end_column,
+    )
+    matches = [
+        row
+        for row in store._hits(index, conn, snapshot, ref)
+        if all(type(row[k]) is type(v) and row[k] == v for k, v in ref.items())
+    ]
+    if len(matches) != 1:
+        raise NetworkError("index-changed", "cannot locate a unique current original")
+    return matches[0]
+
+
+def _verify_fragment(hit, original):
+    # #519 can begin mid-line or include adjacent lines. Compare just the
+    # overlapping text at the exact occurrence, never a substring elsewhere.
+    before = hit.context[: hit.context_offset].rsplit("\n", 1)[-1]
+    after = hit.context[hit.context_offset :].split("\n", 1)[0]
+    offset = original["context_offset"]
+    context = original["context"]
+    if not (
+        after.startswith(hit.name)
+        and context[:offset].endswith(before)
+        and context[offset:].startswith(after)
+    ):
+        raise NetworkError("index-changed", "retrieved context no longer matches the original")
+
+
+def _resolve(service, network, hits, left, right):
+    index = NetworkIndexService(service.conninfo, service.libraries, service.lightrag)
+    reader = store.EntityDecisionStore(index)
+    decisions, rows, originals = {}, {}, {}
+    # Pin both admissions and library heads across get(). Its None alone does
+    # not distinguish an invalid occurrence from an absent decision.
+    with store._snapshot(index, network_uuid(network)) as (conn, snapshot):
+        for hit in [*left, *right]:
+            key = position(hit)
+            if key not in originals:
+                originals[key] = _original(index, conn, snapshot, hit)
+            _verify_fragment(hit, originals[key])
+        right_positions = {position(n) for n in right}
+        direct = next((m for m in left if position(m) in right_positions), None)
+        if direct:
+            return dict(status="direct", left=originals[position(direct)])
+        for a, b in product(left, right):
+            key = frozenset((position(a), position(b)))
+            if a.source.library_id == b.source.library_id or key in rows:
+                continue
+            x, y = originals[position(a)], originals[position(b)]
+            row = reader.get(network, x, y)
+            rows[key] = row
+            if row is None:
+                # Confirm absence under the same pins, including schema access.
+                if not store._check(index, conn, snapshot, x, y):
+                    raise NetworkError("index-changed", "decision evidence expired")
+                pair, _, reverse = store._pair(x, y)
+                if store._read(conn, snapshot.network, pair, x, y, reverse) is not None:
+                    raise NetworkError("index-changed", "decision changed during query")
+                continue
+            state = row["decision"]
+            if (
+                state not in ("same", "different", "pending")
+                or row["left"]["mention"] != x
+                or row["right"]["mention"] != y
+                or (state == "same" and row["may_link"] is not True)
+            ):
+                raise NetworkError("index-changed", "invalid decision")
+            decisions[key] = state if state in ("same", "different") else "blocked"
+
+    return _select(hits, left, right, decisions, rows, originals)
+
+
+def _select(hits, left, right, decisions, rows, originals):
+    plan = plan_confirmation(
+        hits, allowed={m.source for m in hits}, required=(left, right), decisions=decisions
+    )
+    pair = plan.confirmed[0] if plan.confirmed else plan.question
+    if pair:
+        a, b = pair.left[0], pair.right[0]
+        if a not in left:
+            a, b = b, a
+        result = dict(left=originals[position(a)], right=originals[position(b)], reasons=list(pair.reasons))
+        if plan.confirmed:
+            return dict(result, status="same", origin=rows[frozenset((position(a), position(b)))]["source"])
+        return dict(result, status="pending", pair_ref=uuid4().hex)
+    for decision in ("pending", "different"):
+        for row in rows.values():
+            if row and row["decision"] == decision:
+                result = dict(
+                    left=row["left"]["mention"],
+                    right=row["right"]["mention"],
+                    origin=row["source"],
+                    reasons=["decision:" + decision],
+                )
+                if decision == "pending":
+                    key = store.pair_key(result["left"], result["right"])
+                    return dict(result, status="management", management_key=key)
+                return dict(result, status="different")
+    return dict(status="insufficient")
+
+
+def confirmation(service, build, question, found, max_hops, budget):
+    roles = _roles(question)
+    if roles is None:
+        return None
+    if budget is None:
+        budget = files_ask.ask_settings()[1]
+    network = found["network_id"]
+    prepared = service.mention_candidates(
+        network, question, found, expansion_budget=256, result_budget=16, evidence_chars=budget
+    )
+    if prepared["network_id"] != network or prepared["build_id"] != build["build_id"]:
+        raise NetworkError("index-changed", "candidate scope changed")
+    allowed = {
+        SourceRef(m["library_id"], m["source_id"], m["version"], m["content_sha256"], m["path"])
+        for m in build["mappings"].values()
+        if m["network_id"] == network and m["library_id"] in build["selected"] and m["status"] == "approved"
+    }
+    hits = plan_prepared(prepared, allowed=allowed, required=None, decisions={}).independent
+    left, right = _groups(question, roles, hits)
+    if prepared["truncated"] or not left or not right:
+        result = dict(status="insufficient")
+    else:
+        try:
+            result = _resolve(service, network, hits, left, right)
+        except (psycopg.Error, LibraryError, OSError) as exc:
+            raise NetworkError("index-paused", "identity decisions unavailable") from exc
+    if service._build(network) != build:
+        raise NetworkError("index-changed", "network changed during confirmation")
+    return dict(
+        result,
+        network_id=network,
+        build_id=build["build_id"],
+        generation=build["generation"],
+        question=question,
+        max_hops=max_hops,
+        evidence_chars=budget,
+    )
+
+
+def _draft(found, hit):
+    for kind, draft in found["evidence"]:
+        if kind != "E":
+            continue
+        excerpt = draft.excerpt
+        if (
+            all(
+                excerpt[k] == hit[k] for k in ("library_id", "source_id", "version", "content_sha256", "path")
+            )
+            and excerpt["start_line"] <= hit["line"] <= excerpt["end_line"]
+        ):
+            return draft
+    raise NetworkError("index-changed", "missing evidence for confirmed occurrence")
+
+
+def answer(service, found, started):
+    result = found["confirmation"]
+    state = result["status"]
+    text = {
+        "pending": "两处原文有共同线索。请确认是否为同一对象，再合并归属。",
+        "management": "请到本网身份管理中确认，不能用本次选择覆盖。",
+        "same": "本网已确认两处为同一对象。事实之间的关系仍需原文支持。",
+        "different": "本网已确认是不同对象，请分开查看两处原文。",
+        "direct": "以下原文可独立引用。",
+        "insufficient": "缺少能核实双方归属的证据。",
+    }[state]
+    status = "pending_confirmation" if state == "pending" else "insufficient_evidence"
+    refs = []
+    drafts = {}
+    if state in ("same", "different", "direct"):
+        status = "grounded"
+        for side in ("left", "right"):
+            if side not in result:
+                continue
+            hit = result[side]
+            number = len(refs) + 1
+            draft = _draft(found, hit)
+            drafts[number] = draft
+            excerpt = draft.excerpt
+            # Multiple chunks on a line can share one draft. Cite the verified
+            # occurrence, never the first same-name fragment retained there.
+            marker = f"E{number}"
+            refs.append(
+                dict(
+                    excerpt,
+                    evidence_id=marker,
+                    start_line=hit["line"],
+                    end_line=hit["line"],
+                    file_line_start=excerpt["file_line_start"] + hit["line"] - excerpt["start_line"],
+                    text=hit["context"],
+                )
+            )
+            text += f"\n{files_ask._neutral_markers(hit['context'])} [{marker}]"
+    response = service._response(
+        result["network_id"],
+        result["question"],
+        status,
+        text,
+        refs,
+        [],
+        started,
+        found=found,
+        layer=files_ask._evidence_layer(drafts),
+    )
+    response.update(confirmation=result, evidence=refs)
+    return response

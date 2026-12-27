@@ -1,0 +1,340 @@
+"""#648. Fixed retrieval and storage inputs, real mention preparation and decision reads."""
+
+from contextlib import nullcontext
+from types import SimpleNamespace
+from uuid import UUID
+
+import pytest
+from psycopg.errors import InsufficientPrivilege, UndefinedTable
+
+from lore_library.network import entity_decisions_store as store
+from lore_library.network.query import NetworkQueryService
+from lore_library.network.rebuild import NetworkIndexService
+from lore_library.network.service import NetworkError
+
+NET = str(UUID(int=1))
+OTHER = str(UUID(int=2))
+QUESTION = "星河院的项目与远山社的金额能否归给同一家机构？"
+
+
+@pytest.fixture
+def case(monkeypatch):
+    data = dict(chunks=[], entities=[])
+    sources = {}
+    build = dict(network_id=NET, generation=7, build_id="current", selected=set(), documents={}, mappings={})
+    state = SimpleNamespace(row=None, reads=[], hits=[], sources=sources, build=build, data=data)
+
+    def add(lib, text):
+        name = text[:3]
+        path = "raw/a.md"
+        mapping = dict(
+            network_id=NET,
+            library_id=lib,
+            source_id=lib,
+            path=path,
+            version=2,
+            content_sha256=lib * 64,
+            title=name,
+            status="approved",
+            recorded_at="first",
+        )
+        build["mappings"][lib, lib] = mapping
+        build["selected"].add(lib)
+        document = dict(library_id=lib, kind="raw", file_source=lib)
+        build["documents"][lib] = document
+        sources[lib] = SimpleNamespace(
+            **{**mapping, "status": "current"},
+            mapping=mapping,
+            library_name=lib,
+            library_title=lib,
+            library=lib,
+            document=document,
+            fields={},
+            kind="raw",
+            record=dict(line_offset=0),
+            body="前文：" + text + "后文。",
+        )
+        data["chunks"].append(dict(file_path=lib, content=text))
+        data["entities"].append(dict(file_path=lib, entity_name=name))
+
+    state.add = add
+    add("a", "星河院编号A7，项目为星桥。")
+    add("b", "远山社编号A7，金额十万。")
+
+    class Library:
+        def revision(self):
+            return 2
+
+    class Connection:
+        def execute(self, sql, params):
+            assert sql.startswith("SELECT") and "network_entity_decision" in sql
+            state.reads.append(params)
+            if isinstance(state.row, Exception):
+                raise state.row
+            return SimpleNamespace(fetchone=lambda: state.row)
+
+    def approved(index, conn, snapshot, ref):
+        lib = ref["library_id"]
+        return Library(), sources[lib].mapping, 2
+
+    def collect(index, library, lib, mappings, items, skipped, *, as_of):
+        source = sources[lib]
+        items.append(SimpleNamespace(kind="raw", path=source.path, text=source.body))
+        return {source.path: mappings[0]}, {}, {}
+
+    original = store.EntityDecisionStore.get
+
+    def get(self, network, left, right):
+        state.hits.append((left, right))
+        return original(self, network, left, right)
+
+    monkeypatch.setattr(store, "connect_database", lambda _: nullcontext(Connection()))
+    monkeypatch.setattr(store, "_approved_source", approved)
+    monkeypatch.setattr(store.EntityDecisionStore, "get", get)
+    monkeypatch.setattr(NetworkIndexService, "_collect_library", collect)
+    service = NetworkQueryService(
+        None, {}, SimpleNamespace(query_data=lambda *a, **k: {"data": data}), model=object(), max_hops=4
+    )
+    monkeypatch.setattr(service, "_build", lambda network: build)
+    monkeypatch.setattr(service, "_library_info", lambda lib, cache: (Library(), None, None))
+    monkeypatch.setattr(service, "_verified_document", lambda path, build, cache: sources[path])
+    state.service = service
+    return state
+
+
+@pytest.mark.parametrize("depth", [0, 3])
+def test_current_absence_returns_one_question_before_answer(case, depth):
+    materials = case.service.materials(NET, QUESTION, max_hops=depth)
+    result = case.service.ask(NET, QUESTION, max_hops=depth)
+    assert result["model_calls"] == 0 and result["grounding_status"] == "pending_confirmation"
+    assert len(case.hits) == 2
+    for response in (materials, result):
+        confirmation = response["confirmation"]
+        assert confirmation["status"] == "pending" and confirmation["pair_ref"]
+        assert confirmation["max_hops"] == depth and confirmation["generation"] == 7
+        assert confirmation["reasons"] == ["identifier:a7"]
+        assert confirmation["left"] == case.hits[0][0]
+        assert confirmation["right"] == case.hits[0][1]
+        assert confirmation["left"]["context"] == case.sources["a"].body
+        assert confirmation["left"]["context_offset"] == 3
+        assert confirmation["left"]["column"] == 4 and confirmation["left"]["network_id"] == NET
+        assert "ref" not in confirmation["left"] and "endpoint" not in confirmation["left"]
+    assert materials["confirmation"]["pair_ref"] != result["confirmation"]["pair_ref"]
+
+
+@pytest.mark.parametrize(
+    "state,origin,expected",
+    [
+        ("pending", "model", "management"),
+        ("pending", "user", "management"),
+        ("different", "user", "different"),
+        ("same", "user", "same"),
+        ("same", "model", "same"),
+    ],
+)
+def test_current_verdict_keeps_management_separate(case, state, origin, expected):
+    case.row = (state, origin, "a", "b", "甲义", "乙义")
+    result = case.service.ask(NET, QUESTION)
+    info = result["confirmation"]
+    assert info["status"] == expected and info["origin"] == origin
+    assert "pair_ref" not in info and result["model_calls"] == 0
+    assert info["left"]["name"] == "星河院" and info["right"]["name"] == "远山社"
+    assert len(case.reads) == 1 and case.reads[0][0] == UUID(NET)
+    if expected == "management":
+        assert info["management_key"] == store.pair_key(info["left"], info["right"])
+        assert "管理" in result["answer"] and result["grounding_status"] == "insufficient_evidence"
+        assert not result["references"]
+    else:
+        assert result["grounding_status"] == "grounded"
+        assert [r["library_id"] for r in result["references"]] == ["a", "b"]
+        assert ("不同对象" if state == "different" else "同一对象") in result["answer"]
+
+
+@pytest.mark.parametrize("error", [UndefinedTable, InsufficientPrivilege])
+def test_no_schema_or_access_cannot_become_no_record(case, error):
+    case.row = error("private detail")
+    with pytest.raises(NetworkError, match="index-paused"):
+        case.service.materials(NET, QUESTION)
+    result = case.service.ask(NET, QUESTION)
+    assert result["grounding_status"] == "failed" and result["model_calls"] == 0
+    assert "confirmation" not in result and "private detail" not in str(result)
+
+
+@pytest.mark.parametrize("change", ["network", "version", "digest", "location", "duplicate", "expired"])
+def test_original_must_still_match_uniquely(case, monkeypatch, change):
+    original = store._hits
+
+    def changed(index, conn, snapshot, ref):
+        rows = original(index, conn, snapshot, ref)
+        if ref["library_id"] == "a":
+            return rows
+        if change == "expired":
+            return []
+        if change == "duplicate":
+            return rows * 2
+        update = {
+            "network": {"network_id": OTHER},
+            "version": {"version": 3},
+            "digest": {"content_sha256": "c" * 64},
+            "location": {"column": 1},
+        }[change]
+        return [dict(row, **update) for row in rows]
+
+    monkeypatch.setattr(store, "_hits", changed)
+    with pytest.raises(NetworkError, match="index-changed"):
+        case.service.ask(NET, QUESTION)
+    assert not case.reads
+
+
+def test_approval_replaced_after_lookup(case, monkeypatch):
+    def build(network):
+        if not case.reads:
+            return case.build
+        mappings = dict(case.build["mappings"])
+        mappings["a", "a"] = dict(mappings["a", "a"], recorded_at="reapproved")
+        return dict(case.build, mappings=mappings)
+
+    monkeypatch.setattr(case.service, "_build", build)
+    with pytest.raises(NetworkError, match="index-changed"):
+        case.service.materials(NET, QUESTION)
+    assert case.reads
+
+
+def test_none_from_get_after_invalidation_is_not_an_absence(case, monkeypatch):
+    original = store._hits
+
+    def expire(index, conn, snapshot, ref):
+        if case.hits and ref["library_id"] == "b":
+            return []
+        return original(index, conn, snapshot, ref)
+
+    monkeypatch.setattr(store, "_hits", expire)
+    with pytest.raises(NetworkError, match="index-changed"):
+        case.service.ask(NET, QUESTION)
+
+
+def test_same_without_link_permission_cannot_be_reused(case, monkeypatch):
+    def denied(self, network, left, right):
+        return dict(decision="same", may_link=False, left=dict(mention=left), right=dict(mention=right))
+
+    monkeypatch.setattr(store.EntityDecisionStore, "get", denied)
+    with pytest.raises(NetworkError, match="index-changed"):
+        case.service.ask(NET, QUESTION)
+
+
+def test_only_relevant_decision_even_without_shared_clues(case):
+    case.add("c", "旁观社编号A7，项目和金额。")
+    case.sources["b"].body = case.sources["b"].body.replace("A7", "C9")
+    case.data["chunks"][1]["content"] = case.data["chunks"][1]["content"].replace("A7", "C9")
+    case.row = ("same", "user", "a", "b", None, None)
+    result = case.service.ask(NET, QUESTION)
+    assert result["confirmation"]["status"] == "same" and "旁观社" not in result["answer"]
+    assert len(case.hits) == 1 and case.hits[0][1]["library_id"] == "b"
+
+
+def test_explicit_identity_and_separate_listing(case):
+    separate = case.service.materials(NET, "分别列出星河院的项目与远山社的金额")
+    assert "confirmation" not in separate and not case.hits
+    result = case.service.ask(NET, "星河院和远山社是否是同一机构？分别列依据。")
+    assert result["confirmation"]["status"] == "pending" and result["model_calls"] == 0
+
+
+@pytest.mark.parametrize("problem", ["truncated", "missing", "expired"])
+def test_single_side_or_truncation_is_not_a_reason_to_link(case, problem):
+    if problem == "missing":
+        case.data["chunks"].pop()
+    if problem == "expired":
+        case.sources["b"].fields["lore_valid_until"] = "2000-01-01"
+    result = case.service.ask(NET, QUESTION, evidence_chars=1 if problem == "truncated" else 4000)
+    assert result["confirmation"]["status"] == "insufficient"
+    assert not case.hits and not result["model_calls"]
+    assert "pair_ref" not in result["confirmation"]
+
+
+def test_same_positions_use_only_requested_network(case):
+    case.row = ("same", "user", "a", "b", None, None)
+    assert case.service.ask(NET, QUESTION)["confirmation"]["status"] == "same"
+    case.build["network_id"] = OTHER
+    for mapping in case.build["mappings"].values():
+        mapping["network_id"] = OTHER
+    case.row = None
+    result = case.service.ask(OTHER, QUESTION)
+    assert result["confirmation"]["status"] == "pending"
+    assert result["confirmation"]["left"]["network_id"] == OTHER
+    assert case.reads[0][1] == case.reads[-1][1]
+    assert case.reads[0][0] == UUID(NET) and case.reads[-1][0] == UUID(OTHER)
+
+
+def test_direct_facts_and_unrelated_alternatives_do_not_need_a_link(case):
+    case.add("c", "北山院编号A7，项目为山桥，金额五万。")
+    result = case.service.ask(NET, "项目和金额能否归给同一家机构？")
+    assert not case.hits and not result["model_calls"]
+    assert [ref["library_id"] for ref in result["references"]] == ["c"]
+    assert "远山社" not in result["answer"]
+
+
+def test_unrelated_question_does_not_prepare_or_read(case, monkeypatch):
+    monkeypatch.setattr(case.service, "mention_candidates", None)
+    found = case.service.materials(NET, "项目和金额是否需要合并为一列？")
+    assert "confirmation" not in found and not case.reads and len(found["evidence"]) == 2
+
+
+def test_same_name_two_positions_do_not_turn_into_direct_evidence(case):
+    case.add("c", "星河院编号A7，金额五万。")
+    result = case.service.ask(NET, "星河院的项目和星河院的金额是否属于同一机构？")
+    assert result["confirmation"]["reasons"] == ["name:星河院"]
+    assert [(x["library_id"], y["library_id"]) for x, y in case.hits] == [("a", "c")]
+
+
+def test_same_without_current_evidence_is_not_a_question(case, monkeypatch):
+    case.row = ("same", "user", "a", "b", None, None)
+    monkeypatch.setattr(store.EntityDecisionStore, "get", lambda *args: None)
+    with pytest.raises(NetworkError, match="index-changed"):
+        case.service.materials(NET, QUESTION)
+
+
+def test_endpoint_and_short_context_never_reach_store(case, monkeypatch):
+    prepare = case.service.mention_candidates
+
+    def with_endpoint(*args, **kwargs):
+        data = prepare(*args, **kwargs)
+        data["candidates"][0]["endpoint"] = dict(role="subject", article="wiki/a.md", position=0)
+        return data
+
+    monkeypatch.setattr(case.service, "mention_candidates", with_endpoint)
+    result = case.service.ask(NET, QUESTION)
+    assert result["confirmation"]["status"] == "pending"
+    hit = case.hits[0][0]
+    assert "endpoint" not in hit and "role" not in hit and "article" not in hit
+    assert hit["context"].startswith("前文：") and hit["context"].endswith("后文。")
+
+
+@pytest.mark.parametrize("change", ["network", "build", "context"])
+def test_stale_preparation_cannot_trigger_a_question(case, monkeypatch, change):
+    prepare = case.service.mention_candidates
+
+    def stale(*args, **kwargs):
+        result = prepare(*args, **kwargs)
+        if change == "network":
+            result["network_id"] = OTHER
+        elif change == "build":
+            result["build_id"] = "previous"
+        else:
+            result["model_inputs"][0]["context"] = "星河院编号A7，项目为旧桥。"
+        return result
+
+    monkeypatch.setattr(case.service, "mention_candidates", stale)
+    with pytest.raises(NetworkError, match="index-changed"):
+        case.service.ask(NET, QUESTION)
+    assert not case.hits
+
+
+def test_same_named_fragments_on_one_line_cite_the_decided_occurrence(case):
+    # The existing materials key de-duplicates by source and line range.
+    prefix = "星河院在别处。" + "甲" * 70
+    case.sources["a"].body = prefix + case.sources["a"].body
+    case.data["chunks"].insert(0, dict(file_path="a", content=prefix))
+    case.row = ("same", "user", "a", "b", None, None)
+    result = case.service.ask(NET, QUESTION)
+    assert "项目为星桥" in result["references"][0]["text"]
+    assert "星河院在别处" not in result["answer"]

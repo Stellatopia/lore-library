@@ -37,6 +37,7 @@ from lore_library.files_relations import relations_of
 from lore_library.frontmatter import FrontmatterError
 from lore_library.knowledge.llm import HttpModel, ModelError, ModelRequest
 from lore_library.library_disk import LibraryError
+from lore_library.network import network_confirmation
 from lore_library.network.lightrag import LightRAGError
 from lore_library.network.rebuild import CHUNK_SEPARATOR, network_uuid, strip_index_header
 from lore_library.network.service import NetworkError, NetworkService
@@ -687,7 +688,7 @@ class NetworkQueryService:
             raise NetworkError("index-changed", "the approved sources changed during candidate preparation")
         return result
 
-    def materials(self, network_id, query, *, mode="mix", top_k=None, max_hops=0):
+    def materials(self, network_id, query, *, mode="mix", top_k=None, max_hops=0, evidence_chars=None):
         """Call LightRAG and return the verified evidence of the current build."""
         max_hops = self.validate_max_hops(max_hops)
         network = network_uuid(network_id)
@@ -738,7 +739,7 @@ class NetworkQueryService:
                     item["reason"] = rejection.reason
                     item["detail"] = rejection.detail
                 items.append(item)
-        return {
+        found = {
             "network_id": str(network),
             "build_id": build["build_id"],
             "generation": build["generation"],
@@ -748,6 +749,18 @@ class NetworkQueryService:
             "evidence": evidence,
             "rejected": [item for item in items if item["status"] == "rejected"],
         }
+
+        confirmation = network_confirmation.confirmation(
+            self,
+            build,
+            question,
+            found,
+            max_hops,
+            evidence_chars,
+        )
+        if confirmation:
+            found["confirmation"] = confirmation
+        return found
 
     # -- the answer -------------------------------------------------------------------------
 
@@ -767,7 +780,11 @@ class NetworkQueryService:
         started = time.monotonic()
         question = _question(question)
         try:
-            found = self.materials(network_id, question, mode=mode, top_k=top_k, max_hops=max_hops)
+            found = self.materials(
+                network_id, question, mode=mode, top_k=top_k, max_hops=max_hops, evidence_chars=evidence_chars
+            )
+            if "confirmation" in found:
+                return network_confirmation.answer(self, found, started)
         except NetworkError as error:
             if error.reason != "index-paused":
                 raise
