@@ -2,9 +2,12 @@
 
 import hashlib
 import json
+import os
+from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import date
 
+from lore_library import library_disk
 from lore_library.citations import RawSource, split_lines
 from lore_library.clock import today
 from lore_library.files_compile import _blocked_sources, _wiki_id_of
@@ -100,21 +103,76 @@ def _if_present(read, key):
         return None
 
 
-def read_source(library, record, call, budget, *, admission) -> Reading | None:
+def _digest(value):
+    return hashlib.sha256(json.dumps(value, sort_keys=True).encode()).hexdigest()
+
+
+@contextmanager
+def _storage(library, source_id):
+    # .lore is cleared on writes and lore/ is tracked. Keep disposable data outside
+    # the work tree, using the disk library's no-follow and atomic file operations.
+    with library.locked():
+        root = library._root_fd()
+        try:
+            yield root, f".git/lore-readings/{_digest(source_id)}.json"
+        finally:
+            os.close(root)
+
+
+def discard_reading(library, source_id):
+    with _storage(library, source_id) as (root, path):
+        library_disk._remove(root, path)
+
+
+def _load_reading(library, source_id, context):
+    with _storage(library, source_id) as (root, path):
+        data = library_disk._load(root, path)
+    if data is not None:
+        try:
+            stored, replies = json.loads(data, object_pairs_hook=_unique_fields)
+            if stored == context and isinstance(replies, dict):
+                return replies
+        except (ValueError, TypeError, RecursionError):
+            pass
+        discard_reading(library, source_id)
+    return {}
+
+
+def _save_reading(library, source_id, context, replies):
+    data = json.dumps([context, replies]).encode()
+    with _storage(library, source_id) as (root, path):
+        library_disk._store(root, path, data)
+
+
+def _cached_clues(entry, context, key, source, section, lines):
+    try:
+        checksum, reply = entry
+        if checksum == _digest([context, key, reply]):
+            return _clues(reply, source, section, lines)
+    except (TypeError, ValueError, RecursionError):
+        pass
+    return None
+
+
+def read_source(library, record, call, budget, *, admission, profile="") -> Reading | None:
     """Read one _survey record. None means unavailable, including revocation mid-read.
 
-    Only complete readings may enter planning. The compile's call owns usage, audit
-    records and model errors. A malformed reply fails its whole range.
+    Pass the same profile only for identical model settings. Only complete readings may
+    enter planning. The compile's call owns usage, audit records and model errors.
+    A malformed reply fails its whole range.
     """
     path, source_id = record["path"], record["source_id"]
+    library_id = _wiki_id_of(library)
     version = library.source_versions().get(path, library.revision())
 
     def available():
-        return (
-            _available(library, record, admission)
-            and _if_present(library.record, source_id) == record
-            and library.source_versions().get(path, library.revision()) == version
-        )
+        if library_id != str(library.wiki_id) or _wiki_id_of(library) != library_id:
+            return False
+        current = _if_present(library.record, source_id)
+        if current is None or (current == record and not _available(library, record, admission)):
+            discard_reading(library, source_id)
+            return False
+        return current == record and library.source_versions().get(path, library.revision()) == version
 
     if not available():
         return None
@@ -122,24 +180,47 @@ def read_source(library, record, call, budget, *, admission) -> Reading | None:
     if source is None or hashlib.sha256(source.body.encode()).hexdigest() != record["content_sha256"]:
         return None
     sections, gaps = reading_ranges(source, budget)
+    context = _digest(
+        [
+            library_id,
+            source_id,
+            version,
+            path,
+            record["content_sha256"],
+            SYSTEM,
+            profile,
+            list(source.page_starts or ()),
+            sorted(source.textless_pages),
+        ]
+    )
+    replies = _load_reading(library, source_id, context)
     lines = split_lines(source.body)
     ranges, clues = [], []
     for index, section in enumerate(sections):
         if index and not available():
             return None
-        reply = call("read-source", SYSTEM, section.text)
-        try:
-            found = _clues(reply, source, section, lines)
-        except (TypeError, ValueError, RecursionError):
-            page = source.page_of_line(section.start_line) if source.page_of_line else None
-            gaps.append(ReadingGap(section.start_line, section.end_line, page, "invalid_reply"))
-            continue
+        key = _digest(section.text)
+        found = _cached_clues(replies[key], context, key, source, section, lines) if key in replies else None
+        if found is None:
+            reply = call("read-source", SYSTEM, section.text)
+            try:
+                found = _clues(reply, source, section, lines)
+            except (TypeError, ValueError, RecursionError):
+                page = source.page_of_line(section.start_line) if source.page_of_line else None
+                gaps.append(ReadingGap(section.start_line, section.end_line, page, "invalid_reply"))
+                continue
+            with library.locked():
+                if not available():
+                    return None
+                checked = json.dumps([{"kind": c.kind, "line": c.line, "quote": c.quote} for c in found])
+                replies[key] = [_digest([context, key, checked]), checked]
+                _save_reading(library, source_id, context, replies)
         ranges.append((section.start_line, section.end_line))
         clues.extend(found)
     if not available():
         return None
     return Reading(
-        _wiki_id_of(library),
+        library_id,
         source_id,
         version,
         record["content_sha256"],
