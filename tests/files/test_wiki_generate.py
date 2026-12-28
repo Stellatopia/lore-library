@@ -3180,6 +3180,12 @@ def test_revoking_a_source_rewrites_the_article_and_the_relations_without_it(com
     assert all(row.get("path") != paths[1] for row in rows)
 
 
+def assert_private_conflict(report, revoked):
+    assert not report["skipped"]
+    assert report["errors"] == [{"code": "source-not-effective", "path": "plan", "detail": ""}]
+    assert revoked not in json.dumps(report) and SLUG not in json.dumps(report)
+
+
 def test_a_source_that_loses_approval_while_compiling_is_not_published(compiled):
     client, library_id, model, paths = compiled
     ids = source_ids(client, library_id)
@@ -3195,7 +3201,7 @@ def test_a_source_that_loses_approval_while_compiling_is_not_published(compiled)
     report = generate(client, library_id).json()
 
     assert report["published"] is False
-    assert {"slug": SLUG, "code": "source-not-effective", "path": paths[1]} in report["skipped"]
+    assert_private_conflict(report, paths[1])
     assert report["status"] == "failed"  # nothing else was planned, so nothing is published
 
 
@@ -3227,7 +3233,7 @@ def test_revocation_prevents_the_next_model_call(compiled, stage):
     model.replies = {"plan": plan_reply(paths), f"write:{SLUG}": write_reply(paths, quote_ok=False)}
     report = generate(client, library_id).json()
     assert not report["published"]
-    assert report["skipped"] == [{"slug": SLUG, "code": "source-not-effective", "path": paths[1]}]
+    assert_private_conflict(report, paths[1])
     assert model.labels[-1] == stage
     assert not (library_of(client, library_id).path / f"wiki/references/{SLUG}.md").exists()
 
@@ -3374,7 +3380,7 @@ def test_old_article_evidence_is_checked_through_publication(compiled, stage, mo
     if stage == "repair":
         assert f"{write}:repair" not in model.prompts
     assert not report["published"]
-    assert report["skipped"] == [{"slug": SLUG, "code": "source-not-effective", "path": paths[1]}]
+    assert_private_conflict(report, paths[1])
     assert library.read_bytes(target) == original
 
 
@@ -3551,6 +3557,8 @@ def test_network_catalog_revoked_during_compile(compiled, stage, monkeypatch):
     assert model.labels[-1] == trigger
     assert not report["published"] and library.read_bytes(target).decode() == original
     assert report["failure_reason"] != "internal-error"
+    if stage != "plan:retry":
+        assert report["skipped"] == [{"slug": SLUG, "path": target, "code": "source-not-effective"}]
 
 
 def test_network_rewrites_mixed_article_from_admitted_source_only(compiled):
@@ -3638,3 +3646,72 @@ def test_network_drop_requires_the_plan_inputs_through_commit(compiled, monkeypa
     assert library.read_bytes(target).decode() == original and library.read_bytes(other) == before
     if not stage.startswith("commit"):
         assert model.labels == (["plan", "plan:retry"] if stage == "plan:retry" else ["plan"])
+
+
+@pytest.mark.parametrize("entry", ["api", "page"])
+@pytest.mark.parametrize("case", ["plan", "commit", "token", "actual", "forged"])
+def test_network_report_and_drop_targets(compiled, monkeypatch, entry, case):
+    client, library_id, model, paths = compiled
+    client.base_url = "http://127.0.0.1"
+    library = compile_pair(client, library_id, model, paths)
+    a = f"wiki/references/{SLUG}.md"
+    b = "wiki/references/overtime-rules.md"
+    ids = source_ids(client, library_id)
+    mixed = case in ("plan", "commit")
+    marker = "shift-limit-731"
+    reason = "仅限夜班使用的合成规则"
+    if mixed:
+        text = library.read_bytes(b).decode()
+        library.apply(
+            {b: frontmatter.replace(text, {"summary": marker + reason}).encode()}, "ingest", "summary"
+        )
+        flag_article(library, a)
+    stub = StubNetwork(set(ids.values()) if mixed else {ids[paths[0]]})
+    client.app.state.network = SimpleNamespace(service=stub)
+
+    def reply():
+        prompt = model.prompts["plan"]
+        plan = {"articles": [], "drop": [], "not_covered": []}
+        if mixed:
+            assert marker in prompt and reason in prompt
+            item = two_article_plan(paths)["articles"][0]
+            item.update(slug=marker, reason=reason)
+            plan["articles"].append(item)
+            slug = SLUG
+            if case == "plan":
+                stub.effective.remove(ids[paths[1]])
+        else:
+            assert "overtime-rules" not in prompt and paths[1] not in prompt
+            (line,) = [line for line in prompt.splitlines() if "须更新或删除" in line]
+            token = line.removeprefix("- ").split("，")[0]
+            slug = {"token": token, "actual": "overtime-rules", "forged": token + "0"}[case]
+        plan["drop"].append({"slug": slug, "reason": reason})
+        model.replies["plan"] = json.dumps(plan)
+
+    model.hand["plan"] = reply
+    model.replies = {f"write:{marker}": write_reply(paths[:1])}
+    if case == "commit":
+        revoke_at_commit(client, monkeypatch, stub, ids[paths[1]])
+    runs = client.app.state.runtime_dir / "runs"
+    previous = set(runs.glob("compile-*.json"))
+    before = library.revision(), library.read_bytes(a), library.read_bytes(b)
+    response = (
+        generate(client, library_id)
+        if entry == "api"
+        else client.post(f"/page/libraries/{library_id}/compile", headers={"Sec-Fetch-Site": "same-origin"})
+    )
+    assert response.status_code == 200
+    (record,) = set(runs.glob("compile-*.json")) - previous
+    report = json.loads(record.read_text())
+    assert library.read_bytes(a) == before[1]
+    if case == "token":
+        assert report["published"] and not (library.path / b).exists()
+        assert library.revision() == before[0] + 1
+        return
+    assert not report["published"] and not report["dropped"]
+    assert report["failure_reason"] == "compile-plan-invalid"
+    assert library.revision() == before[0] and library.read_bytes(b) == before[2]
+    assert not (library.path / f"wiki/references/{marker}.md").exists()
+    assert not report["skipped"]
+    for value in (marker, reason):
+        assert value not in response.text and value not in json.dumps(report["errors"], ensure_ascii=False)

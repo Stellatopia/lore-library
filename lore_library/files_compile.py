@@ -491,7 +491,7 @@ def plan_prompt(
     return "\n".join(lines)
 
 
-def _restore_targets(plan, withheld):
+def _restore_targets(plan, withheld, visible):
     """Resolve this plan's temporary targets before the usual slug and action checks."""
     for field in ("articles", "drop"):
         items = plan.get(field)
@@ -500,7 +500,11 @@ def _restore_targets(plan, withheld):
         for item in items:
             if not isinstance(item, dict) or not isinstance(item.get("slug"), str):
                 continue
-            item["slug"] = withheld.get(item["slug"], item["slug"])
+            slug = item["slug"]
+            # Validate before remapping: a guessed real slug is not a deletion capability.
+            if field == "drop" and slug not in visible and slug not in withheld:
+                return False
+            item["slug"] = withheld.get(slug, slug)
             # A planner may repeat a temporary target in prose forwarded to the writer.
             for key in ("title", "reason"):
                 value = item.get(key)
@@ -508,6 +512,7 @@ def _restore_targets(plan, withheld):
                     for token in withheld:
                         value = value.replace(token, "该文章")
                     item[key] = value
+    return True
 
 
 def _check_plan(
@@ -1600,21 +1605,30 @@ def _compile(library, hooks, scope, report, call, env, admission=None, *, profil
         }
         if not denied and not changed and not _reading_error(library, readings, uncovered, records):
             return True
-        # Preserve the per-article conflict diagnostic without echoing model prose.
+        # A failed plan cannot establish a name. Keep only independently visible local targets,
+        # including when a conflict was recorded before the revocation.
+        invalid = denied | changed
+        local = {
+            slug: held["path"]
+            for slug, held in visible.items()
+            if invalid and not _article_sources(held).intersection(invalid)
+        }
+        skipped = [row for row in report["skipped"] if local.get(row["slug"]) == row["path"]]
+        code = "source-not-effective" if denied else "changed-during-compile"
         targets = plan.get("articles") if plan else None
-        if (denied or changed) and isinstance(targets, list):
-            path = min(denied or changed)
-            code = "source-not-effective" if denied else "changed-during-compile"
+        if isinstance(targets, list):
             for item in targets:
                 slug = item.get("slug") if isinstance(item, dict) else None
-                if isinstance(slug, str) and SLUG.fullmatch(slug):
-                    entry = {"slug": slug, "code": code, "path": path}
-                    if entry not in report["skipped"]:
-                        report["skipped"].append(entry)
+                if isinstance(slug, str) and slug in local and item.get("action") == "update":
+                    entry = {"slug": slug, "code": code, "path": local[slug]}
+                    if entry not in skipped:
+                        skipped.append(entry)
         report.update(
             status="failed",
             failure_reason="compile-plan-invalid",
             failure_detail="来源已变化，请重试。",
+            skipped=skipped,
+            errors=[] if skipped else [{"path": "plan", "code": code, "detail": ""}],
             not_covered=[],
             not_accepted=[],
             notes=[],
@@ -1652,8 +1666,14 @@ def _compile(library, hooks, scope, report, call, env, admission=None, *, profil
         return
     errors = []
     if plan is not None:
-        if withheld:
-            _restore_targets(plan, withheld)
+        if withheld and not _restore_targets(plan, withheld, visible):
+            report.update(
+                status="failed",
+                failure_reason="compile-plan-invalid",
+                failure_detail="删除目标必须使用本次规划列出的标识。",
+                errors=[{"path": "drop", "code": "drop-not-found", "detail": ""}],
+            )
+            return
 
         # An old source can supply an excerpt only from a verified prior reading.
         def cached_reading(path):
