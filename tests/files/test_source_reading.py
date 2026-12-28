@@ -40,7 +40,7 @@ def test_same_filename_distinct_bodies_and_real_compile_call_accounting(compiled
     original = model.complete
     monkeypatch.setattr(model, "complete", complete)
 
-    def one_at_a_time(library, hooks, scope, report, call, env, admission):
+    def one_at_a_time(library, hooks, scope, report, call, env, admission, *, profile, register_review):
         records = files_compile._survey(library, scope, [])[4]
         for path in paths:
             results.append(read_source(library, records[path], call, 100, admission=admission))
@@ -193,7 +193,7 @@ def test_deleted_source_is_skipped_and_next_source_can_be_read(compiled, monkeyp
             delete()
         return response
 
-    def one_at_a_time(library, hooks, scope, report, call, env, admission):
+    def one_at_a_time(library, hooks, scope, report, call, env, admission, *, profile, register_review):
         records = files_compile._survey(library, scope, [])[4]
         if delete_after == 0:
             delete()
@@ -397,7 +397,7 @@ def test_failed_cache_write_stops_compile_before_publication(compiled, monkeypat
     def fail(root, path, data):
         raise OSError("simulated disk failure")
 
-    def one_source(library, hooks, scope, report, call, env, admission):
+    def one_source(library, hooks, scope, report, call, env, admission, *, profile, register_review):
         record = files_compile._survey(library, scope, [])[4][paths[0]]
         monkeypatch.setattr(library_disk, "_store", fail)
         read_source(library, record, call, 100, admission=admission, profile="fixed")
@@ -417,19 +417,20 @@ def test_compile_filter_discards_denied_reading_only(compiled):
     ids = source_ids(client, library_id)
     first, second = (library.record(ids[path]) for path in reversed(paths))
     directory = library.path / ".git/lore-readings"
+    profile = files_compile._reading_profile(model)
 
     def call(label, system, prompt):
         return json.dumps([clue("topic", 1, "全职" if "全职" in prompt else "加班")])
 
-    assert read_source(library, first, call, 100, admission=None, profile="fixed").complete
+    assert read_source(library, first, call, 100, admission=None, profile=profile).complete
     (denied,) = directory.iterdir()
-    other = read_source(library, second, call, 100, admission=None, profile="fixed")
+    other = read_source(library, second, call, 100, admission=None, profile=profile)
     stub = StubNetwork({second["source_id"]})
     report = compile_effective(client, library_id, model, stub, [paths[0]])
     assert report["published"] is True
     assert all("加班需要部门负责人批准" not in prompt for prompt in model.prompts.values())
     assert not denied.exists()
-    assert read_source(library, second, pytest.fail, 100, admission=None, profile="fixed") == other
+    assert read_source(library, second, pytest.fail, 100, admission=None, profile=profile) == other
 
 
 @pytest.mark.parametrize("options", [{}, {"profile": ""}, {"profile": "  "}])

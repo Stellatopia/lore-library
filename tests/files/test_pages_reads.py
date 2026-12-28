@@ -9,7 +9,7 @@ import json
 import re
 
 import pytest
-from test_files_search import SearchQmd, upload
+from test_files_search import SearchQmd, offset_of, replay, search, upload
 from test_pages import article_file, definition, hrefs, query_of, raw_file, write
 from test_pages_actions import make_client, post
 from test_wiki_generate import ATTENDANCE as SOURCE_TEXT
@@ -538,6 +538,9 @@ def run_compile_entry(tmp_path, monkeypatch, entry, scenario):
             upload(client, library_id, "attendance.md", SOURCE_TEXT),
             upload(client, library_id, "overtime.md", OVERTIME),
         ]
+        library = client.app.state.libraries.get(library_id)
+        before = library.revision()
+        assert model.labels == []
         model.replies = scenario_replies(scenario, paths)
         if entry == "page":
             answer = post(client, f"/page/libraries/{library_id}/compile")
@@ -546,10 +549,18 @@ def run_compile_entry(tmp_path, monkeypatch, entry, scenario):
             answer = client.post(f"/v1/libraries/{library_id}/wiki/generate", json={})
             response = answer.json() if answer.status_code == 200 else None
         assert answer.status_code == 200, answer.text
-        library = client.app.state.libraries.get(library_id)
         records = sorted((client.app.state.runtime_dir / "runs").glob("compile-*.json"))
         assert len(records) == 1
         record = json.loads(records[0].read_text(encoding="utf-8"))
+        assert record["revision"] == library.revision() == before + (scenario != "failed")
+        assert [call["label"] for call in record["calls"]] == model.labels
+        assert model.labels[:3] == ["read-source", "read-source", "plan"]
+        assert record["model_calls"] == len(model.labels)
+        assert record["usage"]["input_tokens"] == 10 * len(model.labels)
+        if scenario == "normal":
+            assert model.labels == ["read-source", "read-source", "plan", f"write:{SLUG}"]
+            assert library.read_bytes(f"wiki/references/{SLUG}.md")
+            print(entry, before, record["revision"], model.labels, record["usage"])
         return response, record, persisted_files(library)
 
 
@@ -609,3 +620,60 @@ def test_page_and_api_report_the_same_model_error(tmp_path, monkeypatch):
     assert comparable_report(api_record) == comparable_report(page_record)
     assert api_record["status"] == page_record["status"] == "failed"
     assert api_record["failure_reason"] == page_record["failure_reason"] == "runtime-unavailable"
+
+
+def test_upload_and_raw_search_do_not_analyze(env):
+    client, library_id, library, fake, model = env
+    path = upload(client, library_id, "attendance.md", SOURCE_TEXT)
+    collection = f"raw-{library_id}"
+    line = offset_of(library, path) + 1
+    fake.results[(collection, "全职")] = [replay(collection, path.split("/", 1)[1], line, line, 1)]
+    hits = search(client, library_id, "全职")["hits"]
+    assert hits[0]["layer"] == "raw"
+    assert "全职" in hits[0]["source_refs"][0]["text"]
+    assert model.labels == []
+
+
+@pytest.mark.parametrize("entry", ["page", "api"])
+def test_incremental_uncited_line_change(env, entry):
+    import hashlib
+
+    client, library_id, library, _, model = env
+    paths = [
+        upload(client, library_id, "attendance.md", SOURCE_TEXT),
+        upload(client, library_id, "overtime.md", OVERTIME),
+    ]
+
+    def compile_now():
+        model.labels.clear()
+        if entry == "page":
+            response = post(client, f"/page/libraries/{library_id}/compile")
+        else:
+            response = client.post(f"/v1/libraries/{library_id}/wiki/generate", json={})
+        assert response.status_code == 200
+
+    model.replies = scenario_replies("normal", paths)
+    compile_now()
+    assert library.revision() == 4
+    raw = library.path / paths[0]
+    changed = SOURCE_TEXT.replace("两小时", "三小时")
+    raw.write_text(
+        raw.read_text()
+        .replace(SOURCE_TEXT, changed)
+        .replace(
+            hashlib.sha256(SOURCE_TEXT.encode()).hexdigest(), hashlib.sha256(changed.encode()).hexdigest()
+        )
+    )
+    plan = json.loads(plan_reply(paths))
+    plan["articles"][0]["action"] = "update"
+    model.replies = {
+        "plan": json.dumps(plan),
+        f"write:{SLUG}": write_reply(paths).replace("考勤制度", "新版考勤制度"),
+    }
+    compile_now()
+    assert model.labels == ["read-source", "plan", f"write:{SLUG}"], library.revision()
+    assert "三小时" in model.prompts["read-source"]
+    assert library.revision() == 6
+    assert "新版考勤制度" in library.read_bytes(f"wiki/references/{SLUG}.md").decode()
+    compile_now()
+    assert model.labels == [] and library.revision() == 6

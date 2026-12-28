@@ -154,7 +154,7 @@ def _cached_clues(entry, context, key, source, section, lines):
     return None
 
 
-def read_source(library, record, call, budget, *, admission, profile="") -> Reading | None:
+def read_source(library, record, call, budget, *, admission, profile="", cached_only=False) -> Reading | None:
     """Read one _survey record. None means unavailable, including revocation mid-read.
 
     A nonblank profile identifies identical model settings. Without one, skip caching.
@@ -210,6 +210,8 @@ def read_source(library, record, call, budget, *, admission, profile="") -> Read
         key = _digest(section.text)
         found = _cached_clues(replies[key], context, key, source, section, lines) if key in replies else None
         if found is None:
+            if cached_only:
+                return None
             reply = call("read-source", SYSTEM, section.text)
             try:
                 found = _clues(reply, source, section, lines)

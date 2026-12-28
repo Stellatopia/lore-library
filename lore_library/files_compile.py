@@ -26,6 +26,7 @@ import logging
 import os
 import posixpath
 import re
+import secrets
 import time
 from collections.abc import Callable, Collection, Mapping
 from dataclasses import dataclass
@@ -256,6 +257,8 @@ def _blocked_sources(library, records, admission):
     blocked = set()
     for path, record in records.items():
         if record["status"] not in ("current", ""):
+            # Old article text must meet the same network eligibility rule as planned sources.
+            blocked.add(path)
             continue
         if versions is None:
             versions = library.source_versions()
@@ -414,7 +417,18 @@ def _range_size(library, path, ranges, record, full_size):
 
 
 def plan_prompt(
-    config, schema, uncovered, forced, readable, records, shown_chars, limit, *, library=None, readings=None
+    config,
+    schema,
+    uncovered,
+    forced,
+    readable,
+    records,
+    shown_chars,
+    limit,
+    *,
+    library=None,
+    readings=None,
+    withheld=(),
 ):
     """The prompt of the plan: the two root files in full, one line per item of the three lists,
     and the articles of the library as they are."""
@@ -437,6 +451,8 @@ def plan_prompt(
                 page = f" P{clue.page}" if clue.page is not None else ""
                 lines.append(f"  L{clue.line}{page} {clue.kind} {json.dumps(clue.quote, ensure_ascii=False)}")
     lines.append("# 被标记或过时的文章")
+    for token in withheld:
+        lines.append(f"- {token}，须更新或删除")
     for slug in sorted(forced):
         held = readable[slug]
         lines.append(f"- {held['path']}，{held['fields'].get('title')}，{held['fields'].get('category')}")
@@ -470,11 +486,48 @@ def plan_prompt(
         "超了就把其中一些分给别的文章，分不出去的放进 not_covered。"
         "被标记或过时的文章要么以 action=update 出现在 articles 里，要么在 drop 里。"
     )
+    if withheld:
+        lines.append("强制处理清单中的临时代号可作为 update 或 drop 的 slug，仅用于该字段。")
     return "\n".join(lines)
 
 
+def _restore_targets(plan, withheld, visible):
+    """Resolve this plan's temporary targets before the usual slug and action checks."""
+    for field in ("articles", "drop"):
+        items = plan.get(field)
+        if not isinstance(items, list):
+            continue
+        for item in items:
+            if not isinstance(item, dict) or not isinstance(item.get("slug"), str):
+                continue
+            slug = item["slug"]
+            # Validate before remapping: a guessed real slug is not a deletion capability.
+            if field == "drop" and slug not in visible and slug not in withheld:
+                return False
+            item["slug"] = withheld.get(slug, slug)
+            # A planner may repeat a temporary target in prose forwarded to the writer.
+            for key in ("title", "reason"):
+                value = item.get(key)
+                if isinstance(value, str):
+                    for token in withheld:
+                        value = value.replace(token, "该文章")
+                    item[key] = value
+    return True
+
+
 def _check_plan(
-    plan, uncovered, forced, readable, records, limit, shown_chars, *, library=None, readings=None
+    plan,
+    uncovered,
+    forced,
+    readable,
+    records,
+    limit,
+    shown_chars,
+    *,
+    library=None,
+    readings=None,
+    historical=(),
+    cached_reading=None,
 ):
     """Every rule of a plan the design names, one entry per fault: ``path``, ``code``, ``detail``."""
     errors = []
@@ -486,6 +539,16 @@ def _check_plan(
         error = _reading_error(library, readings, uncovered, records)
         if error:
             return [{"path": "readings", "code": "invalid-reading", "detail": error}]
+    if cached_reading is not None:
+        readings = dict(readings)
+
+    def has_reading(path):
+        if path not in readings and cached_reading is not None and path in records:
+            reading = cached_reading(path)
+            if reading and reading.complete:
+                readings[path] = reading
+        return path in readings
+
     slugs, planned, covered_by = set(), set(), set()
     assigned = {}
     for index, item in enumerate(plan["articles"]):
@@ -547,11 +610,14 @@ def _check_plan(
             elif (
                 path not in records
                 or readings is not None
-                and (path not in shown_chars or records[path]["status"] not in ("current", ""))
+                and (
+                    path not in shown_chars
+                    or (records[path]["status"] not in ("current", "") and path not in historical)
+                )
             ):
                 errors.append({"path": f"{where}.sources", "code": "source-not-found", "detail": path})
             elif ranges is not None:
-                if path not in readings:
+                if not has_reading(path):
                     errors.append({"path": f"{where}.ranges", "code": "invalid-reading", "detail": path})
                     continue
                 try:
@@ -615,7 +681,7 @@ def _check_plan(
             errors.append({**fault, "detail": f"a string, not {str(reason)[:200]}"})
         if isinstance(path, str):
             if readings is not None and (
-                path not in readings or not isinstance(reason, str) or not reason.strip()
+                not has_reading(path) or not isinstance(reason, str) or not reason.strip()
             ):
                 errors.append({**fault, "detail": "expected a read source and a nonempty reason"})
                 continue
@@ -817,10 +883,13 @@ def write_prompt(config, schema, planned, readable, records, shown, existing_tex
     ``L<n>|`` line at a time. The model may only cite the lines it is shown."""
     slug = planned["slug"]
     lines = [config, "", schema, "", "# 要写的文章"]
-    lines.append(
-        f"slug={slug}\ntitle={planned.get('title', slug)}\ncategory={planned['category']}\n"
-        f"reason={planned.get('reason', '')}"
-    )
+    if planned["action"] == "update" and slug not in readable:
+        lines.append(f"category={planned['category']}，只根据本次提供的来源重写。")
+    else:
+        lines.append(
+            f"slug={slug}\ntitle={planned.get('title', slug)}\ncategory={planned['category']}\n"
+            f"reason={planned.get('reason', '')}"
+        )
     if existing_text is not None:
         lines.append("# 现有文章的全文")
         lines.append(existing_text)
@@ -1004,6 +1073,11 @@ def _check_article(library, text, article_dir, shown):
     return article, errors
 
 
+def _source_stamp(path, record, versions):
+    """Bind an article to the source it used, independently of the disposable reading cache."""
+    return f"{versions.get(path)}:{record['content_sha256']}:{path}"
+
+
 def _assemble(
     library,
     planned,
@@ -1101,11 +1175,14 @@ def _assemble(
     if not isinstance(volatility, str) or volatility not in VOLATILITY:
         volatility = "warm" if given.get("volatility") is None else given.get("volatility")
         # what is not a string stays what it is: the check refuses it and the repair asks again
+    versions = library.source_versions()
+    stamps = [_source_stamp(path, records[path], versions) for path in cited if path in records]
     if existing_text is None:  # a new article: the front matter is made whole
         fields = {
             "title": str(given.get("title") or slug),
             "category": category,
             "sources": cited,
+            "lore_source_versions": stamps,
             "created": str(today()),
             "updated": str(today()),
             "tags": [str(tag) for tag in (given.get("tags") or [])],
@@ -1125,6 +1202,7 @@ def _assemble(
             "title": str(given.get("title") or slug),
             "category": category,
             "sources": cited,
+            "lore_source_versions": stamps,
             "updated": str(today()),
             "tags": [str(tag) for tag in (given.get("tags") or [])],
             "aliases": [str(alias) for alias in (given.get("aliases") or [])],
@@ -1283,6 +1361,18 @@ def _wiki_id_of(library, fallback=None):
         return "" if held is None else str(held)
 
 
+def _reading_profile(model):
+    """Only cache readings tied to known model settings. Never store the token command."""
+    settings = getattr(model, "settings", None)
+    if not getattr(settings, "model", None) or not all(
+        hasattr(settings, key) for key in ("base_url", "variant", "output_limit")
+    ):
+        return ""
+    return json.dumps(
+        [settings.model, settings.base_url, settings.variant, settings.output_limit, PLAN_MAX_OUTPUT_TOKENS]
+    )
+
+
 def generate(
     library: DiskLibrary,
     model: Model,
@@ -1300,6 +1390,11 @@ def generate(
     started = time.monotonic()
     report = empty_report(_wiki_id_of(library), scope)
     usages = []
+    review = None
+
+    def register_review(check):
+        nonlocal review
+        review = check
 
     def call(label, system, prompt, *, variant="", max_output_tokens=PLAN_MAX_OUTPUT_TOKENS):
         usages.append(None)  # Count a failed call even if it returns no usage.
@@ -1328,7 +1423,21 @@ def generate(
         return response.text
 
     try:
-        _compile(library, hooks, scope, report, call, env, admission)
+        # A checked full-text replay needs no planning clues. An empty profile still
+        # means read normally without caching, so reserve None for that replay alone.
+        replay = admission is None and getattr(model, "replay_full_text", False) is True
+        profile = None if replay else _reading_profile(model)
+        _compile(
+            library,
+            hooks,
+            scope,
+            report,
+            call,
+            env,
+            admission,
+            profile=profile,
+            register_review=register_review,
+        )
     except ModelError as error:
         report.update(
             status="failed", published=False, failure_reason=error.code, failure_detail=error.detail
@@ -1357,19 +1466,66 @@ def generate(
         commit=commit,
         model=getattr(getattr(model, "settings", None), "model", None),
     )
+    if admission is not None:
+        _network_diagnostics(report, review)
     if run is not None:
-        _finish_run(run, report)
+        _finish_run(run, report, network=admission is not None)
+        if admission is not None and report["run_id"] is None:
+            _network_diagnostics(report, review)
     return report
 
 
-def _finish_run(run, report):
+def _network_diagnostics(report, review):
+    """Project diagnostics once, before either the response or the run record sees them.
+
+    Only committed results and independently checked local conflicts can name articles.
+    A rejected plan, draft or exception can contain arbitrary source material.
+    """
+    report["notes"] = [{"code": note["code"], "detail": ""} for note in report["notes"]]
+    try:
+        valid, conflicts, visible_paths = review() if review else (False, [], {})
+    except Exception:
+        LOGGER.exception("could not verify the compile report")
+        valid, conflicts, visible_paths = False, [], {}
+    report["skipped"] = conflicts
+    for drop in report["dropped"]:
+        if visible_paths.get(drop["slug"]) != drop["path"]:
+            drop.update(slug="", path="", reason="已删除不可见文章")
+    for item in report["not_accepted"]:
+        item["slug"] = ""
+        item["errors"] = [{"code": error["code"], "detail": ""} for error in item["errors"]]
+    # Index exceptions can name hidden articles even when the plan is still valid.
+    report["index_error"] = None
+    if not valid:
+        # The release happened. Preserve its counts without exposing its targets.
+        for article in report["articles"]:
+            article.update(slug="", path="")
+        report.update(vocabulary_deviations=[], not_covered=[])
+    if report["status"] != "failed":
+        return
+    if not valid and not conflicts and not report["errors"]:
+        report["errors"] = [{"path": "plan", "code": "invalid-reading", "detail": ""}]
+    errors = []
+    for error in report["errors"]:
+        path = error["path"]
+        if not re.fullmatch(r"(?:articles|drop|not_covered)(?:\[\d+\])?(?:\.[a-z_]+)?", path):
+            path = "plan"
+        errors.append({"path": path, "code": error["code"], "detail": ""})
+    report.update(
+        not_covered=[],
+        errors=errors,
+        failure_detail="编译未完成，请检查错误代码后重试。",
+    )
+
+
+def _finish_run(run, report, *, network=False):
     """Write the processing record; a record that cannot be written costs its id and leaves a
     note, the report the caller asked for is kept all the same."""
     try:
         run.finish(report)
     except Exception as error:
         LOGGER.exception("the processing record could not be written")
-        report["notes"].append({"code": "run-record-failed", "detail": _raw_error(error)})
+        report["notes"].append({"code": "run-record-failed", "detail": "" if network else _raw_error(error)})
     else:
         report["run_id"] = run.run_id
 
@@ -1388,11 +1544,52 @@ def compile_library(library: DiskLibrary, scope: CompileScope, runtime: CompileR
         report = empty_report(wiki_id, scope)
         report.update(status="failed", failure_reason=error.code, failure_detail=error.detail)
         run = new_run(runtime.runtime_dir, "compile", wiki_id)
-        _finish_run(run, report)
+        if runtime.admission is not None:
+            _network_diagnostics(report, None)
+        _finish_run(run, report, network=runtime.admission is not None)
         return report
 
 
-def _compile(library, hooks, scope, report, call, env, admission=None):
+# Only ordinary source references are safe to carry over without proving an
+# article link's target and the provenance of its label and backlink note.
+_ARTICLE_LINK = re.compile(r"\[\[|\]\((?!<?(?:\.\./)+raw/)")
+
+
+def _article_sources(held):
+    """Include old evidence even if a hand-edited source list omits a footnote."""
+    paths = set(held["article"].sources_section)
+    paths.update(c.path for c in held["article"].citations)
+    header = held["fields"].get("sources")
+    if isinstance(header, list):
+        paths.update(header)
+    return paths
+
+
+def _include_changed_sources(library, readable, records, stale, uncovered):
+    """Compare with the last publication. Older articles without stamps use citation checks."""
+    versions = library.source_versions()
+    changed = set()
+    sources = {}
+    for slug, held in readable.items():
+        stamps = held["fields"].get("lore_source_versions")
+        for citation in held["article"].citations:
+            path = citation.path
+            if path not in records or records[path]["status"] != "current":
+                continue
+            if path not in sources:
+                sources[path] = library.read_source(path)
+            changed_version = (
+                isinstance(stamps, list) and _source_stamp(path, records[path], versions) not in stamps
+            )
+            if changed_version or not check_citation(citation, sources[path]).ok:
+                stale.add(slug)
+                changed.add(path)
+    uncovered.extend(sorted(changed.difference(uncovered)))
+
+
+def _compile(library, hooks, scope, report, call, env, admission=None, *, profile="", register_review):
+    from lore_library.files_source_reading import read_source  # noqa: PLC0415 - imports this module
+
     """Steps 0 to 4. ``report`` is filled in as far as each step gets."""
     _assemble.notes = []
     limit = input_chars_limit(env)
@@ -1403,17 +1600,29 @@ def _compile(library, hooks, scope, report, call, env, admission=None):
     # The sources the admission holds back (#557) leave the compile's world: not candidates, not
     # shown to the model, and no basis for a citation or a relation. Articles citing one are
     # stale, so the rewrite drops the citation.
+    versions = library.source_versions() if admission is not None else {}
     blocked = _blocked_sources(library, records, admission)
-    if blocked:
+    visible = readable
+    withheld = {}
+    catalog_sources = set()
+    if admission is not None:
         records = {path: record for path, record in records.items() if path not in blocked}
         uncovered = [path for path in uncovered if path not in blocked]
+        visible = {}
         for slug, held in readable.items():
-            header = held["fields"].get("sources")
-            cited = set(held["article"].sources_section)
-            if isinstance(header, list):
-                cited.update(header)
-            if cited & blocked:
+            evidence = _article_sources(held)
+            if evidence <= records.keys():
+                fields = held["fields"].copy()
+                for key in ("title", "summary"):
+                    if _ARTICLE_LINK.search(str(fields.get(key))):
+                        fields.pop(key)
+                visible[slug] = {**held, "fields": fields}
+                catalog_sources.update(evidence)
+            else:
                 stale.add(slug)
+                withheld["item-" + secrets.token_hex(12)] = slug
+    if scope == "incremental":
+        _include_changed_sources(library, readable, records, stale, uncovered)
     report["survey"] = {"uncovered": len(uncovered), "flagged": len(flagged), "stale": len(stale - flagged)}
     # The digest of every file of ``raw/`` and ``wiki/`` as the survey saw it: what the release
     # compares against, so that a hand edit made while the model runs is seen even though the
@@ -1421,27 +1630,149 @@ def _compile(library, hooks, scope, report, call, env, admission=None):
     baseline = {path: _digest_of(library, path) for path in (*article_paths, *records)}
     if not uncovered and not flagged and not stale:
         return  # nothing to do: no model call, no commit
-    shown, shown_chars = {}, {}
+    readings = {} if profile is not None else None
+    for path in uncovered if readings is not None else ():
+        reading = read_source(library, records[path], call, limit, admission=admission, profile=profile)
+        if reading is None or not reading.complete:
+            gaps = (
+                []
+                if reading is None
+                else [f"L{gap.start_line}-L{gap.end_line}: {gap.reason}" for gap in reading.gaps]
+            )
+            report["errors"].append(
+                {"path": path, "code": "invalid-reading", "detail": ", ".join(gaps) or "source unavailable"}
+            )
+            continue
+        readings[path] = reading
+    if report["errors"]:
+        report.update(
+            status="failed",
+            failure_reason="compile-plan-invalid",
+            failure_detail="来源未读完，复核权限及未完成范围后重试。",
+        )
+        return
+    shown_chars = {}
     for path in records:
-        shown[path], _ = _shown_text(library, path)
-        shown_chars[path] = len(shown[path])
+        shown_chars[path] = len(_shown_text(library, path)[0])
 
     # -- step 2: the plan ----------------------------------------------------------------------
-    prompt = plan_prompt(config, schema, uncovered, flagged | stale, readable, records, shown_chars, limit)
+    plan_inputs = {path: records[path] for path in catalog_sources | set(uncovered)}
+    plan = None
+
+    def check_inputs():
+        denied = _blocked_sources(library, plan_inputs, admission)
+        current = library.source_versions() if admission is not None else {}
+        changed = {
+            path
+            for path in plan_inputs
+            if admission is not None
+            and (current.get(path) != versions.get(path) or _digest_of(library, path) != baseline[path])
+        }
+        if readings is not None and _reading_error(library, readings, uncovered, records):
+            changed.update(
+                path for path in readings if _reading_error(library, {path: readings[path]}, [path], records)
+            )
+        return denied, changed
+
+    def review():
+        # Recheck even after a failed write or an exception bypassed the commit gate.
+        denied, changed = check_inputs()
+        # A failed plan cannot establish a name. Keep only independently visible local targets,
+        # including when a conflict was recorded before the revocation.
+        invalid = denied | changed
+        local = {
+            slug: held["path"]
+            for slug, held in visible.items()
+            if not _article_sources(held).intersection(invalid)
+        }
+        skipped = {row["slug"]: row for row in report["skipped"] if local.get(row["slug"]) == row["path"]}
+        code = "source-not-effective" if denied else "changed-during-compile"
+        targets = plan.get("articles") if plan else None
+        if invalid and not report["published"] and isinstance(targets, list):
+            for item in targets:
+                slug = item.get("slug") if isinstance(item, dict) else None
+                if isinstance(slug, str) and slug in local and item.get("action") == "update":
+                    # An observed hand edit takes precedence over an inferred plan conflict.
+                    skipped.setdefault(slug, {"slug": slug, "code": code, "path": local[slug]})
+        return not invalid, list(skipped.values()), local
+
+    if admission is not None:
+        register_review(review)
+
+    def can_plan():
+        if report["status"] == "failed":
+            return False
+        denied, changed = check_inputs()
+        if not denied and not changed:
+            return True
+        code = "source-not-effective" if denied else "changed-during-compile"
+        report.update(
+            status="failed",
+            failure_reason="compile-plan-invalid",
+            failure_detail="来源已变化，请重试。",
+            errors=[{"path": "plan", "code": code, "detail": ""}],
+        )
+        return False
+
+    if not can_plan():
+        return
+    prompt = plan_prompt(
+        config,
+        schema,
+        uncovered,
+        (flagged | stale) & visible.keys(),
+        visible,
+        records,
+        shown_chars,
+        limit,
+        library=library,
+        readings=readings,
+        withheld=withheld,
+    )
     reply = call("plan", SYSTEM, prompt)
     plan, why = _json_object(reply)
     if plan is None:
+        if not can_plan():
+            return
+        previous = "" if withheld else f"\n\n# 上一次的回复\n{reply}"
         reply = call(
             "plan:retry",
             SYSTEM,
-            prompt + f"\n\n# 上一次的回复\n{reply}\n\n上一次不是一个 JSON 对象：{why}。只回一个 JSON 对象。",
+            prompt + previous + f"\n\n上一次不是一个 JSON 对象：{why}。只回一个 JSON 对象。",
         )
         plan, why = _json_object(reply)
-    errors = (
-        _check_plan(plan, uncovered, flagged | stale, readable, records, limit, shown_chars)
-        if plan is not None
-        else []
-    )
+    if admission is not None and not can_plan():
+        return
+    errors = []
+    if plan is not None:
+        if withheld and not _restore_targets(plan, withheld, visible):
+            report.update(
+                status="failed",
+                failure_reason="compile-plan-invalid",
+                failure_detail="删除目标必须使用本次规划列出的标识。",
+                errors=[{"path": "drop", "code": "drop-not-found", "detail": ""}],
+            )
+            return
+
+        # An old source can supply an excerpt only from a verified prior reading.
+        def cached_reading(path):
+            return read_source(
+                library, records[path], call, limit, admission=admission, profile=profile, cached_only=True
+            )
+
+        errors = _check_plan(
+            plan,
+            uncovered,
+            flagged | stale,
+            readable,
+            records,
+            limit,
+            shown_chars,
+            library=library,
+            readings=readings,
+            cached_reading=cached_reading if profile else None,
+            historical={p for p, r in records.items() if admission is None and r["status"] == "superseded"},
+        )
     if plan is None or errors:
         detail = (
             "模型的回复两次都不是一个 JSON 对象。"
@@ -1456,18 +1787,50 @@ def _compile(library, hooks, scope, report, call, env, admission=None):
     report["not_covered"] = plan["not_covered"]
     report["notes"].extend(_assemble.notes)
 
-    categories_of = {slug: held["fields"].get("category") for slug, held in readable.items()}
+    categories_of = {slug: held["fields"].get("category") for slug, held in visible.items()}
     for item in plan["articles"]:
         categories_of[item["slug"]] = item["category"]
 
     # -- step 3: one article at a time ---------------------------------------------------------
     accepted, not_accepted = [], []
     vocabulary = vocabulary_of(schema)
+
+    def can_write(item):
+        if admission is not None and not can_plan():
+            return False
+        inputs = {path: records[path] for path in item["input_paths"] if path not in plan_inputs}
+        denied = _blocked_sources(library, inputs, admission)
+        conflict = _article_conflict(library, item, readable, baseline, denied)
+        if conflict:
+            report["skipped"].append({"slug": item["slug"], **conflict})
+            return False
+        return True
+
     for item in plan["articles"]:
+        # An update also shows the old article, even when the new plan cites different sources.
+        held = visible.get(item["slug"])
+        evidence = _article_sources(held) if held else set()
+        item["show_existing"] = bool(held) and evidence <= records.keys()
+        # Other titles are evidence too. Keep their dependencies through repair and publication.
+        inputs = set(item["sources"]) | catalog_sources
+        if item["show_existing"]:
+            inputs.update(evidence)
+        item["input_paths"] = sorted(inputs)
+        if not can_write(item):
+            continue
+        if admission is not None:
+            plan_inputs.update({path: records[path] for path in inputs})
+        paths = item["sources"]
+        shown = {}
+        for path in paths:
+            if "ranges" in item:
+                shown[path] = show_ranges(library.read_source(path), item["ranges"][path], limit)
+            else:
+                shown[path] = _shown_text(library, path)[0]
         result = _write_article(
             library,
             item,
-            readable,
+            visible,
             records,
             shown,
             categories_of,
@@ -1476,8 +1839,13 @@ def _compile(library, hooks, scope, report, call, env, admission=None):
             schema,
             vocabulary,
             blocked,
+            can_write=can_write,
+            network=admission is not None,
         )
+        if result is None:
+            continue
         if result["ok"]:
+            result["input_paths"] = item["input_paths"]
             accepted.append(result)
             report["notes"].extend(result["notes"])
         else:
@@ -1490,6 +1858,8 @@ def _compile(library, hooks, scope, report, call, env, admission=None):
                 }
             )
             report["notes"].extend(result["notes"])
+    if admission is not None and not can_plan():
+        return
     drops = [
         {
             "slug": item["slug"],
@@ -1515,6 +1885,7 @@ def _compile(library, hooks, scope, report, call, env, admission=None):
         baseline,
         admission,
         blocked,
+        can_commit=can_plan,
     )
 
 
@@ -1603,6 +1974,9 @@ def _write_article(
     schema,
     vocabulary,
     blocked=(),
+    *,
+    can_write=None,
+    network=False,
 ):
     """Write and check one article in at most two calls.
 
@@ -1613,14 +1987,19 @@ def _write_article(
     existing = None
     if planned["action"] == "update":
         held = readable.get(slug)
-        existing = _read_text(library, held["path"]) if held else None
+        if held and planned.get("show_existing"):
+            existing = _read_text(library, held["path"])
     blocks = {path: _shown_blocks(shown[path]) for path in planned["sources"]}
     shown_ranges = {path: tuple(parts) for path, parts in blocks.items()}
     # A rejected draft can itself contain an unshown passage. For excerpts, repair from the
     # original prompt and diagnostics alone, including when the first reply was malformed.
     full = all(ranges == ((1, records[path]["line_count"]),) for path, ranges in shown_ranges.items())
-    prompt = write_prompt(config, schema, planned, readable, records, shown, existing)
+    # Keep the original locally for front matter preservation, even when rewriting from sources.
+    prior = None if network and existing and _ARTICLE_LINK.search(existing) else existing
+    prompt = write_prompt(config, schema, planned, readable, records, shown, prior)
     _assemble.notes = []
+    if can_write and not can_write(planned):
+        return None
     reply = call(
         f"write:{slug}",
         SYSTEM,
@@ -1634,6 +2013,8 @@ def _write_article(
         asked_again = True  # the asking again is a repair, and counts in ``attempts``
         last = f"\n\n# 上一次的回复\n{reply}" if full else ""
         reason = f"：{why}" if full else ""
+        if can_write and not can_write(planned):
+            return None
         reply = call(
             f"write:{slug}:repair",
             SYSTEM,
@@ -1691,6 +2072,8 @@ def _write_article(
             "对每一个被拒的引用，按上面来源的 L<行号>| 重新对照行号和 quote："
             "行号用 L 标签上的数字，quote 只写 L<行号>| 后面的连续原文。"
         )
+        if can_write and not can_write(planned):
+            return None
         reply = call(
             f"write:{slug}:repair",
             SYSTEM,
@@ -1758,6 +2141,22 @@ def _path_of(result, readable):
     return f"{WIKI}/{CATEGORY_DIRS[result['category']]}/{result['slug']}.md"
 
 
+def _article_conflict(library, item, readable, baseline, denied):
+    """Check the target and every input, including material used without a footnote."""
+    target = _path_of(item, readable)
+    if item["action"] == "create":
+        if _digest_of(library, target) is not None:
+            return {"path": target, "code": "changed-during-compile"}
+    elif baseline.get(target) != _digest_of(library, target):
+        return {"path": target, "code": "changed-during-compile"}
+    for path in item["input_paths"]:
+        if baseline[path] != _digest_of(library, path):
+            return {"path": path, "code": "changed-during-compile"}
+        if path in denied:
+            return {"path": path, "code": "source-not-effective"}
+    return None
+
+
 def _publish(
     library,
     hooks,
@@ -1771,6 +2170,8 @@ def _publish(
     baseline,
     admission=None,
     blocked=(),
+    *,
+    can_commit,
 ):
     """One commit with everything that passed, one ``apply``. What changed while the compile ran
     is not touched: it is said in ``skipped``, and the rest is published all the same. ``baseline``
@@ -1796,27 +2197,9 @@ def _publish(
     # -- what moved during the compile is left out ---------------------------------------------
     kept = []
     for result in accepted:
-        conflict, code = None, "changed-during-compile"
-        if result["action"] == "update":
-            held = readable.get(result["slug"])
-            if held and moved(held["path"]):
-                conflict = held["path"]
-        else:
-            target = _path_of(result, readable)
-            if _digest_of(library, target) is not None:
-                conflict = target  # a create onto a file that is there now
-        if conflict is None:
-            for citation in result["article"].citations:
-                if moved(citation.path):
-                    conflict = citation.path
-                    break
-        if conflict is None:
-            for citation in result["article"].citations:
-                if citation.path in blocked_now:
-                    conflict, code = citation.path, "source-not-effective"
-                    break
-        if conflict is not None:
-            skipped_here(result["slug"], conflict, code)
+        conflict = _article_conflict(library, result, readable, baseline, blocked_now)
+        if conflict:
+            skipped_here(result["slug"], **conflict)
             written.pop(result["slug"], None)
         else:
             kept.append(result)
@@ -1898,6 +2281,24 @@ def _publish(
         f"{len(sources)} sources -> {created} new, {len(kept) - created} updated, "
         f"{len(not_accepted) + len(report['skipped'])} not accepted"
     )
+    # Relations and backlinks now describe one prepared change set. If an input
+    # lost approval during that work, the set can no longer be committed safely.
+    if admission is not None:
+        inputs = {path: records[path] for item in kept for path in item["input_paths"]}
+        revoked = _blocked_sources(library, inputs, admission)
+        # A drop, too, depends on the catalog and readings seen by the planner.
+        if not can_commit():
+            return
+        if revoked:
+            for item in kept:
+                for path in sorted(revoked.intersection(item["input_paths"])):
+                    skipped_here(item["slug"], path, "source-not-effective")
+            report.update(
+                status="failed",
+                failure_reason="library-changed",
+                failure_detail="提交前来源授权已变化，请重试。",
+            )
+            return
     try:
         library.apply(changes, "compile", summary)
     except LibraryError as error:

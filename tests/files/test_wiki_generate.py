@@ -3,6 +3,7 @@
 No real model is called: one object answers per ``label``, as the design asks the tests to do.
 """
 
+import hashlib
 import json
 from contextlib import contextmanager
 from types import SimpleNamespace
@@ -23,6 +24,14 @@ OVERTIME = "加班需要部门负责人批准。\n"
 SLUG = "attendance-policy"
 
 
+def reading_reply(prompt):
+    for line in prompt.splitlines():
+        number, _, quote = line.partition("|")
+        if quote.strip():
+            return json.dumps([{"kind": "claim", "line": int(number[1:]), "quote": quote}])
+    return "[]"
+
+
 class ScriptedModel:
     """The model of the test: one written answer per ``label``, and the labels of every call.
 
@@ -31,6 +40,7 @@ class ScriptedModel:
     """
 
     def __init__(self, replies, hand=None):
+        self.settings = SimpleNamespace(model="scripted", base_url="local", variant="", output_limit=16000)
         self.replies = dict(replies)
         self.labels = []
         self.prompts = {}
@@ -42,7 +52,10 @@ class ScriptedModel:
         action = self.hand.get(request.label)
         if action is not None:
             action()
-        text = self.replies[request.label]
+        if request.label == "read-source" and request.label not in self.replies:
+            text = reading_reply(request.prompt)
+        else:
+            text = self.replies[request.label]
         return ModelResponse(
             text=text,
             usage={"input_tokens": 10, "output_tokens": 5, "reasoning_tokens": 0, "cached_tokens": None},
@@ -191,6 +204,14 @@ def http_reply(content, finish="stop", reasoning=None):
     )
 
 
+def reading_texts():
+    return [reading_reply("L1|" + text.splitlines()[0]) for text in (ATTENDANCE, OVERTIME)]
+
+
+def reading_responses():
+    return [http_reply(text) for text in reading_texts()]
+
+
 @contextmanager
 def http_compiled(monkeypatch, tmp_path, **env):
     """A service with a library of two sources whose compile calls an ``HttpModel`` aimed at the
@@ -220,8 +241,8 @@ def test_the_main_path_compiles_two_sources_into_one_article(compiled):
     report = answer.json()
     assert report["status"] == "completed"
     assert report["published"] is True
-    assert report["model_calls"] == 2
-    assert model.labels == ["plan", f"write:{SLUG}"]
+    assert report["model_calls"] == 4
+    assert model.labels == ["read-source", "read-source", "plan", f"write:{SLUG}"]
     assert report["articles"] == [
         {
             "slug": SLUG,
@@ -246,7 +267,7 @@ def test_the_main_path_compiles_two_sources_into_one_article(compiled):
             encoding="utf-8"
         )
     )
-    assert run["kind"] == "compile" and len(run["calls"]) == 2
+    assert run["kind"] == "compile" and len(run["calls"]) == 4
 
 
 def test_a_second_compile_has_nothing_to_do(compiled):
@@ -275,7 +296,7 @@ def test_a_citation_that_does_not_verify_is_repaired_once(compiled):
 
     assert report["status"] == "completed"
     assert report["articles"][0]["attempts"] == 2
-    assert model.labels == ["plan", f"write:{SLUG}", f"write:{SLUG}:repair"]
+    assert model.labels == ["read-source", "read-source", "plan", f"write:{SLUG}", f"write:{SLUG}:repair"]
 
 
 def test_the_write_prompt_says_how_to_turn_shown_lines_into_a_quote(compiled):
@@ -966,7 +987,7 @@ def test_a_plan_that_is_not_json_is_asked_once_more(compiled):
     report = generate(client, library_id).json()
 
     assert report["status"] == "completed"
-    assert model.labels[:2] == ["plan", "plan:retry"]
+    assert model.labels[:4] == ["read-source", "read-source", "plan", "plan:retry"]
 
 
 def test_a_write_that_is_not_json_is_asked_once_more(compiled):
@@ -981,7 +1002,7 @@ def test_a_write_that_is_not_json_is_asked_once_more(compiled):
 
     assert report["status"] == "completed"
     assert report["articles"][0]["attempts"] == 2
-    assert model.labels == ["plan", f"write:{SLUG}", f"write:{SLUG}:repair"]
+    assert model.labels == ["read-source", "read-source", "plan", f"write:{SLUG}", f"write:{SLUG}:repair"]
 
 
 def test_a_write_that_is_never_json_leaves_the_article_out(compiled):
@@ -1272,7 +1293,7 @@ def test_an_over_limit_report_says_which_source_by_how_much_and_what_to_do(compi
     assert "没有哪一份单独超过" in detail
     assert "一份就超过上限" not in detail
     assert "。。" not in detail and "。；" not in detail and "。，" not in detail
-    assert report["model_calls"] == 1
+    assert report["model_calls"] == 3
 
 
 def test_an_over_limit_report_names_a_source_that_alone_is_over(compiled, monkeypatch):
@@ -1300,7 +1321,7 @@ def test_an_over_limit_report_names_a_source_that_alone_is_over(compiled, monkey
     detail = report["failure_detail"]
     assert "一份就超过上限" in detail and big in detail and "拆成几份" in detail
     assert "没有哪一份单独超过" not in detail
-    assert report["model_calls"] == 1
+    assert report["model_calls"] == 4
 
 
 def test_two_over_limit_articles_get_a_block_each_in_order(compiled, monkeypatch):
@@ -1474,7 +1495,7 @@ def test_a_report_of_a_duplicate_slug_names_both_articles(compiled):
     line = [item for item in detail.splitlines() if "duplicate-slug" in item][0]
     assert line.index("articles[0]") < line.index("要不一样")  # who is at fault, then the rule
     assert "。。" not in detail and "。；" not in detail and "。，" not in detail
-    assert report["model_calls"] == 1
+    assert report["model_calls"] == 3
 
 
 def test_an_invalid_slug_of_a_path_no_longer_hides_its_sources(compiled):
@@ -1579,14 +1600,16 @@ def test_the_prompt_of_plain_sources_says_none_of_it(compiled):
 
 def test_a_write_asks_the_http_model_for_low_effort_and_16384_tokens(monkeypatch, tmp_path):
     with http_compiled(monkeypatch, tmp_path) as (client, library_id, server, paths):
-        server.script.extend([http_reply(plan_reply(paths)), http_reply(write_reply(paths))])
+        server.script.extend(
+            [*reading_responses(), http_reply(plan_reply(paths)), http_reply(write_reply(paths))]
+        )
 
         report = generate(client, library_id).json()
 
         assert report["published"] is True
         assert report["model"] == "glm-5.4"
-        assert len(server.received) == 2
-        plan_body, write_body = (request["body"] for request in server.received)
+        assert len(server.received) == 4
+        plan_body, write_body = (request["body"] for request in server.received[2:])
         assert [
             (body["model"], body.get("reasoning_effort"), body["max_tokens"])
             for body in (plan_body, write_body)
@@ -1601,6 +1624,8 @@ def test_a_write_asks_the_http_model_for_low_effort_and_16384_tokens(monkeypatch
             )
             for call in calls
         ] == [
+            ("read-source", "glm-5.4", None, 16000),
+            ("read-source", "glm-5.4", None, 16000),
             ("plan", "glm-5.4", None, 16000),
             (f"write:{SLUG}", "glm-5.4", "low", 16384),
         ]
@@ -1610,6 +1635,7 @@ def test_a_write_repair_also_asks_for_low_effort_and_16384_tokens(monkeypatch, t
     with http_compiled(monkeypatch, tmp_path) as (client, library_id, server, paths):
         server.script.extend(
             [
+                *reading_responses(),
                 http_reply(plan_reply(paths)),
                 http_reply("不是 JSON 对象"),
                 http_reply(write_reply(paths)),
@@ -1621,11 +1647,17 @@ def test_a_write_repair_also_asks_for_low_effort_and_16384_tokens(monkeypatch, t
         assert report["published"] is True
         assert [
             (request["body"].get("reasoning_effort"), request["body"]["max_tokens"])
-            for request in server.received
+            for request in server.received[2:]
         ] == [(None, 16000), ("low", 16384), ("low", 16384)]
         calls = client.get(f"/v1/runs/{report['run_id']}").json()["calls"]
-        assert [call["label"] for call in calls] == ["plan", f"write:{SLUG}", f"write:{SLUG}:repair"]
-        assert (calls[2]["request"]["reasoning_effort"], calls[2]["request"]["max_tokens"]) == (
+        assert [call["label"] for call in calls] == [
+            "read-source",
+            "read-source",
+            "plan",
+            f"write:{SLUG}",
+            f"write:{SLUG}:repair",
+        ]
+        assert (calls[4]["request"]["reasoning_effort"], calls[4]["request"]["max_tokens"]) == (
             "low",
             16384,
         )
@@ -1635,6 +1667,7 @@ def test_a_validation_failure_repair_also_asks_for_low_effort_and_16384_tokens(m
     with http_compiled(monkeypatch, tmp_path) as (client, library_id, server, paths):
         server.script.extend(
             [
+                *reading_responses(),
                 http_reply(plan_reply(paths)),
                 http_reply(write_reply(paths, quote_ok=False)),
                 http_reply(write_reply(paths)),
@@ -1646,16 +1679,22 @@ def test_a_validation_failure_repair_also_asks_for_low_effort_and_16384_tokens(m
         assert report["status"] == "completed"
         assert report["published"] is True
         assert report["articles"][0]["attempts"] == 2
-        _, write_body, repair_body = (request["body"] for request in server.received)
+        _, write_body, repair_body = (request["body"] for request in server.received[2:])
         assert (write_body.get("reasoning_effort"), write_body["max_tokens"]) == ("low", 16384)
         assert (repair_body.get("reasoning_effort"), repair_body["max_tokens"]) == ("low", 16384)
         calls = client.get(f"/v1/runs/{report['run_id']}").json()["calls"]
-        assert [call["label"] for call in calls] == ["plan", f"write:{SLUG}", f"write:{SLUG}:repair"]
-        assert (calls[1]["request"]["reasoning_effort"], calls[1]["request"]["max_tokens"]) == (
+        assert [call["label"] for call in calls] == [
+            "read-source",
+            "read-source",
+            "plan",
+            f"write:{SLUG}",
+            f"write:{SLUG}:repair",
+        ]
+        assert (calls[3]["request"]["reasoning_effort"], calls[3]["request"]["max_tokens"]) == (
             "low",
             16384,
         )
-        assert (calls[2]["request"]["reasoning_effort"], calls[2]["request"]["max_tokens"]) == (
+        assert (calls[4]["request"]["reasoning_effort"], calls[4]["request"]["max_tokens"]) == (
             "low",
             16384,
         )
@@ -1668,17 +1707,19 @@ def test_a_configured_32768_output_limit_reaches_the_write_request(monkeypatch, 
         server,
         paths,
     ):
-        server.script.extend([http_reply(plan_reply(paths)), http_reply(write_reply(paths))])
+        server.script.extend(
+            [*reading_responses(), http_reply(plan_reply(paths)), http_reply(write_reply(paths))]
+        )
 
         report = generate(client, library_id).json()
 
         assert report["published"] is True
-        plan_body, write_body = (request["body"] for request in server.received)
+        plan_body, write_body = (request["body"] for request in server.received[2:])
         assert (plan_body.get("reasoning_effort"), plan_body["max_tokens"]) == (None, 16000)
         assert (write_body.get("reasoning_effort"), write_body["max_tokens"]) == ("low", 32768)
         calls = client.get(f"/v1/runs/{report['run_id']}").json()["calls"]
-        assert calls[1]["request"]["max_tokens"] == 32768
-        assert calls[1]["request"]["reasoning_effort"] == "low"
+        assert calls[3]["request"]["max_tokens"] == 32768
+        assert calls[3]["request"]["reasoning_effort"] == "low"
 
 
 def test_an_incompatible_output_limit_is_reported_when_the_compile_needs_the_model(monkeypatch, tmp_path):
@@ -1715,7 +1756,9 @@ def test_an_incompatible_output_limit_is_reported_when_the_compile_needs_the_mod
 )
 def test_a_failed_write_keeps_the_old_article_and_publishes_nothing(monkeypatch, tmp_path, reply, detail):
     with http_compiled(monkeypatch, tmp_path) as (client, library_id, server, paths):
-        server.script.extend([http_reply(plan_reply(paths)), http_reply(write_reply(paths))])
+        server.script.extend(
+            [*reading_responses(), http_reply(plan_reply(paths)), http_reply(write_reply(paths))]
+        )
         assert generate(client, library_id).json()["published"] is True
         library = client.app.state.libraries.get(library_id)
         old_path = f"wiki/references/{SLUG}.md"
@@ -1736,7 +1779,13 @@ def test_a_failed_write_keeps_the_old_article_and_publishes_nothing(monkeypatch,
             "drop": [],
             "not_covered": [],
         }
-        server.script.extend([http_reply(json.dumps(plan, ensure_ascii=False)), reply])
+        server.script.extend(
+            [
+                http_reply(reading_reply("L1|请假要提前一天申请。")),
+                http_reply(json.dumps(plan, ensure_ascii=False)),
+                reply,
+            ]
+        )
 
         report = generate(client, library_id).json()
 
@@ -1744,7 +1793,7 @@ def test_a_failed_write_keeps_the_old_article_and_publishes_nothing(monkeypatch,
         assert report["published"] is False
         assert report["failure_reason"] == "runtime-failed"
         assert report["failure_detail"] == detail
-        assert report["model_calls"] == 2
+        assert report["model_calls"] == 3
         assert library.read_bytes(old_path) == old_text
         assert not (library.path / "wiki/references/leave-policy.md").exists()
         assert client.get(f"/v1/libraries/{library_id}").json()["revision"] == revision
@@ -1766,6 +1815,10 @@ def test_failed_write_usage_is_included_or_left_unknown(monkeypatch, tmp_path, r
     with http_compiled(monkeypatch, tmp_path) as (client, library_id, server, paths):
         server.script.extend(
             [
+                *[
+                    reply(text, "stop", {"prompt_tokens": 10, "completion_tokens": 5})
+                    for text in reading_texts()
+                ],
                 reply(plan_reply(paths), "stop", {"prompt_tokens": 10, "completion_tokens": 5}),
                 reply(
                     "partial", "length", {"prompt_tokens": 17, "completion_tokens": 23} if reported else None
@@ -1774,13 +1827,13 @@ def test_failed_write_usage_is_included_or_left_unknown(monkeypatch, tmp_path, r
         )
         report = generate(client, library_id).json()
         assert report["failure_reason"] == "runtime-failed"
-        assert report["model_calls"] == 2
-        assert report["usage"]["input_tokens"] == (27 if reported else None)
-        assert report["usage"]["output_tokens"] == (28 if reported else None)
+        assert report["model_calls"] == 4
+        assert report["usage"]["input_tokens"] == (47 if reported else None)
+        assert report["usage"]["output_tokens"] == (38 if reported else None)
         assert report["usage"]["cached_tokens"] is None
         run = client.get(f"/v1/runs/{report['run_id']}").json()
         assert run["usage"] == report["usage"]
-        assert [row["outcome"] for row in run["calls"]] == ["ok", "failed"]
+        assert [row["outcome"] for row in run["calls"]] == ["ok", "ok", "ok", "failed"]
 
 
 @pytest.mark.parametrize("code", ["runtime-rejected", "runtime-failed", "runtime-unavailable"])
@@ -1825,7 +1878,9 @@ def test_a_model_that_answers_with_another_name_is_said_in_the_notes(compiled):
     def record_with_the_wrong_name(request):
         model.labels.append(request.label)
         return ModelResponse(
-            text=model.replies[request.label],
+            text=reading_reply(request.prompt)
+            if request.label == "read-source"
+            else model.replies[request.label],
             usage=None,
             record={
                 "label": request.label,
@@ -1841,7 +1896,7 @@ def test_a_model_that_answers_with_another_name_is_said_in_the_notes(compiled):
 
     assert report["status"] == "completed"
     mismatches = [note for note in report["notes"] if note["code"] == "model-mismatch"]
-    assert len(mismatches) == 2
+    assert len(mismatches) == 4
     assert mismatches[0]["detail"] == "asked glm-5.4, the provider answered glm-other"
 
 
@@ -2702,7 +2757,12 @@ def test_an_unused_invalid_citation_is_dropped_with_its_key_and_the_valid_ones_p
             "relations": 1,
         }
     ]
-    assert model.labels == ["plan", f"write:{SLUG}"]  # a spare bad entry is no reason for a repair
+    assert model.labels == [
+        "read-source",
+        "read-source",
+        "plan",
+        f"write:{SLUG}",
+    ]  # a spare bad entry is no reason for a repair
     assert [note for note in report["notes"] if note.get("code") == "citation-dropped"] == [
         {
             "code": "citation-dropped",
@@ -2776,7 +2836,7 @@ def test_a_used_invalid_key_that_never_repairs_keeps_the_article_out(compiled):
     assert report["status"] == "failed"
     assert report["published"] is False
     assert report["failure_reason"] == "none-accepted"
-    assert model.labels == ["plan", f"write:{SLUG}", f"write:{SLUG}:repair"]
+    assert model.labels == ["read-source", "read-source", "plan", f"write:{SLUG}", f"write:{SLUG}:repair"]
     refused = report["not_accepted"][0]
     assert refused["attempts"] == 2
     assert refused["errors"][0] == {
@@ -2983,8 +3043,8 @@ def test_a_plan_that_is_an_empty_object_reports_the_missing_fields_and_one_call(
     assert report["errors"] == [
         {"path": "", "code": "invalid-plan", "detail": "articles, drop, not_covered must be lists"}
     ]
-    assert report["model_calls"] == 1
-    assert model.labels == ["plan"]
+    assert report["model_calls"] == 3
+    assert model.labels == ["read-source", "read-source", "plan"]
     for field in ("articles", "drop", "not_covered"):
         assert field in report["failure_detail"]
     assert "两次" not in report["failure_detail"]
@@ -3042,6 +3102,7 @@ def test_a_source_approved_later_enters_at_the_next_compile(compiled):
     report = compile_effective(client, library_id, model, stub, [paths[0]])
     assert report["published"] is True
 
+    model.labels.clear()
     stub.effective.add(ids[paths[1]])  # every network has approved it now
     plan = json.loads(plan_reply(paths))
     plan["articles"][0]["action"] = "update"  # the article of the first source is updated
@@ -3054,6 +3115,9 @@ def test_a_source_approved_later_enters_at_the_next_compile(compiled):
     assert report["published"] is True
     article = client.get(f"/v1/libraries/{library_id}/wiki/{SLUG}.md").json()
     assert [check["path"] for check in article["checks"]] == list(paths)
+    assert model.labels == ["read-source", "plan", f"write:{SLUG}"]
+    assert OVERTIME in model.prompts["read-source"]
+    assert ATTENDANCE.splitlines()[0] in model.prompts[f"write:{SLUG}"]
 
 
 def test_a_citation_of_a_pending_source_is_repaired_away(compiled):
@@ -3071,7 +3135,7 @@ def test_a_citation_of_a_pending_source_is_repaired_away(compiled):
 
     assert report["published"] is True
     assert report["articles"][0]["attempts"] == 2  # one refused write and the repair that passed
-    assert model.labels == ["plan", f"write:{SLUG}", f"write:{SLUG}:repair"]
+    assert model.labels == ["read-source", "plan", f"write:{SLUG}", f"write:{SLUG}:repair"]
     article = client.get(f"/v1/libraries/{library_id}/wiki/{SLUG}.md").json()
     assert all(check["path"] != paths[1] for check in article["checks"])
 
@@ -3116,6 +3180,12 @@ def test_revoking_a_source_rewrites_the_article_and_the_relations_without_it(com
     assert all(row.get("path") != paths[1] for row in rows)
 
 
+def assert_private_conflict(report, revoked):
+    assert not report["skipped"]
+    assert report["errors"] == [{"code": "source-not-effective", "path": "plan", "detail": ""}]
+    assert revoked not in json.dumps(report) and SLUG not in json.dumps(report)
+
+
 def test_a_source_that_loses_approval_while_compiling_is_not_published(compiled):
     client, library_id, model, paths = compiled
     ids = source_ids(client, library_id)
@@ -3131,5 +3201,696 @@ def test_a_source_that_loses_approval_while_compiling_is_not_published(compiled)
     report = generate(client, library_id).json()
 
     assert report["published"] is False
-    assert {"slug": SLUG, "code": "source-not-effective", "path": paths[1]} in report["skipped"]
+    assert_private_conflict(report, paths[1])
     assert report["status"] == "failed"  # nothing else was planned, so nothing is published
+
+
+def test_manual_compile_reads_then_writes_selected_ranges(compiled, monkeypatch):
+    client, library_id, model, paths = compiled
+    monkeypatch.setenv("LORE_LIBRARY_COMPILE_INPUT_CHARS", "36")
+    plan = json.loads(plan_reply(paths))
+    plan["articles"][0]["ranges"] = {path: [[1, 1]] for path in paths}
+    plan["not_covered"] = [{"path": paths[0], "start_line": 3, "end_line": 3, "reason": "暂缓"}]
+    model.replies = {"plan": json.dumps(plan), f"write:{SLUG}": write_reply(paths)}
+    assert model.labels == []
+    report = generate(client, library_id).json()
+    assert model.labels == ["read-source"] * 3 + ["plan", f"write:{SLUG}"]
+    assert report["published"]
+    assert report["model_calls"] == 5
+    assert report["usage"]["input_tokens"] == 50
+    assert "原文线索" in model.prompts["plan"]
+    assert "加班每天不超过" not in model.prompts[f"write:{SLUG}"]
+    assert generate(client, library_id).json()["model_calls"] == 0
+
+
+@pytest.mark.parametrize("stage", ["plan", f"write:{SLUG}"])
+def test_revocation_prevents_the_next_model_call(compiled, stage):
+    client, library_id, model, paths = compiled
+    ids = source_ids(client, library_id)
+    stub = StubNetwork(set(ids.values()))
+    client.app.state.network = SimpleNamespace(service=stub)
+    model.hand[stage] = lambda: stub.effective.remove(ids[paths[1]])
+    model.replies = {"plan": plan_reply(paths), f"write:{SLUG}": write_reply(paths, quote_ok=False)}
+    report = generate(client, library_id).json()
+    assert not report["published"]
+    assert_private_conflict(report, paths[1])
+    assert model.labels[-1] == stage
+    assert not (library_of(client, library_id).path / f"wiki/references/{SLUG}.md").exists()
+
+
+def test_retry_reads_only_the_failed_range(compiled, monkeypatch):
+    client, library_id, model, paths = compiled
+    monkeypatch.setenv("LORE_LIBRARY_COMPILE_INPUT_CHARS", "36")
+    original = model.complete
+
+    def fail_second(request):
+        reply = original(request)
+        if len(model.labels) == 2:
+            return ModelResponse("[]", reply.usage, reply.record)
+        return reply
+
+    model.complete = fail_second
+    report = generate(client, library_id).json()
+    assert report["status"] == "failed" and not report["published"]
+    assert report["errors"][0]["detail"] == "L3-L3: invalid_reply"
+    assert model.labels == ["read-source"] * 3
+    model.complete = original
+    model.labels.clear()
+    plan = json.loads(plan_reply(paths))
+    plan["articles"][0]["ranges"] = {p: [[1, 1]] for p in paths}
+    plan["not_covered"] = [{"path": paths[0], "start_line": 3, "end_line": 3, "reason": "暂缓"}]
+    model.replies = {"plan": json.dumps(plan), f"write:{SLUG}": write_reply(paths)}
+    assert generate(client, library_id).json()["published"]
+    assert model.labels == ["read-source", "plan", f"write:{SLUG}"]
+    assert model.prompts["read-source"].startswith("L3|")
+
+
+def test_incremental_reanalyzes_a_changed_cited_source(compiled):
+    client, library_id, model, paths = compiled
+    compile_single_article(client, library_id, model, paths)
+    library = library_of(client, library_id)
+    raw = library.path / paths[0]
+    original = raw.read_text()
+    body = ATTENDANCE.replace("八小时", "七小时")
+    raw.write_text(
+        original.replace("八小时", "七小时").replace(
+            hashlib.sha256(ATTENDANCE.encode()).hexdigest(), hashlib.sha256(body.encode()).hexdigest()
+        )
+    )
+    model.labels.clear()
+    plan = json.loads(plan_reply(paths))
+    plan["articles"][0]["action"] = "update"
+    model.replies = {
+        "plan": json.dumps(plan),
+        f"write:{SLUG}": write_reply(paths).replace("八小时", "七小时"),
+    }
+    report = generate(client, library_id).json()
+    assert model.labels == ["read-source", "plan", f"write:{SLUG}"]
+    assert "七小时" in model.prompts["read-source"]
+    assert report["published"]
+    assert generate(client, library_id).json()["model_calls"] == 0
+
+
+def test_hand_edit_before_writing_is_preserved(compiled):
+    client, library_id, model, paths = compiled
+    library = library_of(client, library_id)
+    path = f"wiki/references/{SLUG}.md"
+    model.hand = {"plan": lambda: overwrite(library, path, "手写版本。")}
+    model.replies = {"plan": plan_reply(paths), f"write:{SLUG}": write_reply(paths)}
+    report = generate(client, library_id).json()
+    assert model.labels == ["read-source", "read-source", "plan"]
+    assert not report["published"]
+    assert library.read_bytes(path).decode() == "手写版本。"
+
+
+@pytest.mark.parametrize("cached", [False, True])
+def test_new_material_can_reuse_old_evidence_without_backfill(compiled, cached):
+    from lore_library.files_source_reading import discard_reading
+
+    client, library_id, model, paths = compiled
+    library = compile_single_article(client, library_id, model, paths)
+    if not cached:
+        for source_id in source_ids(client, library_id).values():
+            discard_reading(library, source_id)
+    new_path = upload_source(client, library_id, "leave.md", "请假要提前一天申请。\n")
+    paths.append(new_path)
+    plan = json.loads(plan_reply(paths))
+    item = plan["articles"][0]
+    item["action"] = "update"
+    if cached:
+        item["ranges"] = {path: [[1, 1]] for path in paths}
+    model.labels.clear()
+    model.replies = {"plan": json.dumps(plan), f"write:{SLUG}": write_reply(paths)}
+    report = generate(client, library_id).json()
+    assert report["published"]
+    assert model.labels == ["read-source", "plan", f"write:{SLUG}"]
+    assert "请假" in model.prompts["read-source"]
+    assert "全职员工" in model.prompts[f"write:{SLUG}"]
+    assert report["articles"][0]["citations"] == 3
+    assert generate(client, library_id).json()["model_calls"] == 0
+
+
+def after_relations(client, monkeypatch, change):
+    hooks = client.app.state.hooks
+    relations = hooks.relations_bytes
+
+    def change_after_relations(*args, **kwargs):
+        result = relations(*args, **kwargs)
+        change()
+        return result
+
+    monkeypatch.setattr(hooks, "relations_bytes", change_after_relations)
+
+
+def revoke_at_commit(client, monkeypatch, stub, source_id):
+    after_relations(client, monkeypatch, lambda: stub.effective.remove(source_id))
+
+
+@pytest.mark.parametrize("stage", ["plan", "repair", "publish", "commit", "allowed"])
+def test_old_article_evidence_is_checked_through_publication(compiled, stage, monkeypatch):
+    client, library_id, model, paths = compiled
+    library = compile_single_article(client, library_id, model, paths)
+    target = f"wiki/references/{SLUG}.md"
+    original = library.read_bytes(target)
+    new = upload_source(client, library_id, "leave.md", "请假要提前一天申请。\n")
+    ids = source_ids(client, library_id)
+    stub = StubNetwork(set(ids.values()))
+    client.app.state.network = SimpleNamespace(service=stub)
+    plan = json.loads(plan_reply([new]))
+    plan["articles"][0]["action"] = "update"
+    write = f"write:{SLUG}"
+    valid = one_article_reply(new, "请假要提前一天申请。")
+    model.replies = {
+        "plan": json.dumps(plan),
+        write: "bad" if stage == "repair" else valid,
+        f"{write}:repair": valid,
+    }
+    model.prompts.clear()
+    if stage == "commit":
+        revoke_at_commit(client, monkeypatch, stub, ids[paths[1]])
+    elif stage != "allowed":
+        model.hand["plan" if stage == "plan" else write] = lambda: stub.effective.remove(ids[paths[1]])
+    report = generate(client, library_id).json()
+    if stage == "allowed":
+        assert OVERTIME.strip() in model.prompts[write]
+        assert report["published"] and library.read_bytes(target) != original
+        return
+    if stage == "plan":
+        assert write not in model.prompts
+    if stage == "repair":
+        assert f"{write}:repair" not in model.prompts
+    assert not report["published"]
+    assert_private_conflict(report, paths[1])
+    assert library.read_bytes(target) == original
+
+
+def test_uncited_line_retry_keeps_last_published_baseline(compiled):
+    client, library_id, model, paths = compiled
+    library = compile_single_article(client, library_id, model, paths)
+    target = f"wiki/references/{SLUG}.md"
+    original = library.read_bytes(target)
+    raw = library.path / paths[0]
+    raw.write_text(raw.read_text().replace("两小时", "三小时"))
+    model.labels.clear()
+    model.replies = {"plan": "{}"}
+    assert not generate(client, library_id).json()["published"]
+    assert model.labels == ["read-source", "plan"]
+    assert library.read_bytes(target) == original
+    model.labels.clear()
+    plan = json.loads(plan_reply(paths))
+    plan["articles"][0]["action"] = "update"
+    model.replies = {"plan": json.dumps(plan), f"write:{SLUG}": write_reply(paths)}
+    assert generate(client, library_id).json()["published"]
+    assert model.labels == ["plan", f"write:{SLUG}"]
+    assert generate(client, library_id).json()["model_calls"] == 0
+
+
+def test_article_without_source_versions_does_not_trigger_backfill(compiled):
+    client, library_id, model, paths = compiled
+    library = compile_single_article(client, library_id, model, paths)
+    target = f"wiki/references/{SLUG}.md"
+    text = library.read_bytes(target).decode()
+    legacy = frontmatter.replace(text, {"lore_source_versions": None})
+    assert legacy != text
+    overwrite(library, target, legacy)
+    model.labels.clear()
+    report = generate(client, library_id).json()
+    assert report["status"] == "completed" and model.labels == []
+    assert library.read_bytes(target).decode() == legacy
+
+
+@pytest.mark.parametrize("network", [False, True], ids=["personal", "network"])
+def test_superseded_old_evidence_in_update_and_repair(compiled, network):
+    client, library_id, model, paths = compiled
+    library = compile_single_article(client, library_id, model, paths)
+    ids = source_ids(client, library_id)
+    mark_superseded(library, paths[1], paths[0])
+    write = f"write:{SLUG}"
+    if network:
+        stub = StubNetwork(set(ids.values()))
+        client.app.state.network = SimpleNamespace(service=stub)
+        model.hand[write] = lambda: stub.effective.remove(ids[paths[1]])
+
+    plan = json.loads(plan_reply(paths[:1]))
+    plan["articles"][0]["action"] = "update"
+    model.prompts.clear()
+    model.replies = {
+        "plan": json.dumps(plan),
+        write: "bad",
+        f"{write}:repair": write_reply(paths[:1]),
+    }
+    report = generate(client, library_id).json()
+    for label in (write, f"{write}:repair"):
+        assert (OVERTIME.strip() in model.prompts[label]) == (not network)
+    assert report["published"]
+    assert OVERTIME.strip() not in library.read_bytes(f"wiki/references/{SLUG}.md").decode()
+    assert generate(client, library_id).json()["model_calls"] == 0
+
+
+@pytest.mark.parametrize(
+    "mode",
+    ["revoked", "superseded", "mixed", "concurrent", "missing", "link", "backlink", "inline", "metadata"],
+)
+def test_network_plan_handles_hidden_article_by_temporary_target(compiled, mode):
+    client, library_id, model, paths = compiled
+    secret = OVERTIME.strip()
+    hidden = "overtime-rules"
+    target = f"wiki/references/{hidden}.md"
+    write = f"write:{SLUG}"
+    first = json.loads(write_reply(paths[:1]))
+    second = json.loads(one_article_reply(paths[1], secret, title=secret, summary=secret))
+    if mode == "link":
+        first["see_also"] = [{"slug": hidden, "note": "链接文本", "back_note": "正向注释"}]
+    if mode == "backlink":
+        second["see_also"] = [{"slug": SLUG, "note": "考勤", "back_note": "反链注释"}]
+    if mode == "metadata":
+        first["summary"] = f"[[{hidden}|链接文本]]"
+        first["title"] = f"[链接文本](../references/{hidden}.md)"
+    if mode == "inline":
+        first["body"] += f"[[{hidden}|链接文本]]"
+    model.replies = {
+        "plan": json.dumps(two_article_plan(paths)),
+        write: json.dumps(first),
+        f"write:{hidden}": json.dumps(second),
+    }
+    assert generate(client, library_id).json()["published"]
+    library = library_of(client, library_id)
+    ids = source_ids(client, library_id)
+    stub = StubNetwork({ids[paths[0]]})
+    client.app.state.network = SimpleNamespace(service=stub)
+    if mode == "superseded":
+        stub.effective.add(ids[paths[1]])
+        mark_superseded(library, paths[1], paths[0])
+    if mode == "mixed":
+        text = library.read_bytes(target).decode()
+        overwrite(library, target, frontmatter.replace(text, {"sources": paths[:1]}))
+    originals = [library.read_bytes(path) for path in paths]
+    original = library.read_bytes(target)
+    linked = mode in ("link", "backlink", "inline", "metadata")
+    if linked:
+        assert hidden in library.read_bytes(f"wiki/references/{SLUG}.md").decode()
+    tokens = []
+
+    def reply_to_plan():
+        prompt = model.prompts["plan"]
+        (line,) = [line for line in prompt.splitlines() if "须更新或删除" in line]
+        token = line.removeprefix("- ").split("，")[0]
+        assert line == f"- {token}，须更新或删除"
+        tokens.append(token)
+        plan = json.loads(plan_reply(paths[:1]))
+        plan["articles"][0]["action"] = "update"
+        if mode != "missing":
+            plan["articles"][0]["reason"] = f"替代 {token}"
+            plan["drop"] = [{"slug": token, "reason": "清理"}]
+        model.replies["plan:retry"] = json.dumps(plan)
+
+    model.prompts.clear()
+    model.hand = {"plan": reply_to_plan}
+    if mode == "concurrent":
+        model.hand[write] = lambda: overwrite(library, target, "手工修改。")
+    model.replies = {"plan": "bad", write: "bad", f"{write}:repair": write_reply(paths[:1])}
+    report = generate(client, library_id).json()
+    assert len(tokens) == 1 and "plan:retry" in model.prompts
+    for label, prompt in model.prompts.items():
+        assert all(value not in prompt for value in (secret, hidden, paths[1]))
+        assert prompt.count(tokens[0]) == int(label.startswith("plan"))
+        assert all(text not in prompt for text in ("链接文本", "正向注释", "反链注释"))
+        if label.startswith("write"):
+            assert ("# 现有文章的全文" in prompt) == (not linked)
+    if mode == "missing":
+        assert not report["published"] and library.read_bytes(target) == original
+        assert report["errors"][0]["code"] == "flagged-article-missing"
+        return
+    assert report["published"] and f"{write}:repair" in model.prompts
+    if mode == "concurrent":
+        assert library.read_bytes(target).decode() == "手工修改。"
+        assert not report["dropped"]
+    else:
+        assert report["dropped"] == [{"slug": "", "path": "", "reason": "已删除不可见文章"}]
+        assert [library.read_bytes(path) for path in paths] == originals
+        assert library.read_bytes(f"wiki/references/{SLUG}.md")
+        assert all(
+            value not in json.dumps(report, ensure_ascii=False)
+            for value in (hidden, secret, paths[1], tokens[0])
+        )
+        assert not (library.path / target).exists()
+
+
+@pytest.mark.parametrize("stage", ["plan:retry", "plan", "repair", "publish", "commit"])
+def test_network_catalog_revoked_during_compile(compiled, stage, monkeypatch):
+    client, library_id, model, paths = compiled
+    library = compile_pair(client, library_id, model, paths)
+    target = f"wiki/references/{SLUG}.md"
+    original = flag_article(library, target)
+    ids = source_ids(client, library_id)
+    stub = StubNetwork(set(ids.values()))
+    client.app.state.network = SimpleNamespace(service=stub)
+    write = f"write:{SLUG}"
+    plan = json.loads(plan_reply(paths[:1]))
+    plan["articles"][0]["action"] = "update"
+    model.labels.clear()
+    model.prompts.clear()
+    trigger = "plan" if stage.startswith("plan") else write
+    if stage == "commit":
+        revoke_at_commit(client, monkeypatch, stub, ids[paths[1]])
+    else:
+        model.hand[trigger] = lambda: stub.effective.remove(ids[paths[1]])
+    model.replies = {
+        "plan": "bad" if stage == "plan:retry" else json.dumps(plan),
+        write: "bad" if stage == "repair" else write_reply(paths[:1]),
+    }
+    report = generate(client, library_id).json()
+    assert "overtime-rules" in model.prompts["plan"]
+    assert model.labels[-1] == trigger
+    assert not report["published"] and library.read_bytes(target).decode() == original
+    assert report["failure_reason"] != "internal-error"
+    if stage != "plan:retry":
+        assert report["skipped"] == [{"slug": SLUG, "path": target, "code": "source-not-effective"}]
+
+
+def test_network_rewrites_mixed_article_from_admitted_source_only(compiled):
+    client, library_id, model, paths = compiled
+    library = compile_single_article(client, library_id, model, paths)
+    ids = source_ids(client, library_id)
+    stub = StubNetwork({ids[paths[0]]})
+    client.app.state.network = SimpleNamespace(service=stub)
+    write = f"write:{SLUG}"
+    model.prompts.clear()
+    model.labels.clear()
+    tokens = []
+
+    def update():
+        (line,) = [line for line in model.prompts["plan"].splitlines() if "须更新或删除" in line]
+        token = line.removeprefix("- ").split("，")[0]
+        tokens.append(token)
+        plan = json.loads(plan_reply(paths[:1]))
+        plan["articles"][0].update(slug=token, action="update", reason=token)
+        model.replies["plan"] = json.dumps(plan)
+
+    model.hand["plan"] = update
+    model.replies = {write: "bad", f"{write}:repair": write_reply(paths[:1])}
+    report = generate(client, library_id).json()
+    assert report["published"] and report["articles"][0]["slug"] == SLUG
+    assert model.labels == ["plan", write, f"{write}:repair"]
+    for label, prompt in model.prompts.items():
+        assert SLUG not in prompt and OVERTIME.strip() not in prompt and paths[1] not in prompt
+        assert "全职员工的工作时间、请假和加班规定" not in prompt
+        if label != "plan":
+            assert tokens[0] not in prompt and ATTENDANCE.splitlines()[0] in prompt
+    text = library.read_bytes(f"wiki/references/{SLUG}.md").decode()
+    assert tokens[0] not in text and paths[1] not in text
+    assert frontmatter.load(frontmatter.split(text)[0])["sources"] == paths[:1]
+
+
+@pytest.mark.parametrize("mixed", [False, True])
+@pytest.mark.parametrize("stage", ["allow", "plan", "plan:retry", "commit", "version", "commit-version"])
+def test_network_drop_requires_the_plan_inputs_through_commit(compiled, monkeypatch, mixed, stage):
+    client, library_id, model, paths = compiled
+    library = compile_pair(client, library_id, model, paths)
+    target = f"wiki/references/{SLUG}.md"
+    other = "wiki/references/overtime-rules.md"
+    original = flag_article(library, target)
+    before = library.read_bytes(other)
+    ids = source_ids(client, library_id)
+    stub = StubNetwork(set(ids.values()))
+    client.app.state.network = SimpleNamespace(service=stub)
+    secret = "加班的批准。"
+    plan = {"articles": [], "drop": [{"slug": SLUG, "reason": secret}], "not_covered": []}
+    if mixed:
+        item = two_article_plan(paths)["articles"][1]
+        item["action"] = "update"
+        plan["articles"].append(item)
+    model.labels.clear()
+    model.replies = {
+        "plan": "bad" if stage == "plan:retry" else json.dumps(plan),
+        "plan:retry": json.dumps(plan),
+        "write:overtime-rules": one_article_reply(paths[1], OVERTIME.strip()),
+    }
+    if stage == "commit":
+        revoke_at_commit(client, monkeypatch, stub, ids[paths[1]])
+    elif stage in ("version", "commit-version"):
+        versions = library.source_versions()
+        monkeypatch.setattr(library, "source_versions", lambda: versions.copy())
+
+        def change_version():
+            versions[paths[1]] += 1
+
+        if stage == "version":
+            model.hand["plan"] = change_version
+        else:
+            after_relations(client, monkeypatch, change_version)
+    elif stage != "allow":
+        model.hand[stage] = lambda: stub.effective.remove(ids[paths[1]])
+    report = generate(client, library_id).json()
+    assert secret in model.prompts["plan"]
+    if stage == "allow":
+        assert report["published"] and not (library.path / target).exists()
+        assert bool(report["articles"]) == mixed
+        return
+    assert not report["published"] and not report["dropped"]
+    assert report["failure_reason"] != "internal-error"
+    assert secret not in json.dumps(report, ensure_ascii=False)
+    assert library.read_bytes(target).decode() == original and library.read_bytes(other) == before
+    if not stage.startswith("commit"):
+        assert model.labels == (["plan", "plan:retry"] if stage == "plan:retry" else ["plan"])
+
+
+@pytest.mark.parametrize("entry", ["api", "page"])
+@pytest.mark.parametrize("case", ["plan", "commit", "token", "both", "actual", "forged"])
+def test_network_report_and_drop_targets(compiled, monkeypatch, entry, case):
+    client, library_id, model, paths = compiled
+    client.base_url = "http://127.0.0.1"
+    library = compile_pair(client, library_id, model, paths)
+    a = f"wiki/references/{SLUG}.md"
+    b = "wiki/references/overtime-rules.md"
+    ids = source_ids(client, library_id)
+    originals = [library.read_bytes(path) for path in paths]
+    mixed = case in ("plan", "commit")
+    marker = "shift-limit-731"
+    reason = "仅限夜班使用的合成规则"
+    if mixed:
+        text = library.read_bytes(b).decode()
+        library.apply(
+            {b: frontmatter.replace(text, {"summary": marker + reason}).encode()}, "ingest", "summary"
+        )
+        flag_article(library, a)
+    stub = StubNetwork(set(ids.values()) if mixed else {ids[paths[0]]})
+    client.app.state.network = SimpleNamespace(service=stub)
+
+    def reply():
+        prompt = model.prompts["plan"]
+        plan = {"articles": [], "drop": [], "not_covered": []}
+        if mixed:
+            assert marker in prompt and reason in prompt
+            item = two_article_plan(paths)["articles"][0]
+            item.update(slug=marker, reason=reason)
+            plan["articles"].append(item)
+            slug = SLUG
+            if case == "plan":
+                stub.effective.remove(ids[paths[1]])
+        else:
+            assert "overtime-rules" not in prompt and paths[1] not in prompt
+            (line,) = [line for line in prompt.splitlines() if "须更新或删除" in line]
+            token = line.removeprefix("- ").split("，")[0]
+            if case == "both":
+                plan["drop"].append({"slug": SLUG, "reason": "合并考勤条目"})
+            slug = {"token": token, "both": token, "actual": "overtime-rules", "forged": token + "0"}[case]
+        plan["drop"].append({"slug": slug, "reason": reason})
+        model.replies["plan"] = json.dumps(plan)
+
+    model.hand["plan"] = reply
+    model.replies = {f"write:{marker}": write_reply(paths[:1])}
+    if case == "commit":
+        revoke_at_commit(client, monkeypatch, stub, ids[paths[1]])
+    runs = client.app.state.runtime_dir / "runs"
+    previous = set(runs.glob("compile-*.json"))
+    before = library.revision(), library.read_bytes(a), library.read_bytes(b)
+    response = (
+        generate(client, library_id)
+        if entry == "api"
+        else client.post(f"/page/libraries/{library_id}/compile", headers={"Sec-Fetch-Site": "same-origin"})
+    )
+    assert response.status_code == 200
+    (record,) = set(runs.glob("compile-*.json")) - previous
+    report = json.loads(record.read_text())
+    if case == "both":
+        assert not (library.path / a).exists()
+    else:
+        assert library.read_bytes(a) == before[1]
+    if case in ("token", "both"):
+        expected = [{"slug": "", "path": "", "reason": "已删除不可见文章"}]
+        if case == "both":
+            expected.insert(0, {"slug": SLUG, "path": a, "reason": "合并考勤条目"})
+        assert report["dropped"] == expected
+        if entry == "api":
+            assert response.json()["dropped"] == expected
+        report.pop("calls")
+        for value in ("overtime-rules", paths[1], OVERTIME.strip(), reason):
+            assert value not in response.text and value not in json.dumps(report, ensure_ascii=False)
+        assert [library.read_bytes(path) for path in paths] == originals
+        assert report["published"] and not (library.path / b).exists()
+        assert library.revision() == before[0] + 1
+        return
+    assert not report["published"] and not report["dropped"]
+    assert report["failure_reason"] == "compile-plan-invalid"
+    assert library.revision() == before[0] and library.read_bytes(b) == before[2]
+    assert not (library.path / f"wiki/references/{marker}.md").exists()
+    assert not report["skipped"]
+    for value in (marker, reason):
+        assert value not in response.text and value not in json.dumps(report["errors"], ensure_ascii=False)
+
+
+@pytest.mark.parametrize("entry", ["page", "api"])
+@pytest.mark.parametrize(
+    "case", ["timeout", "exception", "record", "duplicate", "missing", "joint", "refused"]
+)
+def test_network_failure_visibility(compiled, monkeypatch, entry, case):
+    from lore_library.runs import Run
+
+    client, library_id, model, paths = compiled
+    client.base_url = "http://127.0.0.1"
+    library = compile_pair(client, library_id, model, paths)
+    a = f"wiki/references/{SLUG}.md"
+    b = "wiki/references/overtime-rules.md"
+    flag_article(library, a)
+    ids = source_ids(client, library_id)
+    stub = StubNetwork(set(ids.values()))
+    client.app.state.network = SimpleNamespace(service=stub)
+    marker = "overtime-rules"
+    hidden = case in ("duplicate", "missing", "joint")
+    if hidden:
+        stub.effective.remove(ids[paths[1]])
+
+    def plan():
+        prompt = model.prompts["plan"]
+        item = two_article_plan(paths)["articles"][0]
+        item.update(action="update", reason=marker)
+        reply = dict(articles=[item], drop=[], not_covered=[])
+        if hidden:
+            assert marker not in prompt
+            (line,) = [line for line in prompt.splitlines() if "须更新或删除" in line]
+            token = line.removeprefix("- ").split("，")[0]
+            drop = dict(slug=token, reason="清理")
+            if case == "duplicate":
+                reply["drop"] = [drop, drop]
+            if case == "joint":
+                reply["drop"] = [drop]
+                reply["articles"].append(dict(item, slug=token))
+        elif case != "refused":
+            assert marker in prompt
+            overwrite(library, a, "手写")
+            reply["articles"].append(dict(item, action="create", slug="new-article"))
+        model.replies["plan"] = json.dumps(reply)
+
+    def fail():
+        stub.effective.remove(ids[paths[1]])
+        if case == "timeout":
+            raise ModelError("runtime-unavailable", marker)
+        raise RuntimeError(marker)
+
+    def broken_record(self, fields):
+        stub.effective.remove(ids[paths[1]])
+        raise OSError(marker)
+
+    model.hand = {"plan": plan}
+    model.replies = {f"write:{SLUG}": marker, f"write:{SLUG}:repair": marker, "write:new-article": marker}
+    if case in ("timeout", "exception"):
+        model.hand["write:new-article"] = fail
+    if case == "record":
+        monkeypatch.setattr(Run, "finish", broken_record)
+    runs = client.app.state.runtime_dir / "runs"
+    existing = set(runs.glob("compile-*.json"))
+    original = library.read_bytes(b)
+    response = (
+        generate(client, library_id)
+        if entry == "api"
+        else client.post(f"/page/libraries/{library_id}/compile", headers={"Sec-Fetch-Site": "same-origin"})
+    )
+    assert response.status_code == 200 and marker not in response.text
+    assert library.read_bytes(b) == original
+    assert not (library.path / "wiki/references/new-article.md").exists()
+    records = set(runs.glob("compile-*.json")) - existing
+    if case == "record":
+        assert not records
+        if entry == "api":
+            assert {"code": "run-record-failed", "detail": ""} in response.json()["notes"]
+    else:
+        (record,) = records
+        report = json.loads(record.read_text())
+        report.pop("calls")
+        assert marker not in json.dumps(report) and not report["published"]
+        if hidden:
+            code = {
+                "duplicate": "duplicate-drop",
+                "missing": "flagged-article-missing",
+                "joint": "drop-and-update",
+            }
+            assert code[case] in [error["code"] for error in report["errors"]]
+        elif case == "refused":
+            assert report["not_accepted"][0]["errors"]
+        else:
+            assert {"slug": SLUG, "path": a, "code": "changed-during-compile"} in report["skipped"]
+    if not hidden and case != "refused":
+        assert library.read_bytes(a) == "手写".encode()
+        assert SLUG in response.text
+        if entry == "page" and case in ("timeout", "exception"):
+            assert "没通过 1 篇" in response.text
+        if case in ("timeout", "exception"):
+            assert len(report["skipped"]) == 1
+
+
+@pytest.mark.parametrize("entry", ["api", "page"])
+@pytest.mark.parametrize("case", ["unchanged", "revoked", "index", "revoked-index"])
+def test_network_publication_counts(compiled, monkeypatch, entry, case):
+    client, library_id, model, paths = compiled
+    client.base_url = "http://127.0.0.1"
+    library = compile_pair(client, library_id, model, paths)
+    ids = source_ids(client, library_id)
+    stub = StubNetwork(set(ids.values()))
+    client.app.state.network = SimpleNamespace(service=stub)
+    marker = "index-error-overtime-rules"
+    target = f"wiki/references/{SLUG}.md"
+    if case != "unchanged":
+        flag_article(library, target)
+    before = library.revision()
+    original = library.read_bytes(target)
+    model.labels.clear()
+    plan = json.loads(plan_reply(paths[:1]))
+    plan["articles"][0]["action"] = "update"
+    model.replies = {"plan": json.dumps(plan), f"write:{SLUG}": write_reply(paths[:1])}
+
+    def refresh(library):
+        if case.startswith("revoked"):
+            stub.effective.remove(ids[paths[1]])
+        if case.endswith("index"):
+            raise OSError(marker)
+        return "updated"
+
+    monkeypatch.setattr(client.app.state.hooks, "refresh_search_index", refresh)
+    runs = client.app.state.runtime_dir / "runs"
+    previous = set(runs.glob("compile-*.json"))
+    response = (
+        generate(client, library_id)
+        if entry == "api"
+        else client.post(f"/page/libraries/{library_id}/compile", headers={"Sec-Fetch-Site": "same-origin"})
+    )
+    assert response.status_code == 200 and marker not in response.text
+    (record,) = set(runs.glob("compile-*.json")) - previous
+    report = json.loads(record.read_text())
+    report.pop("calls")
+    assert marker not in json.dumps(report) and report["status"] == "completed"
+    assert not report["errors"] and report["failure_detail"] is None
+    if entry == "api":
+        assert response.json()["articles"] == report["articles"]
+        assert not response.json()["errors"] and response.json()["failure_detail"] is None
+    if case == "unchanged":
+        assert model.labels == [] and not report["published"] and library.revision() == before
+        assert library.read_bytes(target) == original and "invalid-reading" not in response.text
+        return
+    assert report["published"] and library.revision() == before + 1
+    assert library.read_bytes(target) != original and len(report["articles"]) == 1
+    if case.startswith("revoked"):
+        assert SLUG not in json.dumps(report) and SLUG not in response.text
+    if entry == "page":
+        assert "写了 1 篇" in response.text
+    assert report["index_status"] == ("failed" if case.endswith("index") else "updated")
