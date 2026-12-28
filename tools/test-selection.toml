@@ -529,6 +529,7 @@
   "tests/network/test_query_candidates.py",
   "tests/network/test_query_confirmation_1.py",
   "tests/network/test_query_confirmation_2.py",
+  "tests/network/test_query_confirmation_3.py",
   "tests/network/test_entity_mentions.py",
   "tests/network/test_entity_decision.py",
   "tests/network/test_entity_decisions_store.py",

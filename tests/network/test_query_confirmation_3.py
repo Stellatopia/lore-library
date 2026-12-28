@@ -338,3 +338,197 @@ def test_same_named_fragments_on_one_line_cite_the_decided_occurrence(case):
     result = case.service.ask(NET, QUESTION)
     assert "项目为星桥" in result["references"][0]["text"]
     assert "星河院在别处" not in result["answer"]
+
+
+def _zero_hop(case, question):
+    calls = []
+
+    def complete(request):
+        calls.append(request.label)
+        return SimpleNamespace(
+            text='{"status":"answered","answer":"星河院项目星桥[E1]，远山社金额十万[E2]。"}', usage=None
+        )
+
+    case.service.model = SimpleNamespace(complete=complete)
+    materials = case.service.materials(NET, question, max_hops=0)
+    assert not calls
+    answer = case.service.ask(NET, question, max_hops=0)
+    assert answer["model_calls"] == len(calls)
+    return materials, answer, calls
+
+
+@pytest.mark.parametrize(
+    "question,withdrawn",
+    [
+        pytest.param("星河院的项目与远山社的金额能否合并归属？分别列依据。", False, id="joint"),
+        pytest.param("星河院的项目与远山社的金额能否合并归属？分别列依据。", True, id="joint-withdrawn"),
+        pytest.param("星河院与远山社是否为同一机构？分别列项目和金额依据。", False, id="named"),
+        pytest.param("星河院与远山社是否为同一机构？分别列项目和金额依据。", True, id="named-withdrawn"),
+        pytest.param("星河院与远山社是否为同一机构，并请分别列项目和金额。", False, id="combined"),
+        pytest.param("星河院 与 远山社 是否为同一机构，并请分别列 项目 和 金额。", False, id="spaces"),
+        pytest.param("星河院与远山社是否属于同一机构，并请分别列项目和金额。", True, id="belongs-named"),
+        pytest.param("星河院与远山社是否为不同机构？", False, id="different"),
+        pytest.param("星河院的项目与远山社的金额是否属于同一机构？", True, id="belongs"),
+    ],
+)
+def test_identity_before_output_format(case, question, withdrawn):
+    case.add("c", "北山院编号A7，项目为山桥，金额五万。")
+    if withdrawn:
+        case.row = ("pending", "user", "a", "b", None, None)
+    materials, answer, calls = _zero_hop(case, question)
+    assert not calls and "北山院" not in answer["answer"]
+    assert answer["grounding_status"] == ("insufficient_evidence" if withdrawn else "pending_confirmation")
+    assert [(x["library_id"], y["library_id"]) for x, y in case.hits] == [("a", "b")] * 2
+    for response in (materials, answer):
+        info = response["confirmation"]
+        assert info["network_id"] == NET and info["max_hops"] == 0
+        assert (info["left"], info["right"]) == case.hits[0]
+        if withdrawn:
+            assert info["status"] == "management" and info["origin"] == "user"
+            assert info["management_key"] == store.pair_key(*case.hits[0]) and "pair_ref" not in info
+        else:
+            assert info["status"] == "pending" and info["pair_ref"]
+
+
+@pytest.mark.parametrize("side", [0, 1])
+def test_missing_named_party_cannot_be_replaced(case, side):
+    case.row = ("pending", "user", "a", "b", None, None)
+    case.data["chunks"].pop(side)
+    case.add("c", "北山院编号A7，项目为山桥，金额五万。")
+    materials, answer, calls = _zero_hop(case, "星河院与远山社是否为同一机构，并请分别列项目和金额。")
+    assert not calls and not case.hits and not case.reads
+    assert answer["grounding_status"] == "insufficient_evidence" and not answer["references"]
+    for response in (materials, answer):
+        assert response["confirmation"]["status"] == "insufficient"
+        assert "pair_ref" not in response["confirmation"]
+
+
+@pytest.mark.parametrize(
+    "question",
+    [
+        "不同机构的项目和金额分别是什么？",
+        "星河院与远山社是否属于同一行业？",
+        "星河院与远山社的项目和金额是否相同？",
+    ],
+    ids=["list", "industry", "attribute"],
+)
+def test_independent_facts_use_only_answer_model(case, question):
+    materials, answer, calls = _zero_hop(case, question)
+    assert calls == ["network-ask"] and not case.hits and not case.reads
+    assert "confirmation" not in materials and "confirmation" not in answer
+    assert answer["grounding_status"] == "grounded"
+    assert [draft.library_id for _, draft in materials["evidence"]] == ["a", "b"]
+    assert [ref["library_id"] for ref in answer["references"]] == ["a", "b"]
+
+
+@pytest.mark.parametrize("long_name", ["新星河院", "星河院分院", "新星河院分院"])
+@pytest.mark.parametrize("missing", [False, True])
+def test_embedded_name_cannot_replace_a_party_or_bypass_withdrawal(case, monkeypatch, long_name, missing):
+    if missing:
+        case.data["chunks"].pop(0)
+    case.add("c", long_name + "编号A7，项目为山桥。")
+    case.data["entities"][-1]["entity_name"] = "星河院"
+    # #519 may only see the short name in a clipped chunk.
+    if long_name == "新星河院":
+        case.data["chunks"][-1]["content"] = "星河院编号A7，项目为山桥。"
+    elif long_name == "新星河院分院":
+        case.data["entities"].append(dict(file_path="c", entity_name=long_name))
+
+    get = store.EntityDecisionStore.get
+
+    def decision(reader, network, left, right):
+        case.row = ("pending" if left["library_id"] == "a" else "same", "user", "x", "y", None, None)
+        return get(reader, network, left, right)
+
+    monkeypatch.setattr(store.EntityDecisionStore, "get", decision)
+    materials, answer, calls = _zero_hop(case, "星河院与远山社是否为同一机构？")
+    assert not calls and not answer["references"]
+    assert [(x["library_id"], y["library_id"]) for x, y in case.hits] == ([] if missing else [("a", "b")] * 2)
+    for response in (materials, answer):
+        info = response["confirmation"]
+        assert info["status"] == ("insufficient" if missing else "management")
+        assert "pair_ref" not in info
+
+
+def test_full_name_is_still_available_when_both_labels_match(case):
+    case.add("c", "新星河院编号A7，项目为山桥。")
+    case.data["entities"][-1]["entity_name"] = "星河院"
+    case.data["entities"].append(dict(file_path="c", entity_name="新星河院"))
+    materials, answer, calls = _zero_hop(case, "新星河院与远山社是否为同一机构？")
+    assert not calls
+    for response in (materials, answer):
+        info = response["confirmation"]
+        assert info["status"] == "pending" and info["left"]["name"] == "新星河院"
+        assert info["left"]["library_id"] == "c" and info["right"]["library_id"] == "b"
+
+
+@pytest.mark.parametrize("second", [False, True])
+def test_repeated_explicit_name_needs_two_positions(case, second):
+    if second:
+        case.add("c", "星河院编号A7，金额五万。")
+    materials, answer, calls = _zero_hop(case, "星河院与星河院是否为同一机构？")
+    assert not calls
+    for response in (materials, answer):
+        info = response["confirmation"]
+        assert info["status"] == ("pending" if second else "insufficient")
+        if second:
+            assert {info["left"]["library_id"], info["right"]["library_id"]} == {"a", "c"}
+
+
+def test_nested_name_cannot_supply_both_requested_facts(case):
+    case.add("c", "新星河院编号A7，项目为山桥，金额五万。")
+    case.data["entities"][-1]["entity_name"] = "星河院"
+    materials, answer, calls = _zero_hop(case, "星河院的项目和星河院的金额是否属于同一机构？")
+    assert not calls and not case.hits
+    for response in (materials, answer):
+        assert response["confirmation"]["status"] == "insufficient"
+
+
+def test_embedded_third_name_does_not_hide_two_withdrawn_positions(case):
+    case.add("c", "星河院编号A7，金额五万。")
+    case.add("d", "新星河院编号A7，金额一万。")
+    case.data["entities"][-1]["entity_name"] = "星河院"
+    case.row = ("pending", "user", "a", "c", None, None)
+    materials, answer, calls = _zero_hop(case, "星河院与星河院是否为同一机构？")
+    assert not calls
+    for response in (materials, answer):
+        info = response["confirmation"]
+        assert info["status"] == "management" and "pair_ref" not in info
+        assert {info["left"]["library_id"], info["right"]["library_id"]} == {"a", "c"}
+
+
+def test_only_retrieved_parties_can_answer_the_same_question(case):
+    case.add("c", "北山院编号A7，项目为山桥，金额五万。")
+    question = "星河院与远山社是否为同一机构，并请分别列项目和金额。"
+    materials, answer, calls = _zero_hop(case, question)
+    assert not calls and answer["grounding_status"] == "pending_confirmation"
+    for response in (materials, answer):
+        info = response["confirmation"]
+        assert info["status"] == "pending" and info["pair_ref"]
+        assert [info[k]["library_id"] for k in ("left", "right")] == ["a", "b"]
+        assert info["reasons"] == ["identifier:a7"]
+
+    case.data["chunks"].pop(1)
+    materials, answer, calls = _zero_hop(case, question)
+    assert not calls and not answer["references"] and not answer["evidence"]
+    assert answer["grounding_status"] == "insufficient_evidence"
+    assert [draft.library_id for _, draft in materials["evidence"]] == ["a", "c"]
+    for response in (materials, answer):
+        info = response["confirmation"]
+        assert info["status"] == "insufficient" and "pair_ref" not in info
+        assert "left" not in info and "right" not in info
+    assert len(case.hits) == 2
+
+
+@pytest.mark.parametrize("prefix", ["新远山社编号A7，", "远山社分院编号A7。", "新远山社与"])
+def test_only_standalone_occurrence_after_long_name_is_bound(case, prefix):
+    case.sources["b"].body = prefix + case.sources["b"].body[3:]
+    case.data["chunks"][1]["content"] = prefix + case.data["chunks"][1]["content"]
+    case.row = ("pending", "user", "a", "b", None, None)
+    materials, answer, calls = _zero_hop(case, "星河院和远山社是否相同？")
+    assert not calls and len(case.hits) == 2
+    for response in (materials, answer):
+        info = response["confirmation"]
+        assert info["status"] == "management" and "pair_ref" not in info
+        assert info["right"]["column"] == len(prefix) + 1
+        assert info["right"]["end_column"] == len(prefix) + 4

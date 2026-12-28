@@ -11,54 +11,54 @@ from lore_library.files_mentions import SourceRef
 from lore_library.library_disk import LibraryError
 from lore_library.network import entity_decisions_store as store
 from lore_library.network.query_confirmation import plan_confirmation, plan_prepared, position
+from lore_library.network.query_intent import AttributionIntent, parse_attribution
 from lore_library.network.rebuild import NetworkIndexService, network_uuid
 from lore_library.network.service import NetworkError
 
-_IDENTITY = re.compile(r"同一?(?:家|个)?(?:机构|公司|单位|组织|实体|对象|人|主体)|一家(?:机构|公司|单位)")
-_FACTS = (("项目", "金额|款项|经费|资金|预算|投资额"), ("收入", "支出"))
 
-
-def _roles(question):
-    identity = _IDENTITY.search(question)
-    if not identity and (
-        re.search("分别|各自|分列|不要合并", question)
-        or not re.search("同一家|合并归属|归给|归于|归属|归到|合计|汇总|收支|该机构|这家|其项目", question)
-    ):
-        return None
-    for first, second in _FACTS:
-        if first in question and re.search(second, question) or first == "收入" and "收支" in question:
-            return first, second
-    if identity and re.search("是否|是不是|是同|为同|同一.+[吗么]", question):
-        return ()
-    return None
-
-
-def _groups(question, roles, hits):
-    if not roles:
-        named = [hit for hit in hits if hit.name in question]
-        match = re.match(
-            r"^(?:请问)?([\w·-]{2,40}?)[与和跟、]([\w·-]{2,40}?)(?=是否|是不是|是同|为同)", question
-        )
-        if match and match[1] != match[2]:
-            return [[m for m in named if m.name == name] for name in match.groups()]
-        return [[named[0]], [named[1]]] if len(named) == 2 else [[], []]
-    groups = []
-    for role in roles:
-        owner = re.search(rf"(?:^|[与和跟、，])(?:请问)?([^与和跟、，。？\s]{{2,40}})的(?:{role})", question)
-        group = []
-        for hit in hits:
-            if owner and owner[1] != hit.name:
-                continue
-            after = hit.context[hit.context_offset + len(hit.name) :]
-            clause = re.split(r"[。！？；;!?\n]", after, maxsplit=1)[0]
-            # A second subject in the same sentence may own the other fact.
-            for other in hits:
-                if other.source == hit.source and other.line == hit.line and other.column >= hit.end_column:
-                    clause = clause[: other.column - hit.end_column]
-            if re.search(role, clause):
+def _evidence_groups(intent: AttributionIntent, hits):
+    """Bind the parsed subjects or facts to this retrieval's mention positions."""
+    if intent.names:
+        return [[m for m in hits if m.name == name] for name in intent.names]
+    groups = ([], [])
+    if not intent.facts:
+        return groups
+    for hit in hits:
+        after = hit.context[hit.context_offset + len(hit.name) :]
+        clause = re.split(r"[。！？；;!?\n]", after, maxsplit=1)[0]
+        for other in hits:
+            if other.source == hit.source and other.line == hit.line and other.column >= hit.end_column:
+                clause = clause[: other.column - hit.end_column]
+        for group, role in zip(groups, intent.facts, strict=True):
+            if role.matches(hit.name, clause):
                 group.append(hit)
-        groups.append(group)
     return groups
+
+
+def _whole_name(hit, original, hits):
+    # A retrieved label can be a substring, even when the fragment starts
+    # at that label. Check longer spans and the original's uncut neighbours.
+    if any(
+        other.source == hit.source
+        and other.line == hit.line
+        and other.column <= hit.column
+        and other.end_column >= hit.end_column
+        and len(other.name) > len(hit.name)
+        for other in hits
+    ):
+        return False
+    context, offset = original["context"], original["context_offset"]
+    before, after = context[:offset], context[offset + len(hit.name) :]
+    # A repeated label after a conjunction starts a separate occurrence.
+    # Keep the preceding embedded label excluded by its own left boundary.
+    if re.search(r"[\w·-]$", before) and not before.endswith(
+        (hit.name + "与", hit.name + "和", hit.name + "跟")
+    ):
+        return False
+    # With no separator, accept only a recognizable field or predicate.
+    return not re.match(r"[\w·-]", after) or bool(
+        re.match(r"(?:机构|单位)?(?:编号|代码|登记号|注册号)|的|承担|负责|收入|支出|项目为|金额为", after)
+    )
 
 
 def _original(index, conn, snapshot, hit):
@@ -100,22 +100,36 @@ def _verify_fragment(hit, original):
         raise NetworkError("index-changed", "retrieved context no longer matches the original")
 
 
-def _resolve(service, network, hits, left, right):
+def _resolve(service, network, hits, left, right, *, named):
     index = NetworkIndexService(service.conninfo, service.libraries, service.lightrag)
     reader = store.EntityDecisionStore(index)
     decisions, rows, originals = {}, {}, {}
     # Pin both admissions and library heads across get(). Its None alone does
     # not distinguish an invalid occurrence from an absent decision.
     with store._snapshot(index, network_uuid(network)) as (conn, snapshot):
-        for hit in [*left, *right]:
+        complete = set()
+        for hit in dict.fromkeys([*left, *right]):
             key = position(hit)
             if key not in originals:
                 originals[key] = _original(index, conn, snapshot, hit)
             _verify_fragment(hit, originals[key])
+            if _whole_name(hit, originals[key], hits):
+                complete.add(key)
+        left = [m for m in left if position(m) in complete]
+        right = [m for m in right if position(m) in complete]
+        if not left or not right:
+            return dict(status="insufficient")
         right_positions = {position(n) for n in right}
         direct = next((m for m in left if position(m) in right_positions), None)
-        if direct:
+        if direct and not named:
             return dict(status="direct", left=originals[position(direct)])
+        if direct:
+            # Two equal names require two whole positions after excluding
+            # embedded matches. Duplicate citations cannot supply a side.
+            if len(complete) != 2:
+                return dict(status="insufficient")
+            left = [m for m in left if position(m) == position(direct)]
+            right = [m for m in right if position(m) != position(direct)]
         for a, b in product(left, right):
             key = frozenset((position(a), position(b)))
             if a.source.library_id == b.source.library_id or key in rows:
@@ -174,8 +188,13 @@ def _select(hits, left, right, decisions, rows, originals):
 
 
 def confirmation(service, build, question, found, max_hops, budget):
-    roles = _roles(question)
-    if roles is None:
+    intent = parse_attribution(question)
+    if intent is None:
+        # A separate formatting sentence can mask a joint fact request.
+        parts = re.split("[？?]", question, maxsplit=1)
+        if len(parts) == 2 and parts[1].strip():
+            intent = parse_attribution(parts[0])
+    if intent is None:
         return None
     if budget is None:
         budget = files_ask.ask_settings()[1]
@@ -191,12 +210,12 @@ def confirmation(service, build, question, found, max_hops, budget):
         if m["network_id"] == network and m["library_id"] in build["selected"] and m["status"] == "approved"
     }
     hits = plan_prepared(prepared, allowed=allowed, required=None, decisions={}).independent
-    left, right = _groups(question, roles, hits)
+    left, right = _evidence_groups(intent, hits)
     if prepared["truncated"] or not left or not right:
         result = dict(status="insufficient")
     else:
         try:
-            result = _resolve(service, network, hits, left, right)
+            result = _resolve(service, network, hits, left, right, named=bool(intent.names))
         except (psycopg.Error, LibraryError, OSError) as exc:
             raise NetworkError("index-paused", "identity decisions unavailable") from exc
     if service._build(network) != build:
