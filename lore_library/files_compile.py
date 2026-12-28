@@ -1390,6 +1390,11 @@ def generate(
     started = time.monotonic()
     report = empty_report(_wiki_id_of(library), scope)
     usages = []
+    review = None
+
+    def register_review(check):
+        nonlocal review
+        review = check
 
     def call(label, system, prompt, *, variant="", max_output_tokens=PLAN_MAX_OUTPUT_TOKENS):
         usages.append(None)  # Count a failed call even if it returns no usage.
@@ -1419,7 +1424,17 @@ def generate(
 
     try:
         profile = _reading_profile(model)
-        _compile(library, hooks, scope, report, call, env, admission, profile=profile)
+        _compile(
+            library,
+            hooks,
+            scope,
+            report,
+            call,
+            env,
+            admission,
+            profile=profile,
+            register_review=register_review,
+        )
     except ModelError as error:
         report.update(
             status="failed", published=False, failure_reason=error.code, failure_detail=error.detail
@@ -1448,19 +1463,58 @@ def generate(
         commit=commit,
         model=getattr(getattr(model, "settings", None), "model", None),
     )
+    if admission is not None:
+        _network_diagnostics(report, review)
     if run is not None:
-        _finish_run(run, report)
+        _finish_run(run, report, network=admission is not None)
+        if admission is not None and report["run_id"] is None:
+            _network_diagnostics(report, review)
     return report
 
 
-def _finish_run(run, report):
+def _network_diagnostics(report, review):
+    """Project diagnostics once, before either the response or the run record sees them.
+
+    Only committed results and independently checked local conflicts can name articles.
+    A rejected plan, draft or exception can contain arbitrary source material.
+    """
+    report["notes"] = [{"code": note["code"], "detail": ""} for note in report["notes"]]
+    try:
+        valid, conflicts = review() if review else (False, [])
+    except Exception:
+        LOGGER.exception("could not verify the compile report")
+        valid, conflicts = False, []
+    report["skipped"] = conflicts
+    if not valid and not conflicts and not report["errors"] and not report["published"]:
+        report["errors"] = [{"path": "plan", "code": "invalid-reading", "detail": ""}]
+    for item in report["not_accepted"]:
+        item["slug"] = ""
+        item["errors"] = [{"code": error["code"], "detail": ""} for error in item["errors"]]
+    if not valid:
+        report.update(articles=[], dropped=[], vocabulary_deviations=[], not_covered=[], index_error=None)
+    if report["published"]:
+        return
+    errors = []
+    for error in report["errors"]:
+        path = error["path"]
+        if not re.fullmatch(r"(?:articles|drop|not_covered)(?:\[\d+\])?(?:\.[a-z_]+)?", path):
+            path = "plan"
+        errors.append({"path": path, "code": error["code"], "detail": ""})
+    report.update(
+        not_covered=[],
+        errors=errors,
+        failure_detail="编译未完成，请检查错误代码后重试。",
+    )
+
+
+def _finish_run(run, report, *, network=False):
     """Write the processing record; a record that cannot be written costs its id and leaves a
     note, the report the caller asked for is kept all the same."""
     try:
         run.finish(report)
     except Exception as error:
         LOGGER.exception("the processing record could not be written")
-        report["notes"].append({"code": "run-record-failed", "detail": _raw_error(error)})
+        report["notes"].append({"code": "run-record-failed", "detail": "" if network else _raw_error(error)})
     else:
         report["run_id"] = run.run_id
 
@@ -1479,7 +1533,9 @@ def compile_library(library: DiskLibrary, scope: CompileScope, runtime: CompileR
         report = empty_report(wiki_id, scope)
         report.update(status="failed", failure_reason=error.code, failure_detail=error.detail)
         run = new_run(runtime.runtime_dir, "compile", wiki_id)
-        _finish_run(run, report)
+        if runtime.admission is not None:
+            _network_diagnostics(report, None)
+        _finish_run(run, report, network=runtime.admission is not None)
         return report
 
 
@@ -1520,7 +1576,7 @@ def _include_changed_sources(library, readable, records, stale, uncovered):
     uncovered.extend(sorted(changed.difference(uncovered)))
 
 
-def _compile(library, hooks, scope, report, call, env, admission=None, *, profile=""):
+def _compile(library, hooks, scope, report, call, env, admission=None, *, profile="", register_review):
     from lore_library.files_source_reading import read_source  # noqa: PLC0415 - imports this module
 
     """Steps 0 to 4. ``report`` is filled in as far as each step gets."""
@@ -1592,9 +1648,7 @@ def _compile(library, hooks, scope, report, call, env, admission=None, *, profil
     plan_inputs = {path: records[path] for path in catalog_sources | readings.keys()}
     plan = None
 
-    def can_plan():
-        if report["status"] == "failed":
-            return False
+    def check_inputs():
         denied = _blocked_sources(library, plan_inputs, admission)
         current = library.source_versions() if admission is not None else {}
         changed = {
@@ -1603,35 +1657,50 @@ def _compile(library, hooks, scope, report, call, env, admission=None, *, profil
             if admission is not None
             and (current.get(path) != versions.get(path) or _digest_of(library, path) != baseline[path])
         }
-        if not denied and not changed and not _reading_error(library, readings, uncovered, records):
-            return True
+        if _reading_error(library, readings, uncovered, records):
+            changed.update(
+                path for path in readings if _reading_error(library, {path: readings[path]}, [path], records)
+            )
+        return denied, changed
+
+    def review():
+        # Recheck even after a failed write or an exception bypassed the commit gate.
+        denied, changed = check_inputs()
         # A failed plan cannot establish a name. Keep only independently visible local targets,
         # including when a conflict was recorded before the revocation.
         invalid = denied | changed
         local = {
             slug: held["path"]
             for slug, held in visible.items()
-            if invalid and not _article_sources(held).intersection(invalid)
+            if not _article_sources(held).intersection(invalid)
         }
         skipped = [row for row in report["skipped"] if local.get(row["slug"]) == row["path"]]
         code = "source-not-effective" if denied else "changed-during-compile"
         targets = plan.get("articles") if plan else None
-        if isinstance(targets, list):
+        if invalid and not report["published"] and isinstance(targets, list):
             for item in targets:
                 slug = item.get("slug") if isinstance(item, dict) else None
                 if isinstance(slug, str) and slug in local and item.get("action") == "update":
                     entry = {"slug": slug, "code": code, "path": local[slug]}
                     if entry not in skipped:
                         skipped.append(entry)
+        return not invalid, skipped
+
+    if admission is not None:
+        register_review(review)
+
+    def can_plan():
+        if report["status"] == "failed":
+            return False
+        denied, changed = check_inputs()
+        if not denied and not changed:
+            return True
+        code = "source-not-effective" if denied else "changed-during-compile"
         report.update(
             status="failed",
             failure_reason="compile-plan-invalid",
             failure_detail="来源已变化，请重试。",
-            skipped=skipped,
-            errors=[] if skipped else [{"path": "plan", "code": code, "detail": ""}],
-            not_covered=[],
-            not_accepted=[],
-            notes=[],
+            errors=[{"path": "plan", "code": code, "detail": ""}],
         )
         return False
 
@@ -1739,6 +1808,8 @@ def _compile(library, hooks, scope, report, call, env, admission=None, *, profil
         item["input_paths"] = sorted(inputs)
         if not can_write(item):
             continue
+        if admission is not None:
+            plan_inputs.update({path: records[path] for path in inputs})
         paths = item["sources"]
         shown = {}
         for path in paths:

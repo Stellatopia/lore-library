@@ -3715,3 +3715,98 @@ def test_network_report_and_drop_targets(compiled, monkeypatch, entry, case):
     assert not report["skipped"]
     for value in (marker, reason):
         assert value not in response.text and value not in json.dumps(report["errors"], ensure_ascii=False)
+
+
+@pytest.mark.parametrize("entry", ["page", "api"])
+@pytest.mark.parametrize(
+    "case", ["timeout", "exception", "record", "duplicate", "missing", "joint", "refused"]
+)
+def test_network_failure_visibility(compiled, monkeypatch, entry, case):
+    from lore_library.runs import Run
+
+    client, library_id, model, paths = compiled
+    client.base_url = "http://127.0.0.1"
+    library = compile_pair(client, library_id, model, paths)
+    a = f"wiki/references/{SLUG}.md"
+    b = "wiki/references/overtime-rules.md"
+    flag_article(library, a)
+    ids = source_ids(client, library_id)
+    stub = StubNetwork(set(ids.values()))
+    client.app.state.network = SimpleNamespace(service=stub)
+    marker = "overtime-rules"
+    hidden = case in ("duplicate", "missing", "joint")
+    if hidden:
+        stub.effective.remove(ids[paths[1]])
+
+    def plan():
+        prompt = model.prompts["plan"]
+        item = two_article_plan(paths)["articles"][0]
+        item.update(action="update", reason=marker)
+        reply = dict(articles=[item], drop=[], not_covered=[])
+        if hidden:
+            assert marker not in prompt
+            (line,) = [line for line in prompt.splitlines() if "须更新或删除" in line]
+            token = line.removeprefix("- ").split("，")[0]
+            drop = dict(slug=token, reason="清理")
+            if case == "duplicate":
+                reply["drop"] = [drop, drop]
+            if case == "joint":
+                reply["drop"] = [drop]
+                reply["articles"].append(dict(item, slug=token))
+        elif case != "refused":
+            assert marker in prompt
+            overwrite(library, a, "手写")
+            reply["articles"].append(dict(item, action="create", slug="new-article"))
+        model.replies["plan"] = json.dumps(reply)
+
+    def fail():
+        stub.effective.remove(ids[paths[1]])
+        if case == "timeout":
+            raise ModelError("runtime-unavailable", marker)
+        raise RuntimeError(marker)
+
+    def broken_record(self, fields):
+        stub.effective.remove(ids[paths[1]])
+        raise OSError(marker)
+
+    model.hand = {"plan": plan}
+    model.replies = {f"write:{SLUG}": marker, f"write:{SLUG}:repair": marker, "write:new-article": marker}
+    if case in ("timeout", "exception"):
+        model.hand["write:new-article"] = fail
+    if case == "record":
+        monkeypatch.setattr(Run, "finish", broken_record)
+    runs = client.app.state.runtime_dir / "runs"
+    existing = set(runs.glob("compile-*.json"))
+    original = library.read_bytes(b)
+    response = (
+        generate(client, library_id)
+        if entry == "api"
+        else client.post(f"/page/libraries/{library_id}/compile", headers={"Sec-Fetch-Site": "same-origin"})
+    )
+    assert response.status_code == 200 and marker not in response.text
+    assert library.read_bytes(b) == original
+    assert not (library.path / "wiki/references/new-article.md").exists()
+    records = set(runs.glob("compile-*.json")) - existing
+    if case == "record":
+        assert not records
+        if entry == "api":
+            assert {"code": "run-record-failed", "detail": ""} in response.json()["notes"]
+    else:
+        (record,) = records
+        report = json.loads(record.read_text())
+        report.pop("calls")
+        assert marker not in json.dumps(report) and not report["published"]
+        if hidden:
+            code = {
+                "duplicate": "duplicate-drop",
+                "missing": "flagged-article-missing",
+                "joint": "drop-and-update",
+            }
+            assert code[case] in [error["code"] for error in report["errors"]]
+        elif case == "refused":
+            assert report["not_accepted"][0]["errors"]
+        else:
+            assert {"slug": SLUG, "path": a, "code": "changed-during-compile"} in report["skipped"]
+    if not hidden and case != "refused":
+        assert library.read_bytes(a) == "手写".encode()
+        assert SLUG in response.text
