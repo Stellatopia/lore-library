@@ -823,6 +823,30 @@
         ],
         "additionalProperties": false
       },
+      "AttributionMention": {
+        "type": "object",
+        "description": "One current occurrence. Lines and columns are one-based, end_column is exclusive. The context is a bounded excerpt from the original sentence.",
+        "properties": {
+          "source": {
+            "type": "object",
+            "properties": {
+              "library_id": {"type": "string"},
+              "source_id": {"type": "string"},
+              "version": {"type": "integer", "description": "Adding revision of this source, falling back to the current revision when unavailable."},
+              "content_sha256": {"type": "string"},
+              "path": {"type": "string"}
+            },
+            "required": ["library_id", "source_id", "version", "content_sha256", "path"]
+          },
+          "name": {"type": "string"},
+          "line": {"type": "integer"},
+          "column": {"type": "integer"},
+          "end_column": {"type": "integer"},
+          "context": {"type": "string"},
+          "evidence_id": {"type": "string"}
+        },
+        "required": ["source", "name", "line", "column", "end_column", "context", "evidence_id"]
+      },
       "Answer": {
         "type": "object",
         "description": "The answer to an ask, checked against the materials given to the model (LL-L7a #146).",
@@ -830,11 +854,25 @@
           "question": {
             "type": "string"
           },
+          "confirmation": {
+            "type": "object",
+            "properties": {
+              "status": {"enum": ["pending", "same", "different", "revoked", "blocked", "insufficient"]},
+              "origin": {"enum": ["human", "compile"]},
+              "pair_ref": {"type": "string", "description": "The sole pending pair in this ask run. Grants no authority to connect sources."},
+              "left": {"$ref": "#/components/schemas/AttributionMention"},
+              "right": {"$ref": "#/components/schemas/AttributionMention"},
+              "reasons": {"type": "array", "items": {"type": "string"}},
+              "independent": {"type": "array", "items": {"$ref": "#/components/schemas/AttributionMention"}}
+            },
+            "required": ["status"]
+          },
           "grounding_status": {
             "type": "string",
             "enum": [
               "grounded",
               "article_only",
+              "pending_confirmation",
               "insufficient_evidence",
               "failed"
             ]
@@ -981,6 +1019,20 @@
         ],
         "additionalProperties": false,
         "allOf": [
+          {
+            "if": {"properties": {"grounding_status": {"const": "pending_confirmation"}}},
+            "then": {
+              "required": ["confirmation"],
+              "properties": {
+                "confirmation": {
+                  "required": ["pair_ref", "left", "right", "reasons"],
+                  "properties": {"status": {"const": "pending"}}
+                },
+                "model_calls": {"const": 0},
+                "run_ok": {"const": true}
+              }
+            }
+          },
           {
             "if": {
               "properties": {

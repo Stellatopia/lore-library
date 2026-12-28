@@ -1,0 +1,74 @@
+"""Question-only rules for one attribution. No retrieval, decisions or authorization."""
+
+import re
+from dataclasses import dataclass
+
+_FACTS = (("项目", "金额|款项|经费|资金|预算|投资额"), ("收入", "支出"))
+_TARGET = r"(?:机构|公司|单位|组织|实体|对象|人|主体)"
+_SAME = rf"(?:(?<!不)同(?:一?(?:\s*[家个])?\s*{_TARGET}|一\s*家)|(?<!同)一家\s*{_TARGET})"
+_LINK = r"(?:属于|归(?:属于?|[给于到为])?|是|为)"
+# "不同机构" alone describes a group. Only a comparison predicate asks us
+# to decide identity. Its end also bounds the request, regardless of how
+# the user introduces a subsequent instruction about the form of the answer.
+_COMPARISON = re.compile(
+    rf"(?:{_SAME}|相同|不同(?:的?{_TARGET})?)\s*[吗么]|"
+    rf"(?:(?:是否|是不是|能否)(?:\s*{_LINK})?|{_LINK})\s*"
+    rf"(?:{_SAME}|(?:相同|不同)(?:(?:\s*的)?\s*{_TARGET}|(?=[\W吗么或]|(?:并)?请|$)))"
+)
+_NAMES = re.compile(r"(?:请问)?([\w·-]{2,40}?)[与和跟、，,]([\w·-]{2,40})")
+
+
+@dataclass(frozen=True)
+class FactRole:
+    pattern: str
+    owner: str | None
+
+    def matches(self, name: str, text: str) -> bool:
+        return (self.owner is None or self.owner == name) and re.search(self.pattern, text) is not None
+
+
+@dataclass(frozen=True)
+class AttributionIntent:
+    main: str
+    names: tuple[str, ...] = ()
+    facts: tuple[FactRole, ...] = ()
+
+
+def parse_attribution(question: str) -> AttributionIntent | None:
+    """Return a named comparison or two required fact roles. None means separate use."""
+    # Locate the whole predicate before removing spaces: a space may be
+    # the only boundary between the comparison and a formatting request.
+    comparison = _COMPARISON.search(question)
+    if comparison:
+        subjects = re.sub(r"\s+", "", question[: comparison.start()]).rstrip("，,。；;")
+        predicate = re.sub(r"\s+", "", comparison[0])
+        # Comparing an attribute does not ask to link its owners.
+        if re.search(r"(?:相同|不同)[吗么]?$", predicate) and any(
+            re.search(rf"(?:{field})$", subjects) for pair in _FACTS for field in pair
+        ):
+            return None
+        main = subjects + predicate
+    else:
+        text = re.sub(r"\s+", "", question)
+        if re.search("分别|各自|分列|不要合并", text):
+            return None
+        if not re.search(
+            rf"{_SAME}|合并归属|归给|归于|归属|归到|总计|合计|汇总|收支|该机构|这家|其项目", text
+        ):
+            return None
+        main = subjects = text
+
+    for left, right in _FACTS:
+        if (left in subjects and re.search(right, subjects)) or (left == "收入" and "收支" in subjects):
+            facts = []
+            for role in (left, right):
+                owner = re.search(
+                    rf"(?:^|[与和跟、，,])(?:请问)?([^与和跟、，,。？]{{2,40}})的(?:{role})", subjects
+                )
+                facts.append(FactRole(role, owner[1] if owner else None))
+            return AttributionIntent(main, facts=tuple(facts))
+    if comparison:
+        names = _NAMES.fullmatch(subjects)
+        # An unresolved subject still requires evidence, never a model decision.
+        return AttributionIntent(main, names.groups() if names else ())
+    return None

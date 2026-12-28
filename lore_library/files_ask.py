@@ -1,6 +1,6 @@
 """Ask over the ``files`` storage (LL-L7a #146): assemble the evidence from the retrieval of a
-library, have the model answer from it, check the markers of the answer, and answer one of the four
-``grounding_status`` values.
+library, have the model answer from it, check the markers of the answer, and ask for clarification
+before combining unresolved identities.
 
 The program assembles the materials (``[A<n>]`` articles and ``[E<n>]`` lines of the original); the
 model only writes the answer, and every citation it gives is checked against what was shown. The
@@ -25,6 +25,7 @@ from lore_library.citations import CitationError, check_citation, parse_article,
 from lore_library.clock import today
 from lore_library.files_api import invalid
 from lore_library.files_compile import _json_object, failed_usage, usage_of
+from lore_library.files_confirmation import attribution
 from lore_library.files_relations import relations_of
 from lore_library.files_search import LIBRARY_IDS_MOST, search_library
 from lore_library.frontmatter import FrontmatterError
@@ -1143,6 +1144,55 @@ def _ask_body(
             index_missing=index_missing,
         )
         return _store(run, response, retrieval, [], skipped, [])
+
+    confirmation = attribution(question, e_by_number, run.run_id)
+    if confirmation:
+        state = confirmation["status"]
+        status = "insufficient_evidence"
+        references = []
+        answer = {
+            "pending": "两处原文有共同线索。请确认是否为同一对象，再合并归属。",
+            "direct": "以下原文可独立引用。",
+            "different": "已确认是不同对象，请分开查看两处原文。",
+            "revoked": "原决定已撤回，不能合并归属。",
+            "blocked": "依据已变化或决定受限，不能合并归属。",
+            "insufficient": "缺少能核实双方归属的证据。",
+        }.get(state)
+        if state == "pending":
+            status = "pending_confirmation"
+        elif state in ("same", "different", "direct"):
+            status = "grounded"
+            if state == "same":
+                answer = "本库已确认两处指向同一对象。事实之间的关系仍需原文支持。"
+                items = [confirmation["left"], confirmation["right"]]
+            else:
+                items = confirmation["independent"]
+            for item in items:
+                marker = item["evidence_id"]
+                answer += f"\n{_neutral_markers(item['context'])} [{marker}]"
+                reference = dict(e_by_number[int(marker[1:])].excerpt, evidence_id=marker)
+                if reference not in references:
+                    references.append(reference)
+        response = _response(
+            question,
+            status,
+            answer,
+            references,
+            [],
+            _evidence_layer(e_by_number),
+            answer if status == "insufficient_evidence" else None,
+            None,
+            None,
+            0,
+            _usage([]),
+            round(time.monotonic() - started, 1),
+            True,
+            fallback=fallback,
+            index_missing=index_missing,
+        )
+        if state != "direct":
+            response["confirmation"] = confirmation
+        return _store(run, response, retrieval, evidence, skipped, [])
 
     usages = []
     calls = []
