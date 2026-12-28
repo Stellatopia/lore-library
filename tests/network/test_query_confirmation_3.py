@@ -571,3 +571,22 @@ def test_formatting_alone_does_not_request_identity(case, question):
     assert calls == ["network-ask"] and not case.reads
     assert all("confirmation" not in response for response in (materials, answer))
     assert [ref["library_id"] for ref in answer["references"]] == ["a", "b"]
+
+
+@pytest.mark.parametrize(
+    "suffix", ["，并请分别给出依据", "，并请分别说明依据", "分别核实来源", " 请各自附上原文"]
+)
+@pytest.mark.parametrize("withdrawn", [False, True])
+def test_joint_request_survives_followup_instruction(case, suffix, withdrawn):
+    case.add("c", "北山院编号A7，项目为山桥，金额五万。")
+    if withdrawn:
+        case.row = ("pending", "user", "a", "b", None, None)
+    q = "星河院的项目与远山社的金额能否合并归属" + suffix + "。"
+    materials, answer, calls = _zero_hop(case, q)
+    assert not calls and not answer["references"]
+    assert [(a["library_id"], b["library_id"]) for a, b in case.hits] == [("a", "b")] * 2
+    for response in (materials, answer):
+        info = response["confirmation"]
+        assert info["status"] == ("management" if withdrawn else "pending")
+        assert ("pair_ref" in info) != withdrawn
+        assert info["question"] == q

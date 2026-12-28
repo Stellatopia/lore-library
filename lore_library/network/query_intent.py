@@ -11,9 +11,10 @@ _LINK = r"(?:属于|归(?:属于?|[给于到为])?|是|为)"
 # to decide identity. Its end also bounds the request, regardless of how
 # the user introduces a subsequent instruction about the form of the answer.
 _COMPARISON = re.compile(
+    r"(?:能否|是否|可否|是不是)\s*合并\s*归属|合并\s*归属\s*[吗么]|"
     rf"(?:{_SAME}|相同|不同(?:的?{_TARGET})?)\s*[吗么]|"
     rf"(?:(?:是否|是不是|能否)(?:\s*{_LINK})?|{_LINK})\s*"
-    rf"(?:{_SAME}|(?:相同|不同)(?:(?:\s*的)?\s*{_TARGET}|(?=[\W吗么或]|(?:并)?请|$)))"
+    rf"(?:{_SAME}|(?:相同|不同)(?:(?:\s*的)?\s*{_TARGET}|(?=[\W吗么或]|(?:并)?请|分别|各自|分列|$)))"
 )
 _NAMES = re.compile(r"(?:请问)?([\w·-]{2,40}?)[与和跟、，,]([\w·-]{2,40})")
 
@@ -36,15 +37,6 @@ class AttributionIntent:
 
 def parse_attribution(question: str) -> AttributionIntent | None:
     """Return a named comparison or two required fact roles. None means separate use."""
-    # Separate a trailing presentation request before binding subjects. A
-    # leading request or a plain "分别是什么" still describes separate use.
-    main_question = re.split(
-        r"[？?，,。；;：:\s]*(?:并\s*)?(?:请\s*)?(?:分别\s*列|分列|各自\s*列)",
-        question,
-        maxsplit=1,
-    )[0]
-    if main_question:
-        question = main_question
     # Locate the whole predicate before removing spaces: a space may be
     # the only boundary between the comparison and a formatting request.
     comparison = _COMPARISON.search(question)
