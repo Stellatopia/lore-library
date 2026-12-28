@@ -3484,6 +3484,7 @@ def test_network_plan_handles_hidden_article_by_temporary_target(compiled, mode)
     if mode == "mixed":
         text = library.read_bytes(target).decode()
         overwrite(library, target, frontmatter.replace(text, {"sources": paths[:1]}))
+    originals = [library.read_bytes(path) for path in paths]
     original = library.read_bytes(target)
     linked = mode in ("link", "backlink", "inline", "metadata")
     if linked:
@@ -3525,7 +3526,13 @@ def test_network_plan_handles_hidden_article_by_temporary_target(compiled, mode)
         assert library.read_bytes(target).decode() == "手工修改。"
         assert not report["dropped"]
     else:
-        assert report["dropped"][0]["slug"] == hidden
+        assert report["dropped"] == [{"slug": "", "path": "", "reason": "已删除不可见文章"}]
+        assert [library.read_bytes(path) for path in paths] == originals
+        assert library.read_bytes(f"wiki/references/{SLUG}.md")
+        assert all(
+            value not in json.dumps(report, ensure_ascii=False)
+            for value in (hidden, secret, paths[1], tokens[0])
+        )
         assert not (library.path / target).exists()
 
 
@@ -3649,7 +3656,7 @@ def test_network_drop_requires_the_plan_inputs_through_commit(compiled, monkeypa
 
 
 @pytest.mark.parametrize("entry", ["api", "page"])
-@pytest.mark.parametrize("case", ["plan", "commit", "token", "actual", "forged"])
+@pytest.mark.parametrize("case", ["plan", "commit", "token", "both", "actual", "forged"])
 def test_network_report_and_drop_targets(compiled, monkeypatch, entry, case):
     client, library_id, model, paths = compiled
     client.base_url = "http://127.0.0.1"
@@ -3657,6 +3664,7 @@ def test_network_report_and_drop_targets(compiled, monkeypatch, entry, case):
     a = f"wiki/references/{SLUG}.md"
     b = "wiki/references/overtime-rules.md"
     ids = source_ids(client, library_id)
+    originals = [library.read_bytes(path) for path in paths]
     mixed = case in ("plan", "commit")
     marker = "shift-limit-731"
     reason = "仅限夜班使用的合成规则"
@@ -3684,7 +3692,9 @@ def test_network_report_and_drop_targets(compiled, monkeypatch, entry, case):
             assert "overtime-rules" not in prompt and paths[1] not in prompt
             (line,) = [line for line in prompt.splitlines() if "须更新或删除" in line]
             token = line.removeprefix("- ").split("，")[0]
-            slug = {"token": token, "actual": "overtime-rules", "forged": token + "0"}[case]
+            if case == "both":
+                plan["drop"].append({"slug": SLUG, "reason": "合并考勤条目"})
+            slug = {"token": token, "both": token, "actual": "overtime-rules", "forged": token + "0"}[case]
         plan["drop"].append({"slug": slug, "reason": reason})
         model.replies["plan"] = json.dumps(plan)
 
@@ -3703,8 +3713,21 @@ def test_network_report_and_drop_targets(compiled, monkeypatch, entry, case):
     assert response.status_code == 200
     (record,) = set(runs.glob("compile-*.json")) - previous
     report = json.loads(record.read_text())
-    assert library.read_bytes(a) == before[1]
-    if case == "token":
+    if case == "both":
+        assert not (library.path / a).exists()
+    else:
+        assert library.read_bytes(a) == before[1]
+    if case in ("token", "both"):
+        expected = [{"slug": "", "path": "", "reason": "已删除不可见文章"}]
+        if case == "both":
+            expected.insert(0, {"slug": SLUG, "path": a, "reason": "合并考勤条目"})
+        assert report["dropped"] == expected
+        if entry == "api":
+            assert response.json()["dropped"] == expected
+        report.pop("calls")
+        for value in ("overtime-rules", paths[1], OVERTIME.strip(), reason):
+            assert value not in response.text and value not in json.dumps(report, ensure_ascii=False)
+        assert [library.read_bytes(path) for path in paths] == originals
         assert report["published"] and not (library.path / b).exists()
         assert library.revision() == before[0] + 1
         return

@@ -1480,11 +1480,14 @@ def _network_diagnostics(report, review):
     """
     report["notes"] = [{"code": note["code"], "detail": ""} for note in report["notes"]]
     try:
-        valid, conflicts = review() if review else (False, [])
+        valid, conflicts, visible_paths = review() if review else (False, [], {})
     except Exception:
         LOGGER.exception("could not verify the compile report")
-        valid, conflicts = False, []
+        valid, conflicts, visible_paths = False, [], {}
     report["skipped"] = conflicts
+    for drop in report["dropped"]:
+        if visible_paths.get(drop["slug"]) != drop["path"]:
+            drop.update(slug="", path="", reason="已删除不可见文章")
     for item in report["not_accepted"]:
         item["slug"] = ""
         item["errors"] = [{"code": error["code"], "detail": ""} for error in item["errors"]]
@@ -1494,7 +1497,7 @@ def _network_diagnostics(report, review):
         # The release happened. Preserve its counts without exposing its targets.
         for article in report["articles"]:
             article.update(slug="", path="")
-        report.update(dropped=[], vocabulary_deviations=[], not_covered=[])
+        report.update(vocabulary_deviations=[], not_covered=[])
     if report["status"] != "failed":
         return
     if not valid and not conflicts and not report["errors"]:
@@ -1688,7 +1691,7 @@ def _compile(library, hooks, scope, report, call, env, admission=None, *, profil
                 if isinstance(slug, str) and slug in local and item.get("action") == "update":
                     # An observed hand edit takes precedence over an inferred plan conflict.
                     skipped.setdefault(slug, {"slug": slug, "code": code, "path": local[slug]})
-        return not invalid, list(skipped.values())
+        return not invalid, list(skipped.values()), local
 
     if admission is not None:
         register_review(review)
