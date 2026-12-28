@@ -532,3 +532,42 @@ def test_only_standalone_occurrence_after_long_name_is_bound(case, prefix):
         assert info["status"] == "management" and "pair_ref" not in info
         assert info["right"]["column"] == len(prefix) + 1
         assert info["right"]["end_column"] == len(prefix) + 4
+
+
+@pytest.mark.parametrize(
+    "separator", ["，", "，并请", ",", "? ", "；", ";", "。", ":", "：", " ", "", "并请"]
+)
+@pytest.mark.parametrize("withdrawn", [False, True])
+def test_joint_attribution_before_formatting(case, separator, withdrawn):
+    case.add("c", "北山院编号A7，项目为山桥，金额五万。")
+    if withdrawn:
+        case.row = ("pending", "user", "a", "b", None, None)
+    question = "星河院的项目与远山社的金额能否合并归属" + separator + "分别列依据。"
+    materials, answer, calls = _zero_hop(case, question)
+    assert not calls and not answer["references"]
+    assert answer["grounding_status"] == ("insufficient_evidence" if withdrawn else "pending_confirmation")
+    for response in (materials, answer):
+        info = response["confirmation"]
+        assert info["question"] == question
+        assert (info["left"]["library_id"], info["right"]["library_id"]) == ("a", "b")
+        if withdrawn:
+            assert info["status"] == "management" and info["origin"] == "user"
+            assert "pair_ref" not in info and info["management_key"]
+        else:
+            assert info["status"] == "pending" and info["pair_ref"]
+
+
+@pytest.mark.parametrize(
+    "question",
+    [
+        "不同机构的项目和金额，分别列依据。",
+        "星河院与远山社的项目和金额是否不同，并请分别列依据。",
+        "星河院与远山社的项目和金额是否相同分别列依据。",
+        "项目和金额不要合并，分别列依据。",
+    ],
+)
+def test_formatting_alone_does_not_request_identity(case, question):
+    materials, answer, calls = _zero_hop(case, question)
+    assert calls == ["network-ask"] and not case.reads
+    assert all("confirmation" not in response for response in (materials, answer))
+    assert [ref["library_id"] for ref in answer["references"]] == ["a", "b"]

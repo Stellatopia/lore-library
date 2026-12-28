@@ -190,11 +190,6 @@ def _select(hits, left, right, decisions, rows, originals):
 def confirmation(service, build, question, found, max_hops, budget):
     intent = parse_attribution(question)
     if intent is None:
-        # A separate formatting sentence can mask a joint fact request.
-        parts = re.split("[？?]", question, maxsplit=1)
-        if len(parts) == 2 and parts[1].strip():
-            intent = parse_attribution(parts[0])
-    if intent is None:
         return None
     if budget is None:
         budget = files_ask.ask_settings()[1]

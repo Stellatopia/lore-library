@@ -36,6 +36,15 @@ class AttributionIntent:
 
 def parse_attribution(question: str) -> AttributionIntent | None:
     """Return a named comparison or two required fact roles. None means separate use."""
+    # Separate a trailing presentation request before binding subjects. A
+    # leading request or a plain "分别是什么" still describes separate use.
+    main_question = re.split(
+        r"[？?，,。；;：:\s]*(?:并\s*)?(?:请\s*)?(?:分别\s*列|分列|各自\s*列)",
+        question,
+        maxsplit=1,
+    )[0]
+    if main_question:
+        question = main_question
     # Locate the whole predicate before removing spaces: a space may be
     # the only boundary between the comparison and a formatting request.
     comparison = _COMPARISON.search(question)
