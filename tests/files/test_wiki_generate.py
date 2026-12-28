@@ -3810,3 +3810,64 @@ def test_network_failure_visibility(compiled, monkeypatch, entry, case):
     if not hidden and case != "refused":
         assert library.read_bytes(a) == "手写".encode()
         assert SLUG in response.text
+        if entry == "page" and case in ("timeout", "exception"):
+            assert "没通过 1 篇" in response.text
+        if case in ("timeout", "exception"):
+            assert len(report["skipped"]) == 1
+
+
+@pytest.mark.parametrize("entry", ["api", "page"])
+@pytest.mark.parametrize("case", ["unchanged", "revoked", "index", "revoked-index"])
+def test_network_publication_counts(compiled, monkeypatch, entry, case):
+    client, library_id, model, paths = compiled
+    client.base_url = "http://127.0.0.1"
+    library = compile_pair(client, library_id, model, paths)
+    ids = source_ids(client, library_id)
+    stub = StubNetwork(set(ids.values()))
+    client.app.state.network = SimpleNamespace(service=stub)
+    marker = "index-error-overtime-rules"
+    target = f"wiki/references/{SLUG}.md"
+    if case != "unchanged":
+        flag_article(library, target)
+    before = library.revision()
+    original = library.read_bytes(target)
+    model.labels.clear()
+    plan = json.loads(plan_reply(paths[:1]))
+    plan["articles"][0]["action"] = "update"
+    model.replies = {"plan": json.dumps(plan), f"write:{SLUG}": write_reply(paths[:1])}
+
+    def refresh(library):
+        if case.startswith("revoked"):
+            stub.effective.remove(ids[paths[1]])
+        if case.endswith("index"):
+            raise OSError(marker)
+        return "updated"
+
+    monkeypatch.setattr(client.app.state.hooks, "refresh_search_index", refresh)
+    runs = client.app.state.runtime_dir / "runs"
+    previous = set(runs.glob("compile-*.json"))
+    response = (
+        generate(client, library_id)
+        if entry == "api"
+        else client.post(f"/page/libraries/{library_id}/compile", headers={"Sec-Fetch-Site": "same-origin"})
+    )
+    assert response.status_code == 200 and marker not in response.text
+    (record,) = set(runs.glob("compile-*.json")) - previous
+    report = json.loads(record.read_text())
+    report.pop("calls")
+    assert marker not in json.dumps(report) and report["status"] == "completed"
+    assert not report["errors"] and report["failure_detail"] is None
+    if entry == "api":
+        assert response.json()["articles"] == report["articles"]
+        assert not response.json()["errors"] and response.json()["failure_detail"] is None
+    if case == "unchanged":
+        assert model.labels == [] and not report["published"] and library.revision() == before
+        assert library.read_bytes(target) == original and "invalid-reading" not in response.text
+        return
+    assert report["published"] and library.revision() == before + 1
+    assert library.read_bytes(target) != original and len(report["articles"]) == 1
+    if case.startswith("revoked"):
+        assert SLUG not in json.dumps(report) and SLUG not in response.text
+    if entry == "page":
+        assert "写了 1 篇" in response.text
+    assert report["index_status"] == ("failed" if case.endswith("index") else "updated")

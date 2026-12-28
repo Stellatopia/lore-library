@@ -1485,15 +1485,20 @@ def _network_diagnostics(report, review):
         LOGGER.exception("could not verify the compile report")
         valid, conflicts = False, []
     report["skipped"] = conflicts
-    if not valid and not conflicts and not report["errors"] and not report["published"]:
-        report["errors"] = [{"path": "plan", "code": "invalid-reading", "detail": ""}]
     for item in report["not_accepted"]:
         item["slug"] = ""
         item["errors"] = [{"code": error["code"], "detail": ""} for error in item["errors"]]
+    # Index exceptions can name hidden articles even when the plan is still valid.
+    report["index_error"] = None
     if not valid:
-        report.update(articles=[], dropped=[], vocabulary_deviations=[], not_covered=[], index_error=None)
-    if report["published"]:
+        # The release happened. Preserve its counts without exposing its targets.
+        for article in report["articles"]:
+            article.update(slug="", path="")
+        report.update(dropped=[], vocabulary_deviations=[], not_covered=[])
+    if report["status"] != "failed":
         return
+    if not valid and not conflicts and not report["errors"]:
+        report["errors"] = [{"path": "plan", "code": "invalid-reading", "detail": ""}]
     errors = []
     for error in report["errors"]:
         path = error["path"]
@@ -1674,17 +1679,16 @@ def _compile(library, hooks, scope, report, call, env, admission=None, *, profil
             for slug, held in visible.items()
             if not _article_sources(held).intersection(invalid)
         }
-        skipped = [row for row in report["skipped"] if local.get(row["slug"]) == row["path"]]
+        skipped = {row["slug"]: row for row in report["skipped"] if local.get(row["slug"]) == row["path"]}
         code = "source-not-effective" if denied else "changed-during-compile"
         targets = plan.get("articles") if plan else None
         if invalid and not report["published"] and isinstance(targets, list):
             for item in targets:
                 slug = item.get("slug") if isinstance(item, dict) else None
                 if isinstance(slug, str) and slug in local and item.get("action") == "update":
-                    entry = {"slug": slug, "code": code, "path": local[slug]}
-                    if entry not in skipped:
-                        skipped.append(entry)
-        return not invalid, skipped
+                    # An observed hand edit takes precedence over an inferred plan conflict.
+                    skipped.setdefault(slug, {"slug": slug, "code": code, "path": local[slug]})
+        return not invalid, list(skipped.values())
 
     if admission is not None:
         register_review(review)

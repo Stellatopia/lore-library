@@ -40,7 +40,7 @@ def test_same_filename_distinct_bodies_and_real_compile_call_accounting(compiled
     original = model.complete
     monkeypatch.setattr(model, "complete", complete)
 
-    def one_at_a_time(library, hooks, scope, report, call, env, admission, *, profile):
+    def one_at_a_time(library, hooks, scope, report, call, env, admission, *, profile, register_review):
         records = files_compile._survey(library, scope, [])[4]
         for path in paths:
             results.append(read_source(library, records[path], call, 100, admission=admission))
@@ -193,7 +193,7 @@ def test_deleted_source_is_skipped_and_next_source_can_be_read(compiled, monkeyp
             delete()
         return response
 
-    def one_at_a_time(library, hooks, scope, report, call, env, admission, *, profile):
+    def one_at_a_time(library, hooks, scope, report, call, env, admission, *, profile, register_review):
         records = files_compile._survey(library, scope, [])[4]
         if delete_after == 0:
             delete()
@@ -397,7 +397,7 @@ def test_failed_cache_write_stops_compile_before_publication(compiled, monkeypat
     def fail(root, path, data):
         raise OSError("simulated disk failure")
 
-    def one_source(library, hooks, scope, report, call, env, admission, *, profile):
+    def one_source(library, hooks, scope, report, call, env, admission, *, profile, register_review):
         record = files_compile._survey(library, scope, [])[4][paths[0]]
         monkeypatch.setattr(library_disk, "_store", fail)
         read_source(library, record, call, 100, admission=admission, profile="fixed")
