@@ -3,7 +3,7 @@
 
 通过 compile_library 调用 ``lore_library.files_compile.generate()``。运行前先停用同一库的服务。
 只替换列计划的调用（label ``plan`` / ``plan:retry``），从文件读入人工核过的计划。
-写正文及必要的修复使用环境配置的模型。引文核对和发布沿用原编译流程。
+全文计划不重复调用模型阅读来源，按行规划仍需阅读核对。写正文及必要的修复使用环境配置的模型。引文核对和发布沿用原编译流程。
 
 隔离什么：规划这一步（#199 的三次历史失败有两次在规划，一次在正文）。计划是人工核对后
 重放的，**自由规划没有在这一步验证**。计划仍须通过正常校验，失败时保留原始报告。
@@ -37,7 +37,8 @@ PLAN_LABELS = ("plan", "plan:retry")
 class ReplayedPlanModel:
     """「列计划」这一次调用回放核对过的计划；其余调用照原样问真模型。"""
 
-    def __init__(self, plan_text, real):
+    def __init__(self, plan_text, real, *, replay_full_text=False):
+        self.replay_full_text = replay_full_text
         self.plan_text = plan_text
         self.real = real
         self.settings = getattr(real, "settings", None)
@@ -65,7 +66,8 @@ def main(argv):
     out.mkdir(parents=True, exist_ok=True)
     try:
         plan_text = Path(plan_file).read_text(encoding="utf-8")
-        if not isinstance(json.loads(plan_text), dict):
+        plan = json.loads(plan_text)
+        if not isinstance(plan, dict):
             raise ValueError("计划必须是 JSON 对象")
     except (ValueError, OSError) as error:
         failure = {
@@ -84,8 +86,16 @@ def main(argv):
     from lore_library.files_relations import CompileHooks
 
     home = home_of(out)
+    full_text = all(
+        isinstance(items, list)
+        and all(isinstance(item, dict) and not fields.intersection(item) for item in items)
+        for items, fields in (
+            (plan.get("articles"), {"ranges"}),
+            (plan.get("not_covered"), {"start_line", "end_line"}),
+        )
+    )
     runtime = CompileRuntime(
-        model=lambda: ReplayedPlanModel(plan_text, HttpModel.from_env()),
+        model=lambda: ReplayedPlanModel(plan_text, HttpModel.from_env(), replay_full_text=full_text),
         hooks=RefreshHooks(CompileHooks(), qmd_factory(home), home),
         runtime_dir=out,
     )

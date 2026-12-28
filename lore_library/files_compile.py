@@ -1423,7 +1423,10 @@ def generate(
         return response.text
 
     try:
-        profile = _reading_profile(model)
+        # A checked full-text replay needs no planning clues. An empty profile still
+        # means read normally without caching, so reserve None for that replay alone.
+        replay = admission is None and getattr(model, "replay_full_text", False) is True
+        profile = None if replay else _reading_profile(model)
         _compile(
             library,
             hooks,
@@ -1627,8 +1630,8 @@ def _compile(library, hooks, scope, report, call, env, admission=None, *, profil
     baseline = {path: _digest_of(library, path) for path in (*article_paths, *records)}
     if not uncovered and not flagged and not stale:
         return  # nothing to do: no model call, no commit
-    readings = {}
-    for path in uncovered:
+    readings = {} if profile is not None else None
+    for path in uncovered if readings is not None else ():
         reading = read_source(library, records[path], call, limit, admission=admission, profile=profile)
         if reading is None or not reading.complete:
             gaps = (
@@ -1653,7 +1656,7 @@ def _compile(library, hooks, scope, report, call, env, admission=None, *, profil
         shown_chars[path] = len(_shown_text(library, path)[0])
 
     # -- step 2: the plan ----------------------------------------------------------------------
-    plan_inputs = {path: records[path] for path in catalog_sources | readings.keys()}
+    plan_inputs = {path: records[path] for path in catalog_sources | set(uncovered)}
     plan = None
 
     def check_inputs():
@@ -1665,7 +1668,7 @@ def _compile(library, hooks, scope, report, call, env, admission=None, *, profil
             if admission is not None
             and (current.get(path) != versions.get(path) or _digest_of(library, path) != baseline[path])
         }
-        if _reading_error(library, readings, uncovered, records):
+        if readings is not None and _reading_error(library, readings, uncovered, records):
             changed.update(
                 path for path in readings if _reading_error(library, {path: readings[path]}, [path], records)
             )
