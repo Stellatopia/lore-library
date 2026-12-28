@@ -564,6 +564,8 @@ def test_joint_attribution_before_formatting(case, separator, withdrawn):
         "星河院与远山社的项目和金额是否不同，并请分别列依据。",
         "星河院与远山社的项目和金额是否相同分别列依据。",
         "项目和金额不要合并，分别列依据。",
+        "星河院的项目与远山社的金额不要合并归属，并请分别给出依据。",
+        "星河院的项目与远山社的金额是否相同，并请分别说明依据。",
     ],
 )
 def test_formatting_alone_does_not_request_identity(case, question):
@@ -574,14 +576,24 @@ def test_formatting_alone_does_not_request_identity(case, question):
 
 
 @pytest.mark.parametrize(
-    "suffix", ["，并请分别给出依据", "，并请分别说明依据", "分别核实来源", " 请各自附上原文"]
+    "predicate,suffix",
+    [
+        ("能否合并归属", "，并请分别给出依据"),
+        ("能否合并归属", "，并请分别说明依据"),
+        ("能否合并归属", "分别核实来源"),
+        ("能否合并归属", " 请各自附上原文"),
+        ("能不能合并归属", "，并请分别给出依据"),
+        ("可不可以合并归属", "，并请分别说明依据"),
+        ("能 不 能 合并 归属", "分别列依据"),
+        ("合并归属", "，并请分别给出依据"),
+    ],
 )
 @pytest.mark.parametrize("withdrawn", [False, True])
-def test_joint_request_survives_followup_instruction(case, suffix, withdrawn):
+def test_joint_request_survives_followup_instruction(case, predicate, suffix, withdrawn):
     case.add("c", "北山院编号A7，项目为山桥，金额五万。")
     if withdrawn:
         case.row = ("pending", "user", "a", "b", None, None)
-    q = "星河院的项目与远山社的金额能否合并归属" + suffix + "。"
+    q = "星河院的项目与远山社的金额" + predicate + suffix + "。"
     materials, answer, calls = _zero_hop(case, q)
     assert not calls and not answer["references"]
     assert [(a["library_id"], b["library_id"]) for a, b in case.hits] == [("a", "b")] * 2
