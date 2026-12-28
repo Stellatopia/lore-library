@@ -46,7 +46,12 @@ def parse_attribution(question: str) -> AttributionIntent | None:
         subjects = re.sub(r"\s+", "", question[: comparison.start()]).rstrip("，,。；;")
         predicate = re.sub(r"\s+", "", comparison[0])
         if predicate.startswith("合并归属"):
-            if subjects.endswith(("不要", "不", "别", "禁止", "无需", "不得")):
+            # The comparison already consumes A不A questions. For a bare
+            # operation, inspect only the instruction after the last fact,
+            # keeping negation inside a named owner out of the decision.
+            fields = "|".join(field for pair in _FACTS for field in pair)
+            instruction = re.split(fields, subjects)[-1]
+            if re.search("不|别|禁止|无需", instruction):
                 return None
             if re.search("分别|各自|分列", subjects):
                 return None
