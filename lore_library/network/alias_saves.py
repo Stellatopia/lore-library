@@ -47,39 +47,15 @@ class AliasSaves(PendingPairs):
                     library = self.libraries.get(key)
                     if library is not None and library.wiki_id == key:
                         targets[key] = (names[1 - index], library.revision(), sides[index])
-            for key, store in self.networks.items():
+            for key in self.networks:
                 if key in ids or self.authorize(key, names) is not True:
                     continue
                 if group.get("network_id", key) != key:
                     continue
                 try:
-                    hits = [self._locate(side) for side in sides]
-                    if not all(hits):
-                        continue
-                    refs = []
-                    for hit in hits:
-                        data = asdict(hit)
-                        source = data.pop("source")
-                        refs.append(
-                            dict(
-                                source,
-                                network_id=key,
-                                **{
-                                    k: data[k]
-                                    for k in (
-                                        "name",
-                                        "line",
-                                        "column",
-                                        "end_column",
-                                        "context",
-                                        "context_offset",
-                                    )
-                                },
-                            )
-                        )
-                    row = store.get(key, *refs)
-                    if row and row["decision"] == "same" and row["source"] == "user":
-                        targets[key] = (names, review_state(row), pair_key(*refs))
+                    review = self._network_review(key, sides)
+                    if review is not None:
+                        targets[key] = (names, review, sides)
                 except (LibraryError, NetworkError, DatabaseError, ValueError, OSError):
                     continue
             if targets:
@@ -89,6 +65,30 @@ class AliasSaves(PendingPairs):
                         del self._offers[next(iter(self._offers))]
                     self._offers[ref] = (time.monotonic(), names, targets, {})
                 self.offer(ref, {key: value[0] for key, value in targets.items()})
+
+    def _network_review(self, key, sides):
+        """Check both caller approvals and the network's current, user-confirmed pair."""
+        refs = []
+        for side in sides:
+            hit = self._locate(side)
+            if hit is None:
+                return None
+            refs.append(
+                dict(
+                    asdict(hit.source),
+                    network_id=key,
+                    name=hit.name,
+                    line=hit.line,
+                    column=hit.column,
+                    end_column=hit.end_column,
+                    context=hit.context,
+                    context_offset=hit.context_offset,
+                )
+            )
+        row = self.networks[key].get(key, *refs)
+        if row and row["decision"] == "same" and row["source"] == "user":
+            return pair_key(*refs), review_state(row)
+        return None
 
     @staticmethod
     def _position(side):
@@ -145,7 +145,11 @@ class AliasSaves(PendingPairs):
                 alias, version, side = targets[key]
                 try:
                     if isinstance(alias, tuple):
-                        row = self.networks[key].act(key, side, "save_alias", expected=version)
+                        if self._network_review(key, side) != version:
+                            results[key] = "stale"
+                            continue
+                        pair, expected = version
+                        row = self.networks[key].act(key, pair, "save_alias", expected=expected)
                         result = "saved" if row["searchable"] else "stale"
                     else:
                         result = self._save_local(key, names, alias, version, side)

@@ -356,14 +356,15 @@ def test_no_offer_for_other_choices(choice, monkeypatch):
     assert pending.save("one", {"a": ALIAS}) is None
 
 
-def test_network_requires_existing_review(completed):
+@pytest.mark.parametrize("change", ["none", "approval", "denied", "admission"])
+def test_network_requires_existing_review(completed, change):
     from unittest.mock import Mock
 
     from network.test_query_confirmation_3 import NET
 
     from lore_library.network.entity_decisions_store import pair_key, review_state
 
-    pending, _, _, a, b, c, allowed, _ = completed
+    pending, _, _, a, b, c, allowed, approvals = completed
     store = Mock()
     pending.networks[NET] = store
     allowed.add(NET)
@@ -389,6 +390,19 @@ def test_network_requires_existing_review(completed):
     pending._completed(answer)
     ref, choices = offers.pop()
     assert choices[NET] == (NAME, ALIAS)
+    if change != "none":
+        if change == "approval":
+            approvals[b.wiki_id] = set()
+        elif change == "denied":
+            allowed.remove(NET)
+        else:
+            store.get.return_value = None
+        expected = "denied" if change == "denied" else "stale"
+        assert pending.save(ref, {NET: choices[NET]}) == {NET: expected}
+        store.act.assert_not_called()
+        assert not row["searchable"] and row["alias_revision"] == 0
+        assert snapshot(a, b, c) == before
+        return
     store.act.return_value = dict(row, searchable=True)
     assert pending.save(ref, {NET: choices[NET]}) == {NET: "saved"}
     store.act.assert_called_once_with(NET, pair_key(first, second), "save_alias", expected=review_state(row))
