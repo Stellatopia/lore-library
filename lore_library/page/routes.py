@@ -1147,6 +1147,8 @@ def view_file(
     library = request.app.state.libraries.get(library_id)
     path = checked_path(path)
     snapshot = Snapshot(library)
+    if "fact_network" in request.query_params:
+        _verify_location(request, snapshot, library_id, path, start, end)
     if path not in snapshot.paths:
         raise Problem("path-not-found")
     sidebar = views.sidebar_html(library_id, snapshot.paths, marks_of(snapshot))
@@ -1161,6 +1163,41 @@ def view_file(
     else:
         title, content = path.rsplit("/", 1)[-1], views.unsupported_body(path)
     return html(views.view_page(title, content, sidebar=sidebar, back=back))
+
+
+def _verify_location(request, snapshot, library_id, path, start, end):
+    from hashlib import sha256
+
+    query = request.query_params
+    network = query["fact_network"]
+    runtime = network_runtime(request)
+    if runtime is None or runtime.index is None or path not in snapshot.paths:
+        raise Problem("path-not-found")
+    index = runtime.index
+    graph = _detail_graph(index, network, index.status(network), EntityDecisionStore(index))
+    if not graph or (str(graph["generation"]), str(graph["build_id"])) != (
+        query.get("generation"),
+        query.get("build"),
+    ):
+        raise Problem("path-not-found")
+    for edge in graph["edges"]:
+        for ref in edge["properties"]["evidence"]:
+            if (
+                ref["library_id"],
+                ref["path"],
+                str(ref["start_line"]),
+                str(ref["end_line"]),
+                str(ref["version"]),
+                ref["content_sha256"],
+            ) != (library_id, path, start, end, query.get("version"), query.get("digest")):
+                continue
+            source = raw_source_of(snapshot, path)
+            if (
+                source.status == "current"
+                and sha256(source.body.encode()).hexdigest() == ref["content_sha256"]
+            ):
+                return
+    raise Problem("path-not-found")
 
 
 def source_view(snapshot, library, library_id, path, start, end, columns=None):
@@ -1635,6 +1672,58 @@ def library_labels(hub, library_ids=()):
     return labels
 
 
+def _detail_graph(index, network, status, store):
+    from lore_library.network import bound_index
+
+    build = status["latest_build"]
+    if status["state"] != "ready" or not build or build["status"] != "succeeded":
+        return None
+    generation = status["generation"]
+    if generation != build["generation"] or not generation or not build.get("build_id"):
+        return None
+    reader = getattr(bound_index, "read_bound_graph", None)
+    if reader is None:
+        return None
+    try:
+        graph = reader(index, network, build["build_id"], generation, store)
+    except NetworkError as error:
+        if error.reason != "index-paused":
+            raise
+        return None
+    if (graph["network_id"], graph["build_id"], graph["generation"]) == (
+        network,
+        build["build_id"],
+        generation,
+    ):
+        return graph
+    return None
+
+
+def _detail_facts(index, network, status, store):
+    from lore_library.page.fact_display import fact_display
+
+    graph = _detail_graph(index, network, status, store)
+    warning = "<p>未能核全关系证据</p>"
+    if graph is None:
+        return warning
+
+    def location(ref):
+        return views.view_url(
+            ref["library_id"],
+            ref["path"],
+            start=ref["start_line"],
+            end=ref["end_line"],
+            fact_network=network,
+            generation=graph["generation"],
+            build=graph["build_id"],
+            version=ref["version"],
+            digest=ref["content_sha256"],
+        )
+
+    notice = warning if graph["incomplete"] or graph["truncated"] else ""
+    return notice + fact_display(graph["edges"], graph["facts"], location=location)
+
+
 def network_page_data(runtime, hub, network_id):
     network = runtime.service.get_network(network_id)
     selected_records = runtime.service.list_libraries(network_id)
@@ -1665,7 +1754,8 @@ def network_page_data(runtime, hub, network_id):
     active, _warnings = hub.libraries("active")
     # Source verification needs the local collector only, even when no engine is configured.
     index = runtime.index or NetworkIndexService(runtime.service.conninfo, runtime.service.libraries, None)
-    pairs = EntityDecisionStore(index).review(network_id, [item["id"] for item in active])
+    store = EntityDecisionStore(index)
+    pairs = store.review(network_id, [item["id"] for item in active])
     if pairs is not None:
         pairs = [
             {
@@ -1685,6 +1775,7 @@ def network_page_data(runtime, hub, network_id):
         "network": network,
         "labels": labels,
         "selected": selected,
+        "facts": _detail_facts(index, network_id, status, store),
         "pairs": pairs,
         "offsets": {(m["library_id"], m["source_id"]): m["line_offset"] for m in mappings},
         "choices": choices,
@@ -1818,6 +1909,7 @@ async def network_management_page(request: Request, network_id: str):
             data["choices"],
             data["pending"],
             data["status"],
+            facts=data["facts"],
             pairs=data["pairs"],
             offsets=data["offsets"],
             index_error=runtime.lightrag_error if runtime.index is None else None,
