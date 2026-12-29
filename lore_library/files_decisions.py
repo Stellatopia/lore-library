@@ -287,7 +287,9 @@ def _alias_taken(rows, target, alias):
     return False
 
 
-def edit_library_alias(library, revision, token, alias, replacement, *, approved=None, owner=None):
+def edit_library_alias(
+    library, revision, token, alias, replacement, *, approved=None, owner=None, require_single_owner=False
+):
     """Trusted local review. Single bindings support removal only, since new text needs authorization."""
     if replacement is not None and not _valid_alias(replacement):
         raise ValueError("invalid alias")
@@ -301,6 +303,8 @@ def edit_library_alias(library, revision, token, alias, replacement, *, approved
             if _pair_token(row, revision) != token:
                 continue
             if "mention" in row:
+                if require_single_owner and owner is None:
+                    raise ValueError("missing owner")
                 if owner is not None and (
                     library.wiki_id not in owner.visible()
                     or owner.authorize(library.wiki_id, (row["mention"]["name"], alias)) is not True

@@ -723,6 +723,7 @@ async def home_ask_page(request: Request):
             }
             return await render_home(request, message=message, chooser=chooser)
         selected = outcome.selected
+    alias_actions.bind_pending(request)
     offers = []
     if selected.kind == "libraries":
         if not 1 <= len(selected.ids) <= 2 or len(set(selected.ids)) != len(selected.ids):
@@ -923,9 +924,17 @@ async def submit_entity_review(request: Request, library_id: str):
         replacement = form.get("replacement", "") if action == "rename_alias" else None
         try:
             owner = alias_actions.owner(request)
+            if owner is None and getattr(request.app.state, "alias_owner", None) is not None:
+                raise Problem("invalid-input")
             approved = (owner.approved(library_id) or ()) if owner else None
             await run_in_threadpool(
-                edit_library_alias, *args, form["alias"], replacement, approved=approved, owner=owner
+                edit_library_alias,
+                *args,
+                form["alias"],
+                replacement,
+                approved=approved,
+                owner=owner,
+                require_single_owner=True,
             )
         except ValueError:
             raise Problem("invalid-input") from None

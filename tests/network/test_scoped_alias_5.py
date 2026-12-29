@@ -7,7 +7,17 @@ from network.test_home import create_library, post, upload
 from network.test_home import env as env
 from network.test_query_confirmation_2 import LEFT, QUESTION, RIGHT
 from network.test_query_confirmation_3 import NET
-from network.test_query_confirmation_5 import fields, submit
+from network.test_query_confirmation_5 import (
+    NETWORK_QUESTION,
+    fields,
+    submit,
+)
+from network.test_query_confirmation_5 import (
+    case as case,
+)
+from network.test_query_confirmation_5 import (
+    network as network,
+)
 
 from lore_library import files_ask
 from lore_library.files_decisions import alias_matches
@@ -66,11 +76,17 @@ def test_page(env, monkeypatch, action):
             networks={NET: store},
         )
 
-    owner = session()
+    original = owner = session()
     client.app.state.alias_owner = lambda _: owner
     before = first.git.head(), second.git.head()
     question = "@alpha @beta " + QUESTION
     form = fields(submit(client, message=question))
+    if action == "local":
+        for owner in (session(), None):
+            client.app.state.alias_owner = lambda _, current=owner: current
+            assert "确认已失效" in submit(client, **form, choice="same")
+        owner = original
+        client.app.state.alias_owner = lambda _: owner
     page = submit(client, **form, choice="same")
     assert "本次用户确认" in page
     ref = re.search('name="ref" value="([^"]+)"', page)[1]
@@ -119,7 +135,33 @@ def test_page(env, monkeypatch, action):
     review = client.get(path).text
     assert names[1] in review
     fields_to_remove = dict(re.findall('type="hidden" name="([^"]+)" value="([^"]+)"', review))
+    owner = None
+    assert post(client, path, dict(fields_to_remove, action="remove_alias")).status_code == 422
+    assert alias_matches(first, names[1])
+    del client.app.state.alias_owner
+    assert post(client, path, dict(fields_to_remove, action="remove_alias")).status_code == 422
+    assert alias_matches(first, names[1])
+    owner = original
+    client.app.state.alias_owner = lambda _: owner
     post(client, path, dict(fields_to_remove, action="remove_alias"))
     assert not alias_matches(first, names[1])
     assert library_mentions(first, names[0])[0]
     assert second.git.head() == before[1]
+
+
+def test_owner_confirmation(network):
+    client, _ = network
+
+    def session():
+        return PageAliases({}, approved=lambda _: (), authorize=lambda *_: False, visible=lambda: {})
+
+    original = owner = session()
+    client.app.state.alias_owner = lambda _: owner
+    message = "#alpha " + NETWORK_QUESTION
+    form = fields(submit(client, message=message, effort="medium"))
+    for owner in (session(), None):
+        client.app.state.alias_owner = lambda _, current=owner: current
+        assert "确认已失效" in submit(client, **form, choice="same")
+    owner = original
+    client.app.state.alias_owner = lambda _: owner
+    assert "本次用户确认" in submit(client, **form, choice="same")

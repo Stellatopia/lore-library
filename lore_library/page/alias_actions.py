@@ -3,6 +3,7 @@
 from contextvars import ContextVar
 
 from lore_library.network.alias_saves import AliasSaves
+from lore_library.network.query_confirmation import PendingPairs
 from lore_library.page.alias_preview import CHECKBOX_NAME, alias_preview_html
 from lore_library.page.render import escape
 
@@ -77,11 +78,15 @@ def owner(request):
     return resolve(request) if resolve else None
 
 
+def bind_pending(request):
+    if getattr(request.app.state, "alias_owner", None) is not None:
+        # An unresolved session must never inherit another session's confirmation.
+        request.state.page_pending = owner(request) or PendingPairs()
+
+
 async def ask(request, values, run):
-    pending = owner(request)
-    if pending is None:
+    if not hasattr(request.state, "page_pending"):
         return await run(request, values), []
-    request.state.page_pending = pending
     offers = []
     token = _offers.set(offers)
     try:
