@@ -292,6 +292,7 @@
 "lore_library/files_confirmation.py" = ["tests/network/test_query_confirmation_2.py"]
 
 "lore_library/files_ask.py" = [
+  "tests/files/test_files_search_multi.py",
   "tests/network/test_scoped_alias_2.py",
   "tests/network/test_query_confirmation_4.py",
   "tests/network/test_query_confirmation_2.py",
