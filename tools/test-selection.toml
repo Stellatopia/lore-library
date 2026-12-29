@@ -352,6 +352,7 @@
 
 "lore_library/files_candidates.py" = ["tests/files/test_library_entity_2.py"]
 "lore_library/files_decisions.py" = [
+  "tests/network/test_scoped_alias_4.py",
   "tests/network/test_scoped_alias_2.py",
   "tests/files/test_library_entity_3.py",
   "tests/files/test_library_entity_4.py",
