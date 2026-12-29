@@ -16,7 +16,6 @@ reference points back to the library, source, version and line range it came fro
 """
 
 import hashlib
-import json
 import posixpath
 import time
 from collections.abc import Mapping
@@ -691,7 +690,9 @@ class NetworkQueryService:
             raise NetworkError("index-changed", "the approved sources changed during candidate preparation")
         return result
 
-    def materials(self, network_id, query, *, mode="mix", top_k=None, max_hops=0, evidence_chars=None):
+    def materials(
+        self, network_id, query, *, mode="mix", top_k=None, max_hops=0, evidence_chars=None, selection=None
+    ):
         """Call LightRAG and return the verified evidence of the current build."""
         max_hops = self.validate_max_hops(max_hops)
         network = network_uuid(network_id)
@@ -753,7 +754,7 @@ class NetworkQueryService:
             "rejected": [item for item in items if item["status"] == "rejected"],
         }
 
-        confirmation = network_confirmation.confirmation(
+        groups = network_confirmation.confirmation(
             self,
             build,
             question,
@@ -761,19 +762,19 @@ class NetworkQueryService:
             max_hops,
             evidence_chars,
         )
-        if confirmation:
-            found["confirmation"] = confirmation
-        if confirmation and confirmation["status"] == "pending":
-            # Do not return the network's other mappings alongside a visible pair.
+        if groups or selection is not None:
             scope = (
                 mode,
                 top_k,
                 sorted(build["selected"]),
                 [m for _, m in sorted(build["mappings"].items())],
             )
-            found["confirmation_scope"] = hashlib.sha256(
-                json.dumps(scope, sort_keys=True).encode()
-            ).hexdigest()
+            visible = self.pending.apply(selection, scope, groups)
+            if not visible:
+                raise NetworkError("invalid-selection", "确认已失效，请重新提问。")
+            found["confirmation"] = visible[-1]
+            if len(groups) == 2:
+                found["confirmations"] = visible
         return found
 
     # -- the answer -------------------------------------------------------------------------
@@ -802,11 +803,9 @@ class NetworkQueryService:
                 top_k=top_k,
                 max_hops=max_hops,
                 evidence_chars=evidence_chars,
+                selection=selection,
             )
-            confirmation = found.get("confirmation")
-            if not self.pending.apply(selection, found.get("confirmation_scope"), confirmation):
-                raise NetworkError("invalid-selection", "确认已失效，请重新提问。")
-            if confirmation:
+            if "confirmation" in found:
                 return network_confirmation.answer(self, found, started)
         except (NetworkError, LightRAGError, LibraryError) as error:
             if selection is not None:

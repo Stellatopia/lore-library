@@ -37,6 +37,24 @@ class AttributionIntent:
     facts: tuple[FactRole, ...] = ()
 
 
+def parse_attributions(question: str) -> tuple[AttributionIntent, ...]:
+    """Only two separate, explicit named comparisons can require a second choice."""
+    parts = re.split(r"[？?；;]", question.strip().rstrip("？?"))
+    if len(parts) == 2:
+        first, second = map(parse_attribution, parts)
+        if (
+            first
+            and second
+            and first.names
+            and second.names
+            and not set(first.names).intersection(second.names)
+            and all(_COMPARISON.search(part) for part in parts)
+        ):
+            return first, second
+    single = parse_attribution(question)
+    return (single,) if single else ()
+
+
 def parse_attribution(question: str) -> AttributionIntent | None:
     """Return a named comparison or two required fact roles. None means separate use."""
     # Locate the whole predicate before removing spaces: a space may be

@@ -33,7 +33,7 @@ from lore_library.knowledge.llm import HttpModel, ModelError, ModelRequest
 from lore_library.library_disk import DiskLibrary
 from lore_library.library_git import LibraryError
 from lore_library.network.query_confirmation import CHOICES, PendingPairs, valid_selection
-from lore_library.network.query_intent import parse_attribution
+from lore_library.network.query_intent import parse_attributions
 from lore_library.problems import Problem
 from lore_library.runs import new_run
 from lore_library.runtime_locks import try_acquire
@@ -1106,6 +1106,53 @@ def occurrence_reference(excerpt, hit, marker):
     )
 
 
+def group_answer(groups, draft_for):
+    """Render independent comparisons with one citation sequence and no cross-group links."""
+    lines, refs, gaps, drafts = [], [], [], {}
+    for group in groups:
+        state = group["status"]
+        if "comparison" in group:
+            lines.append(group["comparison"])
+        if state == "pending":
+            lines.append("请确认两处是否为同一对象。")
+            for number, side in enumerate(("left", "right"), len(refs) + 1):
+                if "evidence_id" in group[side]:
+                    group[side]["evidence_id"] = f"E{number}"
+            continue
+        if group.get("origin") == "query-user":
+            lines.append(CHOICES[state])
+        elif state in ("same", "different"):
+            lines.append("已有决定为同一对象。" if state == "same" else "已有决定为不同对象。")
+        elif state == "management":
+            lines.append("请到本网身份管理中确认。")
+        elif state in ("revoked", "blocked"):
+            lines.append("原决定已撤回或受限，不能合并归属。")
+        else:
+            lines.append("缺少可确认双方身份的证据。")
+        if state not in ("same", "different"):
+            gaps.append(group.get("comparison", "共同归属"))
+        if state in ("management", "revoked", "blocked"):
+            continue
+        hits = [group[side] for side in ("left", "right") if side in group]
+        for hit in hits or group.get("independent", []):
+            marker = f"E{len(refs) + 1}"
+            draft = draft_for(hit)
+            drafts[len(refs) + 1] = draft
+            excerpt = draft.excerpt
+            if "source" in hit:
+                hit["evidence_id"] = marker
+                excerpt = dict(excerpt, version=hit["source"]["version"])
+            refs.append(occurrence_reference(excerpt, hit, marker))
+            lines.append(f"\n{_neutral_markers(hit['context'])} [{marker}]")
+    status = "grounded" if refs else "insufficient_evidence"
+    if groups[-1]["status"] == "pending":
+        status = "pending_confirmation"
+    missing = "证据不足：" + "、".join(gaps) if gaps else None
+    if gaps and "comparison" not in groups[0]:
+        missing = "共同归属证据不足"
+    return status, "\n".join(lines), refs, missing, _evidence_layer(drafts)
+
+
 def _invalid_selection(run, question, started):
     response = _response(
         question,
@@ -1142,8 +1189,8 @@ def _ask_body(
     pending,
     selection,
 ) -> dict:
-    intent = parse_attribution(question)
-    heads = _library_heads(pairs) if intent else None
+    intents = parse_attributions(question)
+    heads = _library_heads(pairs) if intents else None
     retrieval = _empty_retrieval()
     materials = _Materials()
     raw_e_list: list[EDraft] = []
@@ -1220,14 +1267,20 @@ def _ask_body(
         )
         return _store(run, response, retrieval, [], skipped, [])
 
-    confirmation = attribution(intent, e_by_number, run.run_id) if intent else None
-    if confirmation or selection is not None:
-        if not confirmation or heads != _library_heads(pairs):
+    if intents or selection is not None:
+        if not intents:
             return _invalid_selection(run, question, started)
         scope = (question, articles_limit, evidence_chars, heads)
-        if not pending.apply(selection, scope, confirmation):
+        groups = [attribution(intent, e_by_number, run.run_id) for intent in intents]
+        if heads != _library_heads(pairs):
             return _invalid_selection(run, question, started)
-    if confirmation:
+        if len(intents) == 2:
+            for group, intent in zip(groups, intents, strict=True):
+                group["comparison"] = intent.main
+        groups = pending.apply(selection, scope, groups)
+        if not groups:
+            return _invalid_selection(run, question, started)
+        confirmation = groups[-1]
         state = confirmation["status"]
         status = "insufficient_evidence"
         references = []
@@ -1239,17 +1292,10 @@ def _ask_body(
             "blocked": "依据已变化或决定受限，不能合并归属。",
             "insufficient": "缺少能核实双方归属的证据。",
         }.get(state)
-        if selection is not None:
-            answer = CHOICES[state]
-            status = "grounded"
-            for side in ("left", "right"):
-                item = confirmation[side]
-                excerpt = e_by_number[int(item["evidence_id"][1:])].excerpt
-                marker = f"E{len(references) + 1}"
-                item["evidence_id"] = marker
-                excerpt = dict(excerpt, version=item["source"]["version"])
-                references.append(occurrence_reference(excerpt, item, marker))
-                answer += f"\n{_neutral_markers(item['context'])} [{marker}]"
+        if len(intents) == 2 or selection is not None:
+            status, answer, references, missing, layer = group_answer(
+                groups, lambda hit: e_by_number[int(hit["evidence_id"][1:])]
+            )
             evidence = references
         elif state == "pending":
             status = "pending_confirmation"
@@ -1266,16 +1312,16 @@ def _ask_body(
                 reference = dict(e_by_number[int(marker[1:])].excerpt, evidence_id=marker)
                 if reference not in references:
                     references.append(reference)
-        missing = answer if status == "insufficient_evidence" else None
-        if state in ("uncertain", "cancel"):
-            missing = "共同归属证据不足"
+        if len(intents) == 1 and selection is None:
+            layer = _evidence_layer(e_by_number)
+            missing = answer if status == "insufficient_evidence" else None
         response = _response(
             question,
             status,
             answer,
             references,
             [],
-            _evidence_layer(e_by_number),
+            layer,
             missing,
             None,
             None,
@@ -1286,6 +1332,8 @@ def _ask_body(
             fallback=fallback,
             index_missing=index_missing,
         )
+        if len(intents) == 2:
+            response["confirmations"] = groups
         if state != "direct":
             response["confirmation"] = confirmation
         return _store(run, response, retrieval, evidence, skipped, [])

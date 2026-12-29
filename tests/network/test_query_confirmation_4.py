@@ -16,6 +16,7 @@ from network.test_query_confirmation_3 import case as case
 
 from lore_library import files_ask
 from lore_library.files_search import SearchOutcome
+from lore_library.network import entity_decisions_store as store
 from lore_library.network import query_confirmation
 from lore_library.page import routes
 
@@ -256,3 +257,163 @@ def test_network_home_uses_same_server_reference_across_requests(env, case, monk
     assert resumed.status_code == 200 and "本次用户确认" in resumed.text
     assert "星桥" in resumed.text and "十万" in resumed.text
     assert "pair_ref" not in resumed.text and not env["model"].requests
+
+
+DUAL = "甲院与乙社是否同一机构？丙院与丁社是否同一机构？"
+LINES = ["甲院编号A7，项目甲。", "乙社编号A7，项目乙。", "丙院编号B8，收入三元。", "丁社编号B8，支出五元。"]
+
+
+@pytest.fixture(params=["files", "network"])
+def dual(request, files, case):
+    if request.param == "files":
+        lib, ask = files
+        replacement = Library("a", LINES)
+        lib.data, lib.hits, lib.mentions = replacement.data, replacement.hits, replacement.mentions
+        return lambda selection=None, question=DUAL: ask(selection, question)
+    case.data["chunks"].clear()
+    case.data["entities"].clear()
+    for key, line in zip("abcd", LINES, strict=True):
+        case.add(key, line)
+        case.data["entities"][-1]["entity_name"] = line[:2]
+    case.service.model = Mock()
+
+    def ask(selection=None, question=DUAL):
+        result = case.service.ask(NET, question, selection=selection)
+        case.service.model.complete.assert_not_called()
+        return result
+
+    return ask
+
+
+def test_two_independent_questions(dual):
+    first = dual()
+    assert first["confirmation"]["left"]["name"] == "甲院"
+    assert "丙院编号" not in str(first["confirmation"])
+    second = dual(choose(first))
+    assert second["confirmation"]["left"]["name"] == "丙院"
+    assert second["confirmation"]["right"]["name"] == "丁社"
+    assert [g["status"] for g in second["confirmations"]] == ["same", "pending"]
+    assert len(second["references"]) == 2
+    assert choose(second)["pair_ref"] != choose(first)["pair_ref"]
+    rejected(dual(choose(second), DUAL.replace("乙社", "乙院")))
+    rejected(dual(choose(first)))
+    final = dual(choose(second, "different"))
+    assert [g["status"] for g in final["confirmations"]] == ["same", "different"]
+    assert all(g["origin"] == "query-user" for g in final["confirmations"])
+    assert "pair_ref" not in str(final["confirmations"])
+    assert [r["evidence_id"] for r in final["references"]] == ["E1", "E2", "E3", "E4"]
+    assert all(line in final["answer"] for line in LINES)
+    assert final["answer"].index("[E2]") < final["answer"].index("不同对象") < final["answer"].index("[E3]")
+    rejected(dual(choose(second)))
+    assert dual()["confirmation"]["left"]["name"] == "甲院"
+
+
+@pytest.mark.parametrize("choice", ["uncertain", "cancel"])
+def test_stop_after_first_gap(dual, choice):
+    result = dual(choose(dual(), choice))
+    assert [g["status"] for g in result["confirmations"]] == [choice]
+    assert result["missing"] and "甲院" in result["missing"] and "丙院" not in result["missing"]
+    assert len(result["references"]) == 2 and "pair_ref" not in str(result)
+
+
+@pytest.mark.parametrize(
+    "suffix",
+    [
+        "丙院与丁社的项目是否相同？",
+        "丙院与丁社是否同一行业？",
+        "乙社与甲院是否同一机构？",
+        "丙院与丁社的项目分别是什么？",
+        "丙院与丁社是否同一机构？戊社与己院是否同一机构？",
+    ],
+)
+def test_only_two_independent_identity_questions(dual, suffix):
+    question = DUAL.split("？")[0] + "？" + suffix
+    result = dual(choose(dual(question=question)), question)
+    assert result["grounding_status"] == "grounded" and "pair_ref" not in str(result)
+
+
+def test_no_extra_retrieval_or_budget_for_second_group(dual, case, monkeypatch):
+    calls = []
+    prepare = case.service.mention_candidates
+
+    def capture(*args, **kwargs):
+        calls.append(kwargs)
+        return prepare(*args, **kwargs)
+
+    monkeypatch.setattr(case.service, "mention_candidates", capture)
+    first = dual()
+    second = dual(choose(first, "different"))
+    result = dual(choose(second))
+    assert [g["status"] for g in result["confirmations"]] == ["different", "same"]
+    assert len(calls) in (0, 3)
+    assert all(c == dict(expansion_budget=256, result_budget=16, evidence_chars=60000) for c in calls)
+
+
+def test_recheck_both_groups_before_second_answer(dual, case, files):
+    second = dual(choose(dual()))
+    files[0].data["raw/notes/0.md"] = b"deleted"
+    case.build["mappings"]["a", "a"]["status"] = "revoked"
+    rejected(dual(choose(second, "different")))
+
+
+def test_missing_side_does_not_trigger_a_second_question(dual, files, case):
+    files[0].hits.pop()
+    case.data["chunks"].pop()
+    result = dual(choose(dual()))
+    assert [g["status"] for g in result["confirmations"]] == ["same", "insufficient"]
+    assert "丙院" in result["missing"] and "pair_ref" not in str(result)
+    assert all(line in result["answer"] for line in LINES[:2])
+
+
+def test_second_group_already_decided(dual, files, case, monkeypatch):
+    lib = files[0]
+    lib.mentions = Library("a", LINES).mentions[2:]
+    for mention in lib.mentions:
+        mention["name"] = mention["name"][:2]
+        mention["end_column"] = 3
+    lib.decide(("human", "different"))
+
+    original = store.EntityDecisionStore.get
+
+    def get(reader, network, left, right):
+        case.row = ("different", "user", "c", "d", None, None) if left["library_id"] == "c" else None
+        return original(reader, network, left, right)
+
+    monkeypatch.setattr(store.EntityDecisionStore, "get", get)
+    result = dual(choose(dual()))
+    assert [g["status"] for g in result["confirmations"]] == ["same", "different"]
+    assert len(result["references"]) == 4 and "pair_ref" not in str(result)
+
+
+def test_changed_decision_after_first_choice(dual, files, case):
+    second = dual(choose(dual()))
+    for mention in files[0].mentions[:2]:
+        mention["name"] = mention["name"][:2]
+        mention["end_column"] = 3
+    files[0].decide(("human", "different"))
+    case.row = ("different", "user", "a", "b", None, None)
+    rejected(dual(choose(second)))
+
+
+def test_group_order_follows_question_not_retrieval(dual, files, case):
+    files[0].hits.reverse()
+    case.data["chunks"].reverse()
+    second = dual(choose(dual()))
+    if "evidence_id" in second["confirmation"]["left"]:
+        assert second["confirmation"]["left"]["evidence_id"] == "E3"
+        assert second["confirmation"]["right"]["evidence_id"] == "E4"
+    final = dual(choose(second, "different"))
+    assert [r["text"].removeprefix("前文：").removesuffix("后文。") for r in final["references"]] == LINES
+    for group, start in zip(final["confirmations"], (1, 3), strict=True):
+        if "evidence_id" in group["left"]:
+            assert group["left"]["evidence_id"] == f"E{start}"
+            assert group["right"]["evidence_id"] == f"E{start + 1}"
+
+
+@pytest.mark.parametrize("choice", ["uncertain", "cancel"])
+def test_second_gap_preserves_first_choice(dual, choice):
+    second = dual(choose(dual()))
+    result = dual(choose(second, choice))
+    assert [g["status"] for g in result["confirmations"]] == ["same", choice]
+    assert "丙院" in result["missing"] and "甲院" not in result["missing"]
+    assert len(result["references"]) == 4 and "pair_ref" not in str(result)

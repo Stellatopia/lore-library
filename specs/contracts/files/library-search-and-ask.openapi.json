@@ -866,9 +866,15 @@
           "question": {
             "type": "string"
           },
+          "confirmations": {
+            "type": "array", "minItems": 1, "maxItems": 2,
+            "description": "Visible comparisons in question order. Only the current pending group carries a pair_ref. Repeat the original question and scope with that reference to continue.",
+            "items": {"$ref": "#/components/schemas/Answer/properties/confirmation"}
+          },
           "confirmation": {
             "type": "object",
             "properties": {
+              "comparison": {"type": "string"},
               "status": {"enum": ["pending", "same", "different", "revoked", "blocked", "insufficient", "uncertain", "cancel"]},
               "origin": {"enum": ["human", "compile", "query-user"]},
               "pair_ref": {"type": "string", "description": "The sole pending pair in this ask run. Grants no authority to connect sources."},

@@ -10,8 +10,8 @@ from lore_library import files_ask
 from lore_library.files_mentions import SourceRef
 from lore_library.library_disk import LibraryError
 from lore_library.network import entity_decisions_store as store
-from lore_library.network.query_confirmation import CHOICES, plan_confirmation, plan_prepared, position
-from lore_library.network.query_intent import AttributionIntent, parse_attribution
+from lore_library.network.query_confirmation import plan_confirmation, plan_prepared, position
+from lore_library.network.query_intent import AttributionIntent, parse_attributions
 from lore_library.network.rebuild import NetworkIndexService, network_uuid
 from lore_library.network.service import NetworkError
 
@@ -188,9 +188,9 @@ def _select(hits, left, right, decisions, rows, originals):
 
 
 def confirmation(service, build, question, found, max_hops, budget):
-    intent = parse_attribution(question)
-    if intent is None:
-        return None
+    intents = parse_attributions(question)
+    if not intents:
+        return []
     if budget is None:
         budget = files_ask.ask_settings()[1]
     network = found["network_id"]
@@ -205,25 +205,33 @@ def confirmation(service, build, question, found, max_hops, budget):
         if m["network_id"] == network and m["library_id"] in build["selected"] and m["status"] == "approved"
     }
     hits = plan_prepared(prepared, allowed=allowed, required=None, decisions={}).independent
-    left, right = _evidence_groups(intent, hits)
-    if prepared["truncated"] or not left or not right:
-        result = dict(status="insufficient")
-    else:
-        try:
-            result = _resolve(service, network, hits, left, right, named=bool(intent.names))
-        except (psycopg.Error, LibraryError, OSError) as exc:
-            raise NetworkError("index-paused", "identity decisions unavailable") from exc
+    groups = []
+    for intent in intents:
+        left, right = _evidence_groups(intent, hits)
+        if prepared["truncated"] or not left or not right:
+            result = dict(status="insufficient")
+        else:
+            try:
+                result = _resolve(service, network, hits, left, right, named=bool(intent.names))
+            except (psycopg.Error, LibraryError, OSError) as exc:
+                raise NetworkError("index-paused", "identity decisions unavailable") from exc
+        if len(intents) == 2:
+            result["comparison"] = intent.main
+        groups.append(result)
     if service._build(network) != build:
         raise NetworkError("index-changed", "network changed during confirmation")
-    return dict(
-        result,
-        network_id=network,
-        build_id=build["build_id"],
-        generation=build["generation"],
-        question=question,
-        max_hops=max_hops,
-        evidence_chars=budget,
-    )
+    return [
+        dict(
+            result,
+            network_id=network,
+            build_id=build["build_id"],
+            generation=build["generation"],
+            question=question,
+            max_hops=max_hops,
+            evidence_chars=budget,
+        )
+        for result in groups
+    ]
 
 
 def _draft(found, hit):
@@ -244,23 +252,37 @@ def _draft(found, hit):
 def answer(service, found, started):
     result = found["confirmation"]
     state = result["status"]
-    resumed = result.get("origin") == "query-user"
-    text = (
-        CHOICES[state]
-        if resumed
-        else {
-            "pending": "两处原文有共同线索。请确认是否为同一对象，再合并归属。",
-            "management": "请到本网身份管理中确认，不能用本次选择覆盖。",
-            "same": "本网已确认两处为同一对象。事实之间的关系仍需原文支持。",
-            "different": "本网已确认是不同对象，请分开查看两处原文。",
-            "direct": "以下原文可独立引用。",
-            "insufficient": "缺少能核实双方归属的证据。",
-        }[state]
-    )
+    if "confirmations" in found or result.get("origin") == "query-user":
+        groups = found.get("confirmations", [result])
+        status, text, refs, missing, layer = files_ask.group_answer(groups, lambda hit: _draft(found, hit))
+        response = service._response(
+            result["network_id"],
+            result["question"],
+            status,
+            text,
+            refs,
+            [],
+            started,
+            found=found,
+            missing=missing,
+            layer=layer,
+        )
+        response.update(confirmation=result, evidence=refs, items=[], rejected=[])
+        if "confirmations" in found:
+            response["confirmations"] = groups
+        return response
+    text = {
+        "pending": "两处原文有共同线索。请确认是否为同一对象，再合并归属。",
+        "management": "请到本网身份管理中确认，不能用本次选择覆盖。",
+        "same": "本网已确认两处为同一对象。事实之间的关系仍需原文支持。",
+        "different": "本网已确认是不同对象，请分开查看两处原文。",
+        "direct": "以下原文可独立引用。",
+        "insufficient": "缺少能核实双方归属的证据。",
+    }[state]
     status = "pending_confirmation" if state == "pending" else "insufficient_evidence"
     refs = []
     drafts = {}
-    if resumed or state in ("same", "different", "direct"):
+    if state in ("same", "different", "direct"):
         status = "grounded"
         for side in ("left", "right"):
             if side not in result:
@@ -282,9 +304,6 @@ def answer(service, found, started):
         started,
         found=found,
         layer=files_ask._evidence_layer(drafts),
-        missing="共同归属证据不足" if state in ("uncertain", "cancel") else None,
     )
     response.update(confirmation=result, evidence=refs)
-    if resumed:
-        response.update(items=[], rejected=[])
     return response

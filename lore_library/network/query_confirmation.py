@@ -41,29 +41,42 @@ class PendingPairs:
         self._lock = Lock()
         self._pending = {}
 
-    def apply(self, selection, scope, current):
-        """Consume a matching reference once, after the caller has rechecked all evidence."""
-        if not current or current["status"] != "pending":
-            return selection is None
-        details = {key: value for key, value in current.items() if key != "pair_ref"}
+    def apply(self, selection, scope, groups):
+        """Return visible groups, or None on rejection. Never expose an unused pair reference."""
+        pending = [i for i, group in enumerate(groups) if group["status"] == "pending"]
+        if not pending:
+            return groups if selection is None else None
+        details = [{k: v for k, v in group.items() if k != "pair_ref"} for group in groups]
         snapshot = json.dumps([scope, details], sort_keys=True, allow_nan=False)
         fingerprint = sha256(snapshot.encode()).digest()
         with self._lock:
             now = time.monotonic()
-            if selection is None:
+            if selection is not None:
+                if not valid_selection(selection):
+                    return None
+                ref = selection["pair_ref"]
+                saved = self._pending.get(ref)
+                if saved is None or now - saved[0] >= self.lifetime_seconds or saved[1] != fingerprint:
+                    return None
+                del self._pending[ref]
+                if saved[2] is not None:
+                    self._decide(groups[pending.pop(0)], saved[2])
+                self._decide(groups[pending.pop(0)], selection["choice"])
+                if selection["choice"] in ("uncertain", "cancel"):
+                    return [g for g in groups if g["status"] != "pending"]
+            if pending:
                 if len(self._pending) >= self.limit:
                     del self._pending[next(iter(self._pending))]
-                self._pending[current["pair_ref"]] = (now, fingerprint)
-                return True
-            if not valid_selection(selection):
-                return False
-            saved = self._pending.get(selection["pair_ref"])
-            if saved is None or now - saved[0] >= self.lifetime_seconds or saved[1] != fingerprint:
-                return False
-            del self._pending[selection["pair_ref"]]
+                ref = groups[pending[0]]["pair_ref"]
+                prior = selection["choice"] if selection is not None else None
+                self._pending[ref] = (now, fingerprint, prior)
+                return groups[: pending[0] + 1]
+        return groups
+
+    @staticmethod
+    def _decide(current, choice):
         current.pop("pair_ref")
-        current.update(status=selection["choice"], origin="query-user")
-        return True
+        current.update(status=choice, origin="query-user")
 
 
 type Position = tuple[SourceRef, int, int, int]
