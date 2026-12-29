@@ -387,6 +387,8 @@
   "tests/files/test_pages_sources.py",
   "tests/files/test_pages_versions.py",
   "tests/files/test_startup.py",
+  "tests/network/test_home.py",
+  "tests/network/test_network_pages.py",
 ]
 
 # -- browser scenario -------------------------------------------------------------
@@ -500,6 +502,30 @@
   "tests/test_knowledge_contract.py",
   "tests/test_pipeline_conformance.py",
   "tests/test_run_traces.py",
+]
+
+# -- knowledge network (phase 2) ------------------------------------------------------
+
+"lore_library/network/" = [
+  "tests/network/test_membership.py",
+  "tests/network/test_admission.py",
+  "tests/network/test_rebuild.py",
+  "tests/network/test_query.py",
+  "tests/network/test_network_pages.py",
+  "tests/network/test_home.py",
+  "tests/network/test_lightrag_probe.py",
+]
+
+"lore_library/network_migrate.py" = [
+  "tests/network/test_membership.py",
+]
+
+"lore_library/network_migrations/" = [
+  "tests/network/test_membership.py",
+]
+
+"e2e/test_network.py" = [
+  "tests/network/test_home.py",
 ]
 
 # -- specifications, CI and this selection tool itself ----------------------------

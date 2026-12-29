@@ -8,6 +8,7 @@ shown. Nothing here writes a library file.
 """
 
 import json
+import os
 import posixpath
 import re
 import time
@@ -17,6 +18,7 @@ from tempfile import SpooledTemporaryFile
 from typing import cast
 from urllib.parse import urlencode, urlsplit
 
+import psycopg
 from fastapi import APIRouter, Request
 from fastapi.responses import HTMLResponse, RedirectResponse, Response
 from fastapi.routing import APIRoute
@@ -40,7 +42,7 @@ from lore_library.files_api import (
     update_library_at,
     upload_byte_limit,
 )
-from lore_library.files_ask import ask_route
+from lore_library.files_ask import ask_libraries_route, ask_route
 from lore_library.files_compile import (
     CompileScope,
     compile_library,
@@ -66,7 +68,12 @@ from lore_library.files_versions import (
 from lore_library.frontmatter import FrontmatterError
 from lore_library.library_disk import ARTICLE_CATEGORIES, RAW_TYPES, valid_name
 from lore_library.library_git import LibraryError
-from lore_library.page import render, views
+from lore_library.network import graph as network_graph
+from lore_library.network.lightrag import LightRAGError
+from lore_library.network.page_runtime import NetworkRuntime
+from lore_library.network.query import NetworkQueryService
+from lore_library.network.service import NetworkError
+from lore_library.page import home_scope, render, views
 from lore_library.problems import Problem
 from lore_library.source_view import SourceFileError, make_raw_source
 
@@ -116,6 +123,26 @@ def html(content, status=200):
 def problem_response(error):
     detail = error.detail
     return html(views.error_page(error.status, error.kind, detail), error.status)
+
+
+NETWORK_STATUS = {
+    "invalid-input": 422,
+    "network-not-found": 404,
+    "mapping-not-found": 404,
+    "library-not-selected": 409,
+    "version-changed": 409,
+    "source-changed": 409,
+    "source-moved": 409,
+    "source-not-current": 409,
+    "library-unavailable": 503,
+    "index-paused": 409,
+    "index-untrusted": 502,
+}
+
+
+def network_problem_response(error):
+    status = NETWORK_STATUS.get(error.reason, 409)
+    return html(views.error_page(status, error.reason, str(error)), status)
 
 
 def same_origin(request):
@@ -326,6 +353,10 @@ class PageRoute(APIRoute):
                 response = problem_response(error)
             except LibraryError as error:
                 response = problem_response(problem_for(error))
+            except NetworkError as error:
+                response = network_problem_response(error)
+            except LightRAGError as error:
+                response = html(views.error_page(502, "lightrag-unavailable", str(error)), 502)
             return secure(response)
 
         return handle
@@ -465,8 +496,9 @@ def raw_source_of(snapshot, path):
 
 
 @pages.get("/")
-def root():
-    return RedirectResponse("/page/libraries", status_code=307)
+def root(request: Request):
+    query = urlencode(list(request.query_params.multi_items()))
+    return RedirectResponse("/page/libraries" + (f"?{query}" if query else ""), status_code=307)
 
 
 def libraries_page_data(hub, open_libraries):
@@ -503,13 +535,176 @@ def libraries_page_data(hub, open_libraries):
     return items, warnings, archived, archived_warnings
 
 
-@pages.get("/page/libraries")
-async def libraries(request: Request):
+def home_scope_records(hub, runtime):
+    """The active libraries and the knowledge networks the home dialog can select."""
+    try:
+        records, _warnings = hub.libraries("active")
+    except LibraryError:
+        records = []
+    libraries = [
+        {"id": record["id"], "name": record["name"], "title": record.get("title") or record["name"]}
+        for record in records
+    ]
+    networks = []
+    if runtime is not None:
+        try:
+            networks = [
+                {"id": network["id"], "name": network["name"]} for network in runtime.service.list_networks()
+            ]
+        except (NetworkError, psycopg.Error):
+            networks = []
+    return libraries, networks
+
+
+async def render_home(request: Request, *, message=None, exchange=None, chooser=None, **extra):
     state = request.app.state
     items, warnings, archived, archived_warnings = await run_in_threadpool(
         libraries_page_data, state.hub, state.libraries
     )
-    return html(views.libraries_page(items, warnings, archived=archived, archived_warnings=archived_warnings))
+    return html(
+        views.libraries_page(
+            items,
+            warnings,
+            archived=archived,
+            archived_warnings=archived_warnings,
+            message=message,
+            exchange=exchange,
+            chooser=chooser,
+            **extra,
+        )
+    )
+
+
+@pages.get("/page/libraries")
+async def libraries(request: Request):
+    network = None
+    network_id = request.query_params.get("network")
+    if network_id:
+        runtime = await run_in_threadpool(network_runtime, request)
+        if runtime is not None:
+            try:
+                network = await run_in_threadpool(runtime.service.get_network, network_id)
+            except (NetworkError, psycopg.Error):
+                network = None
+    return await render_home(
+        request,
+        preselected_network=network,
+        pending_query=request.query_params.get("query") or "",
+    )
+
+
+def _home_question(raw):
+    question = (raw or "").strip()
+    if not 1 <= len(question) <= 2000 or "\0" in question:
+        raise Problem("invalid-input", detail="问题需要 1 到 2000 个字符")
+    try:
+        question.encode("utf-8")
+    except UnicodeError:
+        raise Problem("invalid-input", detail="问题不是有效的文字") from None
+    return question
+
+
+def _scope_refusal(error):
+    return html(views.error_page(422, error.kind, error.detail), 422)
+
+
+def _scope_violation(body, allowed):
+    """Why the answer is outside the selected scope, or ``None`` when every entry is inside it.
+
+    Fails closed: a missing or malformed body, entry or ``library_id`` is a violation too.
+    """
+    if not isinstance(body, dict):
+        return "回答格式不对"
+    for key in ("references", "articles", "evidence"):
+        entries = body.get(key)
+        if entries is None:
+            continue
+        if not isinstance(entries, list):
+            return f"{key} 格式不对"
+        for entry in entries:
+            if not isinstance(entry, dict):
+                return f"{key} 条目格式不对"
+            library_id = entry.get("library_id")
+            if not isinstance(library_id, str) or library_id not in allowed:
+                return f"{key} 条目缺少所选范围的库编号" if not isinstance(library_id, str) else library_id
+    return None
+
+
+@pages.post("/page/ask")
+async def home_ask_page(request: Request):
+    """The home dialog (issue #360): resolve @library, #network or a natural-language name, ask
+    that scope and render the exchange. An unclear scope only offers choices; nothing is searched
+    until the scope is one or two libraries or one network."""
+    form = await form_text(request)
+    state = request.app.state
+    runtime = await run_in_threadpool(network_runtime, request)
+    libraries, networks = await run_in_threadpool(home_scope_records, state.hub, runtime)
+    if "scope" in form:
+        question = _home_question(form.get("question") or "")
+        try:
+            selected = home_scope.resolve_choice(form.get("scope") or "", libraries, networks)
+        except home_scope.ScopeError as error:
+            return _scope_refusal(error)
+        message = ""
+    else:
+        message = form.get("message") or ""
+        if not message.strip():
+            raise Problem("invalid-input", detail="请输入问题")
+        try:
+            outcome = home_scope.parse_message(message, libraries, networks)
+        except home_scope.ScopeError as error:
+            return _scope_refusal(error)
+        question = _home_question(outcome.question)
+        if outcome.selected is None:
+            chooser = {
+                "message": outcome.message,
+                "candidates": outcome.candidates,
+                "question": question,
+            }
+            return await render_home(request, message=message, chooser=chooser)
+        selected = outcome.selected
+    if selected.kind == "libraries":
+        if not 1 <= len(selected.ids) <= 2 or len(set(selected.ids)) != len(selected.ids):
+            return _scope_refusal(
+                home_scope.ScopeError("scope-too-many-libraries", "一次只能查一个或两个不同的个人库。")
+            )
+        values = {"question": question, "library_ids": list(selected.ids)}
+        body = await ask_libraries_route(request, values)
+        allowed = set(selected.ids)
+        titles = {item["id"]: item["title"] or item["name"] for item in libraries}
+        scope_label = "个人库 " + "、".join(selected.labels)
+    else:
+        network_id = selected.ids[0]
+        if runtime is None:
+            return network_unavailable()
+        if runtime.index is None:
+            return html(
+                views.error_page(
+                    503,
+                    "lightrag-unconfigured",
+                    runtime.lightrag_error or "LightRAG 未配置",
+                ),
+                503,
+            )
+        selected_records = await run_in_threadpool(runtime.service.list_libraries, network_id)
+        allowed = {item["library_id"] for item in selected_records}
+        query = NetworkQueryService(
+            runtime.service.conninfo,
+            state.libraries,
+            runtime.index.lightrag,
+            model=state.model,
+        )
+        body = await run_in_threadpool(query.ask, network_id, question)
+        titles = await run_in_threadpool(library_labels, state.hub, allowed)
+        scope_label = "知识网 " + selected.labels[0]
+    leaked = _scope_violation(body, allowed)
+    if leaked is not None:
+        return html(
+            views.error_page(502, "cross-scope-result", f"回答包含所选范围之外的库：{leaked}"),
+            502,
+        )
+    exchange = {"scope_label": scope_label, "question": question, "body": body, "titles": titles}
+    return await render_home(request, message="", exchange=exchange)
 
 
 @pages.get("/page/libraries/adopt")
@@ -1371,6 +1566,310 @@ async def revision_view(
     if not back:
         back = f"/page/libraries/{library_id}/history?{urlencode({'path': path})}"
     return html(views.revision_page(library_id, path, back, answer, sidebar))
+
+
+# -- knowledge networks (issue #359) ------------------------------------------------------
+
+NETWORK_DATABASE_VARIABLE = "LORE_LIBRARY_NETWORK_DATABASE_URL"
+
+
+def network_runtime(request):
+    """The network services of this app: the one a test put on the state, else the environment's."""
+    state = request.app.state
+    runtime = getattr(state, "network", None)
+    if runtime is not None:
+        return runtime
+    conninfo = os.environ.get(NETWORK_DATABASE_VARIABLE, "").strip()
+    if not conninfo:
+        return None
+    from lore_library.network.lightrag import LightRAGClient
+    from lore_library.network.rebuild import NetworkIndexService
+    from lore_library.network.service import NetworkService
+
+    service = NetworkService(conninfo, state.libraries)
+    index = None
+    error = None
+    try:
+        client = LightRAGClient.from_env()
+    except LightRAGError as failure:
+        error = str(failure)
+    else:
+        index = NetworkIndexService(conninfo, state.libraries, client)
+    runtime = NetworkRuntime(service, index, error)
+    state.network = runtime
+    return runtime
+
+
+def network_unavailable():
+    return html(
+        views.error_page(
+            503,
+            "network-unavailable",
+            f"知识网未配置：需要设置 {NETWORK_DATABASE_VARIABLE}",
+        ),
+        503,
+    )
+
+
+def library_labels(hub, library_ids=()):
+    """The display title of each registered library, by id, with the ids given as a fallback."""
+    labels = {}
+    try:
+        records, _warnings = hub.libraries("all")
+    except LibraryError:
+        records = []
+    for record in records:
+        labels[record["id"]] = record.get("title") or record.get("name") or record["id"]
+    for library_id in library_ids:
+        labels.setdefault(library_id, library_id)
+    return labels
+
+
+def network_page_data(runtime, hub, network_id):
+    network = runtime.service.get_network(network_id)
+    selected_records = runtime.service.list_libraries(network_id)
+    pending = runtime.service.list_pending(network_id)
+    mappings = runtime.service.list_mappings(network_id)
+    empty_status = {
+        "network_id": network_id,
+        "state": "paused",
+        "generation": None,
+        "latest_build": None,
+        "documents": [],
+    }
+    status = runtime.index.status(network_id) if runtime.index is not None else empty_status
+    labels = library_labels(hub, [item["library_id"] for item in selected_records])
+    approved_counts, pending_counts = {}, {}
+    for mapping in mappings:
+        counts = approved_counts if mapping["status"] == "approved" else pending_counts
+        counts[mapping["library_id"]] = counts.get(mapping["library_id"], 0) + 1
+    selected = [
+        {
+            "library_id": item["library_id"],
+            "label": labels.get(item["library_id"], item["library_id"]),
+            "approved": approved_counts.get(item["library_id"], 0),
+            "pending": pending_counts.get(item["library_id"], 0),
+        }
+        for item in selected_records
+    ]
+    active, _warnings = hub.libraries("active")
+    selected_ids = {item["library_id"] for item in selected_records}
+    choices = [
+        {"id": record["id"], "title": record.get("title") or record["name"], "name": record["name"]}
+        for record in active
+        if record["id"] not in selected_ids
+    ]
+    return {
+        "network": network,
+        "labels": labels,
+        "selected": selected,
+        "choices": choices,
+        "pending": pending,
+        "status": status,
+    }
+
+
+def network_graph_data(runtime, hub, network_id):
+    network = runtime.service.get_network(network_id)
+    labels = library_labels(hub, [item["library_id"] for item in runtime.service.list_libraries(network_id)])
+    if runtime.index is None:
+        status = {
+            "network_id": network_id,
+            "state": "paused",
+            "generation": None,
+            "latest_build": None,
+            "documents": [],
+        }
+        detail = runtime.lightrag_error or "LightRAG 未配置"
+        return {
+            "network": network,
+            "status": status,
+            "state": "failed",
+            "why": "lightrag",
+            "detail": detail,
+            "labels": labels,
+            "index_error": detail,
+        }
+    status = runtime.index.status(network_id)
+    build = status["latest_build"]
+    if build is None:
+        return {
+            "network": network,
+            "status": status,
+            "state": "empty",
+            "why": "not-built",
+            "labels": labels,
+        }
+    if build["status"] == "running":
+        return {
+            "network": network,
+            "status": status,
+            "state": "running",
+            "why": "build",
+            "labels": labels,
+        }
+    if build["status"] != "succeeded" or status["state"] != "ready":
+        return {
+            "network": network,
+            "status": status,
+            "state": "failed",
+            "why": "build",
+            "labels": labels,
+        }
+    try:
+        payload = runtime.index.lightrag.graph_data()
+    except LightRAGError as error:
+        return {
+            "network": network,
+            "status": status,
+            "state": "failed",
+            "why": "lightrag",
+            "detail": str(error),
+            "labels": labels,
+        }
+    mappings = runtime.service.list_mappings(network_id, status="approved")
+    graph = network_graph.assemble_graph(status["documents"], mappings, payload)
+    if not graph["nodes"]:
+        return {
+            "network": network,
+            "status": status,
+            "state": "empty",
+            "why": "graph",
+            "labels": labels,
+        }
+    return {
+        "network": network,
+        "status": status,
+        "state": "ready",
+        "why": None,
+        "labels": labels,
+        "graph": graph,
+    }
+
+
+def _page_number(raw, default):
+    if raw is None or raw == "":
+        return default
+    if not (raw.isascii() and raw.isdigit()):
+        raise Problem("invalid-input")
+    number = int(raw)
+    if not 1 <= number <= network_graph.MOST_PAGE:
+        raise Problem("invalid-input")
+    return number
+
+
+@pages.get("/page/networks")
+async def networks_page(request: Request):
+    runtime = await run_in_threadpool(network_runtime, request)
+    if runtime is None:
+        return network_unavailable()
+    networks = await run_in_threadpool(runtime.service.list_networks)
+    return html(views.networks_page(networks))
+
+
+@pages.post("/page/networks")
+async def create_network_page(request: Request):
+    runtime = await run_in_threadpool(network_runtime, request)
+    if runtime is None:
+        return network_unavailable()
+    form = await form_text(request)
+    network = await run_in_threadpool(runtime.service.create_network, form.get("name") or "")
+    return RedirectResponse(f"/page/networks/{network['id']}", status_code=303)
+
+
+@pages.get("/page/networks/{network_id}")
+async def network_management_page(request: Request, network_id: str):
+    runtime = await run_in_threadpool(network_runtime, request)
+    if runtime is None:
+        return network_unavailable()
+    data = await run_in_threadpool(network_page_data, runtime, request.app.state.hub, network_id)
+    return html(
+        views.network_page(
+            data["network"],
+            data["labels"],
+            data["selected"],
+            data["choices"],
+            data["pending"],
+            data["status"],
+            index_error=runtime.lightrag_error if runtime.index is None else None,
+        )
+    )
+
+
+@pages.post("/page/networks/{network_id}/libraries")
+async def network_select_library_page(request: Request, network_id: str):
+    runtime = await run_in_threadpool(network_runtime, request)
+    if runtime is None:
+        return network_unavailable()
+    form = await form_text(request)
+    await run_in_threadpool(runtime.service.select_library, network_id, form.get("library_id") or "")
+    return RedirectResponse(f"/page/networks/{network_id}", status_code=303)
+
+
+@pages.post("/page/networks/{network_id}/refresh")
+async def network_refresh_page(request: Request, network_id: str):
+    runtime = await run_in_threadpool(network_runtime, request)
+    if runtime is None:
+        return network_unavailable()
+    await run_in_threadpool(runtime.service.refresh, network_id)
+    return RedirectResponse(f"/page/networks/{network_id}", status_code=303)
+
+
+@pages.post("/page/networks/{network_id}/approve")
+async def network_approve_page(request: Request, network_id: str):
+    runtime = await run_in_threadpool(network_runtime, request)
+    if runtime is None:
+        return network_unavailable()
+    form = await form_text(request)
+    raw_version = (form.get("version") or "").strip()
+    if not raw_version.isdigit():
+        raise Problem("invalid-input")
+    await run_in_threadpool(
+        runtime.service.approve,
+        network_id,
+        form.get("library_id") or "",
+        form.get("source_id") or "",
+        int(raw_version),
+    )
+    return RedirectResponse(f"/page/networks/{network_id}", status_code=303)
+
+
+@pages.post("/page/networks/{network_id}/rebuild")
+async def network_rebuild_page(request: Request, network_id: str):
+    runtime = await run_in_threadpool(network_runtime, request)
+    if runtime is None:
+        return network_unavailable()
+    if runtime.index is None:
+        return html(
+            views.error_page(
+                503,
+                "lightrag-unconfigured",
+                runtime.lightrag_error or "LightRAG 未配置",
+            ),
+            503,
+        )
+    await run_in_threadpool(runtime.index.rebuild, network_id)
+    return RedirectResponse(f"/page/networks/{network_id}", status_code=303)
+
+
+@pages.get("/page/networks/{network_id}/graph")
+async def network_graph_page(request: Request, network_id: str):
+    runtime = await run_in_threadpool(network_runtime, request)
+    if runtime is None:
+        return network_unavailable()
+    params = request.query_params
+    node_limit = _page_number(params.get("nodes"), network_graph.NODE_PAGE)
+    neighbor_limit = _page_number(params.get("neighbors"), network_graph.NEIGHBOR_PAGE)
+    expanded = params.get("node") or None
+    data = await run_in_threadpool(network_graph_data, runtime, request.app.state.hub, network_id)
+    return html(
+        views.network_graph_page(
+            data,
+            node_limit=node_limit,
+            expanded=expanded,
+            neighbor_limit=neighbor_limit,
+        )
+    )
 
 
 @pages.get("/page/static/{name}")
