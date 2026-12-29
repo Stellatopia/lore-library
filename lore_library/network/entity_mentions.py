@@ -93,10 +93,12 @@ def library_mentions(name, mappings, raw, articles, revision, day):
     """Keep raw hits even when there is no verified relation or its role cannot be located."""
     lines = {path: split_lines(body) for path, body in raw.items()}
     refs = {path: _reference(mapping) for path, mapping in mappings.items()}
-    pattern = _pattern(name)
+    # A build can enumerate verified roles without a caller-supplied search term.
+    pattern = _pattern(name) if name is not None else None
     hits = [
         _mention(refs[path], number, line, match)
         for path, body in lines.items()
+        if pattern is not None
         for number, line in enumerate(body, 1)
         for match in _matches(pattern, line)
     ]
@@ -107,7 +109,10 @@ def library_mentions(name, mappings, raw, articles, revision, day):
             continue
         citations = {c.key: c for c in article.citations}
         for position, row in enumerate(relations_of(fields)):
-            if name.casefold() not in (row.get("subject", "").casefold(), row.get("object", "").casefold()):
+            if name is not None and name.casefold() not in (
+                row.get("subject", "").casefold(),
+                row.get("object", "").casefold(),
+            ):
                 continue
             _, errors, _ = check_relations([row], citations, set())
             if errors:

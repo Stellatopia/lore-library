@@ -109,13 +109,15 @@ def _sources(documents):
     ]
 
 
-def assemble_graph(documents, mappings, payload):
+def assemble_graph(documents, mappings, payload, *, bindings=None):
     """The displayable nodes, edges and adjacency of one LightRAG graph response.
 
     ``documents`` are the documents of the current build (``NetworkIndexService.status``),
     ``mappings`` the approved source mappings and ``payload`` what ``LightRAGClient.graph_data``
     returned. Only items with a current, approved provenance survive.
     """
+    from lore_library.network.bound_index import resolve
+
     by_file_source, by_document_id = _current_documents(documents)
 
     def provenance(properties):
@@ -142,6 +144,12 @@ def assemble_graph(documents, mappings, payload):
             "description": _display_text(properties.get("description")),
             "sources": _sources(sources),
         }
+        if bindings is not None:
+            info = resolve(bindings, [d["file_source"] for d in sources], properties, raw["id"])
+            if not info:
+                continue
+            node["binding"] = info
+            node["name"] = " / ".join(dict.fromkeys(m["alias"] for m in info["evidence"][0]["mentions"]))
         nodes.append(node)
     nodes.sort(key=lambda node: (node["name"].lower(), node["id"]))
     names = {node["id"]: node["name"] for node in nodes}
@@ -155,8 +163,13 @@ def assemble_graph(documents, mappings, payload):
         documents = provenance(properties)
         if not documents:
             continue
+        if bindings is not None:
+            info = resolve(bindings, [d["file_source"] for d in documents], properties, source, target)
+            if not info:
+                continue
         edges.append(
             {
+                **({"binding": info} if bindings is not None else {}),
                 "source": source,
                 "target": target,
                 "description": _display_text(properties.get("description")),
