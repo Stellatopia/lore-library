@@ -11,9 +11,12 @@ _LINK = r"(?:属于|归(?:属于?|[给于到为])?|是|为)"
 # to decide identity. Its end also bounds the request, regardless of how
 # the user introduces a subsequent instruction about the form of the answer.
 _COMPARISON = re.compile(
+    # The requested operation bounds the subjects. A modal can use
+    # either a yes/no form or a repeated verb around 不.
+    r"(?:(?:[能是可]否|([能是可])\s*不\s*\1(?:以)?)\s*)?合并\s*归属(?:\s*[吗么])?|"
     rf"(?:{_SAME}|相同|不同(?:的?{_TARGET})?)\s*[吗么]|"
     rf"(?:(?:是否|是不是|能否)(?:\s*{_LINK})?|{_LINK})\s*"
-    rf"(?:{_SAME}|(?:相同|不同)(?:(?:\s*的)?\s*{_TARGET}|(?=[\W吗么或]|(?:并)?请|$)))"
+    rf"(?:{_SAME}|(?:相同|不同)(?:(?:\s*的)?\s*{_TARGET}|(?=[\W吗么或]|(?:并)?请|分别|各自|分列|$)))"
 )
 _NAMES = re.compile(r"(?:请问)?([\w·-]{2,40}?)[与和跟、，,]([\w·-]{2,40})")
 
@@ -42,6 +45,16 @@ def parse_attribution(question: str) -> AttributionIntent | None:
     if comparison:
         subjects = re.sub(r"\s+", "", question[: comparison.start()]).rstrip("，,。；;")
         predicate = re.sub(r"\s+", "", comparison[0])
+        if predicate.startswith("合并归属"):
+            # The comparison already consumes A不A questions. For a bare
+            # operation, inspect only the instruction after the last fact,
+            # keeping negation inside a named owner out of the decision.
+            fields = "|".join(field for pair in _FACTS for field in pair)
+            instruction = re.split(fields, subjects)[-1]
+            if re.search("不|别|禁止|无需", instruction):
+                return None
+            if re.search("分别|各自|分列", subjects):
+                return None
         # Comparing an attribute does not ask to link its owners.
         if re.search(r"(?:相同|不同)[吗么]?$", predicate) and any(
             re.search(rf"(?:{field})$", subjects) for pair in _FACTS for field in pair
@@ -52,9 +65,7 @@ def parse_attribution(question: str) -> AttributionIntent | None:
         text = re.sub(r"\s+", "", question)
         if re.search("分别|各自|分列|不要合并", text):
             return None
-        if not re.search(
-            rf"{_SAME}|合并归属|归给|归于|归属|归到|总计|合计|汇总|收支|该机构|这家|其项目", text
-        ):
+        if not re.search(rf"{_SAME}|归给|归于|归属|归到|总计|合计|汇总|收支|该机构|这家|其项目", text):
             return None
         main = subjects = text
 
