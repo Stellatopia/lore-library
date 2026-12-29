@@ -28,8 +28,7 @@ from lore_library.files_ask import ADraft, EDraft
 from lore_library.frontmatter import FrontmatterError
 from lore_library.knowledge.llm import HttpModel, ModelError, ModelRequest
 from lore_library.library_disk import LibraryError
-from lore_library.network.bound_index import current as current_bindings
-from lore_library.network.bound_index import entry_binding
+from lore_library.network.bound_index import current_materials, entry_binding
 from lore_library.network.lightrag import LightRAGError
 from lore_library.network.rebuild import (
     CHUNK_SEPARATOR,
@@ -500,7 +499,9 @@ class NetworkQueryService:
         data = response["data"]
 
         service = NetworkIndexService(self.conninfo, self.libraries, self.lightrag)
-        bindings = current_bindings(service, str(network), build["build_id"], build["documents"].values())
+        bindings, admitted = current_materials(
+            service, str(network), build["build_id"], build["documents"].values()
+        )
         chunk_sources = _chunk_sources(data)
         cache = {}
         items = []
@@ -526,6 +527,8 @@ class NetworkQueryService:
                     if sources is None:
                         raise _Rejection("mapping-missing", "item names no known document")
                     item["file_sources"] = list(sources)
+                    if admitted is not None and not admitted.issuperset(sources):
+                        raise _Rejection("unapproved", "document or dependency no longer approved")
                     verified = [self._verified_document(one, build, cache) for one in sources]
                     if bindings is not None and section in ("entities", "relationships"):
                         info = entry_binding(bindings, sources, section, entry)
@@ -536,11 +539,14 @@ class NetworkQueryService:
                     if section == "chunks":
                         if len(verified) != 1:
                             raise _Rejection("mapping-missing", "a chunk must come from one document")
+                        start = len(evidence)
                         for kind, material in self._chunk_evidence(verified[0], entry.get("content")):
                             key = _material_key(kind, material)
                             if key not in seen:
                                 seen.add(key)
                                 evidence.append((kind, material))
+                        if admitted is not None:
+                            item["evidence_indexes"] = list(range(start, len(evidence)))
                     item["status"] = "accepted"
                 except _Rejection as rejection:
                     if bindings is not None:
@@ -644,31 +650,37 @@ class NetworkQueryService:
         if evidence_chars is None:
             evidence_chars = files_ask.ask_settings()[1]
         current = date.today() if today is None else today
-        answer = self._answer_with_model(network_id, question, found, model, evidence_chars, current, started)
-        if any(BOUND.fullmatch(name) for item in found["items"] for name in item["file_sources"]):
-            # The answer may have waited on a model while a verdict or generation changed.
-            service = NetworkIndexService(self.conninfo, self.libraries, self.lightrag)
-            status = service.status(network_id)
-            if status["state"] != "ready" or status["latest_build"]["build_id"] != found["build_id"]:
-                return self._response(
-                    network_id,
-                    question,
-                    "failed",
-                    UNAVAILABLE_ANSWER,
-                    [],
-                    [],
-                    started,
-                    failure=("index-paused", "generation changed during answer"),
-                )
-            latest = current_bindings(
-                service, str(network_uuid(network_id)), found["build_id"], status["documents"]
-            )
-            for item in answer["items"]:
-                if "binding" in item and not all(name in latest for name in item["file_sources"]):
-                    del item["binding"]
-                    item.update(status="rejected", reason="binding-changed", text="", provenance=[])
-                    answer["rejected"].append(item)
-        return answer
+        return self._answer_with_model(network_id, question, found, model, evidence_chars, current, started)
+
+    def _prompt_current(self, network_id, found, used):
+        """Drop retired items and reject a prompt that consumed any withdrawn input."""
+        if not any(BOUND.fullmatch(name) for item in found["items"] for name in item["file_sources"]):
+            return True
+        service = NetworkIndexService(self.conninfo, self.libraries, self.lightrag)
+        status = service.status(network_id)
+        if status["state"] != "ready" or status["latest_build"]["build_id"] != found["build_id"]:
+            found["items"], found["rejected"] = [], []
+            return False
+        bindings, admitted = current_materials(
+            service, str(network_uuid(network_id)), found["build_id"], status["documents"]
+        )
+        safe = True
+        for item in found["items"]:
+            if item["status"] != "accepted":
+                continue
+            names = item["file_sources"]
+            if admitted is None or not admitted.issuperset(names):
+                reason = "unapproved"
+                if item["section"] == "chunks" and used.intersection(item.get("evidence_indexes", used)):
+                    safe = False
+            elif "binding" in item and not all(name in bindings for name in names):
+                reason = "binding-changed"
+            else:
+                continue
+            item.pop("binding", None)
+            item.update(status="rejected", reason=reason, text="", provenance=[])
+            found["rejected"].append(item)
+        return safe
 
     def _answer_with_model(self, network_id, question, found, model, budget, current, started):
         multi = not found["single_library"]
@@ -677,7 +689,8 @@ class NetworkQueryService:
         e_count = a_count = 0
         date_line = f"今天是 {current.isoformat()}。"
         question_line = f"问题：{question}"
-        for kind, material in found["evidence"]:
+        used = set()
+        for position, (kind, material) in enumerate(found["evidence"]):
             number = e_count + 1 if kind == "E" else a_count + 1
             block = _render(kind, material, number, multi)
             if _fits(block, accepted, budget, date_line, question_line):
@@ -686,6 +699,7 @@ class NetworkQueryService:
                 else:
                     a_count = number
                 accepted.append((kind, material, number, block))
+                used.add(position)
             else:
                 skipped.append(number)
         if not accepted:
@@ -714,6 +728,9 @@ class NetworkQueryService:
         second_no_marker = False
         current_prompt = prompt
         while True:
+            if not self._prompt_current(network_id, found, used):
+                failure = ("index-paused", "answer evidence changed")
+                break
             calls += 1
             try:
                 reply = model.complete(
@@ -748,6 +765,8 @@ class NetworkQueryService:
                 + "\n\n上一次输出的错误：\n"
                 + "\n".join(f"- {error}" for error in errors)
             )
+        if calls and not self._prompt_current(network_id, found, used):
+            failure = ("index-paused", "answer evidence changed")
         if failure is not None:
             return self._response(
                 network_id,

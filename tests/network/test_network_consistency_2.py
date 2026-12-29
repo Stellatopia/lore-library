@@ -254,3 +254,106 @@ def test_readback_requires_the_same_chunk_owner_direction_and_both_positions():
     assert not resolve(verified, ["doc", "unknown"], data, "fruit", "orchard")
     for changed in ({"source_id": "other-chunk-000"}, {"description": "苹果发布财报"}):
         assert not resolve(verified, ["doc"], {**data, **changed}, "fruit", "orchard")
+
+
+@pytest.mark.parametrize("kind", ["raw", "wiki", "background"])
+@pytest.mark.parametrize("when", ["never", "retrieval", "before_send", "answer", "retry"])
+def test_same_generation_admission_before_and_after_model(
+    index, network_db, schema, tmp_path, monkeypatch, kind, when
+):
+    """The approved bytes do not change. Only the timing of withdrawal differs."""
+    from datetime import date
+
+    from network.test_entity_decision import fixed
+    from network.test_entity_mentions import PATH
+
+    from lore_library.config import connect_database
+    from lore_library.library_disk import raw_file
+    from lore_library.network.query import NetworkQueryService
+    from lore_library.network.record_binding import for_source
+
+    folder = tmp_path / "bindings"
+    folder.mkdir(mode=0o700)
+    monkeypatch.setenv("LORE_LIBRARY_BINDING_DIR", str(folder))
+    west = upload(index, "west", "合成西岸资料。")
+    background = "合成背景原件。"
+    support, body = raw_file("background.md", background.encode(), ingested=date(2026, 1, 1))
+    wiki(index.libraries["west"], {"k1": "合成西岸资料。"}, [], sources=[west["path"], support])
+    lib = index.libraries["west"]
+    article = lib.read_bytes(PATH).decode().replace("记录[^k1]", "记录[^k1][^k2]")
+    article = article.replace("[^k1]:", f"- [背景](../../{support})\n[^k1]:")
+    article += f'[^k2]: "{background}" — [背景](../../{support}#L1)\n'
+    lib.apply({support: body, PATH: article.encode()}, "upload", "synthetic background")
+    upload(index, "east", "独立东岸资料。")
+    client = Mock()
+    service = rebuild.NetworkIndexService(network_db.runtime_dsn, index.libraries, client)
+    net = service.network.create_network("同代准入")["id"]
+    for lib in ("east", "west"):
+        service.network.select_library(net, lib)
+    texts = {}
+
+    def insert(text, name):
+        for_source(name)
+        texts[name] = text
+        return name
+
+    client.insert_text.side_effect = insert
+    client.wait_processed.side_effect = lambda name: dict(status="processed", document_id=name)
+    report = service.rebuild(net)
+    assert report["status"] == "succeeded"
+    docs = service.status(net)["documents"]
+    (target,) = [
+        d["file_source"]
+        for d in docs
+        if d["library_id"] == "west" and (d["path"] == west["path"] if kind == "raw" else d["kind"] == "wiki")
+    ]
+    (east,) = [d["file_source"] for d in docs if d["library_id"] == "east"]
+
+    def revoke():
+        with connect_database(network_db.runtime_dsn) as conn:
+            changed = conn.execute(
+                "UPDATE public.network_source SET status='pending' WHERE network_id=%s "
+                "AND library_id='west' AND path=%s",
+                (net, support if kind == "background" else west["path"]),
+            )
+            assert changed.rowcount == 1
+
+    def retrieve(*args, **kwargs):
+        if when == "retrieval":
+            revoke()
+        names = [target] if when == "retrieval" else [target, east]
+        return {"data": {"chunks": [{"file_path": name, "content": texts[name]} for name in names]}}
+
+    def respond(request):
+        assert "合成西岸资料" in request.prompt and "独立东岸资料" in request.prompt
+        if when in ("answer", "retry"):
+            revoke()
+        if when == "retry":
+            return {}
+        return {"status": "answered", "answer": "合成西岸资料。[E1]", "missing": None}
+
+    client.query_data.side_effect = retrieve
+    model = fixed(respond)
+    query = NetworkQueryService(network_db.runtime_dsn, index.libraries, client, model)
+    if when == "before_send":
+        materials = query.materials
+
+        def revoke_after_lookup(*args, **kwargs):
+            result = materials(*args, **kwargs)
+            assert result["evidence"]
+            revoke()
+            return result
+
+        monkeypatch.setattr(query, "materials", revoke_after_lookup)
+    result = query.ask(net, "合成问题")
+    assert result["build_id"] == report["build_id"]
+    assert model.complete.call_count == (0 if when in ("retrieval", "before_send") else 1)
+    if when == "never":
+        assert result["references"] and result["grounding_status"] == "grounded"
+    else:
+        assert not result["references"] and not result["evidence"] and not result["articles"]
+        assert "合成西岸资料" not in str(result)
+        if when != "retrieval":
+            assert any(
+                "独立东岸资料" in item["text"] and item["status"] == "accepted" for item in result["items"]
+            )

@@ -1,5 +1,7 @@
 """Bind extraction to verified Wiki roles. Recompute the proof on reads, never persist an alias map."""
 
+from hashlib import sha256
+
 from lore_library.knowledge.llm import HttpModel, ModelError
 from lore_library.network.entity_candidates import network_candidates
 from lore_library.network.entity_decisions_store import EntityDecisionStore, _approved_source, _snapshot
@@ -127,9 +129,15 @@ def _documents(items, relations, nodes, decisions, admissions):
 
 def current(index, network, build_id, documents):
     """A changed verdict immediately retires affected graph records, even before the next rebuild."""
+    return current_materials(index, network, build_id, documents)[0]
+
+
+def current_materials(index, network, build_id, documents):
+    """Recollect approved originals and every Wiki dependency independently of graph decisions."""
     if not any(BOUND.fullmatch(doc.get("file_source", "")) for doc in documents):
-        return None
-    _, _, expected = index._collect(network, bind=True, register=False)
+        return None, None
+    items, _, expected = index._collect(network, bind=True, register=False)
+    originals = {item.item_key: item for item in items if item.kind == "raw"}
     status = index.status(network)
     if status["state"] != "ready" or status["latest_build"]["build_id"] != build_id:
         raise NetworkError("index-paused", "generation changed during read")
@@ -138,16 +146,28 @@ def current(index, network, build_id, documents):
         for doc in status["documents"]
         if doc["status"] == "processed" and doc["deleted_at"] is None
     }
-    verified = {}
+    verified, admitted = {}, set()
     for doc in documents:
         key, name = doc["item_key"], doc["file_source"]
-        if name in remote and key in expected and name.startswith(prefix(network, key, expected[key]) + "-g"):
+        if name not in remote or key not in expected:
+            continue
+        if name.startswith(prefix(network, key, expected[key]) + "-g"):
+            admitted.add(name)
             verified[name] = {
                 "document_id": remote[name],
                 "records": expected[key]["records"],
                 "source": (doc["library_id"], doc["source_id"]),
             }
-    return verified
+        elif key in originals:
+            # A verdict change retires the graph fingerprint, not an unchanged approved raw body.
+            item = originals[key]
+            if (item.library_id, item.source_id, item.path) == (
+                doc["library_id"],
+                doc["source_id"],
+                doc["path"],
+            ) and sha256(item.text.encode()).hexdigest() == doc["content_sha256"]:
+                admitted.add(name)
+    return verified, admitted
 
 
 def resolve(verified, sources, properties, *keys):
