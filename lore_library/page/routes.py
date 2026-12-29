@@ -42,7 +42,7 @@ from lore_library.files_api import (
     update_library_at,
     upload_byte_limit,
 )
-from lore_library.files_ask import ask_libraries_route, ask_route
+from lore_library.files_ask import ask_libraries_route, ask_route, pending_pairs
 from lore_library.files_compile import (
     CompileScope,
     compile_library,
@@ -78,6 +78,7 @@ from lore_library.network.entity_decisions_store import (
 from lore_library.network.lightrag import LightRAGError
 from lore_library.network.page_runtime import NetworkRuntime
 from lore_library.network.query import NetworkQueryService
+from lore_library.network.query_confirmation import valid_selection
 from lore_library.network.rebuild import NetworkIndexService
 from lore_library.network.service import NetworkError
 from lore_library.page import home_scope, render, views
@@ -622,6 +623,17 @@ def _scope_violation(body, allowed):
     """
     if not isinstance(body, dict):
         return "回答格式不对"
+    confirmation = body.get("confirmation", {})
+    if not isinstance(confirmation, dict):
+        return "确认格式不对"
+    for side in ("left", "right"):
+        if side in confirmation:
+            hit = confirmation[side]
+            source = hit.get("source", hit) if isinstance(hit, dict) else None
+            if not isinstance(source, dict) or not isinstance(source.get("library_id"), str):
+                return "确认位置格式不对"
+            if source["library_id"] not in allowed:
+                return "确认位置超出所选范围"
     for key in ("references", "articles", "evidence"):
         entries = body.get(key)
         if entries is None:
@@ -646,11 +658,25 @@ async def home_ask_page(request: Request):
     state = request.app.state
     runtime = await run_in_threadpool(network_runtime, request)
     libraries, networks = await run_in_threadpool(home_scope_records, state.hub, runtime)
+    selection = None
+    if {"pair_ref", "choice", "second_scope"} & form.keys():
+        selection = {"pair_ref": form.get("pair_ref"), "choice": form.get("choice")}
+        if (
+            "scope" not in form
+            or not valid_selection(selection)
+            or set(form) - {"scope", "second_scope", "question", "pair_ref", "choice"}
+        ):
+            raise Problem("invalid-input")
     if "scope" in form:
         question = _home_question(form.get("question") or "")
         try:
-            selected = home_scope.resolve_choice(form.get("scope") or "", libraries, networks)
+            scopes = [form["scope"]]
+            if "second_scope" in form:
+                scopes.append(form["second_scope"])
+            selected = home_scope.resume_scope(scopes, libraries, networks)
         except home_scope.ScopeError as error:
+            if selection is not None:
+                raise Problem("invalid-input") from None
             return _scope_refusal(error)
         message = ""
     else:
@@ -676,6 +702,8 @@ async def home_ask_page(request: Request):
                 home_scope.ScopeError("scope-too-many-libraries", "一次只能查一个或两个不同的个人库。")
             )
         values = {"question": question, "library_ids": list(selected.ids)}
+        if selection is not None:
+            values["selection"] = selection
         body = await ask_libraries_route(request, values)
         allowed = set(selected.ids)
         titles = {item["id"]: item["title"] or item["name"] for item in libraries}
@@ -700,8 +728,9 @@ async def home_ask_page(request: Request):
             state.libraries,
             runtime.index.lightrag,
             model=state.model,
+            pending=pending_pairs(request),
         )
-        body = await run_in_threadpool(query.ask, network_id, question)
+        body = await run_in_threadpool(query.ask, network_id, question, selection=selection)
         titles = await run_in_threadpool(library_labels, state.hub, allowed)
         scope_label = "知识网 " + selected.labels[0]
     leaked = _scope_violation(body, allowed)
@@ -710,7 +739,13 @@ async def home_ask_page(request: Request):
             views.error_page(502, "cross-scope-result", f"回答包含所选范围之外的库：{leaked}"),
             502,
         )
-    exchange = {"scope_label": scope_label, "question": question, "body": body, "titles": titles}
+    exchange = {
+        "scope_label": scope_label,
+        "question": question,
+        "body": body,
+        "titles": titles,
+        "selected": selected,
+    }
     return await render_home(request, message="", exchange=exchange)
 
 

@@ -289,8 +289,12 @@
   "tests/files/test_startup.py"
 ]
 
+"lore_library/files_confirmation.py" = ["tests/network/test_query_confirmation_2.py"]
+
 "lore_library/files_ask.py" = [
   "tests/network/test_scoped_alias_2.py",
+  "tests/network/test_query_confirmation_4.py",
+  "tests/network/test_query_confirmation_2.py",
   "tests/files/test_ask.py",
   "tests/files/test_contract.py",
   "tests/files/test_cross_library.py",
@@ -391,6 +395,7 @@
 
 "lore_library/page/" = [
   "tests/network/test_scoped_alias_2.py",
+  "tests/network/test_query_confirmation_4.py",
   "tests/files/test_pages.py",
   "tests/files/test_pages_actions.py",
   "tests/files/test_pages_history.py",
@@ -401,6 +406,7 @@
   "tests/files/test_pages_versions.py",
   "tests/files/test_startup.py",
   "tests/network/test_home.py",
+  "tests/network/test_home_depth.py",
   "tests/network/test_pages.py",
   "tests/network/test_entity_review_page.py",
   "tests/network/test_entity_review_actions.py",
@@ -537,6 +543,14 @@
   "tests/network/test_entity_graph.py",
   "tests/network/test_entity_refresh.py",
   "tests/network/test_scoped_alias_3.py",
+  "tests/network/test_paths.py",
+  "tests/network/test_depth.py",
+  "tests/network/test_path_inference.py",
+  "tests/network/test_query_candidates.py",
+  "tests/network/test_query_confirmation_1.py",
+  "tests/network/test_query_confirmation_2.py",
+  "tests/network/test_query_confirmation_3.py",
+  "tests/network/test_query_confirmation_4.py",
 ]
 
 "lore_library/network_migrate.py" = [

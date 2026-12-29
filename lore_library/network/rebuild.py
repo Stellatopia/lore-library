@@ -70,6 +70,7 @@ class Item:
     source_id: str | None
     path: str
     text: str
+    wiki_file_sha256: str | None = None
 
 
 def network_uuid(value):
@@ -245,8 +246,8 @@ class NetworkIndexService:
                 conn.execute(
                     "INSERT INTO public.network_index_document "
                     "(build_id, network_id, generation, item_key, kind, library_id, source_id, path, "
-                    "content_sha256, file_source, status) "
-                    "VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, 'pending')",
+                    "content_sha256, file_source, wiki_file_sha256, status) "
+                    "VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, 'pending')",
                     (
                         build_id,
                         network,
@@ -258,6 +259,7 @@ class NetworkIndexService:
                         item.path,
                         hashlib.sha256(item.text.encode("utf-8")).hexdigest(),
                         name,
+                        item.wiki_file_sha256,
                     ),
                 )
                 entries.append({"item": item, "file_source": name})
@@ -525,8 +527,8 @@ class NetworkIndexService:
         for record in library.articles(unreadable=unreadable):
             path = record["path"]
             try:
-                full_text = library.read_bytes(path).decode("utf-8")
-                article = parse_article(full_text, posixpath.dirname(path))
+                file_bytes = library.read_bytes(path)
+                article = parse_article(file_bytes.decode("utf-8"), posixpath.dirname(path))
             except Exception:
                 skipped.append(
                     {
@@ -600,8 +602,19 @@ class NetworkIndexService:
                     {"library_id": library_id, "kind": "wiki", "path": path, "reason": "empty_article"}
                 )
                 continue
-            included[path] = (article, hashlib.sha256(full_text.encode("utf-8")).hexdigest())
-            items.append(Item(f"wiki:{library_id}:{path}", "wiki", library_id, None, path, text))
+            digest = hashlib.sha256(file_bytes).hexdigest()
+            included[path] = (article, digest)
+            items.append(
+                Item(
+                    f"wiki:{library_id}:{path}",
+                    "wiki",
+                    library_id,
+                    None,
+                    path,
+                    text,
+                    digest,
+                )
+            )
         for path in unreadable:
             skipped.append(
                 {"library_id": library_id, "kind": "wiki", "path": path, "reason": "unreadable_article"}
