@@ -10,6 +10,7 @@ from lore_library.clock import today
 from lore_library.files_decisions import PATH, _position
 from lore_library.files_mentions import SourceRef, _available, _hit, _pattern
 from lore_library.network.query_confirmation import plan_confirmation, position
+from lore_library.network.query_intent import direct_statement
 
 _SENTENCE = re.compile(r"[^。！？；;!?]+[。！？；;!?]?")
 _SUBJECT = re.compile(
@@ -31,7 +32,7 @@ def _whole_name(line, match, start, end):
     return subject is not None and subject.end() == last
 
 
-def _occurrences(library, excerpt, version, names):
+def _verified_lines(library, excerpt, version):
     path = excerpt["path"]
     data = library.read_bytes(path)
     record = library.record_from_bytes(path, data)
@@ -51,6 +52,38 @@ def _occurrences(library, excerpt, version, names):
     if not 1 <= first <= last <= len(lines) or "\n".join(lines[first - 1 : last]) != excerpt["text"]:
         return
     for number, line in enumerate(lines[first - 1 : last], first):
+        yield ref, number, line
+
+
+def independent_facts(requests, drafts):
+    facts = []
+    if not requests:
+        return facts
+    for number, draft in drafts.items():
+        library, excerpt = draft.library, draft.excerpt
+        if excerpt["status"] != "current" or not any(name in excerpt["text"] for name in requests):
+            continue
+        with library.locked():
+            version = library.source_versions().get(excerpt["path"], library.revision())
+            for ref, line_no, line in _verified_lines(library, excerpt, version):
+                for sentence in _SENTENCE.finditer(line):
+                    text = sentence[0].strip()
+                    for name in requests:
+                        if direct_statement(requests, name, text):
+                            facts.append(
+                                dict(
+                                    source=asdict(ref),
+                                    line=line_no,
+                                    context=text,
+                                    evidence_id=f"E{number}",
+                                    column=sentence.start() + 1,
+                                )
+                            )
+    return facts
+
+
+def _occurrences(library, excerpt, version, names):
+    for ref, number, line in _verified_lines(library, excerpt, version):
         for sentence in _SENTENCE.finditer(line):
             start = sentence.start() + len(sentence[0]) - len(sentence[0].lstrip())
             if names:

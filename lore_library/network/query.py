@@ -768,6 +768,7 @@ class NetworkQueryService:
                 top_k,
                 sorted(build["selected"]),
                 [m for _, m in sorted(build["mappings"].items())],
+                found.get("independent_facts", []),
             )
             visible = self.pending.apply(selection, scope, groups)
             if not visible:

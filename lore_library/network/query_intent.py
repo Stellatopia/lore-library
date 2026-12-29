@@ -1,6 +1,7 @@
 """Question-only rules for one attribution. No retrieval, decisions or authorization."""
 
 import re
+from collections import defaultdict
 from dataclasses import dataclass
 
 _FACTS = (("项目", "金额|款项|经费|资金|预算|投资额"), ("收入", "支出"))
@@ -35,6 +36,33 @@ class AttributionIntent:
     main: str
     names: tuple[str, ...] = ()
     facts: tuple[FactRole, ...] = ()
+
+
+def requested_facts(question: str):
+    """Recognize separate, named questions that can be answered by a literal statement."""
+    fields = "|".join(field for pair in _FACTS for field in pair)
+    requests = defaultdict(list)
+    for part in re.split(r"[？?；;。]", question):
+        part = part.strip()
+        date = re.fullmatch(
+            r"([\w·-]{2,40}?)(?:(?:哪年|何时|什么时候)成立|的?成立(?:时间|年份)是(?:什么|哪年))", part
+        )
+        if date:
+            requests[date[1]].append(re.compile(r"成立于[0-9]{4}年(?:[0-9]{1,2}月(?:[0-9]{1,2}日)?)?[。.]?"))
+            continue
+        amount = re.fullmatch(rf"([\w·-]{{2,40}}?)的?({fields})是多少", part)
+        if amount and amount[2] != "项目":
+            requests[amount[1]].append(
+                re.compile(rf"的?{amount[2]}(?:为|是|：|:)?[0-9]+(?:\.[0-9]+)?(?:万|亿)?元[。.]?")
+            )
+    return requests
+
+
+def direct_statement(requests, name, text):
+    """Only a standalone statement of the requested field, never a join or an inference."""
+    return text.startswith(name) and any(
+        pattern.fullmatch(text[len(name) :]) for pattern in requests.get(name, ())
+    )
 
 
 def parse_attributions(question: str) -> tuple[AttributionIntent, ...]:

@@ -11,7 +11,12 @@ from lore_library.files_mentions import SourceRef
 from lore_library.library_disk import LibraryError
 from lore_library.network import entity_decisions_store as store
 from lore_library.network.query_confirmation import plan_confirmation, plan_prepared, position
-from lore_library.network.query_intent import AttributionIntent, parse_attributions
+from lore_library.network.query_intent import (
+    AttributionIntent,
+    direct_statement,
+    parse_attributions,
+    requested_facts,
+)
 from lore_library.network.rebuild import NetworkIndexService, network_uuid
 from lore_library.network.service import NetworkError
 
@@ -187,6 +192,33 @@ def _select(hits, left, right, decisions, rows, originals):
     return dict(status="insufficient")
 
 
+def _independent_facts(service, network, requests, hits, found):
+    """Recheck just the requested positions in this retrieval, without comparing identities."""
+    facts = []
+    if not requests:
+        return facts
+    index = NetworkIndexService(service.conninfo, service.libraries, service.lightrag)
+    with store._snapshot(index, network_uuid(network)) as (conn, snapshot):
+        for hit in hits:
+            if hit.name not in requests or hit.article is not None:
+                continue
+            text = re.split(r"(?<=。)|\n", hit.context[hit.context_offset :], maxsplit=1)[0]
+            if not direct_statement(requests, hit.name, text):
+                continue
+            original = _original(index, conn, snapshot, hit)
+            _verify_fragment(hit, original)
+            offset = original["context_offset"]
+            before = original["context"][:offset].rstrip()
+            after = original["context"][offset:]
+            if before and not before.endswith(("。", "：", ":", "！", "？")):
+                continue
+            if not after.startswith(text) or not text.endswith("。") and len(after) != len(text):
+                continue
+            if text in _draft(found, original).excerpt["text"]:
+                facts.append(dict(original, context=text, context_offset=0))
+    return facts
+
+
 def confirmation(service, build, question, found, max_hops, budget):
     intents = parse_attributions(question)
     if not intents:
@@ -218,6 +250,13 @@ def confirmation(service, build, question, found, max_hops, budget):
         if len(intents) == 2:
             result["comparison"] = intent.main
         groups.append(result)
+    if not prepared["truncated"]:
+        try:
+            found["independent_facts"] = _independent_facts(
+                service, network, requested_facts(question), hits, found
+            )
+        except (psycopg.Error, LibraryError, OSError) as exc:
+            raise NetworkError("index-paused", "independent evidence unavailable") from exc
     if service._build(network) != build:
         raise NetworkError("index-changed", "network changed during confirmation")
     return [
@@ -254,7 +293,9 @@ def answer(service, found, started):
     state = result["status"]
     if "confirmations" in found or result.get("origin") == "query-user":
         groups = found.get("confirmations", [result])
-        status, text, refs, missing, layer = files_ask.group_answer(groups, lambda hit: _draft(found, hit))
+        status, text, refs, missing, layer = files_ask.group_answer(
+            groups, lambda hit: _draft(found, hit), found.get("independent_facts", [])
+        )
         response = service._response(
             result["network_id"],
             result["question"],

@@ -259,6 +259,112 @@ def test_network_home_uses_same_server_reference_across_requests(env, case, monk
     assert "pair_ref" not in resumed.text and not env["model"].requests
 
 
+@pytest.mark.parametrize("choice", ["same", "different", "uncertain", "cancel"])
+@pytest.mark.parametrize("backend", ["files", "network"])
+def test_independent_fact_with_citation(files, case, choice, backend, monkeypatch):
+    lib, ask = files
+    fact = "青松社成立于1998年。"
+    unrelated = "松林社成立于2000年。"
+    lib.data.update({"raw/notes/2.md": fact.encode(), "raw/notes/3.md": unrelated.encode()})
+    lib.hits = Library("a", [LEFT, RIGHT, fact, unrelated]).hits
+    case.add("c", fact)
+    case.add("d", unrelated)
+    case.service.model = Mock()
+    question = (QUESTION if backend == "files" else NETWORK_QUESTION) + "青松社哪年成立？"
+    search = Mock(wraps=files_ask.search_library)
+    retrieve = Mock(wraps=case.service.lightrag.query_data)
+    monkeypatch.setattr(files_ask, "search_library", search)
+    monkeypatch.setattr(case.service.lightrag, "query_data", retrieve)
+
+    def query(selection=None):
+        if backend == "files":
+            return ask(selection, question)
+        return case.service.ask(NET, question, selection=selection)
+
+    result = query(choose(query(), choice))
+    assert result["confirmation"]["status"] == choice
+    assert result["references"][-1]["text"] == fact
+    assert result["references"][-1]["evidence_id"] == "E3"
+    assert "1998年" in result["answer"] and "[E3]" in result["answer"]
+    assert unrelated not in str(result) and len(result["references"]) == 3
+    assert search.call_count + retrieve.call_count == 2
+    assert all(x["library_id"] != "c" and y["library_id"] != "c" for x, y in case.hits)
+    assert result["references"][-1]["version"] == (3 if backend == "files" else 2)
+    assert not result["model_calls"]
+    case.service.model.complete.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "新青松社成立于1998年。",
+        "青松社与星河院同为一体，成立于1998年。",
+        "青松社成立于1998年，和远山社为同一机构。",
+        "青松社成立于1998年吗？",
+        "青松社成立于1998年。",
+    ],
+)
+def test_no_unverified_independent_fact(files, case, text):
+    lib, ask = files
+    lib.data["raw/notes/2.md"] = text.encode()
+    lib.hits = Library("a", [LEFT, RIGHT, text]).hits
+    case.add("c", text)
+    if text == "青松社成立于1998年。":
+        lib.data["raw/notes/2.md"] = b"missing"
+        case.sources["c"].fields["lore_valid_until"] = "2000-01-01"
+    for fn, question in (
+        (ask, QUESTION),
+        (lambda s, q: case.service.ask(NET, q, selection=s), NETWORK_QUESTION),
+    ):
+        q = question + "青松社哪年成立？"
+        result = fn(choose(fn(None, q), "different"), q)
+        assert len(result["references"]) == 2 and "1998" not in str(result)
+        assert not result["model_calls"]
+
+
+def test_independent_source_withdrawn_after_question(files, case):
+    lib, ask = files
+    fact = "青松社成立于1998年。"
+    lib.data["raw/notes/2.md"] = fact.encode()
+    lib.hits = Library("a", [LEFT, RIGHT, fact]).hits
+    case.add("c", fact)
+    q = QUESTION + "青松社哪年成立？"
+    network_q = NETWORK_QUESTION + "青松社哪年成立？"
+    local = choose(ask(question=q))
+    net = choose(case.service.ask(NET, network_q))
+    lib.data["raw/notes/2.md"] = b"missing"
+    case.build["mappings"]["c", "c"]["status"] = "revoked"
+    rejected(ask(local, q))
+    rejected(case.service.ask(NET, network_q, selection=net))
+
+
+def test_multiple_independent_facts_on_one_subject(files, case):
+    lib, ask = files
+    fact = "青松社成立于1998年。"
+    amount = "青松社的收入为12万元。"
+    lib.data.update({"raw/notes/2.md": fact.encode(), "raw/notes/3.md": amount.encode()})
+    lib.hits = Library("a", [LEFT, RIGHT, fact, amount]).hits
+    case.add("c", fact)
+    case.add("d", amount)
+    for fn, question in (
+        (ask, QUESTION),
+        (lambda s, q: case.service.ask(NET, q, selection=s), NETWORK_QUESTION),
+    ):
+        q = question + "青松社哪年成立？青松社的收入是多少？"
+        result = fn(choose(fn(None, q), "cancel"), q)
+        assert [ref["text"] for ref in result["references"][2:]] == [fact, amount]
+        assert "[E3]" in result["answer"] and "[E4]" in result["answer"]
+        assert not result["model_calls"]
+
+
+def test_clipped_network_fragment_cannot_hide_qualification(case):
+    case.add("c", "青松社成立于1998年，尚未核实。")
+    case.data["chunks"][-1]["content"] = "青松社成立于1998年"
+    q = NETWORK_QUESTION + "青松社哪年成立？"
+    result = case.service.ask(NET, q, selection=choose(case.service.ask(NET, q)))
+    assert "1998" not in str(result) and len(result["references"]) == 2
+
+
 DUAL = "甲院与乙社是否同一机构？丙院与丁社是否同一机构？"
 LINES = ["甲院编号A7，项目甲。", "乙社编号A7，项目乙。", "丙院编号B8，收入三元。", "丁社编号B8，支出五元。"]
 
