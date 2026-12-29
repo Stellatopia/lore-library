@@ -493,6 +493,34 @@ def test_combined_files_budget_marks_skipped_fact(files, monkeypatch):
     assert "青松社" in final["missing"] and "证据不足" in final["answer"]
 
 
+@pytest.mark.parametrize(
+    "fragment,body",
+    [
+        ("甲院编号A7", "前文：甲院编号A7，" + "无关资料" * 15 + "。"),
+        ("甲院编号A7，项目甲。", "戊社声称：甲院编号A7，项目甲。"),
+        ("甲院编号A7，" + "甲" * 64, "甲院编号A7，" + "甲" * 64 + "。"),
+    ],
+)
+def test_budget_fragment_cannot_expand_to_original_window(case, fragment, body):
+    case.data["chunks"].clear()
+    case.data["entities"].clear()
+    for key, line in zip("abcd", LINES, strict=True):
+        case.add(key, line)
+        case.data["entities"][-1]["entity_name"] = line[:2]
+    case.data["chunks"][0]["content"] = fragment
+    case.sources["a"].body = body
+    material = case.service.materials(NET, DUAL)
+    prepared = case.service.mention_candidates(
+        NET, DUAL, material, expansion_budget=256, result_budget=16, evidence_chars=60000
+    )
+    budget = len(json.dumps(prepared["model_inputs"][0], ensure_ascii=False))
+    result = case.service.ask(NET, DUAL, evidence_chars=budget)
+    assert not result["references"] and not result["model_calls"]
+    assert "甲院" in result["missing"] and "丙院" in result["missing"]
+    assert "pair_ref" not in str(result) and "无关资料" not in str(result)
+    assert "戊社" not in str(result)
+
+
 def test_combined_network_budget_preserves_only_admitted_sentences(case):
     case.data["chunks"].clear()
     case.data["entities"].clear()
@@ -510,6 +538,7 @@ def test_combined_network_budget_preserves_only_admitted_sentences(case):
     budget = sum(len(json.dumps(item, ensure_ascii=False)) for item in prepared["model_inputs"][:2])
     result = case.service.ask(NET, question, evidence_chars=budget)
     assert [r["text"].removeprefix("前文：") for r in result["references"]] == [LINES[0], fact]
+    assert result["references"][0]["text"] == prepared["model_inputs"][1]["context"]
     assert "甲院" in result["missing"] and "丙院" in result["missing"]
     assert "青松社" not in result["missing"] and "pair_ref" not in str(result)
     assert "证据不足" in result["answer"] and not result["model_calls"]

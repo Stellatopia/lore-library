@@ -105,10 +105,11 @@ def _verify_fragment(hit, original):
         raise NetworkError("index-changed", "retrieved context no longer matches the original")
 
 
-def _resolve(service, network, hits, left, right, *, named, partial=False):
+def _resolve(service, network, hits, left, right, *, named, grouped=False, partial=False):
     index = NetworkIndexService(service.conninfo, service.libraries, service.lightrag)
     reader = store.EntityDecisionStore(index)
     decisions, rows, originals = {}, {}, {}
+    sentences = {}
     # Pin both admissions and library heads across get(). Its None alone does
     # not distinguish an invalid occurrence from an absent decision.
     with store._snapshot(index, network_uuid(network)) as (conn, snapshot):
@@ -119,15 +120,17 @@ def _resolve(service, network, hits, left, right, *, named, partial=False):
                 originals[key] = _original(index, conn, snapshot, hit)
             _verify_fragment(hit, originals[key])
             if _whole_name(hit, originals[key], hits):
+                if grouped:
+                    sentence = _sentence(originals[key], hit)
+                    if sentence is None:
+                        continue
+                    sentences[key] = sentence
                 complete.add(key)
         left = [m for m in left if position(m) in complete]
         right = [m for m in right if position(m) in complete]
-        if partial:
+        if grouped and (partial or not left or not right):
             # Incomplete screening can support separate citations, never a link or a question.
-            return dict(
-                status="insufficient",
-                independent=[_sentence(originals[key]) for key in originals if key in complete],
-            )
+            return dict(status="insufficient", independent=list(sentences.values()))
         if not left or not right:
             return dict(status="insufficient")
         right_positions = {position(n) for n in right}
@@ -166,7 +169,13 @@ def _resolve(service, network, hits, left, right, *, named, partial=False):
                 raise NetworkError("index-changed", "invalid decision")
             decisions[key] = state if state in ("same", "different") else "blocked"
 
-    return _select(hits, left, right, decisions, rows, originals)
+    result = _select(hits, left, right, decisions, rows, originals)
+    if grouped:
+        for side in ("left", "right"):
+            if side in result:
+                original = result[side]
+                result[side] = next(sentences[key] for key in sentences if originals[key] == original)
+    return result
 
 
 def _select(hits, left, right, decisions, rows, originals):
@@ -198,13 +207,29 @@ def _select(hits, left, right, decisions, rows, originals):
     return dict(status="insufficient")
 
 
-def _sentence(original):
-    """Project the verified occurrence onto its sentence, preserving its source coordinates."""
+def _sentence(original, hit):
+    """Only quote an intact sentence at this occurrence inside the admitted context."""
     context, offset = original["context"], original["context_offset"]
     for match in re.finditer(r"[^。！？；;!?\n]+[。！？；;!?]?", context):
-        if match.start() <= offset < match.end():
-            return dict(original, context=match[0], context_offset=offset - match.start())
-    raise NetworkError("index-changed", "missing sentence for verified occurrence")
+        if not match.start() <= offset < match.end():
+            continue
+        if match.start() == 0 and original["column"] - 1 > offset:
+            return None
+        if match.end() == len(context) and len(context) - offset - len(hit.name) >= 64:
+            if not match[0].endswith(tuple("。！？；;!?")):
+                return None
+        before = hit.context[: hit.context_offset].rsplit("\n", 1)[-1]
+        after = hit.context[hit.context_offset :].split("\n", 1)[0]
+        prefix = context[match.start() : offset]
+        suffix = context[offset : match.end()]
+        if not after.startswith(suffix):
+            return None
+        if not before.endswith(prefix):
+            if prefix not in ("前文：", "前文:"):
+                return None
+            prefix = ""
+        return dict(original, context=prefix + suffix, context_offset=len(prefix))
+    return None
 
 
 def _independent_facts(service, network, requests, hits, found):
@@ -222,13 +247,13 @@ def _independent_facts(service, network, requests, hits, found):
                 continue
             original = _original(index, conn, snapshot, hit)
             _verify_fragment(hit, original)
-            sentence = _sentence(original)
+            sentence = _sentence(original, hit)
+            if sentence is None:
+                continue
             offset = sentence["context_offset"]
             before = sentence["context"][:offset].strip()
             # A colon can introduce an attributed claim. Only a neutral section label is safe.
             if before not in ("", "前文：", "前文:"):
-                continue
-            if offset == original["context_offset"] and original["column"] - 1 > offset:
                 continue
             if sentence["context"][offset:] != text:
                 continue
@@ -264,14 +289,18 @@ def confirmation(service, build, question, found, max_hops, budget):
         else:
             try:
                 result = _resolve(
-                    service, network, hits, left, right, named=bool(intent.names), partial=partial
+                    service,
+                    network,
+                    hits,
+                    left,
+                    right,
+                    named=bool(intent.names),
+                    grouped=len(intents) == 2,
+                    partial=partial,
                 )
             except (psycopg.Error, LibraryError, OSError) as exc:
                 raise NetworkError("index-paused", "identity decisions unavailable") from exc
         if len(intents) == 2:
-            for side in ("left", "right"):
-                if side in result:
-                    result[side] = _sentence(result[side])
             result["comparison"] = intent.main
         groups.append(result)
     try:
