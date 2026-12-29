@@ -1,0 +1,192 @@
+"""Bind extraction to verified Wiki roles. Recompute the proof on reads, never persist an alias map."""
+
+from lore_library.knowledge.llm import HttpModel, ModelError
+from lore_library.network.entity_candidates import network_candidates
+from lore_library.network.entity_decisions_store import EntityDecisionStore, _approved_source, _snapshot
+from lore_library.network.entity_graph import _decisions, _key, _project
+from lore_library.network.entity_refresh import _pair, _status
+from lore_library.network.graph import CHUNK_MARK, _pieces
+from lore_library.network.rebuild import network_uuid
+from lore_library.network.record_binding import BOUND, digest, prefix
+from lore_library.network.service import NetworkError
+
+
+def plans(index, network, items, relations, mappings, heads, day, skipped, *, register):
+    hits = {}
+    for row in relations:
+        ends = [row[role]["mention"] for role in ("subject", "object")]
+        hits.update((_key(hit), hit) for hit in ends if hit)
+        if not all(ends):
+            skipped.append(
+                {"path": row["article"], "position": row["position"], "reason": "unlocated_endpoint"}
+            )
+    store = EntityDecisionStore(index)
+    libraries = sorted({hit["library_id"] for hit in hits.values()})
+    with _snapshot(index, network_uuid(network)) as (conn, snapshot):
+        snapshot.heads.update(heads)
+        if day != snapshot.day:
+            raise NetworkError("version-changed", "source validity day changed")
+        for mapping in mappings.values():
+            approved = _approved_source(index, conn, snapshot, mapping)
+            if not approved or approved[1] != mapping:
+                raise NetworkError("version-changed", "source admission changed")
+        rows = store.review(network, libraries)
+        if rows is None:
+            raise NetworkError("index-paused", "entity decisions unavailable")
+        if register:
+            candidates = network_candidates(network, hits.values(), relations=relations)
+            if candidates.truncated:
+                skipped.append({"reason": "candidate_limit"})
+            if candidates.evidence:
+                try:
+                    model = index.model if index.model is not None else HttpModel.from_env()
+                except ModelError:
+                    model = None
+                list(_decisions(index, network, store, model, hits, candidates.pairs, candidates.ambiguous))
+                rows = store.review(network, libraries)
+        decisions = {}
+        for row in rows:
+            pair = _pair(row["left"]["mention"], row["right"]["mention"], hits)
+            if pair:
+                decisions[pair] = row
+        for row in relations:
+            lib = row["evidence"][0]["library_id"]
+            row["article_sources"] = {
+                source: snapshot.admissions[lib, source] for source in row["article_sources"]
+            }
+        nodes, _ = _project(hits, (), decisions.values(), snapshot.admissions)
+        live = {
+            frozenset((link["left"], link["right"])) for node in nodes for link in node["properties"]["links"]
+        }
+        decisions = [{**row, **_status(pair, decisions, decisions, live)} for pair, row in decisions.items()]
+        return _documents(items, relations, nodes, decisions, snapshot.admissions)
+
+
+def _documents(items, relations, nodes, decisions, admissions):
+    # The engine key changes on either removal, even when the former minimum would survive.
+    identities = {}
+    for node in nodes:
+        proof = node["properties"]
+        members = {m["key"]: m["admission"] for m in proof["mentions"]}
+        proof["decisions"] = [
+            row
+            for row in decisions
+            if any(_key(row[side]["mention"]) in members for side in ("left", "right"))
+        ]
+        for key in members:
+            identities[key] = (digest(members), proof)
+
+    documents = {
+        item.item_key: {
+            "text": digest(item.text),
+            "admission": admissions.get((item.library_id, item.source_id)),
+            "records": [],
+        }
+        for item in items
+    }
+    raw = {(i.library_id, i.source_id): i for i in items if i.kind == "raw"}
+    for row in relations:
+        # A library revision advances for unrelated files. Bind the article itself by SHA.
+        row.pop("article_version", None)
+        ends = [row[role]["mention"] for role in ("subject", "object")]
+        sides = []
+        for role, hit in zip(("subject", "object"), ends, strict=True):
+            if not hit:
+                continue
+            item = raw[hit["library_id"], hit["source_id"]]
+            key, proof = identities[_key(hit)]
+            quotes = [
+                e["quote"]
+                for e in row["evidence"]
+                if e["citation"] in row[role]["citations"]
+                and e["source_id"] == hit["source_id"]
+                and item.text.find(e["quote"]) == item.text.rfind(e["quote"]) >= 0
+            ]
+            sides.append((item, key, quotes))
+            allowed = list(quotes)
+            if item.text.find(hit["name"]) == item.text.rfind(hit["name"]) >= 0:
+                allowed.append(hit["name"])
+            documents[item.item_key]["records"].append(
+                {"names": [hit["name"]], "keys": [key], "quotes": allowed, "proof": proof}
+            )
+        if len(sides) != 2 or sides[0][0] != sides[1][0]:
+            continue
+        (item, a, left), (_, b, right) = sides
+        if a != b and set(left).intersection(right):
+            row["endpoints"] = [identities[_key(hit)][1] for hit in ends]
+            documents[item.item_key]["records"].append(
+                {
+                    "names": [hit["name"] for hit in ends],
+                    "keys": [a, b],
+                    "quotes": sorted(set(left).intersection(right)),
+                    "proof": row,
+                }
+            )
+    return documents
+
+
+def current(index, network, build_id, documents):
+    """A changed verdict immediately retires affected graph records, even before the next rebuild."""
+    if not any(BOUND.fullmatch(doc.get("file_source", "")) for doc in documents):
+        return None
+    _, _, expected = index._collect(network, bind=True, register=False)
+    status = index.status(network)
+    if status["state"] != "ready" or status["latest_build"]["build_id"] != build_id:
+        raise NetworkError("index-paused", "generation changed during read")
+    remote = {
+        doc["file_source"]: doc["document_id"]
+        for doc in status["documents"]
+        if doc["status"] == "processed" and doc["deleted_at"] is None
+    }
+    verified = {}
+    for doc in documents:
+        key, name = doc["item_key"], doc["file_source"]
+        if name in remote and key in expected and name.startswith(prefix(network, key, expected[key]) + "-g"):
+            verified[name] = {
+                "document_id": remote[name],
+                "records": expected[key]["records"],
+                "source": (doc["library_id"], doc["source_id"]),
+            }
+    return verified
+
+
+def resolve(verified, sources, properties, *keys):
+    """Require every original, both endpoints and a literal. Crab stores undirected edges."""
+    proofs = []
+    text = properties.get("description")
+    if not isinstance(text, str) or not text:
+        return None
+    identifiers = _pieces(properties.get("source_id"), split_on_space=True)
+    if not identifiers or {value.rsplit(CHUNK_MARK, 1)[0] for value in identifiers} != {
+        verified.get(name, {}).get("document_id") for name in sources
+    }:
+        return None
+    descriptions = set(text.split("<SEP>"))
+    matched = set()
+    for source in sources:
+        records = [
+            r
+            for r in verified.get(source, {}).get("records", [])
+            if tuple(r["keys"]) in (keys, keys[::-1]) and descriptions.intersection(r["quotes"])
+        ]
+        if not records:
+            return None
+        for record in records:
+            matched.update(record["quotes"])
+            if record["proof"] not in proofs:
+                proofs.append(record["proof"])
+    if not proofs or not descriptions <= matched:
+        return None
+    if len(keys) == 1:
+        expected = {(m["mention"]["library_id"], m["mention"]["source_id"]) for m in proofs[0]["mentions"]}
+        actual = {tuple(verified[name]["source"]) for name in sources}
+        if expected != actual:
+            return None
+    return {"keys": list(keys), "evidence": proofs}
+
+
+def entry_binding(verified, sources, section, entry):
+    keys = (
+        (entry.get("entity_name"),) if section == "entities" else (entry.get("src_id"), entry.get("tgt_id"))
+    )
+    return resolve(verified, sources, entry, *keys)

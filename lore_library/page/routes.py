@@ -1604,7 +1604,7 @@ def network_runtime(request):
     except LightRAGError as failure:
         error = str(failure)
     else:
-        index = NetworkIndexService(conninfo, state.libraries, client)
+        index = NetworkIndexService(conninfo, state.libraries, client, getattr(state, "model", None))
     runtime = NetworkRuntime(service, index, error)
     state.network = runtime
     return runtime
@@ -1752,7 +1752,10 @@ def network_graph_data(runtime, hub, network_id):
             "labels": labels,
         }
     mappings = runtime.service.list_mappings(network_id, status="approved")
-    graph = network_graph.assemble_graph(status["documents"], mappings, payload)
+    from lore_library.network.bound_index import current
+
+    bindings = current(runtime.index, network_id, build.get("build_id"), status["documents"])
+    graph = network_graph.assemble_graph(status["documents"], mappings, payload, bindings=bindings)
     if not graph["nodes"]:
         return {
             "network": network,

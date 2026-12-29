@@ -511,6 +511,8 @@
 
 # -- knowledge network (phase 2) ------------------------------------------------------
 
+"tools/crabcanon-70df4858.patch" = ["tests/network/test_network_consistency_2.py"]
+
 "lore_library/network/" = [
   "tests/network/test_membership.py",
   "tests/network/test_admission.py",

@@ -28,8 +28,16 @@ from lore_library.files_ask import ADraft, EDraft
 from lore_library.frontmatter import FrontmatterError
 from lore_library.knowledge.llm import HttpModel, ModelError, ModelRequest
 from lore_library.library_disk import LibraryError
+from lore_library.network.bound_index import current as current_bindings
+from lore_library.network.bound_index import entry_binding
 from lore_library.network.lightrag import LightRAGError
-from lore_library.network.rebuild import CHUNK_SEPARATOR, network_uuid, strip_index_header
+from lore_library.network.rebuild import (
+    CHUNK_SEPARATOR,
+    NetworkIndexService,
+    network_uuid,
+    strip_index_header,
+)
+from lore_library.network.record_binding import BOUND
 from lore_library.network.service import NetworkError, NetworkService
 from lore_library.source_view import read_lines
 
@@ -490,6 +498,9 @@ class NetworkQueryService:
         build = self._build(str(network))
         response = self.lightrag.query_data(question, mode=mode, top_k=top_k)
         data = response["data"]
+
+        service = NetworkIndexService(self.conninfo, self.libraries, self.lightrag)
+        bindings = current_bindings(service, str(network), build["build_id"], build["documents"].values())
         chunk_sources = _chunk_sources(data)
         cache = {}
         items = []
@@ -516,6 +527,11 @@ class NetworkQueryService:
                         raise _Rejection("mapping-missing", "item names no known document")
                     item["file_sources"] = list(sources)
                     verified = [self._verified_document(one, build, cache) for one in sources]
+                    if bindings is not None and section in ("entities", "relationships"):
+                        info = entry_binding(bindings, sources, section, entry)
+                        if not info:
+                            raise _Rejection("binding-changed", "unverified occurrence or relation")
+                        item["binding"] = info
                     item["provenance"] = [_provenance(one) for one in verified]
                     if section == "chunks":
                         if len(verified) != 1:
@@ -527,6 +543,8 @@ class NetworkQueryService:
                                 evidence.append((kind, material))
                     item["status"] = "accepted"
                 except _Rejection as rejection:
+                    if bindings is not None:
+                        item["text"] = ""
                     item["status"] = "rejected"
                     item["reason"] = rejection.reason
                     item["detail"] = rejection.detail
@@ -626,7 +644,31 @@ class NetworkQueryService:
         if evidence_chars is None:
             evidence_chars = files_ask.ask_settings()[1]
         current = date.today() if today is None else today
-        return self._answer_with_model(network_id, question, found, model, evidence_chars, current, started)
+        answer = self._answer_with_model(network_id, question, found, model, evidence_chars, current, started)
+        if any(BOUND.fullmatch(name) for item in found["items"] for name in item["file_sources"]):
+            # The answer may have waited on a model while a verdict or generation changed.
+            service = NetworkIndexService(self.conninfo, self.libraries, self.lightrag)
+            status = service.status(network_id)
+            if status["state"] != "ready" or status["latest_build"]["build_id"] != found["build_id"]:
+                return self._response(
+                    network_id,
+                    question,
+                    "failed",
+                    UNAVAILABLE_ANSWER,
+                    [],
+                    [],
+                    started,
+                    failure=("index-paused", "generation changed during answer"),
+                )
+            latest = current_bindings(
+                service, str(network_uuid(network_id)), found["build_id"], status["documents"]
+            )
+            for item in answer["items"]:
+                if "binding" in item and not all(name in latest for name in item["file_sources"]):
+                    del item["binding"]
+                    item.update(status="rejected", reason="binding-changed", text="", provenance=[])
+                    answer["rejected"].append(item)
+        return answer
 
     def _answer_with_model(self, network_id, question, found, model, budget, current, started):
         multi = not found["single_library"]

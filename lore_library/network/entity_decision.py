@@ -186,7 +186,7 @@ def _consistent_verdicts(comparisons, decisions, sides):
     return verdicts
 
 
-def decide_mentions(index, network_id, pairs, model: Model, *, ambiguous=()):
+def decide_mentions(index, network_id, pairs, model: Model | None, *, ambiguous=()):
     """Compare pairs of #524 raw hits (or located endpoints' mentions) in this network.
 
     Only the caller's existing ambiguities may have different names. Return one row per
@@ -203,7 +203,7 @@ def decide_mentions(index, network_id, pairs, model: Model, *, ambiguous=()):
     }
     prompt = json.dumps({"mentions": data, "pairs": comparisons}, ensure_ascii=False)
     sides, decisions = {}, {}
-    if len(SYSTEM) + len(prompt) <= min(INPUT_LIMIT, ask_settings()[1]):
+    if model is not None and len(SYSTEM) + len(prompt) <= min(INPUT_LIMIT, ask_settings()[1]):
         try:
             reply = model.complete(ModelRequest(SYSTEM, prompt, 4096, label="entity-decision"))
             sides, decisions = _read(reply.text, hits, comparisons)

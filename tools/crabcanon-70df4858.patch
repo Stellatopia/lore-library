@@ -1,0 +1,90 @@
+--- a/lightrag/operate.py
++++ b/lightrag/operate.py
+@@ -6,6 +6,7 @@
+ import asyncio
+ import json
+ import logging
++import os
+ import re
+ import json_repair
+ from typing import Any, AsyncIterator, overload, Literal, Callable, Awaitable
+@@ -812,6 +813,14 @@
+         return strip_markdown_code_fence(stripped).strip().startswith(("{", "["))
+
+     return False
++
++
++def _record_binding(file_path: str):
++    if os.getenv("LORE_LIBRARY_BINDING_DIR"):
++        from lore_library.network.record_binding import for_source
++
++        return for_source(file_path)
++    return None
+
+
+ async def _process_json_extraction_result(
+@@ -835,6 +844,7 @@
+     Returns:
+         tuple: (nodes_dict, edges_dict) containing the extracted entities and relationships
+     """
++    bind = _record_binding(file_path)
+     maybe_nodes = defaultdict(list)
+     maybe_edges = defaultdict(list)
+
+@@ -900,6 +910,10 @@
+                 )
+                 continue
+
++            if bind:
++                if not (keys := bind(entity_description, entity_name)):
++                    continue
++                entity_name = keys[0]
+             truncated_name = _truncate_entity_identifier(
+                 entity_name,
+                 DEFAULT_ENTITY_NAME_MAX_LENGTH,
+@@ -968,6 +982,10 @@
+                 )
+                 continue
+
++            if bind:
++                if not (keys := bind(edge_description, source, target)):
++                    continue
++                source, target = keys
+             truncated_source = _truncate_entity_identifier(
+                 source,
+                 DEFAULT_ENTITY_NAME_MAX_LENGTH,
+@@ -1426,6 +1444,7 @@
+     Returns:
+         tuple: (nodes_dict, edges_dict) containing the extracted entities and relationships
+     """
++    bind = _record_binding(file_path)
+     maybe_nodes = defaultdict(list)
+     maybe_edges = defaultdict(list)
+
+@@ -1502,6 +1521,10 @@
+             record_attributes, chunk_key, timestamp, file_path
+         )
+         if entity_data is not None:
++            if bind:
++                if not (keys := bind(entity_data["description"], entity_data["entity_name"])):
++                    continue
++                entity_data["entity_name"] = keys[0]
+             truncated_name = _truncate_entity_identifier(
+                 entity_data["entity_name"],
+                 DEFAULT_ENTITY_NAME_MAX_LENGTH,
+@@ -1518,6 +1541,15 @@
+             record_attributes, chunk_key, timestamp, file_path
+         )
+         if relationship_data is not None:
++            if bind:
++                keys = bind(
++                    relationship_data["description"],
++                    relationship_data["src_id"],
++                    relationship_data["tgt_id"],
++                )
++                if not keys:
++                    continue
++                relationship_data["src_id"], relationship_data["tgt_id"] = keys
+             truncated_source = _truncate_entity_identifier(
+                 relationship_data["src_id"],
+                 DEFAULT_ENTITY_NAME_MAX_LENGTH,

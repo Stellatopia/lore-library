@@ -8,7 +8,7 @@ approved source that is no longer current, changed or unreadable is skipped with
 content. Derived content that mixes a non-approved source is skipped; every skip is named with its
 reason in the build report.
 
-Each rebuild uses a new generation and flat, network-unique ``file_source`` names
+By default each rebuild uses a new generation and flat, network-unique ``file_source`` names
 (``stellatopia-item-<hash>-g<generation>``): LightRAG v1.5.8 keeps only the basename, so a flat
 unique name is the identity it returns. LightRAG also rejects text whose bytes it already holds
 under another filename, so every fed document starts with one synthetic header line carrying its
@@ -24,14 +24,18 @@ LightRAG returns ``<SEP>``-joined ``file_path`` values for entities and relation
 several documents; ``query`` resolves each one to the current build's documents and refuses the
 whole response when any named document is not in the current trusted generation.
 
-Before allocating a generation, refuse known identity conflicts that the whole-text endpoint
-cannot represent. Only verified Wiki roles are available here, not raw-text entity extraction.
+With LORE_LIBRARY_BINDING_DIR, an insert must acknowledge the pre-group hook. Only verified
+roles can become graph records. Retire changed documents before replay with a stable input
+header, and transfer unchanged remote documents at publication. Without the hook refuse known
+collisions before allocation.
 The service is on-demand only: no watcher, timer, incremental sync or second graph is maintained.
 """
 
 import hashlib
 import json
+import os
 import posixpath
+from contextlib import nullcontext
 from dataclasses import dataclass
 from datetime import UTC
 from uuid import UUID, uuid4
@@ -44,6 +48,7 @@ from lore_library.config import connect_database
 from lore_library.library_disk import LibraryError
 from lore_library.network.entity_mentions import library_mentions, valid_on
 from lore_library.network.lightrag import LightRAGError
+from lore_library.network.record_binding import BOUND, offer, prefix
 from lore_library.network.service import NetworkError, NetworkService
 
 RELATIONS_FILE = "lore/relations.jsonl"
@@ -88,6 +93,8 @@ def file_source(network, item_key, generation):
 
 def index_header(file_source_name):
     """The synthetic first line that keeps identical content unique across libraries and generations."""
+    if match := BOUND.fullmatch(file_source_name):
+        file_source_name = "lore-" + match[1]  # Stable extraction cache across decision changes.
     return f"{INDEX_HEADER_PREFIX}{file_source_name}\n"
 
 
@@ -175,7 +182,8 @@ class NetworkIndexService:
     ``lightrag`` is a configured ``LightRAGClient``.
     """
 
-    def __init__(self, conninfo, libraries, lightrag):
+    def __init__(self, conninfo, libraries, lightrag, model=None):
+        self.model = model
         self.conninfo = conninfo
         self.libraries = libraries
         self.lightrag = lightrag
@@ -225,7 +233,12 @@ class NetworkIndexService:
         """Build or rebuild the network index and return the recorded build report."""
         network = network_uuid(network_id)
         self.network.list_libraries(str(network))
-        items, skipped = self._collect(str(network))
+        plans = None
+        if os.environ.get("LORE_LIBRARY_BINDING_DIR"):
+            items, skipped, plans = self._collect(str(network), bind=True, register=True)
+        else:
+            items, skipped = self._collect(str(network))
+        carry = []
         with connect_database(self.conninfo) as conn, conn.transaction():
             conn.execute("SELECT 1 FROM public.network WHERE id = %s FOR UPDATE", (network,))
             generation = conn.execute(
@@ -233,6 +246,14 @@ class NetworkIndexService:
                 "WHERE network_id = %s",
                 (network,),
             ).fetchone()[0]
+            if (
+                plans is not None
+                and conn.execute(
+                    "SELECT 1 FROM public.network_index_build WHERE network_id=%s AND status='running'",
+                    (network,),
+                ).fetchone()
+            ):
+                raise NetworkError("index-paused", "network build already running")
             build_id = uuid4()
             conn.execute(
                 "INSERT INTO public.network_index_build "
@@ -243,6 +264,19 @@ class NetworkIndexService:
             entries = []
             for item in items:
                 name = file_source(network, item.item_key, generation)
+                if plans is not None:
+                    base = prefix(network, item.item_key, plans[item.item_key])
+                    name = f"{base}-g{generation}"
+                    retained = conn.execute(
+                        "SELECT d.file_source FROM public.network_index_document d "
+                        "JOIN public.network_index_build b ON b.id=d.build_id "
+                        "WHERE d.network_id=%s AND d.item_key=%s AND d.file_source LIKE %s "
+                        "AND b.status='succeeded' AND d.status='processed' AND d.deleted_at IS NULL",
+                        (network, item.item_key, base + "-g%"),
+                    ).fetchone()
+                    if retained:
+                        carry.append(retained[0])
+                        continue
                 conn.execute(
                     "INSERT INTO public.network_index_document "
                     "(build_id, network_id, generation, item_key, kind, library_id, source_id, path, "
@@ -264,21 +298,26 @@ class NetworkIndexService:
                 entries.append({"item": item, "file_source": name})
         succeeded = 0
         failure = None
+        cleanup_errors = []
+        if plans is not None:
+            cleanup_errors = self._delete_older_documents(network, generation, carry)
+            if cleanup_errors:
+                failure = ("old_generation_cleanup_failed", "; ".join(cleanup_errors))
         for entry in entries:
-            item = entry["item"]
-            try:
-                track_id = self.lightrag.insert_text(
-                    indexed_text(item.text, entry["file_source"]), entry["file_source"]
-                )
-            except LightRAGError as error:
-                failure = ("insert_failed", str(error))
-                self._mark_document(build_id, item.item_key, status="failed", error=str(error))
+            if failure:
                 break
-            self._mark_document(build_id, item.item_key, track_id=track_id)
+            item = entry["item"]
+            name = entry["file_source"]
+            track_id = None
             try:
-                result = self.lightrag.wait_processed(track_id)
-            except LightRAGError as error:
-                failure = ("processing_failed", str(error))
+                with offer(name, plans[item.item_key]) if plans is not None else nullcontext() as receipt:
+                    track_id = self.lightrag.insert_text(indexed_text(item.text, name), name)
+                    self._mark_document(build_id, item.item_key, track_id=track_id)
+                    result = self.lightrag.wait_processed(track_id)
+                    if receipt and result["status"] == "processed" and not receipt.exists():
+                        raise LightRAGError("missing pre-group binding receipt")
+            except (LightRAGError, OSError) as error:
+                failure = ("processing_failed" if track_id else "insert_failed", str(error))
                 self._mark_document(
                     build_id, item.item_key, track_id=track_id, status="failed", error=str(error)
                 )
@@ -303,8 +342,14 @@ class NetworkIndexService:
                 status="processed",
             )
             succeeded += 1
-        cleanup_errors = []
-        if failure is None:
+        if failure is None and plans is not None:
+            try:
+                _, _, latest = self._collect(str(network), bind=True)
+                if latest != plans:
+                    failure = ("version-changed", "bindings changed during build")
+            except NetworkError as error:
+                failure = ("version-changed", str(error))
+        if failure is None and plans is None:
             cleanup_errors = self._delete_older_documents(network, generation)
             if cleanup_errors:
                 failure = ("old_generation_cleanup_failed", "; ".join(cleanup_errors))
@@ -320,7 +365,7 @@ class NetworkIndexService:
             if cleanup_errors:
                 message += f"; cleanup failed: {'; '.join(cleanup_errors)}"
             return self._finish_build(build_id, "failed", succeeded, message)
-        return self._finish_build(build_id, "succeeded", succeeded, None)
+        return self._finish_build(build_id, "succeeded", succeeded + len(carry), None, carry=carry)
 
     def _mark_document(self, build_id, item_key, **fields):
         if not fields or not set(fields) <= MUTABLE_DOCUMENT_FIELDS:
@@ -333,8 +378,18 @@ class NetworkIndexService:
                 (*fields.values(), build_id, item_key),
             )
 
-    def _finish_build(self, build_id, status, succeeded, error):
+    def _finish_build(self, build_id, status, succeeded, error, *, carry=()):
         with connect_database(self.conninfo) as conn, conn.transaction():
+            if carry:
+                # file_source is unique. Transfer ownership only at successful publication.
+                count = conn.execute(
+                    "UPDATE public.network_index_document d SET build_id=b.id,generation=b.generation "
+                    "FROM public.network_index_build b WHERE b.id=%s AND d.network_id=b.network_id "
+                    "AND d.deleted_at IS NULL AND d.file_source=ANY(%s)",
+                    (build_id, carry),
+                ).rowcount
+                if count != len(carry):
+                    raise NetworkError("version-changed", "retained document changed")
             conn.execute(
                 "UPDATE public.network_index_build SET status = %s, documents_succeeded = %s, "
                 "documents_failed = documents_total - %s, error = %s, finished_at = now() "
@@ -348,7 +403,7 @@ class NetworkIndexService:
 
     # -- remote cleanup -----------------------------------------------------------------------
 
-    def _delete_older_documents(self, network, before_generation):
+    def _delete_older_documents(self, network, before_generation, carry=()):
         with connect_database(self.conninfo) as conn:
             rows = conn.execute(
                 f"SELECT {DOCUMENT_COLUMNS} FROM public.network_index_document "
@@ -356,7 +411,7 @@ class NetworkIndexService:
                 "ORDER BY generation, item_key",
                 (network, before_generation),
             ).fetchall()
-        return self._delete_documents([_document(row) for row in rows])
+        return self._delete_documents([_document(row) for row in rows if row[9] not in carry])
 
     def _delete_build_documents(self, network, build_id):
         with connect_database(self.conninfo) as conn:
@@ -422,7 +477,7 @@ class NetworkIndexService:
                 raise NetworkError("library-unavailable", f"{library_id}: {error.reason}") from None
             yield library_id, library, by_library.get(library_id, [])
 
-    def _collect(self, network_id):
+    def _collect(self, network_id, *, bind=False, register=False):
         from lore_library.network.entity_graph import article_sources, check_build_identity
 
         items, skipped, relations = [], [], []
@@ -434,6 +489,8 @@ class NetworkIndexService:
             paths, sources, articles = self._collect_library(
                 library, library_id, mappings, items, skipped, as_of=day
             )
+            if bind:
+                mappings_by_source.update({(library_id, k): v for k, v in sources.items()})
             if articles:
                 raw = {item.path: item.text for item in items[start:] if item.kind == "raw"}
                 _, rows = library_mentions(None, paths, raw, articles, library.revision(), day)
@@ -443,6 +500,24 @@ class NetworkIndexService:
                         mappings_by_source[library_id, key] = sources[key]
                 relations.extend(rows)
             self._collect_relations(library, library_id, articles, paths, sources, items, skipped)
+        if bind:
+            from lore_library.network.bound_index import plans
+
+            return (
+                items,
+                skipped,
+                plans(
+                    self,
+                    network_id,
+                    items,
+                    relations,
+                    mappings_by_source,
+                    heads,
+                    day,
+                    skipped,
+                    register=register,
+                ),
+            )
         check_build_identity(self, network_id, relations, mappings_by_source, heads, day)
         return items, skipped
 
@@ -721,6 +796,9 @@ class NetworkIndexService:
             ]
         by_source = {document["file_source"]: document for document in documents}
         response = self.lightrag.query_data(query, mode=mode, top_k=top_k)
+        from lore_library.network.bound_index import current, entry_binding
+
+        bindings = current(self, str(network), build[0], documents)
         data = response["data"]
         chunks = data.get("chunks")
         chunks = [] if chunks is None else chunks
@@ -746,14 +824,25 @@ class NetworkIndexService:
                 sources = _entry_file_sources(entry, chunk_sources)
                 documents = [by_source.get(source) for source in sources]
                 if not documents or any(document is None for document in documents):
+                    if bindings is not None:
+                        continue
                     raise NetworkError(
                         "index-untrusted", "LightRAG returned a document outside the current build"
                     )
+                info = None
+                if bindings is not None:
+                    if not all(source in bindings for source in sources):
+                        continue
+                    if section in ("entities", "relationships"):
+                        info = entry_binding(bindings, sources, section, entry)
+                        if not info:
+                            continue
                 text = entry.get("content")
                 if not isinstance(text, str):
                     text = entry.get("description") if isinstance(entry.get("description"), str) else ""
                 items.append(
                     {
+                        **({"binding": info} if info else {}),
                         "section": section,
                         "index": index,
                         "file_paths": [document["file_source"] for document in documents],

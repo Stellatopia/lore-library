@@ -1862,6 +1862,25 @@ def network_page(
     return document(f"知识网：{network['name']}", content)
 
 
+def _graph_locations(record):
+    details = []
+    for proof in record.get("binding", {}).get("evidence", []):
+        if "subject" in proof:
+            hits = [proof[role]["mention"] for role in ("subject", "object")]
+        else:
+            hits = [member["mention"] for member in proof["mentions"]]
+        details.append(
+            " → ".join(f"{hit['name']}（第 {hit['line']} 行第 {hit['column']} 列）" for hit in hits)
+        )
+        for row in proof.get("decisions", []):
+            state = {"same": "同一", "different": "不同", "pending": "待确认", "invalid": "不可连接"}[
+                row["decision"]
+            ]
+            source = "用户" if row["source"] == "user" else "模型"
+            details.append(f"{row['left']['alias']} 与 {row['right']['alias']} · {source}判定为{state}")
+    return f'<small class="graph-locations">{escape("；".join(details))}</small>' if details else ""
+
+
 def network_graph_page(
     data,
     *,
@@ -1935,6 +1954,7 @@ def network_graph_page(
                     '<li class="graph-edge">'
                     f'<span class="edge-neighbor">{neighbor}</span>'
                     f'<span class="edge-relation">{escape(relation)}</span>'
+                    f"{_graph_locations(edge)}"
                     '<span class="edge-sources">出处：'
                     f"{_network_source_links(edge['sources'], labels)}</span>"
                     "</li>"
@@ -1979,6 +1999,7 @@ def network_graph_page(
                 f"<h3>{escape(node['name'])}</h3>\n"
                 f'<p class="graph-labels">{labels_html}</p>\n'
                 f"{description}\n"
+                f"{_graph_locations(node)}"
                 f'<p class="graph-sources">出处：{_network_source_links(node["sources"], labels)}</p>\n'
                 f"<h4>相邻节点与关系（{len(incident)}）</h4>\n"
                 + (
