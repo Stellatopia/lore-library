@@ -110,6 +110,7 @@ def _resolve(service, network, hits, left, right, *, named, grouped=False, parti
     reader = store.EntityDecisionStore(index)
     decisions, rows, originals = {}, {}, {}
     sentences = {}
+    clipped = False
     # Pin both admissions and library heads across get(). Its None alone does
     # not distinguish an invalid occurrence from an absent decision.
     with store._snapshot(index, network_uuid(network)) as (conn, snapshot):
@@ -120,15 +121,15 @@ def _resolve(service, network, hits, left, right, *, named, grouped=False, parti
                 originals[key] = _original(index, conn, snapshot, hit)
             _verify_fragment(hit, originals[key])
             if _whole_name(hit, originals[key], hits):
-                if grouped:
-                    sentence = _sentence(originals[key], hit)
-                    if sentence is None:
-                        continue
-                    sentences[key] = sentence
+                sentence = _sentence(originals[key], hit)
+                if sentence is None:
+                    clipped = True
+                    continue
+                sentences[key] = sentence
                 complete.add(key)
         left = [m for m in left if position(m) in complete]
         right = [m for m in right if position(m) in complete]
-        if grouped and (partial or not left or not right):
+        if (grouped and partial) or (not left or not right) and (grouped or clipped):
             # Incomplete screening can support separate citations, never a link or a question.
             return dict(status="insufficient", independent=list(sentences.values()))
         if not left or not right:
@@ -136,7 +137,7 @@ def _resolve(service, network, hits, left, right, *, named, grouped=False, parti
         right_positions = {position(n) for n in right}
         direct = next((m for m in left if position(m) in right_positions), None)
         if direct and not named:
-            return dict(status="direct", left=originals[position(direct)])
+            return dict(status="direct", left=sentences[position(direct)])
         if direct:
             # Two equal names require two whole positions after excluding
             # embedded matches. Duplicate citations cannot supply a side.
@@ -170,11 +171,10 @@ def _resolve(service, network, hits, left, right, *, named, grouped=False, parti
             decisions[key] = state if state in ("same", "different") else "blocked"
 
     result = _select(hits, left, right, decisions, rows, originals)
-    if grouped:
-        for side in ("left", "right"):
-            if side in result:
-                original = result[side]
-                result[side] = next(sentences[key] for key in sentences if originals[key] == original)
+    for side in ("left", "right"):
+        if side in result:
+            original = result[side]
+            result[side] = next(sentences[key] for key in sentences if originals[key] == original)
     return result
 
 
@@ -343,7 +343,7 @@ def _draft(found, hit):
 def answer(service, found, started):
     result = found["confirmation"]
     state = result["status"]
-    if "confirmations" in found or result.get("origin") == "query-user":
+    if "confirmations" in found or "independent" in result or result.get("origin") == "query-user":
         groups = found.get("confirmations", [result])
         status, text, refs, missing, layer = files_ask.group_answer(
             groups,
@@ -351,6 +351,10 @@ def answer(service, found, started):
             found.get("independent_facts", []),
             requested_facts(result["question"]),
         )
+        if "independent" in result and "confirmations" not in found:
+            status = "insufficient_evidence"
+            missing = "缺少完整命中原句，无法确认双方身份。"
+            text = f"{missing}\n{text}"
         response = service._response(
             result["network_id"],
             result["question"],
