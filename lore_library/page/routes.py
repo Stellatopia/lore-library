@@ -13,6 +13,7 @@ import posixpath
 import re
 import time
 from contextlib import aclosing
+from dataclasses import dataclass
 from pathlib import Path
 from tempfile import SpooledTemporaryFile
 from typing import cast
@@ -78,10 +79,10 @@ from lore_library.network.entity_decisions_store import (
 from lore_library.network.lightrag import LightRAGError
 from lore_library.network.page_runtime import NetworkRuntime
 from lore_library.network.query import NetworkQueryService
-from lore_library.network.query_confirmation import valid_selection
+from lore_library.network.query_confirmation import PendingPairs, valid_selection
 from lore_library.network.rebuild import NetworkIndexService
 from lore_library.network.service import NetworkError
-from lore_library.page import home_scope, render, views
+from lore_library.page import alias_actions, home_scope, render, views
 from lore_library.problems import Problem
 from lore_library.source_view import SourceFileError, make_raw_source
 
@@ -623,12 +624,14 @@ def _scope_violation(body, allowed):
     """
     if not isinstance(body, dict):
         return "回答格式不对"
-    confirmation = body.get("confirmation", {})
-    if not isinstance(confirmation, dict):
+    groups = body.get("confirmations", [])
+    if not isinstance(groups, list):
         return "确认格式不对"
-    for side in ("left", "right"):
-        if side in confirmation:
-            hit = confirmation[side]
+    for group in [body.get("confirmation", {}), *groups]:
+        if not isinstance(group, dict) or not isinstance(group.get("independent", []), list):
+            return "确认格式不对"
+        hits = [group[side] for side in ("left", "right") if side in group]
+        for hit in [*hits, *group.get("independent", [])]:
             source = hit.get("source", hit) if isinstance(hit, dict) else None
             if not isinstance(source, dict) or not isinstance(source.get("library_id"), str):
                 return "确认位置格式不对"
@@ -649,6 +652,20 @@ def _scope_violation(body, allowed):
     return None
 
 
+@dataclass(frozen=True)
+class _HomeNetworkPairs:
+    """Bind the selected tier even when two tiers map to the same service limit."""
+
+    pending: PendingPairs
+    effort: str
+
+    def apply(self, selection, scope, groups):
+        return self.pending.apply(selection, (self.effort, scope), groups)
+
+    def _completed(self, answer):
+        self.pending._completed(answer)
+
+
 @pages.post("/page/ask")
 async def home_ask_page(request: Request):
     """The home dialog (issue #360): resolve @library, #network or a natural-language name, ask
@@ -658,14 +675,23 @@ async def home_ask_page(request: Request):
     state = request.app.state
     runtime = await run_in_threadpool(network_runtime, request)
     libraries, networks = await run_in_threadpool(home_scope_records, state.hub, runtime)
+    effort = form.get("effort", "low").strip().casefold()
+    if effort not in home_scope.EFFORT_HOPS:
+        return _scope_refusal(home_scope.ScopeError("effort-invalid", "请选择有效的检索深度。"))
     selection = None
     if {"pair_ref", "choice", "second_scope"} & form.keys():
+        if "scope" not in form or set(form) - {
+            "scope",
+            "second_scope",
+            "question",
+            "pair_ref",
+            "choice",
+            "effort",
+        }:
+            raise Problem("invalid-input")
+    if {"pair_ref", "choice"} & form.keys():
         selection = {"pair_ref": form.get("pair_ref"), "choice": form.get("choice")}
-        if (
-            "scope" not in form
-            or not valid_selection(selection)
-            or set(form) - {"scope", "second_scope", "question", "pair_ref", "choice"}
-        ):
+        if not valid_selection(selection):
             raise Problem("invalid-input")
     if "scope" in form:
         question = _home_question(form.get("question") or "")
@@ -693,9 +719,12 @@ async def home_ask_page(request: Request):
                 "message": outcome.message,
                 "candidates": outcome.candidates,
                 "question": question,
+                "effort": effort,
             }
             return await render_home(request, message=message, chooser=chooser)
         selected = outcome.selected
+    alias_actions.bind_pending(request)
+    offers = []
     if selected.kind == "libraries":
         if not 1 <= len(selected.ids) <= 2 or len(set(selected.ids)) != len(selected.ids):
             return _scope_refusal(
@@ -704,7 +733,7 @@ async def home_ask_page(request: Request):
         values = {"question": question, "library_ids": list(selected.ids)}
         if selection is not None:
             values["selection"] = selection
-        body = await ask_libraries_route(request, values)
+        body, offers = await alias_actions.ask(request, values, ask_libraries_route)
         allowed = set(selected.ids)
         titles = {item["id"]: item["title"] or item["name"] for item in libraries}
         scope_label = "个人库 " + "、".join(selected.labels)
@@ -728,9 +757,11 @@ async def home_ask_page(request: Request):
             state.libraries,
             runtime.index.lightrag,
             model=state.model,
-            pending=pending_pairs(request),
+            max_hops=state.settings.network_max_hops,
+            pending=_HomeNetworkPairs(pending_pairs(request), effort),
         )
-        body = await run_in_threadpool(query.ask, network_id, question, selection=selection)
+        hops = home_scope.hops_for_effort(effort, query.max_hops)
+        body = await run_in_threadpool(query.ask, network_id, question, max_hops=hops, selection=selection)
         titles = await run_in_threadpool(library_labels, state.hub, allowed)
         scope_label = "知识网 " + selected.labels[0]
     leaked = _scope_violation(body, allowed)
@@ -745,8 +776,33 @@ async def home_ask_page(request: Request):
         "body": body,
         "titles": titles,
         "selected": selected,
+        "effort": effort,
     }
+    if offers:
+        owner = alias_actions.owner(request)
+        if owner is request.state.page_pending:
+            exchange["alias_preview"] = "".join(
+                [await run_in_threadpool(owner.preview, ref) for ref in offers]
+            )
     return await render_home(request, message="", exchange=exchange)
+
+
+@pages.post("/page/aliases")
+async def save_aliases(request: Request):
+    owner = alias_actions.owner(request)
+    form = await request.form()
+    name = alias_actions.CHECKBOX_NAME
+    refs = form.getlist("ref")
+    keys = form.getlist(name)
+    if (
+        owner is None
+        or set(form) != {"ref", name}
+        or len(refs) != 1
+        or not all(isinstance(value, str) for value in refs + keys)
+    ):
+        raise Problem("invalid-input")
+    result = await run_in_threadpool(owner.submit, refs[0], keys)
+    return html(views.document("保存别名", result or "<p>目标不可用</p>"))
 
 
 @pages.get("/page/libraries/adopt")
@@ -851,7 +907,8 @@ def form_revision(form):
 @pages.get("/page/libraries/{library_id}/entities")
 async def entity_review_page(request: Request, library_id: str):
     library = page_library(request, library_id)
-    data = await run_in_threadpool(review_page_data, library)
+    owner = alias_actions.owner(request)
+    data = await run_in_threadpool(review_page_data, library, owner)
     return html(views.entity_review_page(library_id, *data))
 
 
@@ -866,7 +923,19 @@ async def submit_entity_review(request: Request, library_id: str):
     if action in ("rename_alias", "remove_alias") and form.get("alias"):
         replacement = form.get("replacement", "") if action == "rename_alias" else None
         try:
-            await run_in_threadpool(edit_library_alias, *args, form["alias"], replacement)
+            owner = alias_actions.owner(request)
+            if owner is None and getattr(request.app.state, "alias_owner", None) is not None:
+                raise Problem("invalid-input")
+            approved = (owner.approved(library_id) or ()) if owner else None
+            await run_in_threadpool(
+                edit_library_alias,
+                *args,
+                form["alias"],
+                replacement,
+                approved=approved,
+                owner=owner,
+                require_single_owner=True,
+            )
         except ValueError:
             raise Problem("invalid-input") from None
     elif action in ("same", "different", "withdraw"):

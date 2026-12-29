@@ -63,7 +63,7 @@ class AliasSaves(PendingPairs):
                 with self._lock:
                     if len(self._offers) >= self.limit:
                         del self._offers[next(iter(self._offers))]
-                    self._offers[ref] = (time.monotonic(), names, targets, {})
+                    self._offers[ref] = (time.monotonic(), names, targets, {}, sides)
                 self.offer(ref, {key: value[0] for key, value in targets.items()})
 
     def _network_review(self, key, sides):
@@ -123,6 +123,21 @@ class AliasSaves(PendingPairs):
             None,
         )
 
+    def choices(self, ref, selected=()):
+        """Recheck both source admissions before disclosing any candidate."""
+        with self._lock:
+            entry = self._offers.get(ref)
+            if entry is None or time.monotonic() - entry[0] >= self.lifetime_seconds:
+                return {}
+            _, names, targets, _, sides = entry
+            if any(key not in targets for key in selected):
+                return {}
+            for side in sides:
+                source = side["source"]
+                if source not in (self.approved(source.library_id) or ()):
+                    return {}
+            return {key: item[0] for key, item in targets.items() if self.authorize(key, names) is True}
+
     def save(self, ref, selected):
         """Reject altered commands before any writes. Return results only for selected targets."""
         if type(ref) is not str or type(selected) is not dict or not selected:
@@ -131,7 +146,7 @@ class AliasSaves(PendingPairs):
             entry = self._offers.get(ref)
             if entry is None or time.monotonic() - entry[0] >= self.lifetime_seconds:
                 return None
-            _, names, targets, done = entry
+            _, names, targets, done, _ = entry
             if any(key not in targets or targets[key][0] != value for key, value in selected.items()):
                 return None
             results = {}

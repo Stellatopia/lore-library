@@ -5,6 +5,7 @@ from a library, the registry or a request is escaped.
 """
 
 import difflib
+import re
 from urllib.parse import quote, urlencode
 
 from lore_library import frontmatter
@@ -98,6 +99,9 @@ def _home_form(message):
         '<form method="post" action="/page/ask" class="form home-form" data-waiting="#home-ask-waiting">\n'
         '<label for="home-message">问题</label>\n'
         f'<textarea id="home-message" name="message" rows="3" required>{escape(message)}</textarea>\n'
+        '<label>知识网检索深度 <select name="effort">'
+        '<option value="minimal">Minimal</option><option value="low" selected>Low</option>'
+        '<option value="medium">Medium</option><option value="high">High</option></select></label>\n'
         '<button type="submit">提问</button>\n'
         '<span id="home-ask-waiting" class="waiting"></span>\n'
         '<p class="form-note">用 @库名 指定一个或两个个人库，用 #知识网名 指定一个知识网；'
@@ -123,6 +127,7 @@ def _home_chooser(chooser):
         else (
             '<form method="post" action="/page/ask" class="scope-choices">\n'
             f'<input type="hidden" name="question" value="{escape(chooser["question"])}">\n'
+            f'<input type="hidden" name="effort" value="{escape(chooser.get("effort", "low"))}">\n'
             "<ul>\n" + "\n".join(choices) + "\n</ul>\n"
             "</form>"
         )
@@ -135,29 +140,56 @@ def _home_chooser(chooser):
     )
 
 
-def _confirmation_form(exchange, pair):
+def _resume_fields(exchange):
     selected = exchange["selected"]
     kind = "library" if selected.kind == "libraries" else "network"
     fields = {
         "question": exchange["question"],
-        "pair_ref": pair["pair_ref"],
         "scope": f"{kind}:{selected.ids[0]}",
     }
     if len(selected.ids) == 2:
         fields["second_scope"] = f"library:{selected.ids[1]}"
-    parts = ['<form method="post" action="/page/ask">']
-    for name, value in fields.items():
-        parts.append(f'<input type="hidden" name="{name}" value="{escape(value)}">')
+    if kind == "network":
+        fields["effort"] = exchange["effort"]
+    return "".join(
+        f'<input type="hidden" name="{name}" value="{escape(value)}">' for name, value in fields.items()
+    )
+
+
+def _mention_sentence(hit):
+    """Use only the returned sentence at this occurrence, never search for the name again."""
+    text = hit["context"]
+    if "context_offset" not in hit:
+        return text
+    for sentence in re.finditer(r"[^。！？；;!?\n]+[。！？；;!?]?", text):
+        if sentence.start() <= hit["context_offset"] < sentence.end():
+            return sentence[0]
+    return ""
+
+
+def _confirmation_form(exchange, pair):
+    parts = [
+        '<form method="post" action="/page/ask">',
+        _resume_fields(exchange),
+        f'<input type="hidden" name="pair_ref" value="{escape(pair["pair_ref"])}">',
+        "<p>这两处原称指向同一对象吗？以下为已返回的片段，选择仅本次有效。</p>",
+    ]
     for side in ("left", "right"):
         hit = pair[side]
         source = hit.get("source", hit)
         library = exchange["titles"].get(source["library_id"], source["library_id"])
+        line = hit["line"]
+        href = view_url(source["library_id"], source["path"], start=line, end=line)
         parts.append(
-            f"<p>{escape(library)} · {escape(source['path'])} · "
-            f"第 {hit['line']} 行，第 {hit['column']} 列</p>"
-            f"<blockquote>{escape(hit['context'])}</blockquote>"
+            f"<p><strong>{escape(hit['name'])}</strong> · {escape(library)} · "
+            f"{_link(source['path'], href)} · 第 {line} 行，第 {hit['column']} 列</p>"
+            f"<blockquote>{escape(_mention_sentence(hit))}</blockquote>"
         )
     parts.append(f"<p>共同线索：{escape('、'.join(pair['reasons']))}</p>")
+    parts.append(
+        "<p>选同一可合并归属，事实关系仍需原文支持。选不同将分列两处。"
+        "暂不确定或取消会保留可答部分，并标出证据缺口。</p>"
+    )
     for value, label in (
         ("same", "同一"),
         ("different", "不同"),
@@ -173,21 +205,46 @@ def _home_exchange(exchange):
     body = exchange["body"]
     status = body.get("grounding_status") or ""
     label = ANSWER_STATUS.get(status, status)
+    scope = escape(exchange["scope_label"])
+    if exchange["selected"].kind == "network":
+        scope += f" · 检索深度 {escape(exchange['effort'].title())}"
+    answer = body.get("answer") or ""
+    identity_answer = "confirmation" in body or "confirmations" in body
+    if identity_answer:
+        # The deterministic answer quotes source text. Keep Markdown inside quotations literal.
+        answer_html = escape(answer).replace("\n", "<br>")
+    else:
+        answer_html = render.markdown_html(answer)
     parts = [
         '<section class="home-answer">',
-        f'<p class="selected-scope">已选范围：{escape(exchange["scope_label"])}</p>',
+        f'<p class="selected-scope">已选范围：{scope}</p>',
         '<div class="chat">',
         '<div class="chat-question">',
         f'<p class="question">问题：{escape(exchange["question"])}</p>',
         "</div>",
         '<div class="chat-answer">',
         f'<p class="answer-status {escape(status)}">{escape(label)}</p>',
-        f'<div class="answer markdown">{render.markdown_html(body.get("answer") or "")}</div>',
+        f'<div class="answer markdown">{answer_html}</div>',
     ]
+    parts.append(exchange.get("alias_preview", ""))
     if status == "pending_confirmation":
         parts.append(_confirmation_form(exchange, body["confirmation"]))
-    else:
-        parts.extend(["<h2>出处</h2>", _references_html(body.get("references") or [], exchange["titles"])])
+    if body.get("failure_reason") == "invalid-selection":
+        parts.extend(
+            [
+                '<form method="post" action="/page/ask">',
+                _resume_fields(exchange),
+                '<button type="submit">重新核对</button></form>',
+            ]
+        )
+    references = body.get("references") or []
+    if references or status != "pending_confirmation":
+        parts.extend(
+            [
+                "<h2>出处</h2>",
+                _references_html(references, exchange["titles"], show_markers=identity_answer),
+            ]
+        )
     articles = _articles_html(body.get("articles") or [], exchange["titles"], show_library=True)
     if articles:
         parts.append(articles)
@@ -1172,6 +1229,17 @@ def entity_review_page(library_id, revision, pairs, lines):
     if not pairs:
         parts.append("<p>没有可核对的有效配对。</p>")
     for token, row in pairs:
+        if "mention" in row:
+            for alias in row["saved_aliases"]:
+                parts.append(
+                    f'<form method="post" action="{base}/entities">'
+                    f'<input type="hidden" name="revision" value="{escape(revision)}">'
+                    f'<input type="hidden" name="pair" value="{escape(token)}">'
+                    f'<input type="hidden" name="alias" value="{escape(alias)}">'
+                    f"{escape(row['mention']['name'])} · 本库别名 {escape(alias)} "
+                    '<button name="action" value="remove_alias">撤销别名</button></form>'
+                )
+            continue
         status = {"same": "同一", "different": "不同", "pending": "待核"}[row["status"]]
         origin = {"compile": "编译", "human": "人工"}[row["origin"]]
         parts.append(f"<section><h2>{status} · {origin}</h2><p>{escape(row['reason'])}</p>")
@@ -1357,7 +1425,7 @@ def compile_result_page(library_id, report):
     return document("编译结果", "\n".join(parts))
 
 
-def _references_html(references, library_titles, default_library_id=None):
+def _references_html(references, library_titles, default_library_id=None, *, show_markers=False):
     """The references of an answer, each linked back to the lines of the original source."""
     if not references:
         return '<p class="empty">没有出处。</p>'
@@ -1384,6 +1452,8 @@ def _references_html(references, library_titles, default_library_id=None):
         title = reference.get("title") or path.rsplit("/", 1)[-1]
         title_html = _link(title, href) if href else escape(title)
         where = f"{escape(library_title)} · " if library_title else ""
+        if show_markers and reference.get("evidence_id"):
+            where = f"[{escape(reference['evidence_id'])}] {where}"
         parts.append(
             '<li class="reference">'
             f'<p class="reference-where">{where}{title_html}{badge} · {escape(lines + page_text)}</p>'

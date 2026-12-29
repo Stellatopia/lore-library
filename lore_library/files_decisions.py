@@ -184,7 +184,7 @@ def _alias_rows(snapshot):
     return snapshot["decisions"] + snapshot.get("single_aliases", [])
 
 
-def review_page_data(library):
+def review_page_data(library, owner=None):
     with library.locked():
         revision = library.revision()
         rows = library_decisions(library)
@@ -196,6 +196,18 @@ def review_page_data(library):
                 if (path, number) not in lines:
                     source = library.read_source(path)
                     lines[path, number] = read_lines(source, number, number)[0].text
+        if owner and library.wiki_id in owner.visible():
+            approved = owner.approved(library.wiki_id) or ()
+            for row in _published(library).get("single_aliases", []):
+                mention = row["mention"]
+                if _current_single(library, mention, approved):
+                    aliases = [
+                        alias
+                        for alias in row["saved_aliases"]
+                        if owner.authorize(library.wiki_id, (mention["name"], alias)) is True
+                    ]
+                    if aliases:
+                        rows.append(dict(row, saved_aliases=aliases))
         return revision, [(_pair_token(row, revision), row) for row in rows], lines
 
 
@@ -275,7 +287,9 @@ def _alias_taken(rows, target, alias):
     return False
 
 
-def edit_library_alias(library, revision, token, alias, replacement, *, approved=None):
+def edit_library_alias(
+    library, revision, token, alias, replacement, *, approved=None, owner=None, require_single_owner=False
+):
     """Trusted local review. Single bindings support removal only, since new text needs authorization."""
     if replacement is not None and not _valid_alias(replacement):
         raise ValueError("invalid alias")
@@ -289,6 +303,13 @@ def edit_library_alias(library, revision, token, alias, replacement, *, approved
             if _pair_token(row, revision) != token:
                 continue
             if "mention" in row:
+                if require_single_owner and owner is None:
+                    raise ValueError("missing owner")
+                if owner is not None and (
+                    library.wiki_id not in owner.visible()
+                    or owner.authorize(library.wiki_id, (row["mention"]["name"], alias)) is not True
+                ):
+                    break
                 if replacement is not None or not _current_single(library, row["mention"], approved):
                     break
             elif row["status"] != "same":
