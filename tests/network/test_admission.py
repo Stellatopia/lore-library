@@ -182,7 +182,7 @@ def service_for(client, database):
 
 
 def test_later_upload_stays_pending_until_consented_and_is_approved_once(files, network_db):
-    assert network_db.migrate() == ["0001_network", "0002_network_index"]
+    assert network_db.migrate() == ["0001_network", "0002_network_index", "0010_network_wiki_file_sha256"]
     service = service_for(files, network_db)
     network = service.create_network("admission-net")
     library = created_library(files, "personal", "个人库")
@@ -280,7 +280,7 @@ def test_later_upload_stays_pending_until_consented_and_is_approved_once(files, 
 
 
 def test_approval_refuses_stale_version_and_admits_only_confirmed_version(files, network_db):
-    assert network_db.migrate() == ["0001_network", "0002_network_index"]
+    assert network_db.migrate() == ["0001_network", "0002_network_index", "0010_network_wiki_file_sha256"]
     service = service_for(files, network_db)
     network = service.create_network("stale-net")
     library = created_library(files, "stale", "版本变更库")
@@ -348,7 +348,7 @@ def test_approval_refuses_stale_version_and_admits_only_confirmed_version(files,
 
 
 def test_approval_refuses_content_changed_under_the_same_version(files, network_db):
-    assert network_db.migrate() == ["0001_network", "0002_network_index"]
+    assert network_db.migrate() == ["0001_network", "0002_network_index", "0010_network_wiki_file_sha256"]
     service = service_for(files, network_db)
     network = service.create_network("content-net")
     library = created_library(files, "content", "内容变更库")
@@ -376,7 +376,7 @@ def test_approval_refuses_content_changed_under_the_same_version(files, network_
 
 
 def test_removed_and_expired_sources_are_refused(files, network_db):
-    assert network_db.migrate() == ["0001_network", "0002_network_index"]
+    assert network_db.migrate() == ["0001_network", "0002_network_index", "0010_network_wiki_file_sha256"]
     service = service_for(files, network_db)
     network = service.create_network("gone-net")
     library = created_library(files, "gone", "移出库")
@@ -408,7 +408,7 @@ def test_removed_and_expired_sources_are_refused(files, network_db):
 
 
 def test_moved_and_unreachable_sources_are_refused(files, network_db):
-    assert network_db.migrate() == ["0001_network", "0002_network_index"]
+    assert network_db.migrate() == ["0001_network", "0002_network_index", "0010_network_wiki_file_sha256"]
     service = service_for(files, network_db)
     network = service.create_network("moved-net")
     library = created_library(files, "moved", "移库")
@@ -461,7 +461,7 @@ def test_moved_and_unreachable_sources_are_refused(files, network_db):
 
 
 def test_approval_validates_inputs_and_unknown_mappings(files, network_db):
-    assert network_db.migrate() == ["0001_network", "0002_network_index"]
+    assert network_db.migrate() == ["0001_network", "0002_network_index", "0010_network_wiki_file_sha256"]
     service = service_for(files, network_db)
     network = service.create_network("input-net")
     library = created_library(files, "input", "输入检查库")

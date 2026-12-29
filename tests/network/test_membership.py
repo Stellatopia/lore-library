@@ -258,7 +258,7 @@ def revision_of(client, library_id):
 
 
 def test_selecting_two_libraries_maps_existing_sources_once_and_scopes_same_names(world, network_db):
-    assert network_db.migrate() == ["0001_network", "0002_network_index"]
+    assert network_db.migrate() == ["0001_network", "0002_network_index", "0010_network_wiki_file_sha256"]
     service = world.service(network_db)
     network = service.create_network("synthetic-net")
     assert service.create_network("  synthetic-net  ") == network
@@ -373,7 +373,7 @@ def test_selecting_two_libraries_maps_existing_sources_once_and_scopes_same_name
 
 
 def test_mapping_survives_restart_and_new_sources_stay_pending(world, network_db):
-    assert network_db.migrate() == ["0001_network", "0002_network_index"]
+    assert network_db.migrate() == ["0001_network", "0002_network_index", "0010_network_wiki_file_sha256"]
     service = world.service(network_db)
     network = service.create_network("restart-net")
     for key in sample_data.LIBRARY_ORDER:
@@ -461,7 +461,7 @@ def test_mapping_survives_restart_and_new_sources_stay_pending(world, network_db
 
 
 def test_invalid_and_archived_libraries_are_refused_and_expired_sources_are_excluded(world, network_db):
-    assert network_db.migrate() == ["0001_network", "0002_network_index"]
+    assert network_db.migrate() == ["0001_network", "0002_network_index", "0010_network_wiki_file_sha256"]
     service = world.service(network_db)
     network = service.create_network("boundary-net")
 
@@ -529,7 +529,11 @@ def test_network_migration_is_isolated_from_phase_one_storage_and_startup(networ
     phase_versions = migrate.apply(network_db.admin_dsn)
     assert phase_versions
     assert network_migrate.applied(network_db.admin_dsn) == []
-    assert network_migrate.apply(network_db.admin_dsn) == ["0001_network", "0002_network_index"]
+    assert network_migrate.apply(network_db.admin_dsn) == [
+        "0001_network",
+        "0002_network_index",
+        "0010_network_wiki_file_sha256",
+    ]
     assert migrate.applied(network_db.admin_dsn) == phase_versions
     assert network_migrate.apply(network_db.admin_dsn) == []
     assert migrate.apply(network_db.admin_dsn) == []
@@ -546,7 +550,7 @@ def test_network_migration_is_isolated_from_phase_one_storage_and_startup(networ
             row[0] for row in conn.execute("SELECT tablename FROM pg_tables WHERE schemaname = 'public'")
         }
     assert phase_rows == phase_versions
-    assert network_rows == ["0001_network", "0002_network_index"]
+    assert network_rows == ["0001_network", "0002_network_index", "0010_network_wiki_file_sha256"]
     assert {
         "network",
         "network_library",
