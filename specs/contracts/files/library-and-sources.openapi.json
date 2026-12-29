@@ -1,0 +1,3826 @@
+{
+  "openapi": "3.1.0",
+  "info": {
+    "title": "LoreLibrary on-disk library API",
+    "version": "1.0.0"
+  },
+  "servers": [
+    {
+      "url": "http://127.0.0.1:8000",
+      "description": "Trusted local development service"
+    }
+  ],
+  "security": [],
+  "paths": {
+    "/v1/libraries": {
+      "post": {
+        "operationId": "createLibrary",
+        "summary": "Make a library",
+        "description": "Makes the library below topics/ of the library root, and the root itself when it holds nothing yet. The library starts as one commit (init), so its revision is 1. Its title is the one given, else its name. When no description is given the title stands in for it. The name is final.",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/CreateLibrary"
+              },
+              "examples": {
+                "name": {
+                  "value": {
+                    "name": "attendance"
+                  }
+                },
+                "titled": {
+                  "value": {
+                    "name": "attendance",
+                    "title": "考勤",
+                    "description": "谁在，什么时候"
+                  }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "201": {
+            "description": "Library made",
+            "headers": {
+              "ETag": {
+                "description": "Strong ETag equal to the quoted current revision: the number of commits.",
+                "schema": {
+                  "type": "string",
+                  "pattern": "^\"[1-9][0-9]*\"$"
+                },
+                "example": "\"1\""
+              },
+              "Location": {
+                "description": "Library resource URI",
+                "schema": {
+                  "type": "string",
+                  "format": "uri-reference"
+                },
+                "example": "/v1/libraries/95c4f9df-1fbe-49d9-8275-f330287cc956"
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Library"
+                },
+                "example": {
+                  "id": "95c4f9df-1fbe-49d9-8275-f330287cc956",
+                  "name": "attendance",
+                  "title": "考勤",
+                  "description": "谁在，什么时候",
+                  "status": "active",
+                  "revision": 1,
+                  "path": "topics/attendance",
+                  "created_at": "2026-12-22T01:02:03Z",
+                  "updated_at": "2026-12-22T01:02:03Z"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "The body is not JSON in UTF-8",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                },
+                "examples": {
+                  "standard": {
+                    "value": {
+                      "type": "urn:lorelibrary:problem:malformed-json",
+                      "title": "Malformed JSON",
+                      "status": 400
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "A library of that name is registered already, or its directory is there already",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                },
+                "examples": {
+                  "standard": {
+                    "value": {
+                      "type": "urn:lorelibrary:problem:duplicate-library-name",
+                      "title": "Duplicate library name",
+                      "status": 409,
+                      "detail": "library-exists: a library named attendance is registered already"
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "The body is not an object of the allowed fields, the name is missing, blank or not text, the title is longer than 200 characters, the description longer than 2000, or the name cannot name a library. The last says why; the others carry no detail.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                },
+                "examples": {
+                  "standard": {
+                    "value": {
+                      "type": "urn:lorelibrary:problem:invalid-input",
+                      "title": "Invalid input",
+                      "status": 422
+                    }
+                  },
+                  "name": {
+                    "value": {
+                      "type": "urn:lorelibrary:problem:invalid-input",
+                      "title": "Invalid input",
+                      "status": 422,
+                      "detail": "invalid-library: a name is lower-case letters, digits and hyphens"
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "Unexpected internal failure",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                },
+                "examples": {
+                  "standard": {
+                    "value": {
+                      "type": "urn:lorelibrary:problem:internal-error",
+                      "title": "Unexpected internal failure",
+                      "status": 500
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "The library root or Git failed, or the commit outcome is unknown",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                },
+                "examples": {
+                  "git": {
+                    "value": {
+                      "type": "urn:lorelibrary:problem:storage-failure",
+                      "title": "Storage failure",
+                      "status": 503,
+                      "detail": "git-unavailable: git init did not finish"
+                    }
+                  },
+                  "root": {
+                    "value": {
+                      "type": "urn:lorelibrary:problem:storage-failure",
+                      "title": "Storage failure",
+                      "status": 503,
+                      "detail": "hub-misconfigured: wikis.json is not JSON in UTF-8"
+                    }
+                  },
+                  "unknown_commit": {
+                    "value": {
+                      "type": "urn:lorelibrary:problem:commit-outcome-unknown",
+                      "title": "Commit outcome unknown",
+                      "status": 503,
+                      "detail": "The library cannot be read or written until it is opened again"
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
+      },
+      "get": {
+        "operationId": "listLibraries",
+        "summary": "List libraries",
+        "description": "The libraries whose directory is there and whose config.md can be read, by name. A library that is registered and cannot be read is left out and said in the log of the service. A library in use carries its revision; the listing has no ETag. An archived library is listed only with status archived or all, and from its entry in wikis.json and its config.md alone, no route opening it: its created_at and updated_at are null, and its revision is the number of commits of its repository, counted by one Git process — the revision restoring it needs. The listing has no ETag.",
+        "parameters": [
+          {
+            "name": "status",
+            "in": "query",
+            "schema": {
+              "type": "string",
+              "enum": [
+                "active",
+                "archived",
+                "all"
+              ],
+              "default": "active"
+            }
+          },
+          {
+            "name": "limit",
+            "in": "query",
+            "schema": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 100,
+              "default": 50
+            }
+          },
+          {
+            "name": "offset",
+            "in": "query",
+            "schema": {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 2147483647,
+              "default": 0
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Ordered page",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/LibraryPage"
+                },
+                "example": {
+                  "items": [
+                    {
+                      "id": "95c4f9df-1fbe-49d9-8275-f330287cc956",
+                      "name": "attendance",
+                      "title": "Attendance",
+                      "description": "Who is here when",
+                      "status": "active",
+                      "revision": 1,
+                      "path": "topics/attendance",
+                      "created_at": "2026-12-22T01:02:03Z",
+                      "updated_at": "2026-12-22T01:02:03Z"
+                    },
+                    {
+                      "id": "95c4f9df-1fbe-49d9-8275-f330287cc956",
+                      "name": "attendance",
+                      "title": "Attendance",
+                      "description": "The old rules",
+                      "status": "archived",
+                      "revision": 3,
+                      "path": "topics/.archive/attendance",
+                      "created_at": null,
+                      "updated_at": null
+                    }
+                  ],
+                  "next_offset": null
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "status is not one of the three; limit or offset is not one whole number within its bounds",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                },
+                "examples": {
+                  "standard": {
+                    "value": {
+                      "type": "urn:lorelibrary:problem:invalid-input",
+                      "title": "Invalid input",
+                      "status": 422
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "Unexpected internal failure",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                },
+                "examples": {
+                  "standard": {
+                    "value": {
+                      "type": "urn:lorelibrary:problem:internal-error",
+                      "title": "Unexpected internal failure",
+                      "status": 500
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "The library root failed, or a listed library cannot be opened",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                },
+                "examples": {
+                  "root": {
+                    "value": {
+                      "type": "urn:lorelibrary:problem:storage-failure",
+                      "title": "Storage failure",
+                      "status": 503,
+                      "detail": "hub-misconfigured: wikis.json is not JSON in UTF-8"
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/libraries/adopt": {
+      "post": {
+        "operationId": "adoptLibrary",
+        "summary": "Adopt a library of llm-wiki",
+        "description": "Makes the library that stands at topics/<name> below the library root one of LoreLibrary: it keeps every file it holds byte for byte, and is read and written like a library made here afterwards. Its directory becomes the repository of the library: one it had with commits is kept as it is, whatever Kover left uncommitted stays so; one without commits, and a directory that was no repository, is begun and its content is committed once. The title and the description are read from its config.md; the id is its wiki_id, or the id its entry in wikis.json names, or a fresh UUID, the one of the two that is missing being filled with the other in one commit. 201 when the library was adopted, whatever it was before: the answer is the library, as making one answers.",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/AdoptLibrary"
+              },
+              "example": {
+                "name": "attendance"
+              }
+            }
+          }
+        },
+        "responses": {
+          "201": {
+            "description": "Library adopted",
+            "headers": {
+              "ETag": {
+                "description": "Strong ETag equal to the quoted current revision: the number of commits.",
+                "schema": {
+                  "type": "string",
+                  "pattern": "^\"[1-9][0-9]*\"$"
+                },
+                "example": "\"1\""
+              },
+              "Location": {
+                "description": "Library resource URI",
+                "schema": {
+                  "type": "string",
+                  "format": "uri-reference"
+                },
+                "example": "/v1/libraries/95c4f9df-1fbe-49d9-8275-f330287cc956"
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Library"
+                },
+                "example": {
+                  "id": "95c4f9df-1fbe-49d9-8275-f330287cc956",
+                  "name": "attendance",
+                  "title": "考勤",
+                  "description": "谁在，什么时候",
+                  "status": "active",
+                  "revision": 1,
+                  "path": "topics/attendance",
+                  "created_at": "2026-12-22T01:02:03Z",
+                  "updated_at": "2026-12-22T01:02:03Z"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "The body is not JSON in UTF-8",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                },
+                "examples": {
+                  "standard": {
+                    "value": {
+                      "type": "urn:lorelibrary:problem:malformed-json",
+                      "title": "Malformed JSON",
+                      "status": 400
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "A library of that name is registered already",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                },
+                "examples": {
+                  "standard": {
+                    "value": {
+                      "type": "urn:lorelibrary:problem:duplicate-library-name",
+                      "title": "Duplicate library name",
+                      "status": 409,
+                      "detail": "library-exists: a library named attendance is registered already"
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "The body is not an object whose only field is a name, the name cannot name a library, there is no topics/<name> below the root, the directory is not laid out as llm-wiki lays a wiki out (the detail says what is missing, and to run llm-wiki lint --fix first), its config.md cannot be read, it belongs to another repository, or the id of wikis.json and the wiki_id of config.md differ or one of them is malformed.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                },
+                "examples": {
+                  "standard": {
+                    "value": {
+                      "type": "urn:lorelibrary:problem:invalid-input",
+                      "title": "Invalid input",
+                      "status": 422
+                    }
+                  },
+                  "structure": {
+                    "value": {
+                      "type": "urn:lorelibrary:problem:invalid-input",
+                      "title": "Invalid input",
+                      "status": 422,
+                      "detail": "invalid-library: topics/attendance is not laid out as llm-wiki lays a wiki out: wiki/references/_index.md is missing; run llm-wiki lint --fix first"
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "Unexpected internal failure",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                },
+                "examples": {
+                  "standard": {
+                    "value": {
+                      "type": "urn:lorelibrary:problem:internal-error",
+                      "title": "Unexpected internal failure",
+                      "status": 500
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "The library root or Git failed, or the commit outcome is unknown",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                },
+                "examples": {
+                  "git": {
+                    "value": {
+                      "type": "urn:lorelibrary:problem:storage-failure",
+                      "title": "Storage failure",
+                      "status": 503,
+                      "detail": "git-unavailable: git init did not finish"
+                    }
+                  },
+                  "unknown_commit": {
+                    "value": {
+                      "type": "urn:lorelibrary:problem:commit-outcome-unknown",
+                      "title": "Commit outcome unknown",
+                      "status": 503,
+                      "detail": "The library cannot be read or written until it is opened again"
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/libraries/{library_id}": {
+      "parameters": [
+        {
+          "name": "library_id",
+          "in": "path",
+          "required": true,
+          "schema": {
+            "type": "string",
+            "pattern": "^[A-Za-z0-9][A-Za-z0-9._:-]{7,127}$",
+            "description": "The id of the library: the wiki_id of its config.md, as the entry of the library in wikis.json names it. An id that names no library, well-formed or not, is 404."
+          }
+        }
+      ],
+      "get": {
+        "operationId": "getLibrary",
+        "summary": "Read a library",
+        "description": "The library as its files are now. What others changed without committing is neither committed nor counted: the revision is the number of commits. An archived library is answered 409.",
+        "responses": {
+          "200": {
+            "description": "Library",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Library"
+                },
+                "example": {
+                  "id": "95c4f9df-1fbe-49d9-8275-f330287cc956",
+                  "name": "attendance",
+                  "title": "Attendance",
+                  "description": "Who is here when",
+                  "status": "active",
+                  "revision": 1,
+                  "path": "topics/attendance",
+                  "created_at": "2026-12-22T01:02:03Z",
+                  "updated_at": "2026-12-22T01:02:03Z"
+                }
+              }
+            },
+            "headers": {
+              "ETag": {
+                "description": "Strong ETag equal to the quoted current revision: the number of commits.",
+                "schema": {
+                  "type": "string",
+                  "pattern": "^\"[1-9][0-9]*\"$"
+                },
+                "example": "\"1\""
+              }
+            }
+          },
+          "404": {
+            "description": "No entry of wikis.json names the id",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                },
+                "examples": {
+                  "standard": {
+                    "value": {
+                      "type": "urn:lorelibrary:problem:library-not-found",
+                      "title": "Library not found",
+                      "status": 404,
+                      "detail": "library-not-found: 3f2504e0-4f89-41d3-9a0c-0305e82c3301"
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "The library is archived",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                },
+                "examples": {
+                  "standard": {
+                    "value": {
+                      "type": "urn:lorelibrary:problem:library-archived",
+                      "title": "Archived library metadata conflict",
+                      "status": 409,
+                      "detail": "library-archived: topics/.archive/attendance is archived; restore it first"
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "Unexpected internal failure",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                },
+                "examples": {
+                  "standard": {
+                    "value": {
+                      "type": "urn:lorelibrary:problem:internal-error",
+                      "title": "Unexpected internal failure",
+                      "status": 500
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "The directory of the library is gone, its config.md names another library than the registry does, or Git failed",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                },
+                "examples": {
+                  "gone": {
+                    "value": {
+                      "type": "urn:lorelibrary:problem:storage-failure",
+                      "title": "Storage failure",
+                      "status": 503,
+                      "detail": "library-unavailable: /libraries/topics/attendance is not a directory that can be opened without following a link"
+                    }
+                  },
+                  "another": {
+                    "value": {
+                      "type": "urn:lorelibrary:problem:storage-failure",
+                      "title": "Storage failure",
+                      "status": 503,
+                      "detail": "not-a-library: wikis.json names library 95c4f9df-1fbe-49d9-8275-f330287cc956, config.md names 3f2504e0-4f89-41d3-9a0c-0305e82c3301"
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
+      },
+      "patch": {
+        "operationId": "updateLibrary",
+        "summary": "Change the title, the description or both",
+        "description": "One commit (config) of the library when the title or the description differs from what the library has, so its revision grows by one. A change that leaves both as they are is no commit: nothing is written, not even what others left uncommitted, and the revision does not move. The revision of If-Match is compared first in both cases, so it is the number of commits the caller saw. The name cannot be changed. The description of the library's entry in wikis.json changes with the description of the library; when only the title is changed and the library has no description, the entry, which held the title standing in for one, is given the new title. An archived library is answered 409.",
+        "parameters": [
+          {
+            "name": "If-Match",
+            "in": "header",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "pattern": "^\"[1-9][0-9]*\"$"
+            },
+            "description": "Exactly one strong ETag: the revision of the library as the caller last read it, in quotes. Missing yields 428, another form 422, another revision 412."
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/UpdateLibrary"
+              },
+              "examples": {
+                "title": {
+                  "value": {
+                    "title": "考勤"
+                  }
+                },
+                "both": {
+                  "value": {
+                    "title": "考勤",
+                    "description": "谁在，什么时候"
+                  }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "Library changed",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Library"
+                },
+                "example": {
+                  "id": "95c4f9df-1fbe-49d9-8275-f330287cc956",
+                  "name": "attendance",
+                  "title": "考勤",
+                  "description": "谁在，什么时候",
+                  "status": "active",
+                  "revision": 2,
+                  "path": "topics/attendance",
+                  "created_at": "2026-12-22T01:02:03Z",
+                  "updated_at": "2026-12-22T01:03:04Z"
+                }
+              }
+            },
+            "headers": {
+              "ETag": {
+                "description": "Strong ETag equal to the quoted current revision: the number of commits.",
+                "schema": {
+                  "type": "string",
+                  "pattern": "^\"[1-9][0-9]*\"$"
+                },
+                "example": "\"2\""
+              }
+            }
+          },
+          "400": {
+            "description": "The body is not JSON in UTF-8",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                },
+                "examples": {
+                  "standard": {
+                    "value": {
+                      "type": "urn:lorelibrary:problem:malformed-json",
+                      "title": "Malformed JSON",
+                      "status": 400
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "No entry of wikis.json names the id",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                },
+                "examples": {
+                  "standard": {
+                    "value": {
+                      "type": "urn:lorelibrary:problem:library-not-found",
+                      "title": "Library not found",
+                      "status": 404,
+                      "detail": "library-not-found: 3f2504e0-4f89-41d3-9a0c-0305e82c3301"
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "The library is archived",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                },
+                "examples": {
+                  "standard": {
+                    "value": {
+                      "type": "urn:lorelibrary:problem:library-archived",
+                      "title": "Archived library metadata conflict",
+                      "status": 409,
+                      "detail": "library-archived: topics/.archive/attendance is archived; restore it first"
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "412": {
+            "description": "The library is not at the revision of If-Match",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                },
+                "examples": {
+                  "standard": {
+                    "value": {
+                      "type": "urn:lorelibrary:problem:stale-revision",
+                      "title": "Stale precondition",
+                      "status": 412,
+                      "detail": "stale-revision: the library is at revision 3, not 2"
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "The body is not an object of the allowed fields, gives neither of them, names the library, or holds a title or a description that is not text, is too long or holds NUL; or If-Match is not exactly one quoted number. No detail.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                },
+                "examples": {
+                  "standard": {
+                    "value": {
+                      "type": "urn:lorelibrary:problem:invalid-input",
+                      "title": "Invalid input",
+                      "status": 422
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "428": {
+            "description": "If-Match is missing",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                },
+                "examples": {
+                  "standard": {
+                    "value": {
+                      "type": "urn:lorelibrary:problem:missing-precondition",
+                      "title": "Missing precondition",
+                      "status": 428
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "Unexpected internal failure",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                },
+                "examples": {
+                  "standard": {
+                    "value": {
+                      "type": "urn:lorelibrary:problem:internal-error",
+                      "title": "Unexpected internal failure",
+                      "status": 500
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "The library could not be written: a read, a write or Git went wrong and the library is as it was. The detail names the reason. Or the commit outcome is unknown.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                },
+                "examples": {
+                  "git": {
+                    "value": {
+                      "type": "urn:lorelibrary:problem:storage-failure",
+                      "title": "Storage failure",
+                      "status": 503,
+                      "detail": "git-failed: git add: injected failure"
+                    }
+                  },
+                  "gone": {
+                    "value": {
+                      "type": "urn:lorelibrary:problem:storage-failure",
+                      "title": "Storage failure",
+                      "status": 503,
+                      "detail": "library-unavailable: /libraries/topics/attendance is not a directory that can be opened without following a link"
+                    }
+                  },
+                  "unknown_commit": {
+                    "value": {
+                      "type": "urn:lorelibrary:problem:commit-outcome-unknown",
+                      "title": "Commit outcome unknown",
+                      "status": 503,
+                      "detail": "The library cannot be read or written until it is opened again"
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/libraries/{library_id}/archive": {
+      "parameters": [
+        {
+          "name": "library_id",
+          "in": "path",
+          "required": true,
+          "schema": {
+            "type": "string",
+            "pattern": "^[A-Za-z0-9][A-Za-z0-9._:-]{7,127}$",
+            "description": "The id of the library: the wiki_id of its config.md, as the entry of the library in wikis.json names it. An id that names no library, well-formed or not, is 404."
+          }
+        }
+      ],
+      "post": {
+        "operationId": "archiveLibrary",
+        "summary": "Archive a library",
+        "description": "No request body. What others left uncommitted is committed first, the library is moved below topics/.archive/, and the entry of the library in wikis.json says archived: one commit in the library, so its revision grows by one. The revision of If-Match is compared before anything is written. The answer gives that revision and the entry of the library as the root wrote it; the library is not opened once it is archived, so created_at and updated_at are null. Asked of a library that is archived already: 200, the library as a listing gives it (its revision counted on its repository, and no ETag), and nothing is written; If-Match is not compared, an archived library having no revision to compare. An archived library cannot be read or changed until it is restored; the revision restoring it needs is the one a listing of the archived libraries gives.",
+        "parameters": [
+          {
+            "name": "If-Match",
+            "in": "header",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "pattern": "^\"[1-9][0-9]*\"$"
+            },
+            "description": "Exactly one strong ETag: the revision of the library as the caller last read it, in quotes. Missing yields 428, another form 422, another revision 412."
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Library archived; or archived already, which writes nothing",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Library"
+                },
+                "example": {
+                  "id": "95c4f9df-1fbe-49d9-8275-f330287cc956",
+                  "name": "attendance",
+                  "title": "Attendance",
+                  "description": "Who is here when",
+                  "status": "archived",
+                  "revision": 2,
+                  "path": "topics/.archive/attendance",
+                  "created_at": null,
+                  "updated_at": null
+                }
+              }
+            },
+            "headers": {
+              "ETag": {
+                "description": "Strong ETag equal to the quoted current revision: the number of commits. Absent when the library was archived already and nothing was written.",
+                "schema": {
+                  "type": "string",
+                  "pattern": "^\"[1-9][0-9]*\"$"
+                },
+                "example": "\"2\""
+              }
+            }
+          },
+          "404": {
+            "description": "No entry of wikis.json names the id",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                },
+                "examples": {
+                  "standard": {
+                    "value": {
+                      "type": "urn:lorelibrary:problem:library-not-found",
+                      "title": "Library not found",
+                      "status": 404,
+                      "detail": "library-not-found: 3f2504e0-4f89-41d3-9a0c-0305e82c3301"
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "Something is below topics/.archive/ with the name of the library already",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                },
+                "examples": {
+                  "taken": {
+                    "value": {
+                      "type": "urn:lorelibrary:problem:duplicate-library-name",
+                      "title": "Duplicate library name",
+                      "status": 409,
+                      "detail": "library-exists: topics/.archive/attendance is there already"
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "412": {
+            "description": "The library is not at the revision of If-Match",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                },
+                "examples": {
+                  "standard": {
+                    "value": {
+                      "type": "urn:lorelibrary:problem:stale-revision",
+                      "title": "Stale precondition",
+                      "status": 412,
+                      "detail": "stale-revision: the library is at revision 3, not 2"
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "If-Match is not exactly one quoted number",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                },
+                "examples": {
+                  "standard": {
+                    "value": {
+                      "type": "urn:lorelibrary:problem:invalid-input",
+                      "title": "Invalid input",
+                      "status": 422
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "428": {
+            "description": "If-Match is missing",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                },
+                "examples": {
+                  "standard": {
+                    "value": {
+                      "type": "urn:lorelibrary:problem:missing-precondition",
+                      "title": "Missing precondition",
+                      "status": 428
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "Unexpected internal failure",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                },
+                "examples": {
+                  "standard": {
+                    "value": {
+                      "type": "urn:lorelibrary:problem:internal-error",
+                      "title": "Unexpected internal failure",
+                      "status": 500
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "The library could not be written: a read, a write or Git went wrong and the library is as it was. The detail names the reason. Or the commit outcome is unknown.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                },
+                "examples": {
+                  "git": {
+                    "value": {
+                      "type": "urn:lorelibrary:problem:storage-failure",
+                      "title": "Storage failure",
+                      "status": 503,
+                      "detail": "git-failed: git add: injected failure"
+                    }
+                  },
+                  "gone": {
+                    "value": {
+                      "type": "urn:lorelibrary:problem:storage-failure",
+                      "title": "Storage failure",
+                      "status": 503,
+                      "detail": "library-unavailable: /libraries/topics/attendance is not a directory that can be opened without following a link"
+                    }
+                  },
+                  "unknown_commit": {
+                    "value": {
+                      "type": "urn:lorelibrary:problem:commit-outcome-unknown",
+                      "title": "Commit outcome unknown",
+                      "status": 503,
+                      "detail": "The library cannot be read or written until it is opened again"
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/libraries/{library_id}/restore": {
+      "parameters": [
+        {
+          "name": "library_id",
+          "in": "path",
+          "required": true,
+          "schema": {
+            "type": "string",
+            "pattern": "^[A-Za-z0-9][A-Za-z0-9._:-]{7,127}$",
+            "description": "The id of the library: the wiki_id of its config.md, as the entry of the library in wikis.json names it. An id that names no library, well-formed or not, is 404."
+          }
+        }
+      ],
+      "post": {
+        "operationId": "restoreLibrary",
+        "summary": "Restore an archived library",
+        "description": "No request body. What others left uncommitted is committed first, the library is moved back below topics/, and the entry of the library in wikis.json says active again: one commit in the library, so its revision grows by one. The revision of If-Match is compared before anything is written; it is the one a listing of the archived libraries gives, counted on the repository of the archived library. The answer gives that revision and what the library says where it is now. Asked of a library that is in use: 200, the library as reading it gives it, and nothing is written; the revision of If-Match is compared first.",
+        "parameters": [
+          {
+            "name": "If-Match",
+            "in": "header",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "pattern": "^\"[1-9][0-9]*\"$"
+            },
+            "description": "Exactly one strong ETag: the revision of the library as the caller last read it, in quotes. Missing yields 428, another form 422, another revision 412."
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Library restored; or in use already, which writes nothing",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Library"
+                },
+                "example": {
+                  "id": "95c4f9df-1fbe-49d9-8275-f330287cc956",
+                  "name": "attendance",
+                  "title": "Attendance",
+                  "description": "Who is here when",
+                  "status": "active",
+                  "revision": 3,
+                  "path": "topics/attendance",
+                  "created_at": "2026-12-22T01:02:03Z",
+                  "updated_at": "2026-12-22T01:03:04Z"
+                }
+              }
+            },
+            "headers": {
+              "ETag": {
+                "description": "Strong ETag equal to the quoted current revision: the number of commits.",
+                "schema": {
+                  "type": "string",
+                  "pattern": "^\"[1-9][0-9]*\"$"
+                },
+                "example": "\"3\""
+              }
+            }
+          },
+          "404": {
+            "description": "No entry of wikis.json names the id",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                },
+                "examples": {
+                  "standard": {
+                    "value": {
+                      "type": "urn:lorelibrary:problem:library-not-found",
+                      "title": "Library not found",
+                      "status": 404,
+                      "detail": "library-not-found: 3f2504e0-4f89-41d3-9a0c-0305e82c3301"
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "Something else is below topics/ with the name of the library already, so it cannot be moved back",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                },
+                "examples": {
+                  "in_use": {
+                    "value": {
+                      "type": "urn:lorelibrary:problem:duplicate-library-name",
+                      "title": "Duplicate library name",
+                      "status": 409,
+                      "detail": "library-exists: topics/attendance is there already"
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "412": {
+            "description": "The library is not at the revision of If-Match",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                },
+                "examples": {
+                  "standard": {
+                    "value": {
+                      "type": "urn:lorelibrary:problem:stale-revision",
+                      "title": "Stale precondition",
+                      "status": 412,
+                      "detail": "stale-revision: the library is at revision 3, not 2"
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "If-Match is not exactly one quoted number",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                },
+                "examples": {
+                  "standard": {
+                    "value": {
+                      "type": "urn:lorelibrary:problem:invalid-input",
+                      "title": "Invalid input",
+                      "status": 422
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "428": {
+            "description": "If-Match is missing",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                },
+                "examples": {
+                  "standard": {
+                    "value": {
+                      "type": "urn:lorelibrary:problem:missing-precondition",
+                      "title": "Missing precondition",
+                      "status": 428
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "Unexpected internal failure",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                },
+                "examples": {
+                  "standard": {
+                    "value": {
+                      "type": "urn:lorelibrary:problem:internal-error",
+                      "title": "Unexpected internal failure",
+                      "status": 500
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "The library could not be written: a read, a write or Git went wrong and the library is as it was. The detail names the reason. Or the commit outcome is unknown.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                },
+                "examples": {
+                  "git": {
+                    "value": {
+                      "type": "urn:lorelibrary:problem:storage-failure",
+                      "title": "Storage failure",
+                      "status": 503,
+                      "detail": "git-failed: git add: injected failure"
+                    }
+                  },
+                  "gone": {
+                    "value": {
+                      "type": "urn:lorelibrary:problem:storage-failure",
+                      "title": "Storage failure",
+                      "status": 503,
+                      "detail": "library-unavailable: /libraries/topics/attendance is not a directory that can be opened without following a link"
+                    }
+                  },
+                  "unknown_commit": {
+                    "value": {
+                      "type": "urn:lorelibrary:problem:commit-outcome-unknown",
+                      "title": "Commit outcome unknown",
+                      "status": 503,
+                      "detail": "The library cannot be read or written until it is opened again"
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/libraries/{library_id}/sources": {
+      "parameters": [
+        {
+          "name": "library_id",
+          "in": "path",
+          "required": true,
+          "schema": {
+            "type": "string",
+            "pattern": "^[A-Za-z0-9][A-Za-z0-9._:-]{7,127}$",
+            "description": "The id of the library: the wiki_id of its config.md, as the entry of the library in wikis.json names it. An id that names no library, well-formed or not, is 404."
+          }
+        }
+      ],
+      "post": {
+        "operationId": "createSource",
+        "summary": "Ingest a source",
+        "description": "The body is the raw bytes of one file (Markdown, CSV or JSONL in UTF-8, or a PDF with a text layer), sent as application/octet-stream. The name to keep is the query parameter filename; the directory below raw/ is the query parameter type, else the one the extension puts the file in (.md and .html articles, .csv and .jsonl data, .pdf papers). The validity the source is given is written into the front matter of its raw file (lore_valid_from, lore_valid_until, lore_status, lore_reason), what was given only; it can be changed later by updateSourceValidity. A bad day (not YYYY-MM-DD, or no day of the calendar), a valid_from after the valid_until, a current source already past its valid_until, a status other than current and expired, or a reason of more than 500 characters or none once trimmed, is 422. The same bytes the library holds already: 200, the source as it was answered the first time, and nothing is written, the validity of that upload not looked at. One commit of the library (ingest), so its revision grows by one; what others left uncommitted is committed by sync first. A PDF adds three files in that one commit: the original below lore/originals/, the raw file whose body is the text that was extracted below raw/papers/, and the position map of its pages below lore/sources/papers/. An HTML upload does the same below raw/articles/ or the type it was given: the original below lore/originals/, the raw file whose body is the extracted Markdown-like text, and the position map of its lines below lore/sources/. A PDF or HTML the extraction refuses is 415, the reason in detail, nothing written: a PDF where no page holds a line of text (a scanned document that needs OCR first, which this service does not do), or an HTML file without an HTML element or without visible text. A PDF with some pages of text is taken, its pages without text recorded in textless_pages. The id of the source is the 64 digits of the sha256 of the upload, the original bytes. A text upload, HTML included, is at most 1 MiB; a PDF at most LORE_LIBRARY_MAX_UPLOAD_BYTES.",
+        "parameters": [
+          {
+            "name": "filename",
+            "in": "query",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 255,
+              "description": "The name to keep for the source: no path separator, no control character."
+            }
+          },
+          {
+            "name": "type",
+            "in": "query",
+            "schema": {
+              "type": "string",
+              "enum": [
+                "articles",
+                "papers",
+                "repos",
+                "notes",
+                "data"
+              ],
+              "description": "The directory of raw/ the source goes below. Absent: the one its extension names. A PDF takes only papers, another value is 422."
+            }
+          },
+          {
+            "name": "valid_from",
+            "in": "query",
+            "schema": {
+              "type": "string",
+              "format": "date",
+              "description": "The day the validity of the source begins, YYYY-MM-DD, a day of the calendar, written into lore_valid_from. Another day is 422. After valid_until is 422. Absent: not written. The same bytes the library holds already: these four parameters are neither checked nor applied."
+            },
+            "example": "2026-01-01"
+          },
+          {
+            "name": "valid_until",
+            "in": "query",
+            "schema": {
+              "type": "string",
+              "format": "date",
+              "description": "The last day of the validity of the source, the day itself included, YYYY-MM-DD, a day of the calendar, written into lore_valid_until. Another day is 422. Before valid_from is 422. Before today while the status is current is 422; use expire for that. Absent: not written. The same bytes the library holds already: these four parameters are neither checked nor applied."
+            },
+            "example": "2026-12-31"
+          },
+          {
+            "name": "status",
+            "in": "query",
+            "schema": {
+              "type": "string",
+              "enum": [
+                "current",
+                "expired"
+              ],
+              "description": "The status of the source from the start, written into lore_status. superseded is 422: what supersedes a source is said by expire, with replaced_by. Any other value is 422. Absent: current. The same bytes the library holds already: these four parameters are neither checked nor applied."
+            },
+            "example": "expired"
+          },
+          {
+            "name": "reason",
+            "in": "query",
+            "schema": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 500,
+              "description": "Why the source is valid as it is, written into lore_reason. A text of 1 to 500 characters once trimmed; another length is 422. Absent: not written. The same bytes the library holds already: these four parameters are neither checked nor applied."
+            },
+            "example": "年度准则，年底换版"
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/octet-stream": {
+              "schema": {
+                "type": "string",
+                "format": "binary"
+              }
+            }
+          }
+        },
+        "responses": {
+          "201": {
+            "description": "Source ingested",
+            "headers": {
+              "Location": {
+                "required": true,
+                "description": "Source resource URI",
+                "schema": {
+                  "type": "string",
+                  "format": "uri-reference"
+                },
+                "example": "/v1/libraries/95c4f9df-1fbe-49d9-8275-f330287cc956/sources/9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08"
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Source"
+                },
+                "example": {
+                  "id": "9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08",
+                  "library_id": "95c4f9df-1fbe-49d9-8275-f330287cc956",
+                  "filename": "attendance-rules.md",
+                  "format": "md",
+                  "version": 2,
+                  "byte_size": 512,
+                  "sha256": "9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08",
+                  "created_at": "2026-12-22T00:00:00Z",
+                  "path": "raw/articles/2026-12-22-attendance-rules.md",
+                  "type": "articles",
+                  "line_count": 3,
+                  "status": "current",
+                  "valid_from": null,
+                  "valid_until": null,
+                  "reason": null,
+                  "supersedes": [],
+                  "superseded_by": null
+                },
+                "examples": {
+                  "text": {
+                    "value": {
+                      "id": "9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08",
+                      "library_id": "95c4f9df-1fbe-49d9-8275-f330287cc956",
+                      "filename": "attendance-rules.md",
+                      "format": "md",
+                      "version": 2,
+                      "byte_size": 512,
+                      "sha256": "9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08",
+                      "created_at": "2026-12-22T00:00:00Z",
+                      "path": "raw/articles/2026-12-22-attendance-rules.md",
+                      "type": "articles",
+                      "line_count": 3,
+                      "status": "current",
+                      "valid_from": null,
+                      "valid_until": null,
+                      "reason": null,
+                      "supersedes": [],
+                      "superseded_by": null
+                    }
+                  },
+                  "pdf": {
+                    "value": {
+                      "id": "8f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08",
+                      "library_id": "95c4f9df-1fbe-49d9-8275-f330287cc956",
+                      "filename": "annual-report.pdf",
+                      "format": "pdf",
+                      "version": 2,
+                      "byte_size": 1048576,
+                      "sha256": "8f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08",
+                      "created_at": "2026-12-22T00:00:00Z",
+                      "path": "raw/papers/2026-12-22-annual-report.md",
+                      "type": "papers",
+                      "line_count": 4096,
+                      "status": "current",
+                      "page_count": 187,
+                      "textless_pages": [],
+                      "valid_from": null,
+                      "valid_until": null,
+                      "reason": null,
+                      "supersedes": [],
+                      "superseded_by": null
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "200": {
+            "description": "The library holds the same bytes already; nothing was written",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Source"
+                },
+                "example": {
+                  "id": "9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08",
+                  "library_id": "95c4f9df-1fbe-49d9-8275-f330287cc956",
+                  "filename": "attendance-rules.md",
+                  "format": "md",
+                  "version": 2,
+                  "byte_size": 512,
+                  "sha256": "9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08",
+                  "created_at": "2026-12-22T00:00:00Z",
+                  "path": "raw/articles/2026-12-22-attendance-rules.md",
+                  "type": "articles",
+                  "line_count": 3,
+                  "status": "current",
+                  "valid_from": null,
+                  "valid_until": null,
+                  "reason": null,
+                  "supersedes": [],
+                  "superseded_by": null
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "No entry of wikis.json names the id",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                },
+                "examples": {
+                  "standard": {
+                    "value": {
+                      "type": "urn:lorelibrary:problem:library-not-found",
+                      "title": "Library not found",
+                      "status": 404,
+                      "detail": "library-not-found: 3f2504e0-4f89-41d3-9a0c-0305e82c3301"
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "408": {
+            "description": "Upload timeout: the body did not arrive within 15 seconds of the request, or the client went away mid-body",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                },
+                "examples": {
+                  "standard": {
+                    "value": {
+                      "type": "urn:lorelibrary:problem:upload-timeout",
+                      "title": "Upload timeout",
+                      "status": 408
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "The library is archived",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                },
+                "examples": {
+                  "standard": {
+                    "value": {
+                      "type": "urn:lorelibrary:problem:library-archived",
+                      "title": "Archived library metadata conflict",
+                      "status": 409,
+                      "detail": "library-archived: topics/.archive/attendance is archived; restore it first"
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "413": {
+            "description": "The body is larger than its limit: 1 MiB for a text upload, LORE_LIBRARY_MAX_UPLOAD_BYTES for a PDF",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                },
+                "examples": {
+                  "standard": {
+                    "value": {
+                      "type": "urn:lorelibrary:problem:source-too-large",
+                      "title": "Source too large",
+                      "status": 413
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "415": {
+            "description": "The extension of filename is not .md, .pdf, .html, .csv or .jsonl; the body of a PDF does not begin with %PDF- or its text layer was refused; an HTML file has no HTML element or no visible text; the Content-Encoding is one other than identity; or the body is not application/octet-stream",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                },
+                "examples": {
+                  "standard": {
+                    "value": {
+                      "type": "urn:lorelibrary:problem:unsupported-media-type",
+                      "title": "Unsupported media type",
+                      "status": 415
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "The filename is not one well-formed name, or the body is not UTF-8, holds a NUL or a BOM, is empty or holds no text that says anything. No detail.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                },
+                "examples": {
+                  "standard": {
+                    "value": {
+                      "type": "urn:lorelibrary:problem:invalid-input",
+                      "title": "Invalid input",
+                      "status": 422
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "Unexpected internal failure",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                },
+                "examples": {
+                  "standard": {
+                    "value": {
+                      "type": "urn:lorelibrary:problem:internal-error",
+                      "title": "Unexpected internal failure",
+                      "status": 500
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "The library could not be written: a read, a write or Git went wrong and the library is as it was. The detail names the reason. Or the commit outcome is unknown.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                },
+                "examples": {
+                  "git": {
+                    "value": {
+                      "type": "urn:lorelibrary:problem:storage-failure",
+                      "title": "Storage failure",
+                      "status": 503,
+                      "detail": "git-failed: git add: injected failure"
+                    }
+                  },
+                  "unknown_commit": {
+                    "value": {
+                      "type": "urn:lorelibrary:problem:commit-outcome-unknown",
+                      "title": "Commit outcome unknown",
+                      "status": 503,
+                      "detail": "The library cannot be read or written until it is opened again"
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
+      },
+      "get": {
+        "operationId": "listSources",
+        "summary": "List the sources",
+        "description": "The raw files of the library that can be read, by the day each was ingested and then by name, a page as under postgres. A raw file whose front matter cannot be read, or whose lore_status is not current, expired or superseded, costs its own place alone: it is left out, and warnings says which. The reading commits nothing.",
+        "parameters": [
+          {
+            "name": "limit",
+            "in": "query",
+            "schema": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 100,
+              "default": 50
+            }
+          },
+          {
+            "name": "offset",
+            "in": "query",
+            "schema": {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 2147483647,
+              "default": 0
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Ordered page",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SourcePage"
+                },
+                "example": {
+                  "items": [
+                    {
+                      "id": "9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08",
+                      "library_id": "95c4f9df-1fbe-49d9-8275-f330287cc956",
+                      "filename": "attendance-rules.md",
+                      "format": "md",
+                      "version": 2,
+                      "byte_size": 512,
+                      "sha256": "9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08",
+                      "created_at": "2026-12-22T00:00:00Z",
+                      "path": "raw/articles/2026-12-22-attendance-rules.md",
+                      "type": "articles",
+                      "line_count": 3,
+                      "status": "current",
+                      "valid_from": null,
+                      "valid_until": null,
+                      "reason": null,
+                      "supersedes": [],
+                      "superseded_by": null
+                    }
+                  ],
+                  "next_offset": null,
+                  "warnings": [
+                    "raw/articles/2026-12-21-torn.md"
+                  ]
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "No entry of wikis.json names the id",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                },
+                "examples": {
+                  "standard": {
+                    "value": {
+                      "type": "urn:lorelibrary:problem:library-not-found",
+                      "title": "Library not found",
+                      "status": 404,
+                      "detail": "library-not-found: 3f2504e0-4f89-41d3-9a0c-0305e82c3301"
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "The library is archived",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                },
+                "examples": {
+                  "standard": {
+                    "value": {
+                      "type": "urn:lorelibrary:problem:library-archived",
+                      "title": "Archived library metadata conflict",
+                      "status": 409,
+                      "detail": "library-archived: topics/.archive/attendance is archived; restore it first"
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "limit or offset is not one whole number within its bounds",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                },
+                "examples": {
+                  "standard": {
+                    "value": {
+                      "type": "urn:lorelibrary:problem:invalid-input",
+                      "title": "Invalid input",
+                      "status": 422
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "Unexpected internal failure",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                },
+                "examples": {
+                  "standard": {
+                    "value": {
+                      "type": "urn:lorelibrary:problem:internal-error",
+                      "title": "Unexpected internal failure",
+                      "status": 500
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "The library root or Git failed",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                },
+                "examples": {
+                  "standard": {
+                    "value": {
+                      "type": "urn:lorelibrary:problem:storage-failure",
+                      "title": "Storage failure",
+                      "status": 503,
+                      "detail": "hub-misconfigured: wikis.json is not JSON in UTF-8"
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/libraries/{library_id}/sources/{source_id}/content": {
+      "parameters": [
+        {
+          "name": "library_id",
+          "in": "path",
+          "required": true,
+          "schema": {
+            "type": "string",
+            "pattern": "^[A-Za-z0-9][A-Za-z0-9._:-]{7,127}$",
+            "description": "The id of the library: the wiki_id of its config.md, as the entry of the library in wikis.json names it. An id that names no library, well-formed or not, is 404."
+          }
+        },
+        {
+          "name": "source_id",
+          "in": "path",
+          "required": true,
+          "schema": {
+            "type": "string",
+            "pattern": "^[0-9a-f]{64}$",
+            "description": "The id of the source: the 64 digits of the sha256 of the upload, as the lore_sha256 of its raw file names it. An id no raw file of the library is known by is 404."
+          }
+        },
+        {
+          "name": "start_line",
+          "in": "query",
+          "schema": {
+            "type": "integer",
+            "minimum": 1
+          },
+          "description": "The first line of the body to read. Given alone, or with an end_line that is not one whole number, 422."
+        },
+        {
+          "name": "end_line",
+          "in": "query",
+          "schema": {
+            "type": "integer",
+            "minimum": 1
+          },
+          "description": "The last line of the body to read. At most the line_count of the source, and at most 400 lines with start_line."
+        },
+        {
+          "name": "context_pages",
+          "in": "query",
+          "schema": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 5,
+            "default": 1
+          },
+          "description": "With start_line and end_line, or with page: whole pages of context of a PDF around them, given all the same. With start_line and end_line, when the request names none, the default holds, and the default is what LORE_LIBRARY_PAGE_CONTEXT_PAGES says on the service. With page alone, when the request names none, the answer holds that page alone and no pages around it. A source without pages ignores it. Without start_line, end_line or page — reading the bytes of the original — 422."
+        },
+        {
+          "name": "page",
+          "in": "query",
+          "schema": {
+            "type": "integer",
+            "minimum": 1
+          },
+          "description": "Of a PDF: read the whole page N, from its first line to its last, the 400-line limit not applying. Beyond the pages the PDF has, or on a source without pages: 422. Given with start_line or end_line: 422. With context_pages, the lines are the pages around page N and the answer says which in context_pages."
+        }
+      ],
+      "get": {
+        "operationId": "readSourceContent",
+        "summary": "Read the bytes of a source, or the lines of its body",
+        "description": "Without start_line and end_line: the bytes of the source. A text source answers the body it was uploaded as, as application/octet-stream; a PDF answers its original below lore/originals/, as application/pdf, and an HTML source its original as text/html, both checked against the sha256 their name carries first. With both: the lines of the body as JSON, counted from 1, at most 400 of them, the page of each line of a PDF and the source line of each line of an HTML source named. Reading checks no digest of the body: what the body is now is what is read, so a body changed by hand before the next sync reads as it is. A raw file whose front matter cannot be read is answered 422 invalid-source-file. The reading commits nothing.",
+        "responses": {
+          "200": {
+            "description": "The bytes of the source, or the lines of its body",
+            "content": {
+              "application/octet-stream": {
+                "schema": {
+                  "type": "string",
+                  "format": "binary",
+                  "description": "The body of a text source, as it was uploaded."
+                }
+              },
+              "application/pdf": {
+                "schema": {
+                  "type": "string",
+                  "format": "binary",
+                  "description": "The original of a PDF source, as it was uploaded."
+                }
+              },
+              "text/html": {
+                "schema": {
+                  "type": "string",
+                  "format": "binary",
+                  "description": "The original of an HTML source, as it was uploaded."
+                }
+              },
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SourceLines"
+                },
+                "examples": {
+                  "plain": {
+                    "value": {
+                      "source_id": "9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08",
+                      "path": "raw/articles/2026-12-22-attendance.md",
+                      "start_line": 3,
+                      "end_line": 3,
+                      "content_sha256": "2c26b46b68ffc68ff99b453c1d30413413422d706483bfa0f98a5e886266e7ae",
+                      "lines": [
+                        {
+                          "line": 3,
+                          "file_line": 18,
+                          "page": null,
+                          "text": "全职员工每个工作日工作八小时。"
+                        }
+                      ]
+                    }
+                  },
+                  "paged": {
+                    "value": {
+                      "source_id": "9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08",
+                      "path": "raw/papers/2026-12-22-annual-report.md",
+                      "start_line": 41,
+                      "end_line": 84,
+                      "content_sha256": "2c26b46b68ffc68ff99b453c1d30413413422d706483bfa0f98a5e886266e7ae",
+                      "lines": [
+                        {
+                          "line": 41,
+                          "file_line": 56,
+                          "page": 2,
+                          "text": "## Page 2"
+                        }
+                      ],
+                      "context": "## Page 1\n营业收入增长 24%。\n## Page 2\n截至二零二四年六月三十日止财年的 10-K 表格。",
+                      "context_start_line": 38,
+                      "context_end_line": 128,
+                      "context_pages": {
+                        "page": 2,
+                        "from": 1,
+                        "to": 3
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "No entry of wikis.json names the library id, or no raw file of the library is known by the source id",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                },
+                "examples": {
+                  "library": {
+                    "value": {
+                      "type": "urn:lorelibrary:problem:library-not-found",
+                      "title": "Library not found",
+                      "status": 404,
+                      "detail": "library-not-found: 3f2504e0-4f89-41d3-9a0c-0305e82c3301"
+                    }
+                  },
+                  "source": {
+                    "value": {
+                      "type": "urn:lorelibrary:problem:source-not-found",
+                      "title": "Source not found",
+                      "status": 404,
+                      "detail": "source-not-found: 2c26b46b68ffc68ff99b453c1d30413413422d706483bfa0f98a5e886266e7ae"
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "The library is archived",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                },
+                "examples": {
+                  "standard": {
+                    "value": {
+                      "type": "urn:lorelibrary:problem:library-archived",
+                      "title": "Archived library metadata conflict",
+                      "status": 409,
+                      "detail": "library-archived: topics/.archive/attendance is archived; restore it first"
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "One line parameter without the other, one that is not one whole number, a range that is not within the body or one of more than 400 lines, a page the source does not have, page given with start_line or end_line, context_pages without a range or page or with both a range and context_lines; or the raw file cannot be read",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                },
+                "examples": {
+                  "input": {
+                    "value": {
+                      "type": "urn:lorelibrary:problem:invalid-input",
+                      "title": "Invalid input",
+                      "status": 422
+                    }
+                  },
+                  "file": {
+                    "value": {
+                      "type": "urn:lorelibrary:problem:invalid-source-file",
+                      "title": "Invalid source file",
+                      "status": 422,
+                      "detail": "invalid-source-file: raw/articles/2026-12-22-torn.md"
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "The original of a PDF no longer matches the digest it is named by; or an unexpected internal failure",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                },
+                "examples": {
+                  "integrity": {
+                    "value": {
+                      "type": "urn:lorelibrary:problem:source-integrity-failure",
+                      "title": "Source integrity failure",
+                      "status": 500,
+                      "detail": "source-integrity-failure: lore/originals/9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08.pdf"
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "The library root or Git failed",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                },
+                "examples": {
+                  "standard": {
+                    "value": {
+                      "type": "urn:lorelibrary:problem:storage-failure",
+                      "title": "Storage failure",
+                      "status": 503,
+                      "detail": "hub-misconfigured: wikis.json is not JSON in UTF-8"
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/libraries/{library_id}/sources/resolve": {
+      "parameters": [
+        {
+          "name": "library_id",
+          "in": "path",
+          "required": true,
+          "schema": {
+            "type": "string",
+            "pattern": "^[A-Za-z0-9][A-Za-z0-9._:-]{7,127}$",
+            "description": "The id of the library the reference is resolved in. A library_id in the reference is not looked at."
+          }
+        }
+      ],
+      "post": {
+        "operationId": "resolveSource",
+        "summary": "Resolve a reference to the lines of a source",
+        "description": "The lines the reference names, the context asked for around them, and, with a quote, whether the quote is in the cited lines (citation, given only when the request carried one). A reference that is well formed but is no evidence of this library is 200 failed: no source by the id, a range that is not one, one outside the body, one of more than 400 lines, or a content_sha256 that is not the digest of the body as it is on disk — of a PDF or HTML source that is the digest of the extracted text, not of the original. The version and the filename of a reference are not looked at. Reading checks no digest of the body.",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ResolveRequest"
+              },
+              "examples": {
+                "plain": {
+                  "value": {
+                    "source_ref": {
+                      "source_id": "9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08",
+                      "start_line": 3,
+                      "end_line": 3
+                    }
+                  }
+                },
+                "quoted": {
+                  "value": {
+                    "source_ref": {
+                      "source_id": "9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08",
+                      "start_line": 3,
+                      "end_line": 3,
+                      "content_sha256": "2c26b46b68ffc68ff99b453c1d30413413422d706483bfa0f98a5e886266e7ae"
+                    },
+                    "context_lines": 2,
+                    "quote": "全职员工每个工作日工作八小时。"
+                  }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "The lines, or the reason the reference is no evidence",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ResolveResult"
+                },
+                "examples": {
+                  "resolved": {
+                    "value": {
+                      "status": "resolved",
+                      "library_id": "95c4f9df-1fbe-49d9-8275-f330287cc956",
+                      "source_id": "9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08",
+                      "version": 7,
+                      "path": "raw/articles/2026-12-22-attendance.md",
+                      "filename": "attendance.md",
+                      "start_line": 3,
+                      "end_line": 3,
+                      "line_count": 3,
+                      "content_sha256": "2c26b46b68ffc68ff99b453c1d30413413422d706483bfa0f98a5e886266e7ae",
+                      "content_hash_verified": true,
+                      "text": "全职员工每个工作日工作八小时。",
+                      "lines": [
+                        {
+                          "line": 3,
+                          "file_line": 18,
+                          "page": null,
+                          "text": "全职员工每个工作日工作八小时。"
+                        }
+                      ],
+                      "citation": {
+                        "ok": true
+                      }
+                    }
+                  },
+                  "paged": {
+                    "value": {
+                      "status": "resolved",
+                      "library_id": "95c4f9df-1fbe-49d9-8275-f330287cc956",
+                      "source_id": "9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08",
+                      "version": 7,
+                      "path": "raw/papers/2026-12-22-annual-report.md",
+                      "filename": "annual-report.pdf",
+                      "start_line": 41,
+                      "end_line": 44,
+                      "line_count": 400,
+                      "content_sha256": "2c26b46b68ffc68ff99b453c1d30413413422d706483bfa0f98a5e886266e7ae",
+                      "content_hash_verified": true,
+                      "text": "截至二零二四年六月三十日止财年的 10-K 表格。",
+                      "lines": [
+                        {
+                          "line": 41,
+                          "file_line": 56,
+                          "page": 2,
+                          "text": "截至二零二四年六月三十日止财年的 10-K 表格。"
+                        }
+                      ],
+                      "context": "## Page 1\n营业收入增长 24%。\n## Page 2\n截至二零二四年六月三十日止财年的 10-K 表格。",
+                      "context_start_line": 38,
+                      "context_end_line": 128,
+                      "context_pages": {
+                        "page": 2,
+                        "from": 1,
+                        "to": 3
+                      }
+                    }
+                  },
+                  "failed": {
+                    "value": {
+                      "status": "failed",
+                      "library_id": "95c4f9df-1fbe-49d9-8275-f330287cc956",
+                      "content_hash_verified": false,
+                      "error": "content_hash_mismatch",
+                      "message": "the reference expects another content; the locator is stale"
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "The body is not JSON in UTF-8",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                },
+                "examples": {
+                  "standard": {
+                    "value": {
+                      "type": "urn:lorelibrary:problem:malformed-json",
+                      "title": "Malformed JSON",
+                      "status": 400
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "No entry of wikis.json names the id",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                },
+                "examples": {
+                  "standard": {
+                    "value": {
+                      "type": "urn:lorelibrary:problem:library-not-found",
+                      "title": "Library not found",
+                      "status": 404,
+                      "detail": "library-not-found: 3f2504e0-4f89-41d3-9a0c-0305e82c3301"
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "The library is archived",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                },
+                "examples": {
+                  "standard": {
+                    "value": {
+                      "type": "urn:lorelibrary:problem:library-archived",
+                      "title": "Archived library metadata conflict",
+                      "status": 409,
+                      "detail": "library-archived: topics/.archive/attendance is archived; restore it first"
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "The body is not an object of the allowed fields, the reference is missing a field or names another one, a line is not a whole number, context_lines is below 0 or above 20, context_pages is below 0 or above 5 or is above 0 with context_lines above 0, or the quote is not text. A well-formed reference whose lines are not a range of positive integers is 200 failed. No detail.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                },
+                "examples": {
+                  "standard": {
+                    "value": {
+                      "type": "urn:lorelibrary:problem:invalid-input",
+                      "title": "Invalid input",
+                      "status": 422
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "The original of a PDF no longer matches the digest it is named by; or an unexpected internal failure",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                },
+                "examples": {
+                  "integrity": {
+                    "value": {
+                      "type": "urn:lorelibrary:problem:source-integrity-failure",
+                      "title": "Source integrity failure",
+                      "status": 500,
+                      "detail": "source-integrity-failure: lore/originals/9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08.pdf"
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "The library root or Git failed",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                },
+                "examples": {
+                  "standard": {
+                    "value": {
+                      "type": "urn:lorelibrary:problem:storage-failure",
+                      "title": "Storage failure",
+                      "status": 503,
+                      "detail": "hub-misconfigured: wikis.json is not JSON in UTF-8"
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/libraries/{library_id}/citations/verify": {
+      "parameters": [
+        {
+          "name": "library_id",
+          "in": "path",
+          "required": true,
+          "schema": {
+            "type": "string",
+            "pattern": "^[A-Za-z0-9][A-Za-z0-9._:-]{7,127}$",
+            "description": "The id of the library the raw file and the lines are of."
+          }
+        }
+      ],
+      "post": {
+        "operationId": "verifyCitation",
+        "summary": "Check a quote against the lines of a raw file",
+        "description": "For a program that holds a path below the library, a range of its body and a quote: the eight codes of the citation rules, a check that failed and the one that passed both answered 200. The place of the lines in the file, the page, the title, the type and the status are of the raw file, given whenever it is there, a failed check included; for an HTML source the line of the original source is given as source_line; left out (null) when no raw file of the library is at the path. A path outside raw/, a missing field, lines that are not whole numbers: 422.",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/VerifyRequest"
+              },
+              "examples": {
+                "standard": {
+                  "value": {
+                    "path": "raw/articles/2026-12-22-attendance.md",
+                    "start_line": 3,
+                    "end_line": 3,
+                    "quote": "全职员工每个工作日工作八小时。"
+                  }
+                }
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "The check, whatever it came to",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/VerifyResult"
+                },
+                "examples": {
+                  "passed": {
+                    "value": {
+                      "path": "raw/articles/2026-12-22-attendance.md",
+                      "start_line": 3,
+                      "end_line": 3,
+                      "quote": "全职员工每个工作日工作八小时。",
+                      "ok": true,
+                      "code": null,
+                      "detail": null,
+                      "file_line_start": 18,
+                      "file_line_end": 18,
+                      "page": null,
+                      "title": "attendance",
+                      "type": "articles",
+                      "status": "current"
+                    }
+                  },
+                  "not_found_quote": {
+                    "value": {
+                      "path": "raw/articles/2026-12-22-attendance.md",
+                      "start_line": 3,
+                      "end_line": 3,
+                      "quote": "全职员工每个工作日工作八小时。",
+                      "ok": false,
+                      "code": "quote_not_found",
+                      "detail": "the quote is not in the cited lines",
+                      "file_line_start": 18,
+                      "file_line_end": 18,
+                      "page": null,
+                      "title": "attendance",
+                      "type": "articles",
+                      "status": "current"
+                    }
+                  },
+                  "no_source": {
+                    "value": {
+                      "path": "raw/notes/2026-12-01-gone.md",
+                      "start_line": 1,
+                      "end_line": 1,
+                      "quote": "全职员工每个工作日工作八小时。",
+                      "ok": false,
+                      "code": "source_not_found",
+                      "detail": "the raw file does not exist in this library",
+                      "file_line_start": null,
+                      "file_line_end": null,
+                      "page": null,
+                      "title": null,
+                      "type": "notes",
+                      "status": null
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "The body is not JSON in UTF-8",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                },
+                "examples": {
+                  "standard": {
+                    "value": {
+                      "type": "urn:lorelibrary:problem:malformed-json",
+                      "title": "Malformed JSON",
+                      "status": 400
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "No entry of wikis.json names the id",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                },
+                "examples": {
+                  "standard": {
+                    "value": {
+                      "type": "urn:lorelibrary:problem:library-not-found",
+                      "title": "Library not found",
+                      "status": 404,
+                      "detail": "library-not-found: 3f2504e0-4f89-41d3-9a0c-0305e82c3301"
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "The library is archived",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                },
+                "examples": {
+                  "standard": {
+                    "value": {
+                      "type": "urn:lorelibrary:problem:library-archived",
+                      "title": "Archived library metadata conflict",
+                      "status": 409,
+                      "detail": "library-archived: topics/.archive/attendance is archived; restore it first"
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "The body is not an object of the four fields, the path does not lead below raw/, a line is not a whole number, or the quote is not text — 422 invalid-input. A raw file whose front matter cannot be read is 422 invalid-source-file. No detail.",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                },
+                "examples": {
+                  "standard": {
+                    "value": {
+                      "type": "urn:lorelibrary:problem:invalid-input",
+                      "title": "Invalid input",
+                      "status": 422
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "The original of a PDF no longer matches the digest it is named by; or an unexpected internal failure",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                },
+                "examples": {
+                  "integrity": {
+                    "value": {
+                      "type": "urn:lorelibrary:problem:source-integrity-failure",
+                      "title": "Source integrity failure",
+                      "status": 500,
+                      "detail": "source-integrity-failure: lore/originals/9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08.pdf"
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "The library root or Git failed",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                },
+                "examples": {
+                  "standard": {
+                    "value": {
+                      "type": "urn:lorelibrary:problem:storage-failure",
+                      "title": "Storage failure",
+                      "status": 503,
+                      "detail": "hub-misconfigured: wikis.json is not JSON in UTF-8"
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/libraries/{library_id}/sources/{source_id}": {
+      "parameters": [
+        {
+          "name": "library_id",
+          "in": "path",
+          "required": true,
+          "schema": {
+            "type": "string",
+            "pattern": "^[A-Za-z0-9][A-Za-z0-9._:-]{7,127}$",
+            "description": "The id of the library: the wiki_id of its config.md, as the entry of the library in wikis.json names it. An id that names no library, well-formed or not, is 404."
+          }
+        },
+        {
+          "name": "source_id",
+          "in": "path",
+          "required": true,
+          "schema": {
+            "type": "string",
+            "pattern": "^[0-9a-f]{64}$",
+            "description": "The id of the source: the 64 digits of the sha256 of the upload, as the lore_sha256 of its raw file names it. An id no raw file of the library is known by is 404."
+          }
+        }
+      ],
+      "get": {
+        "operationId": "getSource",
+        "summary": "Read a source",
+        "description": "The source whose id is source_id. A raw file whose front matter cannot be read is answered 422 invalid-source-file, the reason said in detail. The reading commits nothing. The bytes of the body come with another operation later.",
+        "responses": {
+          "200": {
+            "description": "Source",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Source"
+                },
+                "example": {
+                  "id": "9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08",
+                  "library_id": "95c4f9df-1fbe-49d9-8275-f330287cc956",
+                  "filename": "attendance-rules.md",
+                  "format": "md",
+                  "version": 2,
+                  "byte_size": 512,
+                  "sha256": "9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08",
+                  "created_at": "2026-12-22T00:00:00Z",
+                  "path": "raw/articles/2026-12-22-attendance-rules.md",
+                  "type": "articles",
+                  "line_count": 3,
+                  "status": "current",
+                  "valid_from": null,
+                  "valid_until": null,
+                  "reason": null,
+                  "supersedes": [],
+                  "superseded_by": null
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "No entry of wikis.json names the library id, or no raw file of the library is known by the source id",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                },
+                "examples": {
+                  "library": {
+                    "value": {
+                      "type": "urn:lorelibrary:problem:library-not-found",
+                      "title": "Library not found",
+                      "status": 404,
+                      "detail": "library-not-found: 3f2504e0-4f89-41d3-9a0c-0305e82c3301"
+                    }
+                  },
+                  "source": {
+                    "value": {
+                      "type": "urn:lorelibrary:problem:source-not-found",
+                      "title": "Source not found",
+                      "status": 404,
+                      "detail": "source-not-found: 2c26b46b68ffc68ff99b453c1d30413413422d706483bfa0f98a5e886266e7ae"
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "The library is archived",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                },
+                "examples": {
+                  "standard": {
+                    "value": {
+                      "type": "urn:lorelibrary:problem:library-archived",
+                      "title": "Archived library metadata conflict",
+                      "status": 409,
+                      "detail": "library-archived: topics/.archive/attendance is archived; restore it first"
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "The raw file the id names cannot be read",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                },
+                "examples": {
+                  "standard": {
+                    "value": {
+                      "type": "urn:lorelibrary:problem:invalid-source-file",
+                      "title": "Invalid source file",
+                      "status": 422,
+                      "detail": "invalid-source-file: raw/articles/2026-12-22-torn.md"
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "Unexpected internal failure",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                },
+                "examples": {
+                  "standard": {
+                    "value": {
+                      "type": "urn:lorelibrary:problem:internal-error",
+                      "title": "Unexpected internal failure",
+                      "status": 500
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "503": {
+            "description": "The library root or Git failed",
+            "content": {
+              "application/problem+json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Problem"
+                },
+                "examples": {
+                  "standard": {
+                    "value": {
+                      "type": "urn:lorelibrary:problem:storage-failure",
+                      "title": "Storage failure",
+                      "status": 503,
+                      "detail": "hub-misconfigured: wikis.json is not JSON in UTF-8"
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
+      },
+      "patch": {
+        "operationId": "updateSourceValidity",
+        "summary": "Change the validity and the reason of a source",
+        "description": "Change valid_from, valid_until and reason of a raw source in any state (LL-L8a-1 #147), in one commit whose operation is validity. A field given as null is cleared; at least one field is required; valid_from after valid_until is 422, and a current source whose valid_until is before today is 422. A change that leaves the front matter as it was commits nothing.",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "additionalProperties": false,
+                "minProperties": 1,
+                "properties": {
+                  "valid_from": {"type": ["string", "null"], "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}$"},
+                  "valid_until": {"type": ["string", "null"], "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}$"},
+                  "reason": {"type": ["string", "null"], "maxLength": 500}
+                }
+              },
+              "example": {"valid_from": "2026-07-01", "valid_until": null, "reason": "新的有效期"}
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "The source after the change, in the revision of the commit or the revision it was at",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "required": ["library_id", "revision", "source", "affected_articles", "deleted_articles", "changed_sources", "warnings"],
+                  "properties": {
+                    "library_id": {"type": "string"},
+                    "revision": {"type": "integer", "minimum": 1},
+                    "source": {"$ref": "#/components/schemas/Source"},
+                    "affected_articles": {"type": "array", "items": {"type": "string"}},
+                    "deleted_articles": {"type": "array", "items": {"type": "string"}},
+                    "changed_sources": {"type": "array", "items": {"type": "string"}},
+                    "warnings": {"type": "array", "items": {"type": "string"}}
+                  }
+                },
+                "example": {
+                  "library_id": "95c4f9df-1fbe-49d9-8275-f330287cc956",
+                  "revision": 4,
+                  "source": {
+                    "id": "9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08",
+                    "library_id": "95c4f9df-1fbe-49d9-8275-f330287cc956",
+                    "filename": "attendance-rules.md",
+                    "format": "md",
+                    "version": 2,
+                    "byte_size": 512,
+                    "sha256": "9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08",
+                    "created_at": "2026-12-22T00:00:00Z",
+                    "path": "raw/articles/2026-12-22-attendance-rules.md",
+                    "type": "articles",
+                    "line_count": 3,
+                    "status": "current",
+                    "valid_from": "2026-07-01",
+                    "valid_until": null,
+                    "reason": "新的有效期",
+                    "supersedes": [],
+                    "superseded_by": null
+                  },
+                  "affected_articles": ["wiki/references/attendance-policy.md"],
+                  "deleted_articles": [],
+                  "changed_sources": [],
+                  "warnings": []
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "The body is not JSON in UTF-8",
+            "content": {
+              "application/problem+json": {
+                "schema": {"$ref": "#/components/schemas/Problem"},
+                "example": {"type": "urn:lorelibrary:problem:malformed-json", "title": "Malformed JSON", "status": 400}
+              }
+            }
+          },
+          "404": {
+            "description": "The library or the source is not found",
+            "content": {
+              "application/problem+json": {
+                "schema": {"$ref": "#/components/schemas/Problem"},
+                "example": {"type": "urn:lorelibrary:problem:source-not-found", "title": "Source not found", "status": 404}
+              }
+            }
+          },
+          "409": {
+            "description": "The library is archived",
+            "content": {
+              "application/problem+json": {
+                "schema": {"$ref": "#/components/schemas/Problem"},
+                "example": {"type": "urn:lorelibrary:problem:library-archived", "title": "Archived library metadata conflict", "status": 409}
+              }
+            }
+          },
+          "422": {
+            "description": "The input or the raw file is not valid",
+            "content": {
+              "application/problem+json": {
+                "schema": {"$ref": "#/components/schemas/Problem"},
+                "example": {"type": "urn:lorelibrary:problem:invalid-input", "title": "Invalid input", "status": 422}
+              }
+            }
+          },
+          "500": {
+            "description": "Unexpected internal failure",
+            "content": {
+              "application/problem+json": {
+                "schema": {"$ref": "#/components/schemas/Problem"},
+                "example": {"type": "urn:lorelibrary:problem:internal-error", "title": "Unexpected internal failure", "status": 500}
+              }
+            }
+          },
+          "503": {
+            "description": "A compile or ask is running, or the storage failed",
+            "content": {
+              "application/problem+json": {
+                "schema": {"$ref": "#/components/schemas/Problem"},
+                "example": {"type": "urn:lorelibrary:problem:runtime-busy", "title": "Runtime busy", "status": 503}
+              }
+            }
+          }
+        }
+      }
+    }
+  },
+  "components": {
+    "schemas": {
+      "Problem": {
+        "type": "object",
+        "required": [
+          "type",
+          "title",
+          "status"
+        ],
+        "properties": {
+          "type": {
+            "type": "string",
+            "format": "uri-reference"
+          },
+          "title": {
+            "type": "string"
+          },
+          "status": {
+            "type": "integer",
+            "minimum": 400,
+            "maximum": 599
+          },
+          "detail": {
+            "type": "string",
+            "description": "Why the library modules refused: their reason, what they say of it. A request that is not well formed carries none."
+          },
+          "instance": {
+            "type": "string",
+            "format": "uri-reference"
+          }
+        }
+      },
+      "Library": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "id",
+          "name",
+          "title",
+          "description",
+          "status",
+          "revision",
+          "path",
+          "created_at",
+          "updated_at"
+        ],
+        "properties": {
+          "id": {
+            "type": "string",
+            "pattern": "^[A-Za-z0-9][A-Za-z0-9._:-]{7,127}$",
+            "readOnly": true,
+            "description": "The id of the library: the wiki_id of its config.md, as the entry of the library in wikis.json names it."
+          },
+          "name": {
+            "type": "string",
+            "pattern": "^[a-z][a-z0-9-]{0,39}$",
+            "readOnly": true,
+            "description": "The name of the library, which is the name of its directory: lower-case letters, digits and hyphens, a letter first, 40 characters at most. It cannot be changed."
+          },
+          "title": {
+            "type": "string",
+            "readOnly": true,
+            "description": "Shown to people, in any language. Read from the config.md of the library: what was given when the library was made or its title last changed, else its name spelled as a title. A title changed to an empty string is answered as an empty string, alone and in a listing."
+          },
+          "description": {
+            "type": "string",
+            "readOnly": true,
+            "description": "The description of the entry of the library in wikis.json: what was given when the library was made or its description last changed, else its title, which stands in for it and follows a new title while the library has no description. Not trimmed."
+          },
+          "status": {
+            "type": "string",
+            "enum": [
+              "active",
+              "archived"
+            ],
+            "readOnly": true
+          },
+          "revision": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "minimum": 1,
+            "readOnly": true,
+            "description": "The number of commits of the library, whoever made them. Counted on the library's repository by one Git process: for an archived library in a listing this is the revision restoring it needs — the same revision answering a second archive request carries — while its created_at and updated_at are null."
+          },
+          "path": {
+            "type": "string",
+            "pattern": "^topics/(\\.archive/)?[a-z][a-z0-9-]{0,39}$",
+            "readOnly": true,
+            "description": "Where the library is, below the library root: topics/<name>, or topics/.archive/<name> once it is archived."
+          },
+          "created_at": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time",
+            "readOnly": true,
+            "description": "When the library was made: the time of its first commit, in UTC. Null for an archived library, which is not opened to answer."
+          },
+          "updated_at": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time",
+            "readOnly": true,
+            "description": "When the library last changed: the time of its last commit, whoever made it and in whatever zone, in UTC. Null for an archived library, which is not opened to answer."
+          }
+        }
+      },
+      "CreateLibrary": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "name"
+        ],
+        "properties": {
+          "name": {
+            "type": "string",
+            "minLength": 1,
+            "description": "Surrounding whitespace is trimmed. Then it has to be a name a library can have (see Library.name): 422 otherwise. 409 when a library has it already."
+          },
+          "title": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "maxLength": 200,
+            "pattern": "^[^\\u0000]*$",
+            "description": "Shown to people, in any language. Not trimmed. Null or absent: the name is the title."
+          },
+          "description": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "maxLength": 2000,
+            "pattern": "^[^\\u0000]*$",
+            "description": "Not trimmed. Null or absent: no description is given, and the title stands in for it."
+          }
+        }
+      },
+      "AdoptLibrary": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "name"
+        ],
+        "properties": {
+          "name": {
+            "type": "string",
+            "minLength": 1,
+            "description": "Surrounding whitespace is trimmed. Then it has to be a name a library can have (see Library.name), and the directory topics/<name> below the root has to be a library of llm-wiki: 422 otherwise. The library is not made, only adopted: a title or a description is not taken."
+          }
+        }
+      },
+      "UpdateLibrary": {
+        "type": "object",
+        "additionalProperties": false,
+        "minProperties": 1,
+        "properties": {
+          "title": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "maxLength": 200,
+            "pattern": "^[^\\u0000]*$",
+            "description": "Null or absent: the title is left as it is."
+          },
+          "description": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "maxLength": 2000,
+            "pattern": "^[^\\u0000]*$",
+            "description": "Null or an empty string clears the description. Absent: it is left as it is."
+          }
+        }
+      },
+      "Source": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "id",
+          "library_id",
+          "filename",
+          "format",
+          "version",
+          "byte_size",
+          "sha256",
+          "created_at",
+          "path",
+          "type",
+          "line_count",
+          "status",
+          "valid_from",
+          "valid_until",
+          "reason",
+          "supersedes",
+          "superseded_by"
+        ],
+        "properties": {
+          "id": {
+            "type": "string",
+            "pattern": "^[0-9a-f]{64}$",
+            "readOnly": true,
+            "description": "The id of the source: the sha256 of the upload, the same as sha256. A file the library stored without lore_ fields is known by the sha256 of its body."
+          },
+          "library_id": {
+            "type": "string",
+            "pattern": "^[A-Za-z0-9][A-Za-z0-9._:-]{7,127}$",
+            "readOnly": true,
+            "description": "The id of the library the source is in."
+          },
+          "filename": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 255,
+            "description": "The name the upload was given, the same as lore_filename of the raw file. A file stored by hand names none: its own name stands in."
+          },
+          "format": {
+            "type": "string",
+            "enum": [
+              "md",
+              "csv",
+              "jsonl",
+              "pdf",
+              "html"
+            ],
+            "description": "The format of the upload, by its extension. A file stored by hand names none: its own extension stands in."
+          },
+          "version": {
+            "type": "integer",
+            "minimum": 1,
+            "description": "The revision of the library at the commit that added the raw file: not the fixed 1 of postgres, it moves with the history of the repository."
+          },
+          "byte_size": {
+            "type": "integer",
+            "minimum": 1,
+            "description": "The bytes of the raw file as it is on disk, front matter included: larger than the upload, whose bytes are at most 1 MiB for a text upload and LORE_LIBRARY_MAX_UPLOAD_BYTES for a PDF."
+          },
+          "sha256": {
+            "type": "string",
+            "pattern": "^[0-9a-f]{64}$",
+            "description": "The sha256 of the upload, the same as id."
+          },
+          "created_at": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time",
+            "description": "The day the source says it was ingested, at midnight UTC. Only the day is exact; the time is not. Null for a file that names no day."
+          },
+          "path": {
+            "type": "string",
+            "pattern": "^raw/(articles|papers|repos|notes|data)/[^\r\n]+$",
+            "readOnly": true,
+            "description": "Where the raw file is, below the library directory."
+          },
+          "type": {
+            "type": "string",
+            "enum": [
+              "articles",
+              "papers",
+              "repos",
+              "notes",
+              "data"
+            ],
+            "readOnly": true,
+            "description": "The directory of raw/ the source is in: where its type parameter put it, else where its extension does."
+          },
+          "line_count": {
+            "type": "integer",
+            "minimum": 0,
+            "description": "The lines of the body, the last one without a line feed at its end counted."
+          },
+          "status": {
+            "type": "string",
+            "enum": [
+              "current",
+              "expired",
+              "superseded"
+            ],
+            "description": "lore_status of the raw file: current when the field is absent, expired or superseded after a version operation."
+          },
+          "page_count": {
+            "type": "integer",
+            "minimum": 1,
+            "description": "The pages of a PDF source. Away for a source of another format."
+          },
+          "textless_pages": {
+            "type": "array",
+            "items": {
+              "type": "integer",
+              "minimum": 1
+            },
+            "description": "The pages of a PDF source from which no text could be extracted, each numbered from one, not repeated, in order; the body keeps their page markers and one note line under each. A PDF source has the field, empty when every page has text; away for a source of another format."
+          },
+          "valid_from": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date",
+            "description": "lore_valid_from of the raw file, YYYY-MM-DD, inclusive; null when absent."
+          },
+          "valid_until": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date",
+            "description": "lore_valid_until of the raw file, YYYY-MM-DD, inclusive; null when absent."
+          },
+          "reason": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "lore_reason of the raw file; null when absent."
+          },
+          "supersedes": {
+            "type": "array",
+            "items": {
+              "type": "string",
+              "pattern": "^[0-9a-f]{64}$"
+            },
+            "description": "lore_supersedes of the raw file: the source ids it supersedes; empty when absent."
+          },
+          "superseded_by": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "pattern": "^[0-9a-f]{64}$",
+            "description": "lore_superseded_by of the raw file: the source id that superseded it; null when absent."
+          }
+        }
+      },
+      "SourcePage": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "items",
+          "next_offset"
+        ],
+        "properties": {
+          "items": {
+            "type": "array",
+            "maxItems": 100,
+            "items": {
+              "$ref": "#/components/schemas/Source"
+            }
+          },
+          "next_offset": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "minimum": 0
+          },
+          "warnings": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "Warnings about raw files left out of items: the path of a raw file whose front matter cannot be read, and a sentence for one whose lore_status is not current, expired or superseded. There when there is at least one, away when there is none."
+          }
+        }
+      },
+      "SourceLine": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "line",
+          "file_line",
+          "page",
+          "text"
+        ],
+        "properties": {
+          "line": {
+            "type": "integer",
+            "minimum": 1,
+            "description": "The line in the body of the source, counted from 1."
+          },
+          "file_line": {
+            "type": "integer",
+            "minimum": 1,
+            "description": "The line an editor shows: the line of the body plus the front matter of the raw file and the empty line after it."
+          },
+          "page": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "minimum": 1,
+            "description": "The page of the PDF the line is on. Null for a source without pages."
+          },
+          "source_line": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "minimum": 1,
+            "description": "The line of the original HTML source the line comes from. Absent for sources without one."
+          },
+          "text": {
+            "type": "string",
+            "description": "The line, as it is."
+          }
+        }
+      },
+      "SourceLines": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "source_id",
+          "path",
+          "start_line",
+          "end_line",
+          "content_sha256",
+          "lines"
+        ],
+        "properties": {
+          "source_id": {
+            "type": "string",
+            "pattern": "^[0-9a-f]{64}$",
+            "description": "The id of the source: the sha256 of the original bytes."
+          },
+          "path": {
+            "type": "string",
+            "description": "Where the raw file of the source is, below the library."
+          },
+          "start_line": {
+            "type": "integer",
+            "minimum": 1
+          },
+          "end_line": {
+            "type": "integer",
+            "minimum": 1
+          },
+          "content_sha256": {
+            "type": "string",
+            "pattern": "^[0-9a-f]{64}$",
+            "description": "The sha256 of the body as it is on disk now. Of a text source it is the source id; of a PDF or HTML source it is the digest of the extracted text."
+          },
+          "lines": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/SourceLine"
+            }
+          },
+          "context": {
+            "type": "string",
+            "description": "The pages of context around the lines, joined with line feeds, the ``## Page N`` headings among them. There when the read brought pages of context: a context_pages above 0, given or by default, of a source that has pages."
+          },
+          "context_start_line": {
+            "type": "integer",
+            "minimum": 1,
+            "description": "The first line of the context, when the answer carries one."
+          },
+          "context_end_line": {
+            "type": "integer",
+            "minimum": 1,
+            "description": "The last line of the context, when the answer carries one."
+          },
+          "context_pages": {
+            "type": "object",
+            "description": "The pages of context, when the read of a PDF brought them: the page the read is centred on — with page given, the page asked for — and the first and the last page the lines run over. With page given there is no context string: the lines themselves are the pages around.",
+            "required": [
+              "page",
+              "from",
+              "to"
+            ],
+            "properties": {
+              "page": {
+                "type": "integer",
+                "minimum": 1
+              },
+              "from": {
+                "type": "integer",
+                "minimum": 1
+              },
+              "to": {
+                "type": "integer",
+                "minimum": 1
+              }
+            }
+          }
+        }
+      },
+      "SourceRef": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "source_id",
+          "start_line",
+          "end_line"
+        ],
+        "properties": {
+          "source_id": {
+            "type": "string",
+            "description": "The id of the source, the 64 digits of the sha256 of the upload; another string is no source of the library and is 200 failed source_not_found."
+          },
+          "start_line": {
+            "type": "integer",
+            "description": "The first line of the range. Any whole number is taken; one that does not begin a range of positive integers is 200 failed invalid_line_range."
+          },
+          "end_line": {
+            "type": "integer",
+            "description": "The last line of the range. Any whole number is taken; one that does not end a range of positive integers is 200 failed invalid_line_range."
+          },
+          "library_id": {
+            "type": "string",
+            "description": "Given but not looked at: the library is the one of the path."
+          },
+          "version": {
+            "type": "integer",
+            "description": "Given but not looked at."
+          },
+          "filename": {
+            "type": "string",
+            "description": "Given but not looked at."
+          },
+          "content_sha256": {
+            "type": "string",
+            "description": "When given, compared with the digest of the body as it is on disk: of a PDF the extracted text, not the original. Another string is 200 failed, content_hash_mismatch."
+          }
+        }
+      },
+      "ResolveRequest": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "source_ref"
+        ],
+        "properties": {
+          "source_ref": {
+            "$ref": "#/components/schemas/SourceRef"
+          },
+          "context_lines": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 20,
+            "default": 0,
+            "description": "Lines of context around the range, as under postgres."
+          },
+          "context_pages": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 5,
+            "default": 1,
+            "description": "Whole pages of context around the range, of a PDF source: the page the range is on and this many pages on both sides, given all the same. When the request names none, the default holds, and the default is what LORE_LIBRARY_PAGE_CONTEXT_PAGES says on the service. Given together with a context_lines above 0: 422, one kind of context at a time. A source without pages ignores it."
+          },
+          "quote": {
+            "type": "string",
+            "description": "When given, the answer says whether it is in the cited lines."
+          }
+        }
+      },
+      "ResolveResult": {
+        "oneOf": [
+          {
+            "$ref": "#/components/schemas/ResolvedSource"
+          },
+          {
+            "$ref": "#/components/schemas/FailedResolve"
+          }
+        ]
+      },
+      "ResolvedSource": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "status",
+          "library_id",
+          "source_id",
+          "version",
+          "path",
+          "filename",
+          "start_line",
+          "end_line",
+          "line_count",
+          "content_sha256",
+          "content_hash_verified",
+          "text",
+          "lines"
+        ],
+        "properties": {
+          "status": {
+            "type": "string",
+            "enum": [
+              "resolved"
+            ]
+          },
+          "library_id": {
+            "type": "string"
+          },
+          "source_id": {
+            "type": "string",
+            "pattern": "^[0-9a-f]{64}$"
+          },
+          "version": {
+            "type": "integer",
+            "minimum": 1,
+            "description": "The revision of the library now."
+          },
+          "path": {
+            "type": "string",
+            "description": "Where the raw file of the source is, below the library."
+          },
+          "filename": {
+            "type": "string",
+            "description": "The name the upload was given; a file stored by hand answers its own."
+          },
+          "start_line": {
+            "type": "integer",
+            "minimum": 1
+          },
+          "end_line": {
+            "type": "integer",
+            "minimum": 1
+          },
+          "line_count": {
+            "type": "integer",
+            "minimum": 1
+          },
+          "content_sha256": {
+            "type": "string",
+            "pattern": "^[0-9a-f]{64}$",
+            "description": "The sha256 of the body as it is on disk now."
+          },
+          "content_hash_verified": {
+            "type": "boolean",
+            "description": "True, and false only where FailedResolve says it."
+          },
+          "text": {
+            "type": "string",
+            "description": "The cited lines, joined with line feeds."
+          },
+          "lines": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/SourceLine"
+            }
+          },
+          "context": {
+            "type": "string",
+            "description": "The context asked for, joined with line feeds, the ``## Page N`` headings of a PDF among them. There when the request brought context: a context_lines above 0, or pages of context of a source that has pages."
+          },
+          "context_start_line": {
+            "type": "integer",
+            "minimum": 1,
+            "description": "The first line of the context, when the answer carries one."
+          },
+          "context_end_line": {
+            "type": "integer",
+            "minimum": 1,
+            "description": "The last line of the context, when the answer carries one."
+          },
+          "context_pages": {
+            "type": "object",
+            "description": "The pages of context of a PDF source, when the answer carries them: the page start_line is on, and the first and the last page the context runs over.",
+            "required": [
+              "page",
+              "from",
+              "to"
+            ],
+            "properties": {
+              "page": {
+                "type": "integer",
+                "minimum": 1,
+                "description": "The page the first line of the reference is on."
+              },
+              "from": {
+                "type": "integer",
+                "minimum": 1
+              },
+              "to": {
+                "type": "integer",
+                "minimum": 1
+              }
+            }
+          },
+          "citation": {
+            "type": "object",
+            "description": "There when the request carried a quote. The eight codes of the citation rules: a range of more than 50 lines is one a quote cannot cover, the lines being given all the same.",
+            "required": [
+              "ok"
+            ],
+            "properties": {
+              "ok": {
+                "type": "boolean"
+              },
+              "code": {
+                "type": [
+                  "string",
+                  "null"
+                ],
+                "description": "Null when ok; else one of the codes: invalid_line_range, source_not_found, line_range_out_of_bounds, range_too_large, content_hash_mismatch, quote_too_short, quote_not_found, lines_not_shown."
+              },
+              "detail": {
+                "type": [
+                  "string",
+                  "null"
+                ],
+                "description": "One English sentence. Null when ok."
+              }
+            }
+          }
+        }
+      },
+      "FailedResolve": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "status",
+          "library_id",
+          "content_hash_verified",
+          "error",
+          "message"
+        ],
+        "properties": {
+          "status": {
+            "type": "string",
+            "enum": [
+              "failed"
+            ]
+          },
+          "library_id": {
+            "type": "string"
+          },
+          "content_hash_verified": {
+            "type": "boolean",
+            "enum": [
+              false
+            ]
+          },
+          "error": {
+            "type": "string",
+            "enum": [
+              "source_not_found",
+              "invalid_line_range",
+              "line_range_out_of_bounds",
+              "range_too_large",
+              "content_hash_mismatch"
+            ]
+          },
+          "message": {
+            "type": "string"
+          }
+        }
+      },
+      "VerifyRequest": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "path",
+          "start_line",
+          "end_line",
+          "quote"
+        ],
+        "properties": {
+          "path": {
+            "type": "string",
+            "description": "The raw file of the library the quote is checked against. It must begin with raw/; another path is 422 invalid-input. A path below raw/ that names no raw file is 200 code source_not_found; one whose front matter cannot be read is 422 invalid-source-file."
+          },
+          "start_line": {
+            "type": "integer",
+            "description": "The first line of the range. Any whole number is taken; one that does not begin a range of positive integers is 200 code invalid_line_range."
+          },
+          "end_line": {
+            "type": "integer",
+            "description": "The last line of the range. Any whole number is taken; one that does not end a range of positive integers is 200 code invalid_line_range."
+          },
+          "quote": {
+            "type": "string"
+          }
+        }
+      },
+      "VerifyResult": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "path",
+          "start_line",
+          "end_line",
+          "quote",
+          "ok",
+          "code",
+          "detail",
+          "file_line_start",
+          "file_line_end",
+          "page",
+          "title",
+          "type",
+          "status"
+        ],
+        "properties": {
+          "path": {
+            "type": "string"
+          },
+          "start_line": {
+            "type": "integer",
+            "description": "The first line as the request gave it; it is not checked to be positive here, the code says when it was not."
+          },
+          "end_line": {
+            "type": "integer",
+            "description": "The last line as the request gave it."
+          },
+          "quote": {
+            "type": "string",
+            "description": "The quote as the request gave it."
+          },
+          "ok": {
+            "type": "boolean"
+          },
+          "code": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Null when ok; else one of the codes: invalid_line_range, source_not_found, line_range_out_of_bounds, range_too_large, content_hash_mismatch, quote_too_short, quote_not_found, lines_not_shown."
+          },
+          "detail": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "One English sentence. Null when ok."
+          },
+          "file_line_start": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "description": "The line an editor shows, for whoever jumps to it; start_line plus the offset of the body in the file. Null when no raw file of the library is at the path."
+          },
+          "file_line_end": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "description": "Null when no raw file of the library is at the path."
+          },
+          "page": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "minimum": 1,
+            "description": "The page of the PDF the first cited line is on. Null for a source without pages, or when no raw file is at the path."
+          },
+          "source_line": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "minimum": 1,
+            "description": "The line of the original HTML source the first cited line comes from. Absent for other sources."
+          },
+          "title": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The title of the raw file. Null when no raw file is at the path."
+          },
+          "type": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The directory of raw/ the path names."
+          },
+          "status": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "current, superseded or expired. Null when no raw file is at the path."
+          }
+        }
+      },
+      "LibraryPage": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "items",
+          "next_offset"
+        ],
+        "properties": {
+          "items": {
+            "type": "array",
+            "maxItems": 100,
+            "items": {
+              "$ref": "#/components/schemas/Library"
+            }
+          },
+          "next_offset": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "minimum": 0
+          }
+        }
+      }
+    }
+  }
+}

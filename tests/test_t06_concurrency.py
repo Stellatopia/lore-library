@@ -5,8 +5,11 @@ from threading import Barrier
 
 import httpx
 import pytest
+from fastapi import Request
 
 from conftest import PREFIX, assert_etag, assert_library, assert_problem
+from lore_library import app
+from lore_library.problems import Problem
 
 COMMANDS = ("patch", "archive", "restore")
 
@@ -18,16 +21,27 @@ def _send(libraries, method, path, body=None, if_match=None):
     return libraries.c.request(verb, suffix, json=body if method == "patch" else None, headers=headers)
 
 
+def _request_with_if_match(value):
+    """A real request whose header carries ``value`` verbatim."""
+    return Request({"type": "http", "headers": [(b"if-match", value.encode("latin-1"))]})
+
+
 @pytest.mark.parametrize(
     "value",
     # HTTP transport rejects/normalizes outer header whitespace before API validation.
     # Exercise malformed field values that reach the application, including whitespace inside the tag.
     ["1", 'W/"1"', '"1", "1"', '"1", "2"', "*", '"0"', '"abc"', '""', '" 1"', '"1 "', '"01"', '"-1"'],
 )
+def test_precondition_rejects_a_malformed_if_match(value):
+    with pytest.raises(Problem) as refused:
+        app.precondition(_request_with_if_match(value))
+    assert refused.value.kind == "invalid-input"
+
+
 @pytest.mark.parametrize("method", COMMANDS)
-def test_malformed_if_match_is_invalid_input(libraries, value, method):
+def test_malformed_if_match_is_invalid_input(libraries, method):
     created = libraries.create(PREFIX + "malformed", "orig").json()
-    r = _send(libraries, method, f"/v1/libraries/{created['id']}", {"name": PREFIX + "renamed"}, value)
+    r = _send(libraries, method, f"/v1/libraries/{created['id']}", {"name": PREFIX + "renamed"}, '"abc"')
     assert_problem(r, 422)
     assert libraries.row(created["id"])[1:5] == (created["name"], "orig", "active", 1)
 

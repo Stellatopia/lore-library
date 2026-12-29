@@ -1,0 +1,788 @@
+{
+  "format": "lore-library-freeze-snapshot-1",
+  "generated_at": "2026-12-23T22:30:01Z",
+  "commit": "6a979814ebae653bb13a62b24a30b8d9d9e92e1c",
+  "integration_branch": {
+    "name": "feature/library-on-disk",
+    "ref": "origin/feature/library-on-disk",
+    "commit": "6a979814ebae653bb13a62b24a30b8d9d9e92e1c"
+  },
+  "main_branch": {
+    "name": "main",
+    "ref": "origin/main",
+    "commit": "df18a7fa0f8ca7de3b88ad6442083fd9d635b0d1"
+  },
+  "commits_between": {
+    "integration_ahead": 228,
+    "main_ahead": 0,
+    "total": 228
+  },
+  "open_issues": [
+    {
+      "number": 2,
+      "title": "[User Story] LL-E05 Manage a personal knowledge library",
+      "url": "https://github.com/Stellatopia/lore-library/issues/2",
+      "labels": [
+        "type:user-story"
+      ]
+    },
+    {
+      "number": 3,
+      "title": "[User Story] LL-E06 Search authorized libraries together",
+      "url": "https://github.com/Stellatopia/lore-library/issues/3",
+      "labels": [
+        "type:user-story"
+      ]
+    },
+    {
+      "number": 4,
+      "title": "[User Story] LL-E07 Ask questions and maintain knowledge with AI",
+      "url": "https://github.com/Stellatopia/lore-library/issues/4",
+      "labels": [
+        "type:user-story"
+      ]
+    },
+    {
+      "number": 47,
+      "title": "Correct knowledge pipeline defects found by independent QA",
+      "url": "https://github.com/Stellatopia/lore-library/issues/47",
+      "labels": []
+    },
+    {
+      "number": 62,
+      "title": "Extend source intake to files, public URLs and agent submissions",
+      "url": "https://github.com/Stellatopia/lore-library/issues/62",
+      "labels": []
+    },
+    {
+      "number": 63,
+      "title": "Reuse document parsers and preserve source locations",
+      "url": "https://github.com/Stellatopia/lore-library/issues/63",
+      "labels": []
+    },
+    {
+      "number": 117,
+      "title": "[探索基线 1/3] bench：固定合成语料与用例，一条命令评估检索与问答",
+      "url": "https://github.com/Stellatopia/lore-library/issues/117",
+      "labels": [
+        "mac-only"
+      ]
+    },
+    {
+      "number": 126,
+      "title": "[对照实验] 三种模型与推理强度配置：编译和提问的耗时与质量",
+      "url": "https://github.com/Stellatopia/lore-library/issues/126",
+      "labels": [
+        "mac-only"
+      ]
+    },
+    {
+      "number": 149,
+      "title": "[L9a] 知识网：获准与撤销",
+      "url": "https://github.com/Stellatopia/lore-library/issues/149",
+      "labels": [
+        "anywhere",
+        "blocked"
+      ]
+    },
+    {
+      "number": 150,
+      "title": "[L9b-1] 知识网：获准的关系进图谱（重建）",
+      "url": "https://github.com/Stellatopia/lore-library/issues/150",
+      "labels": [
+        "blocked",
+        "mac-only"
+      ]
+    },
+    {
+      "number": 151,
+      "title": "[L9b-2] 知识网：查图谱，每条关系核对出处",
+      "url": "https://github.com/Stellatopia/lore-library/issues/151",
+      "labels": [
+        "blocked",
+        "mac-only"
+      ]
+    },
+    {
+      "number": 152,
+      "title": "[L9c] 知识网：跨库合并与冲突",
+      "url": "https://github.com/Stellatopia/lore-library/issues/152",
+      "labels": [
+        "anywhere",
+        "blocked"
+      ]
+    },
+    {
+      "number": 199,
+      "title": "[验证] 用 GLM 在本机把编译跑通：25 份测试来源建库、上传、编译、提问，附脚本和结果",
+      "url": "https://github.com/Stellatopia/lore-library/issues/199",
+      "labels": [
+        "improvement",
+        "in-progress",
+        "mac-only",
+        "scope:baseline",
+        "work:coding"
+      ]
+    },
+    {
+      "number": 210,
+      "title": "编译失败时脚本应停止提问",
+      "url": "https://github.com/Stellatopia/lore-library/issues/210",
+      "labels": [
+        "improvement"
+      ]
+    },
+    {
+      "number": 216,
+      "title": "mistyped 提醒句在两处手工重复",
+      "url": "https://github.com/Stellatopia/lore-library/issues/216",
+      "labels": [
+        "improvement"
+      ]
+    },
+    {
+      "number": 217,
+      "title": "空状态静默显示为现行",
+      "url": "https://github.com/Stellatopia/lore-library/issues/217",
+      "labels": [
+        "improvement"
+      ]
+    },
+    {
+      "number": 218,
+      "title": "未知 library_id 时新路由回 500 而非 404",
+      "url": "https://github.com/Stellatopia/lore-library/issues/218",
+      "labels": [
+        "improvement"
+      ]
+    },
+    {
+      "number": 220,
+      "title": "UnicodeDecodeError 的人话里没有文件路径",
+      "url": "https://github.com/Stellatopia/lore-library/issues/220",
+      "labels": [
+        "improvement"
+      ]
+    },
+    {
+      "number": 221,
+      "title": "_wiki_id_of 读私有属性 _wiki_id",
+      "url": "https://github.com/Stellatopia/lore-library/issues/221",
+      "labels": [
+        "improvement"
+      ]
+    },
+    {
+      "number": 224,
+      "title": "async 页面路由里同步读文件阻塞事件循环",
+      "url": "https://github.com/Stellatopia/lore-library/issues/224",
+      "labels": [
+        "improvement"
+      ]
+    },
+    {
+      "number": 225,
+      "title": "unopened 的 docstring 未跟上新行为",
+      "url": "https://github.com/Stellatopia/lore-library/issues/225",
+      "labels": [
+        "improvement"
+      ]
+    },
+    {
+      "number": 227,
+      "title": "survey_of 命名看不出是 survey 的结果",
+      "url": "https://github.com/Stellatopia/lore-library/issues/227",
+      "labels": [
+        "improvement"
+      ]
+    },
+    {
+      "number": 229,
+      "title": "脚本的题目清单和分隔符写法可以更稳",
+      "url": "https://github.com/Stellatopia/lore-library/issues/229",
+      "labels": [
+        "improvement"
+      ]
+    },
+    {
+      "number": 233,
+      "title": "wiki 命中缺 filename 时会生成空 path 的链接",
+      "url": "https://github.com/Stellatopia/lore-library/issues/233",
+      "labels": [
+        "improvement"
+      ]
+    },
+    {
+      "number": 234,
+      "title": "回退测试里硬编码了 collection 命名格式",
+      "url": "https://github.com/Stellatopia/lore-library/issues/234",
+      "labels": [
+        "improvement"
+      ]
+    },
+    {
+      "number": 236,
+      "title": "content 接口 context_pages 非数字查询值可补一条测试",
+      "url": "https://github.com/Stellatopia/lore-library/issues/236",
+      "labels": [
+        "improvement"
+      ]
+    },
+    {
+      "number": 239,
+      "title": "标题缺失时总账行会写“标题“None””",
+      "url": "https://github.com/Stellatopia/lore-library/issues/239",
+      "labels": [
+        "improvement"
+      ]
+    },
+    {
+      "number": 240,
+      "title": "手工调用时 index 越界会抛 IndexError",
+      "url": "https://github.com/Stellatopia/lore-library/issues/240",
+      "labels": [
+        "improvement"
+      ]
+    },
+    {
+      "number": 242,
+      "title": "文件头 textless_pages 格式异常时接口 500",
+      "url": "https://github.com/Stellatopia/lore-library/issues/242",
+      "labels": [
+        "improvement"
+      ]
+    },
+    {
+      "number": 245,
+      "title": "PR 正文验收项节点 id 可加字符白名单",
+      "url": "https://github.com/Stellatopia/lore-library/issues/245",
+      "labels": [
+        "improvement"
+      ]
+    },
+    {
+      "number": 250,
+      "title": "上传大小上限在接口和页面一致；页面上传不整份读入内存；索引状态不误报",
+      "url": "https://github.com/Stellatopia/lore-library/issues/250",
+      "labels": [
+        "anywhere",
+        "in-progress",
+        "ready",
+        "work:coding"
+      ]
+    },
+    {
+      "number": 254,
+      "title": "编译计划改用来源短编号：程序分配编号、换回路径并校验，模型不再照抄路径",
+      "url": "https://github.com/Stellatopia/lore-library/issues/254",
+      "labels": [
+        "anywhere",
+        "work:coding"
+      ]
+    },
+    {
+      "number": 258,
+      "title": "删除多个模块时重复重建旧 import 图",
+      "url": "https://github.com/Stellatopia/lore-library/issues/258",
+      "labels": [
+        "improvement"
+      ]
+    },
+    {
+      "number": 259,
+      "title": "校验失败触发的第二次 repair 未单独断言 low/16384",
+      "url": "https://github.com/Stellatopia/lore-library/issues/259",
+      "labels": [
+        "improvement"
+      ]
+    },
+    {
+      "number": 262,
+      "title": "files_api 与 config 里的 upload_limit 同名不同义",
+      "url": "https://github.com/Stellatopia/lore-library/issues/262",
+      "labels": [
+        "improvement"
+      ]
+    },
+    {
+      "number": 265,
+      "title": "解析相对链接时硬编码了一个占位 host",
+      "url": "https://github.com/Stellatopia/lore-library/issues/265",
+      "labels": [
+        "improvement"
+      ]
+    },
+    {
+      "number": 266,
+      "title": "read_source 的 docstring 与实际报错不一致",
+      "url": "https://github.com/Stellatopia/lore-library/issues/266",
+      "labels": [
+        "improvement"
+      ]
+    },
+    {
+      "number": 267,
+      "title": "对照表的 HEAD 快照取在扫描之前",
+      "url": "https://github.com/Stellatopia/lore-library/issues/267",
+      "labels": [
+        "improvement"
+      ]
+    },
+    {
+      "number": 272,
+      "title": "#199 真跑的工具链文档：重放工具用法、计划登记、服务启动、记录要求",
+      "url": "https://github.com/Stellatopia/lore-library/issues/272",
+      "labels": [
+        "anywhere",
+        "work:coding"
+      ]
+    },
+    {
+      "number": 276,
+      "title": "四张小修复打包：#220 解码报错带路径、#221 不读私有属性、#224 async 路由不阻塞、#227 改名",
+      "url": "https://github.com/Stellatopia/lore-library/issues/276",
+      "labels": [
+        "anywhere",
+        "in-progress",
+        "ready",
+        "work:coding"
+      ]
+    },
+    {
+      "number": 280,
+      "title": "#117/#126 改基线到集成分支：检索问答 bench 和模型/强度对照实验（本机跑）",
+      "url": "https://github.com/Stellatopia/lore-library/issues/280",
+      "labels": [
+        "anywhere",
+        "mac-only",
+        "work:coding"
+      ]
+    },
+    {
+      "number": 281,
+      "title": "#62 重划（一）：从公开 URL 导入来源",
+      "url": "https://github.com/Stellatopia/lore-library/issues/281",
+      "labels": [
+        "anywhere",
+        "in-progress",
+        "ready",
+        "work:coding"
+      ]
+    },
+    {
+      "number": 283,
+      "title": "页面补两处只读体验：版本差异查看、积压行带失败原因",
+      "url": "https://github.com/Stellatopia/lore-library/issues/283",
+      "labels": [
+        "anywhere",
+        "in-progress",
+        "ready",
+        "work:coding"
+      ]
+    },
+    {
+      "number": 284,
+      "title": "接口契约对账：契约和实际行为逐个对齐，加错误码清单和守约测试",
+      "url": "https://github.com/Stellatopia/lore-library/issues/284",
+      "labels": [
+        "anywhere",
+        "in-progress",
+        "ready",
+        "work:coding"
+      ]
+    },
+    {
+      "number": 286,
+      "title": "页面反例场景（第二批）：删除跟随真实表单、超限上传（只写场景，真跑由人在本机做）",
+      "url": "https://github.com/Stellatopia/lore-library/issues/286",
+      "labels": [
+        "anywhere",
+        "work:coding"
+      ]
+    },
+    {
+      "number": 287,
+      "title": "验收辅助脚本：一次编译的机器核对清单（文章、引用、关系、报告一致）",
+      "url": "https://github.com/Stellatopia/lore-library/issues/287",
+      "labels": [
+        "anywhere",
+        "work:coding"
+      ]
+    },
+    {
+      "number": 288,
+      "title": "最终验收清单和结果记录模板（docs/acceptance.md）",
+      "url": "https://github.com/Stellatopia/lore-library/issues/288",
+      "labels": [
+        "anywhere",
+        "work:coding"
+      ]
+    },
+    {
+      "number": 289,
+      "title": "跨库检索和跨库提问：接口文档加行为测试（不加页面，二期做）",
+      "url": "https://github.com/Stellatopia/lore-library/issues/289",
+      "labels": [
+        "anywhere",
+        "in-progress",
+        "ready",
+        "work:coding"
+      ]
+    },
+    {
+      "number": 290,
+      "title": "一期冻结快照：状态记录脚本和版本页（给最终验收和二期当起点）",
+      "url": "https://github.com/Stellatopia/lore-library/issues/290",
+      "labels": [
+        "anywhere",
+        "in-progress",
+        "ready",
+        "work:coding"
+      ]
+    },
+    {
+      "number": 291,
+      "title": "全量测试提速：按实测分布去重复夹具和准备，目标减半，不删不弱",
+      "url": "https://github.com/Stellatopia/lore-library/issues/291",
+      "labels": [
+        "anywhere",
+        "ready",
+        "work:coding"
+      ]
+    },
+    {
+      "number": 292,
+      "title": "模型调用档案：统一记录规范、repair 对应关系、排障指引",
+      "url": "https://github.com/Stellatopia/lore-library/issues/292",
+      "labels": [
+        "anywhere",
+        "work:coding"
+      ]
+    },
+    {
+      "number": 293,
+      "title": "e2e 本机运行器：一条命令起服务、跑场景、收结果、清现场",
+      "url": "https://github.com/Stellatopia/lore-library/issues/293",
+      "labels": [
+        "anywhere",
+        "mac-only",
+        "work:coding"
+      ]
+    },
+    {
+      "number": 295,
+      "title": "#224：async 页面路由的同步读文件改成不阻塞事件循环",
+      "url": "https://github.com/Stellatopia/lore-library/issues/295",
+      "labels": [
+        "anywhere",
+        "ready",
+        "work:coding"
+      ]
+    },
+    {
+      "number": 296,
+      "title": "#227：survey_of 改成自解释的名字，调用处一起改",
+      "url": "https://github.com/Stellatopia/lore-library/issues/296",
+      "labels": [
+        "anywhere",
+        "ready",
+        "work:coding"
+      ]
+    },
+    {
+      "number": 297,
+      "title": "#265：相对链接的占位 host 改成从请求或配置取",
+      "url": "https://github.com/Stellatopia/lore-library/issues/297",
+      "labels": [
+        "anywhere",
+        "ready",
+        "work:coding"
+      ]
+    },
+    {
+      "number": 298,
+      "title": "#225/#266/#216：两处 docstring 照实际行为改写、重复提醒句抽成一处",
+      "url": "https://github.com/Stellatopia/lore-library/issues/298",
+      "labels": [
+        "anywhere",
+        "ready",
+        "work:coding"
+      ]
+    },
+    {
+      "number": 299,
+      "title": "#236：context_pages 非数字查询值的测试（必要时补实现）",
+      "url": "https://github.com/Stellatopia/lore-library/issues/299",
+      "labels": [
+        "anywhere",
+        "ready",
+        "work:coding"
+      ]
+    },
+    {
+      "number": 300,
+      "title": "#234：回退测试的 collection 名不再硬编码",
+      "url": "https://github.com/Stellatopia/lore-library/issues/300",
+      "labels": [
+        "anywhere",
+        "ready",
+        "work:coding"
+      ]
+    },
+    {
+      "number": 301,
+      "title": "#258：批量删除模块时 import 图只重建一次",
+      "url": "https://github.com/Stellatopia/lore-library/issues/301",
+      "labels": [
+        "anywhere",
+        "ready",
+        "work:coding"
+      ]
+    },
+    {
+      "number": 302,
+      "title": "编译的写作输出 relation 校验不过：GLM 的 evidence 为空、脚注 key 格式错（真机 e2e 发现）",
+      "url": "https://github.com/Stellatopia/lore-library/issues/302",
+      "labels": [
+        "ready"
+      ]
+    },
+    {
+      "number": 304,
+      "title": "test_versions 的 #273 诊断改动可拆出本 PR",
+      "url": "https://github.com/Stellatopia/lore-library/issues/304",
+      "labels": [
+        "improvement"
+      ]
+    },
+    {
+      "number": 308,
+      "title": "验收项白名单可再拒绝 ..、绝对路径和仓库外路径",
+      "url": "https://github.com/Stellatopia/lore-library/issues/308",
+      "labels": [
+        "improvement"
+      ]
+    },
+    {
+      "number": 309,
+      "title": "page_count 被手工改坏时 source_body 仍可能 500",
+      "url": "https://github.com/Stellatopia/lore-library/issues/309",
+      "labels": [
+        "bug"
+      ]
+    },
+    {
+      "number": 311,
+      "title": "PR 关闭 #277 与范围缩窄的评论略有出入",
+      "url": "https://github.com/Stellatopia/lore-library/issues/311",
+      "labels": [
+        "improvement"
+      ]
+    },
+    {
+      "number": 313,
+      "title": "其他测试文件的 lib-/raw- 硬编码可另行清理",
+      "url": "https://github.com/Stellatopia/lore-library/issues/313",
+      "labels": [
+        "improvement"
+      ]
+    },
+    {
+      "number": 316,
+      "title": "HTML 网页正文可考虑抽取为 Markdown 入库",
+      "url": "https://github.com/Stellatopia/lore-library/issues/316",
+      "labels": [
+        "improvement"
+      ]
+    },
+    {
+      "number": 317,
+      "title": "重定向后的最终 URL 可单独记录",
+      "url": "https://github.com/Stellatopia/lore-library/issues/317",
+      "labels": [
+        "improvement"
+      ]
+    },
+    {
+      "number": 318,
+      "title": "Source 响应可暴露 URL 与抓取时间",
+      "url": "https://github.com/Stellatopia/lore-library/issues/318",
+      "labels": [
+        "improvement"
+      ]
+    },
+    {
+      "number": 319,
+      "title": "checked_fetched 与 check_upload 的规则重复",
+      "url": "https://github.com/Stellatopia/lore-library/issues/319",
+      "labels": [
+        "improvement"
+      ]
+    },
+    {
+      "number": 320,
+      "title": "HTML 正文中的 Markdown 特殊字符未转义",
+      "url": "https://github.com/Stellatopia/lore-library/issues/320",
+      "labels": [
+        "bug"
+      ]
+    },
+    {
+      "number": 321,
+      "title": ".htm 扩展名未按 HTML 接受",
+      "url": "https://github.com/Stellatopia/lore-library/issues/321",
+      "labels": [
+        "improvement"
+      ]
+    },
+    {
+      "number": 323,
+      "title": "积压 skipped 行的原因重复了路径",
+      "url": "https://github.com/Stellatopia/lore-library/issues/323",
+      "labels": [
+        "improvement"
+      ]
+    },
+    {
+      "number": 324,
+      "title": "同一篇目命中多条报告记录时只留第一条",
+      "url": "https://github.com/Stellatopia/lore-library/issues/324",
+      "labels": [
+        "improvement"
+      ]
+    },
+    {
+      "number": 325,
+      "title": "二进制差异提示不区分哪一侧是二进制",
+      "url": "https://github.com/Stellatopia/lore-library/issues/325",
+      "labels": [
+        "improvement"
+      ]
+    },
+    {
+      "number": 326,
+      "title": "input-too-large 从错误文案抠 slug",
+      "url": "https://github.com/Stellatopia/lore-library/issues/326",
+      "labels": [
+        "improvement"
+      ]
+    },
+    {
+      "number": 328,
+      "title": "QMD 不可用时 index_missing 可如实标出",
+      "url": "https://github.com/Stellatopia/lore-library/issues/328",
+      "labels": [
+        "improvement"
+      ]
+    },
+    {
+      "number": 329,
+      "title": "库页每次渲染做一次 QMD 探测",
+      "url": "https://github.com/Stellatopia/lore-library/issues/329",
+      "labels": [
+        "improvement"
+      ]
+    },
+    {
+      "number": 331,
+      "title": "守约测试只覆盖 2xx，错误响应没有守约",
+      "url": "https://github.com/Stellatopia/lore-library/issues/331",
+      "labels": [
+        "improvement"
+      ]
+    },
+    {
+      "number": 332,
+      "title": "getWikiArticle 省略 .md 的行为没有直接测试",
+      "url": "https://github.com/Stellatopia/lore-library/issues/332",
+      "labels": [
+        "improvement"
+      ]
+    }
+  ],
+  "open_pull_requests": [
+    {
+      "number": 121,
+      "title": "[探索基线 1/3] bench：固定合成语料与用例，一条命令评估检索与问答",
+      "url": "https://github.com/Stellatopia/lore-library/pull/121",
+      "head": "explore/bench-baseline",
+      "base": "main",
+      "author": "kovercjm"
+    },
+    {
+      "number": 228,
+      "title": "e2e: GLM compile smoke run and a plan prompt that tells the 80000 character limit (LL-199 #199)",
+      "url": "https://github.com/Stellatopia/lore-library/pull/228",
+      "head": "minion/199-glm-25",
+      "base": "feature/library-on-disk",
+      "author": "kovercjm"
+    },
+    {
+      "number": 305,
+      "title": "fix(compile,page): 四张小修复：#220 解码报错带路径、#221 不读私有属性、#224 async 路由不阻塞、#227 改名",
+      "url": "https://github.com/Stellatopia/lore-library/pull/305",
+      "head": "minion/276-220-221-224-async-227",
+      "base": "feature/library-on-disk",
+      "author": "app/stellatopia-ai-contributor"
+    },
+    {
+      "number": 314,
+      "title": "feat(sources): 从公开 URL 导入来源 (#281)",
+      "url": "https://github.com/Stellatopia/lore-library/pull/314",
+      "head": "minion/281-62-url",
+      "base": "feature/library-on-disk",
+      "author": "app/stellatopia-ai-contributor"
+    },
+    {
+      "number": 322,
+      "title": "页面补两处只读体验：历史页版本差异查看、积压页失败原因列",
+      "url": "https://github.com/Stellatopia/lore-library/pull/322",
+      "head": "minion/283-task",
+      "base": "feature/library-on-disk",
+      "author": "app/stellatopia-ai-contributor"
+    },
+    {
+      "number": 330,
+      "title": "接口契约对账：对齐 files 契约，补错误码清单和守约测试",
+      "url": "https://github.com/Stellatopia/lore-library/pull/330",
+      "head": "minion/284-task",
+      "base": "feature/library-on-disk",
+      "author": "app/stellatopia-ai-contributor"
+    }
+  ],
+  "contracts": [
+    {
+      "path": "specs/contracts/files/library-and-sources.openapi.json",
+      "sha256": "e1ebc27908d501730651280257bd9c18e8955bf203764e613f0de27eed51acec"
+    },
+    {
+      "path": "specs/contracts/files/library-compile.openapi.json",
+      "sha256": "6b1b9d0eacf14906e845c87a2f822b7380aad37c7b720eefcb7507ae37898139"
+    },
+    {
+      "path": "specs/contracts/files/library-search-and-ask.openapi.json",
+      "sha256": "25d3413358e2c8ea11eaa05979bd4a89f69b7fb29a77c72daa7111936080377c"
+    },
+    {
+      "path": "specs/contracts/files/library-source-versions.openapi.json",
+      "sha256": "996601ce3dbf81441dd63fd24ecdfda3173c144e60f523cb3fee9396b757381c"
+    },
+    {
+      "path": "specs/contracts/knowledge-pipeline.openapi.json",
+      "sha256": "8cef7350ce48b41f06a5a5c6730626cd832dd2c50bb802a4d38d9c5a6c65c298"
+    },
+    {
+      "path": "specs/contracts/library-management.openapi.json",
+      "sha256": "cd98a6d6337dd8bd2a3c6ae02f019a5b4e4cf118625144a2e8eb44bb5088e46d"
+    },
+    {
+      "path": "specs/contracts/raw-source-ingestion.openapi.json",
+      "sha256": "337787d7898da17e4a58346e7244b23d98d935928f55286d097fc5a2c57e0cf8"
+    }
+  ],
+  "tests": {
+    "count": 1880,
+    "test_files": 82,
+    "method": "pytest --collect-only -q"
+  }
+}

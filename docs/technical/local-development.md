@@ -116,3 +116,140 @@ they refuse to guess; leave it unset for deterministic runs.
 Run `uv run ruff check .`, `uv run ruff format --check .`, and `uv run pytest`.
 Missing inputs or unexecuted required tests do not establish acceptance. Preserve actual
 Red/Green and regression evidence against the approved protected test baseline.
+
+`pyproject.toml` runs pytest under pytest-xdist (`-n auto --dist loadgroup`). Tests whose
+fixtures reach the test database are pinned to one worker, because the test login admits five
+concurrent connections; all other tests are grouped by test module and spread over the other
+workers. `tests/conftest.py` assigns the groups. Pass `-n0` to run serially.
+
+## Selecting tests for a change
+
+The full non-model suite is for the final acceptance of the release source branch
+`feature/library-on-disk` (phase one) or `feature/knowledge-network` (phase two) merging into
+`main`, and it is bound to the designated candidate. CI runs it for a pull request in this
+repository from `feature/library-on-disk` or `feature/knowledge-network` into `main` (same
+repository, not a fork) and through the manual `workflow_dispatch` entry. The manual entry
+requires the candidate PR number and the fixed source/target SHAs, checks out
+`refs/pull/<PR>/merge`, and verifies the candidate before and after the suite. Pull requests
+to other branches, fork pull requests and main pushes run only the tests selected for the
+change. A person can also run the full non-model suite locally
+with `tools/local_acceptance.py`; see [Local full acceptance](#local-full-acceptance).
+
+`tools/test-selection.toml` maps source paths to test files, lists the paths that explicitly
+select every non-model test, declares documentation-only changes and their doc checks, holds
+the fixed smoke set for upload -> compile -> relations -> search -> ask, and binds the
+`[acceptance]` required tests for the full acceptance entry. `[callers].narrow` lists private
+implementation modules whose ordinary edits keep their direct mapping and explicit related
+regressions but do not expand to the mapped tests of every direct importer; deleting or renaming
+them still expands the old importers.
+
+Select and run the tests of a commit range (the right side is `HEAD` or the given commit):
+
+```sh
+uv run python tools/select_tests.py origin/feature/library-on-disk...HEAD
+uv run python tools/select_tests.py origin/feature/library-on-disk...HEAD --run
+uv run python tools/select_tests.py --smoke --run
+```
+
+The selected set is the union of the tests mapped to the changed files (including direct
+`lore_library/` callers and test modules importing a changed test helper), the acceptance-item
+tests named in the pull request body, and the smoke set with `--smoke`. A deleted file is
+still a change: it is matched by its old path, and the direct callers of a deleted
+`lore_library/` module and the test modules importing a deleted test module are read from
+the old side of the range; only existing test modules can be selected. Name acceptance-item
+tests in the pull request body between these markers, one pytest node id or test path per line:
+
+```markdown
+<!-- lorelibrary-acceptance-tests
+tests/files/test_sources.py::test_the_shortest_way_from_making_a_library_to_reading_a_source
+-->
+```
+
+Pass the body with `--pr-body-file FILE` or `--pr-body-env VAR` (CI passes the pull request
+body through `PR_BODY`). Documentation files and Python files whose code is unchanged outside
+docstrings and comments select no tests: the doc checks in the map run with `--run`, and the
+reason is printed. Real-model tests are never selected.
+
+Exit codes: `0` a valid selection was produced (with `--run`, tests or doc checks passed),
+`1` the selected tests or doc checks failed, `2` usage/map/git error, `3` some changed file has
+no corresponding test in the map (the files are listed), `4` no changes in the range or nothing
+was selected. Codes `3` and `4` are never a pass. `--only-under PREFIX` and
+`--exclude-under PREFIX` partition the same selection into two disjoint groups: the
+files-storage job runs only `tests/files`, the other job runs the remaining selected tests. An
+empty group is reported as not run (`未执行`) and is never counted as a test pass; a failed
+selection (codes `2`–`4`) still fails both groups. `--list-file FILE` writes the selected tests
+one per line for CI.
+
+## Local full acceptance
+
+Run the full non-model suite locally from a detached, clean merge worktree of the designated
+candidate: a PR in this repository from `feature/library-on-disk` or `feature/knowledge-network`
+into `main`, merged as `git merge --no-ff` at the fixed source and target SHAs. Pass the PR
+number and those SHAs through the environment; the script accepts no command-line arguments:
+
+```sh
+SOURCE_BRANCH=feature/library-on-disk  # or feature/knowledge-network
+git fetch --no-tags origin "$SOURCE_BRANCH" main
+SOURCE_SHA=$(git rev-parse "origin/$SOURCE_BRANCH")
+TARGET_SHA=$(git rev-parse origin/main)
+git worktree add --detach /tmp/lore-acceptance-<编号> "$TARGET_SHA"
+cd /tmp/lore-acceptance-<编号>
+git -c user.name=acceptance -c user.email=acceptance@local merge --no-ff --no-edit "$SOURCE_SHA"
+LORELIBRARY_ACCEPTANCE_PR=<PR号> \
+LORELIBRARY_ACCEPTANCE_SOURCE_SHA="$SOURCE_SHA" \
+LORELIBRARY_ACCEPTANCE_TARGET_SHA="$TARGET_SHA" \
+python3 tools/local_acceptance.py
+```
+
+The local entry reads the pull request through an authenticated `gh` (`gh api`); the PR must be
+readable from this repository. Before running any command the script verifies that the PR is
+open and is in this repository, that its source branch is `feature/library-on-disk` or
+`feature/knowledge-network` and its target branch is `main`, that `origin` has
+that PR head at the fixed source SHA and those branch tips at the fixed source/target SHAs,
+that HEAD is a two-parent merge commit with parents target then source, that HEAD's tree equals
+the actual `git merge-tree` of source into target, and that the worktree is clean. Missing or
+mismatched candidate settings are refused with exit code `2` before any command runs. After
+all steps, the script checks the candidate, PR, remote branches, HEAD and worktree again; a
+change during the run is a failure (exit code `1`), never a pass. The script prints the
+candidate commit, binding (PR, source/target/merge SHAs, merge tree), versions of Python, git
+and uv, the executed items with their return codes, the JUnit counts and required-test results,
+and the final exit code.
+
+The script mirrors the workflow's full non-model steps in this checkout: `uv sync --frozen`,
+`uv run ruff check .` and `uv run ruff format --check .`, then the whole `tests/files` suite
+with `uv run pytest -q tests/files`. All `LORE_LIBRARY_*`, `LORELIBRARY_TEST_*` and candidate
+variables are removed from those commands, so no model opt-in, service setting or candidate
+environment reaches them. Each pytest stage writes JUnit evidence to a private temporary
+directory; every test listed under `[acceptance]` in `tools/test-selection.toml` must be
+collected and pass. A missing, skipped or failed required test fails the stage even if pytest
+exits `0`. Other capability skips (for example real model or QMD on a machine without them)
+may remain and are listed in the summary.
+
+The database suite runs only when an explicit local test database is configured:
+
+- `LORELIBRARY_TEST_DATABASE_URL`: loopback PostgreSQL URL for the `lore_library_test` database
+  with the `lore_library_test` login.
+- `LORELIBRARY_TEST_ADMIN_URL`: Unix-socket libpq conninfo for the `postgres` migration
+  authority, or the same authority on this machine's loopback (for a local container).
+- `LORELIBRARY_TEST_CLUSTER_ID`: decimal `pg_control_system().system_identifier` of that
+  private cluster.
+
+When all three are present and valid, the script migrates the test database from the admin URL
+and runs the full `tests` suite with only those test settings; model and production variables
+stay absent. The required database tests in `[acceptance]` prove that migration and database
+regressions actually ran. When any of the three is missing, the database suite is listed under
+「没跑」 with the missing names and the script still runs the other steps to the end. A present
+value that does not name the loopback test database, the test login, the Unix-socket or loopback
+`postgres` authority or a numeric cluster ID is refused with exit code `2` before any command
+runs; production variables are never read as test database settings.
+
+The final summary always prints the versions, the candidate commit and binding, and separately
+lists 「通过」, 「没跑」 and 「失败」. Exit codes: `0` every step ran and passed, `1` a step or the
+candidate recheck failed, `2` configuration or usage error (including missing or wrong
+candidate binding), `3` every step that ran passed but the database suite was not run. Code
+`3` is incomplete, not a pass.
+
+Record the candidate commit as the full SHA printed by the script (`候选提交: <sha>`) together
+with the worktree state (`工作区干净`) and the binding line. Run it on a separate clean detached
+worktree of the candidate merge, not on another branch. Keep the summary and exit code with
+that SHA in the final acceptance record or pull request comment.

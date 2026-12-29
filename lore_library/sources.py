@@ -44,8 +44,10 @@ def count_lines(data):
     return data.count(b"\n") + (0 if data.endswith(b"\n") else 1)
 
 
-def validate_upload(filename, data):
-    """Return the format, or raise invalid-input / source-too-large / unsupported-media-type."""
+def validate_name(filename):
+    """Whether ``filename`` can name an upload: 1 to 255 characters, no path separator, no control
+    character, a stem that is not blank and not ``.`` or ``..``. Anything else raises
+    ``invalid-input``. The extension is not looked at here."""
     if not isinstance(filename, str) or not 1 <= len(filename) <= 255:
         raise Problem("invalid-input")
     name = stem(filename)
@@ -56,18 +58,29 @@ def validate_upload(filename, data):
         or any(unicodedata.category(c) in ("Cc", "Cs", "Zl", "Zp") or c in "/\\" for c in filename)
     ):
         raise Problem("invalid-input")
+
+
+def validate_upload(filename, data):
+    """Return the format, or raise invalid-input / source-too-large / unsupported-media-type."""
+    validate_name(filename)
     suffix = "." + filename.rsplit(".", 1)[1].lower() if "." in filename else ""
     if suffix not in FORMATS:
         raise Problem("unsupported-media-type")
     if len(data) > MAX_BYTES:
         raise Problem("source-too-large")
+    check_text(data)
+    return FORMATS[suffix]
+
+
+def check_text(data):
+    """Whether ``data`` is a text upload: UTF-8 without a BOM or a NUL, and not empty. Anything
+    else raises ``invalid-input``."""
     try:
         text = data.decode("utf-8")
     except UnicodeDecodeError:
         raise Problem("invalid-input") from None
     if not text.strip() or "\0" in text or text.startswith("﻿"):
         raise Problem("invalid-input")
-    return FORMATS[suffix]
 
 
 def serialize(row):

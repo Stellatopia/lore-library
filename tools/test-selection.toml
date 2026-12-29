@@ -1,0 +1,680 @@
+# Which tests to run for a change: source path -> test files.
+#
+# `tools/select_tests.py` reads this file. A key is a repository-relative path;
+# a key ending in "/" covers every file below that directory. The value lists
+# the test files that cover the changed path (or fixtures of the tests).
+#
+# The selector also adds the tests mapped to direct importers of a changed
+# `lore_library/` module, and follows imports between test modules. Modules in
+# `[callers].narrow` skip that importer expansion for ordinary edits: they are
+# private implementations whose related regressions are listed explicitly below.
+# Deleting or renaming them still expands their old importers. Real-model tests
+# (`tests/test_llm_pipeline.py`, `tests/files/test_llm_live.py`) are never listed
+# here and never selected.
+
+[paths]
+
+# -- HTTP layer, service assembly and library persistence (PostgreSQL) -------------
+
+"scripts/e2e-smoke.sh" = [
+  "tests/test_e2e_scripts.py",
+]
+
+"scripts/e2e/" = [
+  "tests/test_e2e_scripts.py",
+]
+
+"lore_library/app.py" = [
+  "tests/test_f18_sources.py",
+  "tests/test_t08_failures.py",
+  "tests/test_t09_regressions.py",
+  "tests/test_t10_contract.py",
+  "tests/files/test_contract.py",
+  "tests/files/test_libraries.py",
+  "tests/files/test_pages.py",
+  "tests/files/test_pages_actions.py",
+  "tests/files/test_startup.py",
+]
+
+"lore_library/config.py" = [
+  "tests/files/test_contract.py",
+  "tests/files/test_libraries.py",
+  "tests/files/test_pages.py",
+  "tests/files/test_pages_actions.py",
+  "tests/files/test_pdf_pages.py",
+  "tests/files/test_pdf_textless.py",
+  "tests/files/test_pdf_upload.py",
+  "tests/files/test_startup.py",
+  "tests/test_f18_sources.py",
+  "tests/test_t07_persistence.py",
+  "tests/test_t08_failures.py",
+  "tests/test_t09_migration.py",
+  "tests/test_t09_regressions.py",
+]
+
+"lore_library/contracts.py" = [
+  "tests/files/test_contract.py",
+  "tests/files/test_wiki_reads.py",
+  "tests/test_knowledge_contract.py",
+  "tests/test_pipeline_conformance.py",
+  "tests/test_t10_contract.py",
+]
+
+"lore_library/migrate.py" = [
+  "tests/test_f18_sources.py",
+  "tests/test_f22_resolution.py",
+  "tests/test_t08_failures.py",
+  "tests/test_t09_migration.py",
+  "tests/test_t09_regressions.py",
+]
+
+"lore_library/migrations/" = [
+  "tests/test_f18_sources.py",
+  "tests/test_f19_generation.py",
+  "tests/test_f20_index.py",
+  "tests/test_f22_answers.py",
+  "tests/test_f22_resolution.py",
+  "tests/test_pipeline_conformance.py",
+  "tests/test_run_traces.py",
+  "tests/test_runtime_boundary.py",
+  "tests/test_t01_create.py",
+  "tests/test_t02_list.py",
+  "tests/test_t03_update.py",
+  "tests/test_t04_archive.py",
+  "tests/test_t05_invalid.py",
+  "tests/test_t06_concurrency.py",
+  "tests/test_t07_persistence.py",
+  "tests/test_t08_failures.py",
+  "tests/test_t09_migration.py",
+  "tests/test_t09_regressions.py",
+  "tests/test_t10_contract.py",
+]
+
+"lore_library/problems.py" = [
+  "tests/files/test_pages_versions.py",
+  "tests/files/test_problems.py",
+  "tests/test_pipeline_conformance.py",
+  "tests/test_t05_invalid.py",
+  "tests/test_t08_failures.py",
+]
+
+"lore_library/repository.py" = [
+  "tests/test_f18_sources.py",
+  "tests/test_f22_resolution.py",
+  "tests/test_t01_create.py",
+  "tests/test_t02_list.py",
+  "tests/test_t03_update.py",
+  "tests/test_t04_archive.py",
+  "tests/test_t05_invalid.py",
+  "tests/test_t06_concurrency.py",
+  "tests/test_t07_persistence.py",
+  "tests/test_t08_failures.py",
+  "tests/test_t09_regressions.py",
+  "tests/test_t10_contract.py",
+]
+
+"lore_library/runs.py" = [
+  "tests/files/test_ask.py",
+  "tests/files/test_files_search.py",
+  "tests/files/test_files_search_multi.py",
+  "tests/files/test_pages_actions.py",
+  "tests/files/test_runs.py",
+  "tests/files/test_wiki_generate.py",
+]
+
+"lore_library/runtime_locks.py" = [
+  "tests/files/test_ask.py",
+  "tests/files/test_pages_actions.py",
+  "tests/files/test_pages_versions.py",
+  "tests/files/test_versions_remove.py",
+  "tests/files/test_wiki_generate.py",
+]
+
+"lore_library/source_store.py" = [
+  "tests/test_f18_sources.py",
+  "tests/test_f22_resolution.py",
+]
+
+"lore_library/sources.py" = [
+  "tests/test_f18_sources.py",
+  "tests/test_f19_generation.py",
+  "tests/test_f20_index.py",
+  "tests/test_f22_answers.py",
+  "tests/test_f22_resolution.py",
+  "tests/test_pipeline_conformance.py",
+  "tests/test_run_traces.py",
+]
+
+# -- shared text and file helpers -------------------------------------------------
+
+"lore_library/citations.py" = [
+  "tests/files/test_citations_verify.py",
+  "tests/files/test_versions_remove.py",
+  "tests/files/test_wiki_generate.py",
+  "tests/test_citations.py",
+]
+
+"lore_library/clock.py" = [
+  "tests/files/test_pages.py",
+  "tests/files/test_pages_history.py",
+  "tests/files/test_sources.py",
+  "tests/files/test_versions.py",
+  "tests/test_library_disk.py",
+  "tests/test_library_hub.py",
+  "tests/test_library_hub_adopt.py",
+  "tests/test_library_hub_archive.py",
+  "tests/test_library_index.py",
+  "tests/test_library_sync.py",
+]
+
+"lore_library/frontmatter.py" = [
+  "tests/files/test_files_search.py",
+  "tests/files/test_files_search_multi.py",
+  "tests/files/test_library_routes.py",
+  "tests/files/test_pages.py",
+  "tests/files/test_pdf_textless.py",
+  "tests/files/test_relations.py",
+  "tests/files/test_versions.py",
+  "tests/files/test_versions_remove.py",
+  "tests/files/test_wiki_generate.py",
+  "tests/files/test_wiki_reads.py",
+  "tests/test_citations.py",
+  "tests/test_frontmatter.py",
+]
+
+"lore_library/pdf_extract.py" = [
+  "tests/files/test_library_reads.py",
+  "tests/files/test_pages_sources.py",
+  "tests/files/test_pdf_pages.py",
+  "tests/files/test_pdf_textless.py",
+  "tests/files/test_pdf_upload.py",
+  "tests/test_pdf_extract.py",
+]
+
+"lore_library/html_extract.py" = [
+  "tests/files/test_html_source.py",
+  "tests/files/test_library_reads.py",
+]
+
+"lore_library/source_view.py" = [
+  "tests/files/test_ask.py",
+  "tests/files/test_citations_verify.py",
+  "tests/files/test_files_search.py",
+  "tests/files/test_library_reads.py",
+  "tests/files/test_source_lines.py",
+  "tests/files/test_source_view.py",
+]
+
+# -- personal library on disk -----------------------------------------------------
+
+"lore_library/library_disk.py" = [
+  "tests/files/test_library_reads.py",
+  "tests/files/test_library_routes.py",
+  "tests/files/test_problems.py",
+  "tests/files/test_single_source_lookup.py",
+  "tests/files/test_source_view.py",
+  "tests/files/test_wiki_generate.py",
+  "tests/test_library_disk.py",
+  "tests/test_library_git.py",
+  "tests/test_library_guards.py",
+  "tests/test_library_hub.py",
+  "tests/test_library_hub_adopt.py",
+  "tests/test_library_hub_archive.py",
+  "tests/test_library_hub_llm_wiki.py",
+  "tests/test_library_index.py",
+  "tests/test_library_llm_wiki.py",
+  "tests/test_library_recovery.py",
+  "tests/test_library_sync.py",
+]
+
+"lore_library/library_git.py" = [
+  "tests/files/test_ask.py",
+  "tests/files/test_files_index.py",
+  "tests/files/test_files_index_qmd.py",
+  "tests/files/test_library_reads.py",
+  "tests/files/test_library_routes.py",
+  "tests/files/test_problems.py",
+  "tests/files/test_wiki_generate.py",
+  "tests/test_library_disk.py",
+  "tests/test_library_git.py",
+  "tests/test_library_guards.py",
+  "tests/test_library_hub.py",
+  "tests/test_library_hub_adopt.py",
+  "tests/test_library_hub_archive.py",
+  "tests/test_library_hub_llm_wiki.py",
+  "tests/test_library_index.py",
+  "tests/test_library_llm_wiki.py",
+  "tests/test_library_recovery.py",
+  "tests/test_library_sync.py",
+]
+
+"lore_library/library_hub.py" = [
+  "tests/files/test_libraries.py",
+  "tests/files/test_library_routes.py",
+  "tests/files/test_problems.py",
+  "tests/files/test_startup.py",
+  "tests/test_library_hub.py",
+  "tests/test_library_hub_adopt.py",
+  "tests/test_library_hub_archive.py",
+  "tests/test_library_hub_llm_wiki.py",
+  "tests/test_library_recovery.py",
+]
+
+"lore_library/library_index.py" = [
+  "tests/test_library_disk.py",
+  "tests/test_library_hub.py",
+  "tests/test_library_hub_adopt.py",
+  "tests/test_library_hub_archive.py",
+  "tests/test_library_index.py",
+  "tests/test_library_llm_wiki.py",
+  "tests/test_library_recovery.py",
+  "tests/test_library_sync.py",
+]
+
+# -- files storage pipeline -------------------------------------------------------
+
+"lore_library/files_api.py" = [
+  "tests/files/test_citations_verify.py",
+  "tests/files/test_contract.py",
+  "tests/files/test_libraries.py",
+  "tests/files/test_library_reads.py",
+  "tests/files/test_library_routes.py",
+  "tests/files/test_pdf_pages.py",
+  "tests/files/test_pdf_textless.py",
+  "tests/files/test_pdf_upload.py",
+  "tests/files/test_problems.py",
+  "tests/files/test_single_source_lookup.py",
+  "tests/files/test_source_lines.py",
+  "tests/files/test_sources.py",
+  "tests/files/test_startup.py"
+]
+
+"lore_library/files_ask.py" = [
+  "tests/files/test_ask.py",
+  "tests/files/test_contract.py",
+  "tests/files/test_cross_library.py",
+  "tests/files/test_pages_actions.py",
+  "tests/files/test_pages_search.py",
+  "tests/files/test_startup.py",
+  "tests/files/test_versions_remove.py"
+]
+
+"lore_library/files_compile.py" = [
+  "tests/files/test_ask.py",
+  "tests/files/test_citations_verify.py",
+  "tests/files/test_contract.py",
+  "tests/files/test_cross_library.py",
+  "tests/files/test_pages.py",
+  "tests/files/test_pages_actions.py",
+  "tests/files/test_pages_history.py",
+  "tests/files/test_pages_libraries.py",
+  "tests/files/test_pages_reads.py",
+  "tests/files/test_pages_search.py",
+  "tests/files/test_pages_sources.py",
+  "tests/files/test_pages_versions.py",
+  "tests/files/test_relations.py",
+  "tests/files/test_startup.py",
+  "tests/files/test_versions.py",
+  "tests/files/test_versions_remove.py",
+  "tests/files/test_wiki_generate.py",
+  "tests/files/test_wiki_reads.py"
+]
+
+"lore_library/files_index.py" = [
+  "tests/files/test_ask.py",
+  "tests/files/test_contract.py",
+  "tests/files/test_cross_library.py",
+  "tests/files/test_files_index.py",
+  "tests/files/test_files_index_qmd.py",
+  "tests/files/test_files_search.py",
+  "tests/files/test_files_search_multi.py",
+  "tests/files/test_files_search_multi_qmd.py",
+  "tests/files/test_files_search_qmd.py",
+  "tests/files/test_pages.py",
+  "tests/files/test_pages_actions.py",
+  "tests/files/test_pages_history.py",
+  "tests/files/test_pages_libraries.py",
+  "tests/files/test_pages_reads.py",
+  "tests/files/test_pages_search.py",
+  "tests/files/test_pages_sources.py",
+  "tests/files/test_pages_versions.py",
+  "tests/files/test_startup.py",
+  "tests/files/test_versions.py",
+  "tests/files/test_versions_remove.py",
+  "tests/files/test_wiki_generate.py"
+]
+
+"lore_library/files_relations.py" = [
+  "tests/files/test_ask.py",
+  "tests/files/test_pages_reads.py",
+  "tests/files/test_relations.py",
+  "tests/files/test_versions.py",
+  "tests/files/test_versions_remove.py",
+  "tests/files/test_wiki_generate.py",
+]
+
+"lore_library/files_search.py" = [
+  "tests/files/test_ask.py",
+  "tests/files/test_cross_library.py",
+  "tests/files/test_files_search.py",
+  "tests/files/test_files_search_multi.py",
+  "tests/files/test_files_search_multi_qmd.py",
+  "tests/files/test_files_search_qmd.py",
+  "tests/files/test_pages_actions.py",
+  "tests/files/test_pages_search.py",
+  "tests/files/test_versions_remove.py",
+]
+
+"lore_library/files_versions.py" = [
+  "tests/files/test_pages_history.py",
+  "tests/files/test_pages_sources.py",
+  "tests/files/test_pages_versions.py",
+  "tests/files/test_single_source_lookup.py",
+  "tests/files/test_sources.py",
+  "tests/files/test_versions.py",
+  "tests/files/test_versions_remove.py",
+]
+
+# -- pages ------------------------------------------------------------------------
+
+"lore_library/page/" = [
+  "tests/files/test_pages.py",
+  "tests/files/test_pages_actions.py",
+  "tests/files/test_pages_history.py",
+  "tests/files/test_pages_libraries.py",
+  "tests/files/test_pages_reads.py",
+  "tests/files/test_pages_search.py",
+  "tests/files/test_pages_sources.py",
+  "tests/files/test_pages_versions.py",
+  "tests/files/test_startup.py",
+]
+
+# -- browser scenario -------------------------------------------------------------
+
+"e2e/support.py" = [
+  "tests/test_e2e_support.py",
+]
+
+# -- knowledge pipeline (PostgreSQL knowledge routes and runtime) -----------------
+
+"lore_library/knowledge_api.py" = [
+  "tests/test_f18_sources.py",
+  "tests/test_f19_generation.py",
+  "tests/test_f20_index.py",
+  "tests/test_f22_answers.py",
+  "tests/test_f22_resolution.py",
+  "tests/test_knowledge_contract.py",
+  "tests/test_pipeline_conformance.py",
+]
+
+"lore_library/knowledge/__init__.py" = [
+  "tests/files/test_ask.py",
+  "tests/files/test_pages_actions.py",
+  "tests/files/test_relations.py",
+  "tests/files/test_versions.py",
+  "tests/files/test_versions_remove.py",
+  "tests/files/test_wiki_generate.py",
+  "tests/test_f19_generation.py",
+  "tests/test_f20_index.py",
+  "tests/test_f22_answers.py",
+  "tests/test_knowledge_contract.py",
+  "tests/test_process_group.py",
+  "tests/test_run_traces.py",
+  "tests/test_runtime_boundary.py",
+  "tests/test_runtime_configuration.py",
+]
+
+"lore_library/knowledge/credential.py" = [
+  "tests/files/test_llm_credential.py",
+  "tests/test_runtime_configuration.py",
+]
+
+"lore_library/knowledge/llm.py" = [
+  "tests/files/test_ask.py",
+  "tests/files/test_llm_credential.py",
+  "tests/files/test_llm_http.py",
+  "tests/files/test_llm_record.py",
+  "tests/files/test_llm_settings.py",
+  "tests/files/test_wiki_generate.py",
+  "tests/test_run_traces.py",
+  "tests/test_runtime_boundary.py",
+  "tests/test_runtime_configuration.py",
+]
+
+"lore_library/knowledge/opencode.py" = [
+  "tests/test_f19_generation.py",
+  "tests/test_f20_index.py",
+  "tests/test_f22_answers.py",
+  "tests/test_knowledge_contract.py",
+  "tests/test_pipeline_conformance.py",
+  "tests/test_process_group.py",
+  "tests/test_run_traces.py",
+  "tests/test_runtime_boundary.py",
+  "tests/test_runtime_configuration.py",
+]
+
+"lore_library/knowledge/plugin/index.js" = [
+  "tests/test_runtime_boundary.py",
+  "tests/test_runtime_configuration.py",
+]
+
+"lore_library/knowledge/qmd.py" = [
+  "tests/test_f19_generation.py",
+  "tests/test_f20_index.py",
+  "tests/test_f22_answers.py",
+  "tests/test_pipeline_conformance.py",
+]
+
+"lore_library/knowledge/runtime.py" = [
+  "tests/files/test_llm_credential.py",
+  "tests/files/test_llm_settings.py",
+  "tests/test_f19_generation.py",
+  "tests/test_f20_index.py",
+  "tests/test_f22_answers.py",
+  "tests/test_runtime_boundary.py",
+  "tests/test_runtime_configuration.py",
+]
+
+"lore_library/knowledge/service.py" = [
+  "tests/test_f19_generation.py",
+  "tests/test_f20_index.py",
+  "tests/test_f22_answers.py",
+  "tests/test_f22_resolution.py",
+  "tests/test_knowledge_contract.py",
+  "tests/test_pipeline_conformance.py",
+  "tests/test_run_traces.py",
+  "tests/test_runtime_boundary.py",
+]
+
+"lore_library/knowledge/toolapi.py" = [
+  "tests/test_f19_generation.py",
+  "tests/test_f22_answers.py",
+  "tests/test_pipeline_conformance.py",
+  "tests/test_run_traces.py",
+  "tests/test_runtime_boundary.py",
+]
+
+"lore_library/knowledge/wiki.py" = [
+  "tests/test_f19_generation.py",
+  "tests/test_f22_answers.py",
+  "tests/test_knowledge_contract.py",
+  "tests/test_pipeline_conformance.py",
+  "tests/test_run_traces.py",
+]
+
+# -- specifications, CI and this selection tool itself ----------------------------
+
+"specs/" = [
+  "tests/files/test_contract.py",
+  "tests/test_f18_sources.py",
+  "tests/test_f19_generation.py",
+  "tests/test_f20_index.py",
+  "tests/test_f22_answers.py",
+  "tests/test_f22_resolution.py",
+  "tests/test_knowledge_contract.py",
+  "tests/test_pipeline_conformance.py",
+  "tests/test_t10_contract.py",
+]
+
+".github/workflows/" = [
+  "tests/test_ci_workflow.py",
+]
+
+"tools/select_tests.py" = [
+  "tests/test_select_tests.py",
+]
+
+"tools/test-selection.toml" = [
+  "tests/test_select_tests.py",
+]
+
+"tools/local_acceptance.py" = [
+  "tests/test_local_acceptance.py",
+]
+
+"tools/acceptance_candidate.py" = [
+  "tests/test_local_acceptance.py",
+  "tests/test_ci_workflow.py",
+]
+
+"tools/freeze_snapshot.py" = [
+  "tests/test_freeze_snapshot.py",
+]
+
+"tools/operator_common.py" = [
+  "tests/test_local_scripts.py",
+]
+
+"tools/start_local.py" = [
+  "tests/test_local_scripts.py",
+]
+
+"tools/check_config.py" = [
+  "tests/test_local_scripts.py",
+]
+
+"tools/backup_library.py" = [
+  "tests/test_local_scripts.py",
+]
+
+# -- caller expansion narrowed for private implementation modules ----------------
+# These modules keep their direct mapping and explicit related regressions, but an
+# ordinary edit no longer adds the mapped tests of every direct importer. Public
+# interfaces (files_api.py), persistence, migrations and shared helpers keep the
+# default expansion; deletion and rename still expand from the old source graph.
+
+[callers]
+
+narrow = [
+  "lore_library/files_compile.py",
+  "lore_library/files_ask.py",
+  "lore_library/files_index.py",
+  "lore_library/page/routes.py",
+]
+
+# -- files that affect the whole non-model suite ----------------------------------
+# Declared explicitly: the selector reports this full selection with the reason.
+# Real-model tests stay out (see `exclude`).
+
+[all]
+
+paths = [
+  "lore_library/__init__.py",
+  "lore_library/__main__.py",
+  "pyproject.toml",
+  "uv.lock",
+  "tests/conftest.py",
+]
+
+exclude = [
+  "tests/test_llm_pipeline.py",
+  "tests/files/test_llm_live.py",
+]
+
+reason = "依赖、测试配置、服务入口或包入口改变，全部不调真实模型的用例都受影响（显式全选）"
+
+# -- documentation-only changes ---------------------------------------------------
+
+[doc]
+
+# Markdown (and text) files outside `specs/` are documentation. A Python file
+# whose code is unchanged outside docstrings and comments is also documentation.
+# `e2e/` holds the local-only Playwright scenario: it needs a browser, a real
+# model and a real QMD, so the scenario itself is not mapped to tests and PR
+# checks only lint it; `e2e/support.py` maps to its pure unit tests. A person
+# runs the scenario as `e2e/README.md` says.
+extensions = [".md", ".rst", ".txt"]
+paths = ["docs/", "e2e/"]
+files = ["LICENSE"]
+reason = "只有文档或注释改动，不改变运行时代码：不跑测试，只跑文档/静态检查。"
+commands = [
+  ["ruff", "check", "."],
+  ["ruff", "format", "--check", "."],
+]
+
+# -- helpers used dynamically (fixtures, subprocess scripts) ----------------------
+
+[support]
+
+"tests/fake_opencode.py" = [
+  "tests/test_f19_generation.py",
+  "tests/test_f20_index.py",
+  "tests/test_f22_answers.py",
+  "tests/test_pipeline_conformance.py",
+  "tests/test_run_traces.py",
+  "tests/test_runtime_boundary.py",
+]
+
+"tests/child_env.py" = [
+  "tests/test_f19_generation.py",
+  "tests/test_f20_index.py",
+  "tests/test_f22_answers.py",
+  "tests/test_pipeline_conformance.py",
+  "tests/test_run_traces.py",
+  "tests/test_runtime_boundary.py",
+]
+
+"tests/library_crash.py" = [
+  "tests/test_library_recovery.py",
+]
+
+# -- smoke set -------------------------------------------------------------------
+# A small fixed set through the main chain, without any real model:
+# upload -> compile -> relations -> search -> ask.
+
+[smoke]
+
+tests = [
+  # upload
+  "tests/files/test_sources.py::test_the_shortest_way_from_making_a_library_to_reading_a_source",
+  # compile
+  "tests/files/test_wiki_generate.py::test_the_main_path_compiles_two_sources_into_one_article",
+  # relations
+  "tests/files/test_relations.py::test_a_relation_reaches_the_header_and_the_jsonl",
+  # search
+  "tests/files/test_files_search.py::test_a_wiki_hit_follows_its_citations_to_the_lines_of_the_original",
+  # ask
+  "tests/files/test_ask.py::test_the_main_path_answers_grounded_with_checked_references",
+]
+
+# -- required tests in the final acceptance entry --------------------------------
+# `tools/local_acceptance.py` (and the workflow's full entry) must collect and pass
+# these tests in a full run. A missing, skipped or failed required test is not a
+# pass, even when pytest exits 0. The files list includes the main-path smoke set;
+# the database list proves the isolated PostgreSQL migration and regressions ran.
+
+[acceptance]
+
+files = [
+  "tests/files/test_sources.py::test_the_shortest_way_from_making_a_library_to_reading_a_source",
+  "tests/files/test_wiki_generate.py::test_the_main_path_compiles_two_sources_into_one_article",
+  "tests/files/test_relations.py::test_a_relation_reaches_the_header_and_the_jsonl",
+  "tests/files/test_files_search.py::test_a_wiki_hit_follows_its_citations_to_the_lines_of_the_original",
+  "tests/files/test_ask.py::test_the_main_path_answers_grounded_with_checked_references",
+]
+
+database = [
+  "tests/test_t01_create.py::test_duplicate_names_distinct_stable_ids",
+  "tests/test_t08_failures.py::test_statement_failure_before_commit_is_not_success",
+  "tests/test_t09_migration.py::test_fresh_migration_repeat_and_runtime_authority",
+]
