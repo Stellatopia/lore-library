@@ -205,3 +205,16 @@ def test_founding_years(published):
     published[0].network.list_mappings.return_value[0]["status"] = "revoked"
     result = read(published)
     assert result["incomplete"] and not result["facts"] and QUOTES["east"] not in str(result)
+    (location,) = result["locations"]
+    assert location["library_id"] == "west" and location["quote"] == QUOTES["west"]
+    assert location["start_line"] == location["end_line"] == 2
+    assert "2001" not in str(result)
+    published[0].network.list_mappings.return_value[1]["status"] = "revoked"
+    assert read(published)["locations"] == []
+
+
+def test_stale_location_version(published):
+    build = published[0]
+    assert len(read(published)["locations"]) == 2
+    build.network.list_mappings.return_value[0]["version"] += 1
+    assert [loc["library_id"] for loc in read(published)["locations"]] == ["west"]

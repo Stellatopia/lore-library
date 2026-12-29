@@ -2,6 +2,7 @@
 
 from hashlib import sha256
 
+from lore_library.citations import split_lines
 from lore_library.knowledge.llm import HttpModel, ModelError
 from lore_library.network.entity_candidates import network_candidates
 from lore_library.network.entity_decisions_store import EntityDecisionStore, _approved_source, _snapshot
@@ -139,7 +140,7 @@ def current_materials(index, network, build_id, documents):
 
 def _materials(index, network, build_id, documents, *, strict=False):
     if not any(BOUND.fullmatch(doc.get("file_source", "")) for doc in documents):
-        return None, None, True, False
+        return None, None, True, False, []
     items, skipped, expected = index._collect(network, bind=True, register=False)
     originals = {item.item_key: item for item in items if item.kind == "raw"}
     by_key = {item.item_key: item for item in items} if strict else {}
@@ -183,7 +184,45 @@ def _materials(index, network, build_id, documents, *, strict=False):
                 admitted.add(name)
     incomplete = bool(skipped) or len(verified) != len(documents) or len(verified) != len(expected)
     truncated = any(row.get("reason") == "candidate_limit" for row in skipped)
-    return verified, admitted, incomplete, truncated
+    locations = (
+        _locations(index, network, documents, admitted, verified, expected, originals) if strict else []
+    )
+    return verified, admitted, incomplete, truncated, locations
+
+
+def _locations(index, network, documents, admitted, verified, expected, originals):
+    """Use freshly checked citations even when the old identity fingerprint no longer matches."""
+    wiki = {
+        (d["library_id"], d["path"])
+        for d in documents
+        if d["kind"] == "wiki" and d["file_source"] in verified
+    }
+    locations = []
+    for doc in documents:
+        if doc["kind"] != "raw" or doc["file_source"] not in admitted:
+            continue
+        item = originals[doc["item_key"]]
+        library = index.libraries.get(item.library_id)
+        version = library.source_versions().get(item.path)
+        lines = split_lines(item.text)
+        for record in expected[item.item_key]["records"]:
+            proof = record["proof"]
+            if (item.library_id, proof.get("article")) not in wiki:
+                continue
+            for cite in proof["evidence"]:
+                if cite["network_id"] != network or cite["version"] != version:
+                    continue
+                if any(cite[k] != doc[k] for k in ("library_id", "source_id", "path", "content_sha256")):
+                    continue
+                start, end, quote = cite["start_line"], cite["end_line"], cite["quote"]
+                if not (
+                    1 <= start <= end <= len(lines) and quote and quote in "\n".join(lines[start - 1 : end])
+                ):
+                    continue
+                location = {k: v for k, v in cite.items() if k not in ("network_id", "citation")}
+                if location not in locations:
+                    locations.append(location)
+    return locations
 
 
 def resolve(verified, sources, properties, *keys):
@@ -310,7 +349,7 @@ def read_bound_graph(index, network, build_id, generation, store):
     status = _published(index, network, build_id, generation)
     docs = status["documents"]
     materials = _materials(index, network, build_id, docs, strict=True)
-    verified, _, incomplete, truncated = materials
+    verified, _, incomplete, truncated, locations = materials
     nodes, edges, missing = _bound_proofs(docs, verified or {})
     skipped = status["latest_build"]["skipped"]
     truncated |= any(row.get("reason") == "candidate_limit" for row in skipped)
@@ -322,6 +361,7 @@ def read_bound_graph(index, network, build_id, generation, store):
         raise NetworkError("index-paused", "bindings changed during read")
     return {
         **result,
+        "locations": locations,
         "network_id": network,
         "build_id": build_id,
         "generation": generation,
