@@ -102,7 +102,15 @@ def test_files_recheck(files, change):
 
 
 @pytest.mark.parametrize("choice", ["same", "different", "uncertain", "cancel"])
-def test_network_answer_only_this_question(case, choice):
+@pytest.mark.parametrize("whole", [True, False])
+def test_network_answer_only_this_question(case, choice, whole):
+    for chunk in case.data["chunks"]:
+        source = case.sources[chunk["file_path"]]
+        if whole:
+            source.body = "前文：" + chunk["content"]
+            chunk["content"] = source.body
+        else:
+            source.body += "未入选。"
     case.service.model = Mock()
     ask = case.service.ask
     selection = choose(ask(NET, NETWORK_QUESTION, max_hops=2), choice)
@@ -110,7 +118,13 @@ def test_network_answer_only_this_question(case, choice):
     assert result["confirmation"]["origin"] == "query-user"
     assert result["confirmation"]["status"] == choice
     assert "pair_ref" not in result["confirmation"]
-    assert [r["text"] for r in result["references"]] == [case.sources[k].body for k in "ab"]
+    assert [r["text"] for r in result["references"]] == [chunk["content"] for chunk in case.data["chunks"]]
+    if whole:
+        assert [r["text"] for r in result["references"]] == [case.sources[k].body for k in "ab"]
+    else:
+        assert "未入选" not in str(result) and "后文" not in str(result)
+        assert result["confirmation"]["left"]["context_offset"] == 0
+        assert result["confirmation"]["left"]["column"] == 4
     assert result["model_calls"] == 0
     rejected(ask(NET, NETWORK_QUESTION, max_hops=2, selection=selection))
     assert choose(ask(NET, NETWORK_QUESTION, max_hops=2)) != selection
@@ -542,6 +556,19 @@ def test_combined_network_budget_preserves_only_admitted_sentences(case):
     assert "甲院" in result["missing"] and "丙院" in result["missing"]
     assert "青松社" not in result["missing"] and "pair_ref" not in str(result)
     assert "证据不足" in result["answer"] and not result["model_calls"]
+
+
+def test_single_clipped_sentence_retains_other_side(case):
+    case.sources["a"].body += "未入选。"
+    selection = choose(case.service.ask(NET, NETWORK_QUESTION))
+    case.hits.clear()
+    case.data["chunks"][0]["content"] = case.data["chunks"][0]["content"].removesuffix("。")
+    rejected(case.service.ask(NET, NETWORK_QUESTION, selection=selection))
+    result = case.service.ask(NET, NETWORK_QUESTION)
+    assert result["grounding_status"] == "insufficient_evidence" and result["missing"]
+    assert [r["text"] for r in result["references"]] == [case.data["chunks"][1]["content"]]
+    assert "未入选" not in str(result) and "星桥" not in str(result)
+    assert "pair_ref" not in str(result) and not result["model_calls"] and not case.hits
 
 
 def test_two_independent_questions(dual):

@@ -106,7 +106,14 @@ def case(monkeypatch):
 
 
 @pytest.mark.parametrize("depth", [0, 3])
-def test_current_absence_returns_one_question_before_answer(case, depth):
+@pytest.mark.parametrize("whole", [True, False])
+def test_current_absence_returns_one_question_before_answer(case, depth, whole):
+    chunk = case.data["chunks"][0]
+    if whole:
+        case.sources["a"].body = "前文：" + chunk["content"]
+        chunk["content"] = case.sources["a"].body
+    else:
+        case.sources["a"].body += "未入选。"
     materials = case.service.materials(NET, QUESTION, max_hops=depth)
     result = case.service.ask(NET, QUESTION, max_hops=depth)
     assert result["model_calls"] == 0 and result["grounding_status"] == "pending_confirmation"
@@ -116,10 +123,20 @@ def test_current_absence_returns_one_question_before_answer(case, depth):
         assert confirmation["status"] == "pending" and confirmation["pair_ref"]
         assert confirmation["max_hops"] == depth and confirmation["generation"] == 7
         assert confirmation["reasons"] == ["identifier:a7"]
-        assert confirmation["left"] == case.hits[0][0]
-        assert confirmation["right"] == case.hits[0][1]
-        assert confirmation["left"]["context"] == case.sources["a"].body
-        assert confirmation["left"]["context_offset"] == 3
+        for side, original, fragment in zip(
+            ("left", "right"), case.hits[0], case.data["chunks"], strict=True
+        ):
+            hit = confirmation[side]
+            assert original["context"] == case.sources[hit["library_id"]].body
+            assert original["context_offset"] == 3
+            assert hit == dict(
+                original, context=fragment["content"], context_offset=fragment["content"].index(hit["name"])
+            )
+        if whole:
+            assert confirmation["left"]["context"] == case.sources["a"].body
+            assert confirmation["left"]["context_offset"] == 3
+        else:
+            assert "未入选" not in str(confirmation) and "后文" not in str(confirmation)
         assert confirmation["left"]["column"] == 4 and confirmation["left"]["network_id"] == NET
         assert "ref" not in confirmation["left"] and "endpoint" not in confirmation["left"]
     assert materials["confirmation"]["pair_ref"] != result["confirmation"]["pair_ref"]
@@ -332,13 +349,19 @@ def test_stale_preparation_cannot_trigger_a_question(case, monkeypatch, change):
     assert not case.hits
 
 
-def test_same_named_fragments_on_one_line_cite_the_decided_occurrence(case):
+@pytest.mark.parametrize("boundary", ["。", ""])
+def test_same_named_fragments_on_one_line_cite_the_decided_occurrence(case, boundary):
     # The existing materials key de-duplicates by source and line range.
-    prefix = "星河院在别处。" + "甲" * 70
+    prefix = "星河院在别处。" + "甲" * 70 + boundary
     case.sources["a"].body = prefix + case.sources["a"].body
     case.data["chunks"].insert(0, dict(file_path="a", content=prefix))
     case.row = ("same", "user", "a", "b", None, None)
     result = case.service.ask(NET, QUESTION)
+    if not boundary:
+        assert result["grounding_status"] == "insufficient_evidence" and result["missing"]
+        assert [ref["library_id"] for ref in result["references"]] == ["b"]
+        assert "项目为星桥" not in str(result) and not case.hits
+        return
     assert "项目为星桥" in result["references"][0]["text"]
     assert "星河院在别处" not in result["answer"]
 
@@ -375,6 +398,10 @@ def _zero_hop(case, question):
     ],
 )
 def test_identity_before_output_format(case, question, withdrawn):
+    # The whole-context equality below requires a complete, admitted single sentence.
+    for chunk in case.data["chunks"]:
+        chunk["content"] = "前文：" + chunk["content"]
+        case.sources[chunk["file_path"]].body = chunk["content"]
     case.add("c", "北山院编号A7，项目为山桥，金额五万。")
     if withdrawn:
         case.row = ("pending", "user", "a", "b", None, None)
