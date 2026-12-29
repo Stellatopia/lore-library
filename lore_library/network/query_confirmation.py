@@ -41,6 +41,9 @@ class PendingPairs:
         self._lock = Lock()
         self._pending = {}
 
+    def _completed(self, answer):
+        """Ordinary queries do not retain save offers."""
+
     def apply(self, selection, scope, groups):
         """Return visible groups, or None on rejection. Never expose an unused pair reference."""
         pending = [i for i, group in enumerate(groups) if group["status"] == "pending"]

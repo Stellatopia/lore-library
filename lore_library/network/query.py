@@ -807,7 +807,10 @@ class NetworkQueryService:
                 selection=selection,
             )
             if "confirmation" in found:
-                return network_confirmation.answer(self, found, started)
+                answer = network_confirmation.answer(self, found, started)
+                if selection is not None and answer["grounding_status"] == "grounded":
+                    self.pending._completed(answer)
+                return answer
         except (NetworkError, LightRAGError, LibraryError) as error:
             if selection is not None:
                 return self._response(
