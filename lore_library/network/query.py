@@ -741,6 +741,8 @@ class NetworkQueryService:
                 snapshot = current_graph
             except NetworkError as error:
                 failure = (error.reason, error.detail)
+                if error.reason in ("index-paused", "version-changed"):
+                    found["items"], found["rejected"] = [], []
                 break
             calls += 1
             try:
@@ -784,9 +786,9 @@ class NetworkQueryService:
                     failure = ("index-paused", "answer graph changed")
             except NetworkError as error:
                 failure = (error.reason, error.detail)
-        if failure is not None:
-            if failure[0] in ("index-paused", "version-changed"):
+            if failure and failure[0] in ("index-paused", "version-changed"):
                 found["items"], found["rejected"] = [], []
+        if failure is not None:
             return self._response(
                 network_id,
                 question,

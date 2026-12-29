@@ -533,6 +533,10 @@
   "tests/network/test_network_consistency_3.py",
   "tests/network/test_network_consistency_4.py",
   "tests/network/test_network_consistency_5.py",
+  "tests/network/test_db642.py",
+  "tests/network/test_dl643.py",
+  "tests/network/test_dq643.py",
+  "tests/network/test_il643.py",
 ]
 
 "lore_library/network_migrate.py" = [
