@@ -10,7 +10,6 @@ from lore_library.clock import today
 from lore_library.files_decisions import PATH, _position
 from lore_library.files_mentions import SourceRef, _available, _hit, _pattern
 from lore_library.network.query_confirmation import plan_confirmation, position
-from lore_library.network.query_intent import parse_attribution
 
 _SENTENCE = re.compile(r"[^。！？；;!?]+[。！？；;!?]?")
 _SUBJECT = re.compile(
@@ -110,10 +109,7 @@ def _decisions(library, hits):
     return result
 
 
-def attribution(question, drafts, run_id):
-    intent = parse_attribution(question)
-    if intent is None:
-        return None
+def attribution(intent, drafts, run_id):
     names = tuple(_pattern(name) for name in intent.names)
     left, right = [], []
     by_library = defaultdict(list)

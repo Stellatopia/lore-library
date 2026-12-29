@@ -647,10 +647,21 @@
         ],
         "additionalProperties": false
       },
+      "QuerySelection": {
+        "type": "object",
+        "description": "A single-use choice for the pending pair. Repeat the original question and scope.",
+        "properties": {
+          "pair_ref": {"type": "string", "minLength": 1},
+          "choice": {"enum": ["same", "different", "uncertain", "cancel"]}
+        },
+        "required": ["pair_ref", "choice"],
+        "additionalProperties": false
+      },
       "AskRequest": {
         "type": "object",
         "description": "One question to one library (LL-L7a #146).",
         "properties": {
+          "selection": {"$ref": "#/components/schemas/QuerySelection"},
           "question": {
             "type": "string",
             "minLength": 1,
@@ -667,6 +678,7 @@
         "type": "object",
         "description": "One question to several libraries (LL-L7a #146).",
         "properties": {
+          "selection": {"$ref": "#/components/schemas/QuerySelection"},
           "question": {
             "type": "string",
             "minLength": 1,
@@ -857,8 +869,8 @@
           "confirmation": {
             "type": "object",
             "properties": {
-              "status": {"enum": ["pending", "same", "different", "revoked", "blocked", "insufficient"]},
-              "origin": {"enum": ["human", "compile"]},
+              "status": {"enum": ["pending", "same", "different", "revoked", "blocked", "insufficient", "uncertain", "cancel"]},
+              "origin": {"enum": ["human", "compile", "query-user"]},
               "pair_ref": {"type": "string", "description": "The sole pending pair in this ask run. Grants no authority to connect sources."},
               "left": {"$ref": "#/components/schemas/AttributionMention"},
               "right": {"$ref": "#/components/schemas/AttributionMention"},
@@ -921,6 +933,7 @@
               "runtime-failed",
               "model-input-too-large",
               "internal-error",
+              "invalid-selection",
               null
             ]
           },

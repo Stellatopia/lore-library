@@ -1,12 +1,70 @@
 """Plan one attribution from the current question's verified, authorized mentions."""
 
+import json
+import time
 from collections import defaultdict
 from collections.abc import Collection, Iterable, Mapping
 from dataclasses import dataclass, replace
+from hashlib import sha256
+from threading import Lock
 from typing import Literal
 
 from lore_library.files_candidates import Candidate, entity_candidates
 from lore_library.files_mentions import Mention, SourceRef
+
+CHOICES = {
+    "same": "本次用户确认两处指向同一对象。事实之间的关系仍需原文支持。",
+    "different": "本次用户确认是不同对象，分别列出两处原文。",
+    "uncertain": "本次用户暂不确定。共同归属证据不足，分别列出原文。",
+    "cancel": "本次用户取消确认。共同归属证据不足，分别列出原文。",
+}
+
+
+def valid_selection(value):
+    return (
+        isinstance(value, dict)
+        and value.keys() == {"pair_ref", "choice"}
+        and isinstance(value["pair_ref"], str)
+        and bool(value["pair_ref"])
+        and isinstance(value["choice"], str)
+        and value["choice"] in CHOICES
+    )
+
+
+class PendingPairs:
+    """Keep only fingerprints of recent questions, scoped to one running service."""
+
+    limit = 256
+    lifetime_seconds = 15 * 60
+
+    def __init__(self):
+        self._lock = Lock()
+        self._pending = {}
+
+    def apply(self, selection, scope, current):
+        """Consume a matching reference once, after the caller has rechecked all evidence."""
+        if not current or current["status"] != "pending":
+            return selection is None
+        details = {key: value for key, value in current.items() if key != "pair_ref"}
+        snapshot = json.dumps([scope, details], sort_keys=True, allow_nan=False)
+        fingerprint = sha256(snapshot.encode()).digest()
+        with self._lock:
+            now = time.monotonic()
+            if selection is None:
+                if len(self._pending) >= self.limit:
+                    del self._pending[next(iter(self._pending))]
+                self._pending[current["pair_ref"]] = (now, fingerprint)
+                return True
+            if not valid_selection(selection):
+                return False
+            saved = self._pending.get(selection["pair_ref"])
+            if saved is None or now - saved[0] >= self.lifetime_seconds or saved[1] != fingerprint:
+                return False
+            del self._pending[selection["pair_ref"]]
+        current.pop("pair_ref")
+        current.update(status=selection["choice"], origin="query-user")
+        return True
+
 
 type Position = tuple[SourceRef, int, int, int]
 type Decision = Literal["same", "different", "revoked", "blocked"]

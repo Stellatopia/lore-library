@@ -10,7 +10,7 @@ from lore_library import files_ask
 from lore_library.files_mentions import SourceRef
 from lore_library.library_disk import LibraryError
 from lore_library.network import entity_decisions_store as store
-from lore_library.network.query_confirmation import plan_confirmation, plan_prepared, position
+from lore_library.network.query_confirmation import CHOICES, plan_confirmation, plan_prepared, position
 from lore_library.network.query_intent import AttributionIntent, parse_attribution
 from lore_library.network.rebuild import NetworkIndexService, network_uuid
 from lore_library.network.service import NetworkError
@@ -244,18 +244,23 @@ def _draft(found, hit):
 def answer(service, found, started):
     result = found["confirmation"]
     state = result["status"]
-    text = {
-        "pending": "两处原文有共同线索。请确认是否为同一对象，再合并归属。",
-        "management": "请到本网身份管理中确认，不能用本次选择覆盖。",
-        "same": "本网已确认两处为同一对象。事实之间的关系仍需原文支持。",
-        "different": "本网已确认是不同对象，请分开查看两处原文。",
-        "direct": "以下原文可独立引用。",
-        "insufficient": "缺少能核实双方归属的证据。",
-    }[state]
+    resumed = result.get("origin") == "query-user"
+    text = (
+        CHOICES[state]
+        if resumed
+        else {
+            "pending": "两处原文有共同线索。请确认是否为同一对象，再合并归属。",
+            "management": "请到本网身份管理中确认，不能用本次选择覆盖。",
+            "same": "本网已确认两处为同一对象。事实之间的关系仍需原文支持。",
+            "different": "本网已确认是不同对象，请分开查看两处原文。",
+            "direct": "以下原文可独立引用。",
+            "insufficient": "缺少能核实双方归属的证据。",
+        }[state]
+    )
     status = "pending_confirmation" if state == "pending" else "insufficient_evidence"
     refs = []
     drafts = {}
-    if state in ("same", "different", "direct"):
+    if resumed or state in ("same", "different", "direct"):
         status = "grounded"
         for side in ("left", "right"):
             if side not in result:
@@ -264,20 +269,8 @@ def answer(service, found, started):
             number = len(refs) + 1
             draft = _draft(found, hit)
             drafts[number] = draft
-            excerpt = draft.excerpt
-            # Multiple chunks on a line can share one draft. Cite the verified
-            # occurrence, never the first same-name fragment retained there.
             marker = f"E{number}"
-            refs.append(
-                dict(
-                    excerpt,
-                    evidence_id=marker,
-                    start_line=hit["line"],
-                    end_line=hit["line"],
-                    file_line_start=excerpt["file_line_start"] + hit["line"] - excerpt["start_line"],
-                    text=hit["context"],
-                )
-            )
+            refs.append(files_ask.occurrence_reference(draft.excerpt, hit, marker))
             text += f"\n{files_ask._neutral_markers(hit['context'])} [{marker}]"
     response = service._response(
         result["network_id"],
@@ -289,6 +282,9 @@ def answer(service, found, started):
         started,
         found=found,
         layer=files_ask._evidence_layer(drafts),
+        missing="共同归属证据不足" if state in ("uncertain", "cancel") else None,
     )
     response.update(confirmation=result, evidence=refs)
+    if resumed:
+        response.update(items=[], rejected=[])
     return response
