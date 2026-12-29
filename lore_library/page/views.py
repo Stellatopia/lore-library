@@ -226,6 +226,7 @@ def _home_exchange(exchange):
         f'<p class="answer-status {escape(status)}">{escape(label)}</p>',
         f'<div class="answer markdown">{answer_html}</div>',
     ]
+    parts.append(exchange.get("alias_preview", ""))
     if status == "pending_confirmation":
         parts.append(_confirmation_form(exchange, body["confirmation"]))
     if body.get("failure_reason") == "invalid-selection":
@@ -1228,6 +1229,17 @@ def entity_review_page(library_id, revision, pairs, lines):
     if not pairs:
         parts.append("<p>没有可核对的有效配对。</p>")
     for token, row in pairs:
+        if "mention" in row:
+            for alias in row["saved_aliases"]:
+                parts.append(
+                    f'<form method="post" action="{base}/entities">'
+                    f'<input type="hidden" name="revision" value="{escape(revision)}">'
+                    f'<input type="hidden" name="pair" value="{escape(token)}">'
+                    f'<input type="hidden" name="alias" value="{escape(alias)}">'
+                    f"{escape(row['mention']['name'])} · 本库别名 {escape(alias)} "
+                    '<button name="action" value="remove_alias">撤销别名</button></form>'
+                )
+            continue
         status = {"same": "同一", "different": "不同", "pending": "待核"}[row["status"]]
         origin = {"compile": "编译", "human": "人工"}[row["origin"]]
         parts.append(f"<section><h2>{status} · {origin}</h2><p>{escape(row['reason'])}</p>")

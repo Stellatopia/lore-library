@@ -145,6 +145,8 @@ def _question(values: dict) -> str:
 
 
 def pending_pairs(request):
+    if hasattr(request.state, "page_pending"):
+        return request.state.page_pending
     # The home page creates a fresh query service for each request.
     state = request.app.state
     if not hasattr(state, "pending_pairs"):

@@ -82,7 +82,7 @@ from lore_library.network.query import NetworkQueryService
 from lore_library.network.query_confirmation import PendingPairs, valid_selection
 from lore_library.network.rebuild import NetworkIndexService
 from lore_library.network.service import NetworkError
-from lore_library.page import home_scope, render, views
+from lore_library.page import alias_actions, home_scope, render, views
 from lore_library.problems import Problem
 from lore_library.source_view import SourceFileError, make_raw_source
 
@@ -723,6 +723,7 @@ async def home_ask_page(request: Request):
             }
             return await render_home(request, message=message, chooser=chooser)
         selected = outcome.selected
+    offers = []
     if selected.kind == "libraries":
         if not 1 <= len(selected.ids) <= 2 or len(set(selected.ids)) != len(selected.ids):
             return _scope_refusal(
@@ -731,7 +732,7 @@ async def home_ask_page(request: Request):
         values = {"question": question, "library_ids": list(selected.ids)}
         if selection is not None:
             values["selection"] = selection
-        body = await ask_libraries_route(request, values)
+        body, offers = await alias_actions.ask(request, values, ask_libraries_route)
         allowed = set(selected.ids)
         titles = {item["id"]: item["title"] or item["name"] for item in libraries}
         scope_label = "个人库 " + "、".join(selected.labels)
@@ -776,7 +777,31 @@ async def home_ask_page(request: Request):
         "selected": selected,
         "effort": effort,
     }
+    if offers:
+        owner = alias_actions.owner(request)
+        if owner is request.state.page_pending:
+            exchange["alias_preview"] = "".join(
+                [await run_in_threadpool(owner.preview, ref) for ref in offers]
+            )
     return await render_home(request, message="", exchange=exchange)
+
+
+@pages.post("/page/aliases")
+async def save_aliases(request: Request):
+    owner = alias_actions.owner(request)
+    form = await request.form()
+    name = alias_actions.CHECKBOX_NAME
+    refs = form.getlist("ref")
+    keys = form.getlist(name)
+    if (
+        owner is None
+        or set(form) != {"ref", name}
+        or len(refs) != 1
+        or not all(isinstance(value, str) for value in refs + keys)
+    ):
+        raise Problem("invalid-input")
+    result = await run_in_threadpool(owner.submit, refs[0], keys)
+    return html(views.document("保存别名", result or "<p>目标不可用</p>"))
 
 
 @pages.get("/page/libraries/adopt")
@@ -881,7 +906,8 @@ def form_revision(form):
 @pages.get("/page/libraries/{library_id}/entities")
 async def entity_review_page(request: Request, library_id: str):
     library = page_library(request, library_id)
-    data = await run_in_threadpool(review_page_data, library)
+    owner = alias_actions.owner(request)
+    data = await run_in_threadpool(review_page_data, library, owner)
     return html(views.entity_review_page(library_id, *data))
 
 
@@ -896,7 +922,11 @@ async def submit_entity_review(request: Request, library_id: str):
     if action in ("rename_alias", "remove_alias") and form.get("alias"):
         replacement = form.get("replacement", "") if action == "rename_alias" else None
         try:
-            await run_in_threadpool(edit_library_alias, *args, form["alias"], replacement)
+            owner = alias_actions.owner(request)
+            approved = (owner.approved(library_id) or ()) if owner else None
+            await run_in_threadpool(
+                edit_library_alias, *args, form["alias"], replacement, approved=approved, owner=owner
+            )
         except ValueError:
             raise Problem("invalid-input") from None
     elif action in ("same", "different", "withdraw"):
