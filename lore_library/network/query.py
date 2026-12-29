@@ -28,7 +28,9 @@ from lore_library.files_ask import ADraft, EDraft
 from lore_library.frontmatter import FrontmatterError
 from lore_library.knowledge.llm import HttpModel, ModelError, ModelRequest
 from lore_library.library_disk import LibraryError
+from lore_library.network import bound_index
 from lore_library.network.bound_index import current_materials, entry_binding
+from lore_library.network.entity_decisions_store import EntityDecisionStore
 from lore_library.network.lightrag import LightRAGError
 from lore_library.network.rebuild import (
     CHUNK_SEPARATOR,
@@ -727,9 +729,20 @@ class NetworkQueryService:
         used_a = []
         second_no_marker = False
         current_prompt = prompt
+        snapshot = None
         while True:
             if not self._prompt_current(network_id, found, used):
                 failure = ("index-paused", "answer evidence changed")
+                break
+            try:
+                current_graph = self._answer_graph(network_id, found)
+                if calls and snapshot != current_graph:
+                    raise NetworkError("index-paused", "answer graph changed")
+                snapshot = current_graph
+            except NetworkError as error:
+                failure = (error.reason, error.detail)
+                if error.reason in ("index-paused", "version-changed"):
+                    found["items"], found["rejected"] = [], []
                 break
             calls += 1
             try:
@@ -767,6 +780,14 @@ class NetworkQueryService:
             )
         if calls and not self._prompt_current(network_id, found, used):
             failure = ("index-paused", "answer evidence changed")
+        if calls and not failure:
+            try:
+                if snapshot != self._answer_graph(network_id, found):
+                    failure = ("index-paused", "answer graph changed")
+            except NetworkError as error:
+                failure = (error.reason, error.detail)
+            if failure and failure[0] in ("index-paused", "version-changed"):
+                found["items"], found["rejected"] = [], []
         if failure is not None:
             return self._response(
                 network_id,
@@ -828,7 +849,25 @@ class NetworkQueryService:
         response["evidence"] = [
             {"evidence_id": f"E{number}", **draft.excerpt} for number, draft in sorted(e_by_number.items())
         ]
+        if snapshot:
+            _check_facts(response, snapshot)
         return response
+
+    def _answer_graph(self, network_id, found):
+        if not any(BOUND.fullmatch(name) for item in found["items"] for name in item["file_sources"]):
+            return None
+        index = NetworkIndexService(self.conninfo, self.libraries, self.lightrag)
+        network = str(network_uuid(network_id))
+        graph = bound_index.read_bound_graph(
+            index, network, found["build_id"], found["generation"], EntityDecisionStore(index)
+        )
+        if (graph["network_id"], graph["build_id"], graph["generation"]) != (
+            network,
+            found["build_id"],
+            found["generation"],
+        ):
+            raise NetworkError("index-paused", "answer graph mismatch")
+        return graph
 
     def _response(
         self,
@@ -873,6 +912,74 @@ class NetworkQueryService:
             response["generation"] = found["generation"]
             response["status"] = found["status"]
         return response
+
+
+def _check_facts(response, graph):
+    """Anchor the question to a verified occurrence before expanding its relation group."""
+    question = response["question"]
+    groups = set()
+    for edge in graph["edges"]:
+        row = edge["properties"]
+        subject = row["subject"]
+        verb = row["verb"]
+        if subject["name"] not in question or not (
+            verb in question or verb == "founded-in" and "成立" in question
+        ):
+            continue
+        hit = subject["mention"]
+        for excerpt in response["evidence"]:
+            if not all(
+                hit[k] == excerpt[k] for k in ("library_id", "source_id", "path", "version", "content_sha256")
+            ):
+                continue
+            if excerpt["start_line"] <= hit["line"] <= excerpt["end_line"] and any(
+                ref["quote"] in excerpt["text"]
+                for ref in row["evidence"]
+                if ref["library_id"] == hit["library_id"] and ref["source_id"] == hit["source_id"]
+            ):
+                groups.add((edge["source"], verb))
+    partial = graph["incomplete"] or graph["truncated"]
+    if not groups:
+        if partial:
+            response["answer"] += "\n关系证据未核全。"
+            if "成立" in question:
+                response.update(
+                    grounding_status="insufficient_evidence",
+                    answer="关系证据未核全，证据不足以确定结论。",
+                    missing=None,
+                )
+        return
+    pairs = [
+        pair
+        for pair in graph["facts"]
+        if pair["status"] in ("potential-conflict", "pending")
+        and (pair["left"]["source"], pair["left"]["properties"]["verb"]) in groups
+    ]
+    if not pairs and not partial:
+        return
+    lines = ["证据不足以确定结论。"]
+    if partial:
+        lines.append("关系证据未核全。")
+    lines.extend(pair["reason"] for pair in pairs)
+    references = []
+    for edge in graph["edges"]:
+        row = edge["properties"]
+        if (edge["source"], row["verb"]) not in groups:
+            continue
+        period = row.get("qualifiers", {}).get("period") or "时期未记录"
+        for ref in row["evidence"]:
+            marker = f"E{len(references) + 1}"
+            references.append({**ref, "text": ref["quote"], "evidence_id": marker})
+            lines.append(f"{row['verb']} {period} {ref['quote']}[{marker}]")
+    response.update(
+        grounding_status="insufficient_evidence",
+        answer="\n".join(lines),
+        references=references,
+        evidence=references,
+        articles=[],
+        missing=None,
+        evidence_layer="raw",
+    )
 
 
 def _provenance(source):

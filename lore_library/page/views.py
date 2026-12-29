@@ -1756,6 +1756,7 @@ def network_page(
     pairs,
     offsets,
     index_error=None,
+    facts="",
 ):
     """The management page of one knowledge network: its libraries, pending sources, the index
     state and the form that goes to the home page to search this network."""
@@ -1854,6 +1855,7 @@ def network_page(
         '<section class="network-libraries-section">\n<h2>关联库</h2>\n'
         f"{libraries_listing}\n{add_library}\n{refresh}\n</section>\n"
         f"{pending_section}\n"
+        f"<section><h2>关系证据</h2>{facts}</section>\n"
         f"{_entity_pairs(pairs, labels, offsets)}\n"
         f"{_entity_actions(pairs, network_id)}\n"
         '<section class="network-index">\n<h2>索引更新</h2>\n'

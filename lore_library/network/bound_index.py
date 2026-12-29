@@ -2,11 +2,12 @@
 
 from hashlib import sha256
 
+from lore_library.citations import split_lines
 from lore_library.knowledge.llm import HttpModel, ModelError
 from lore_library.network.entity_candidates import network_candidates
 from lore_library.network.entity_decisions_store import EntityDecisionStore, _approved_source, _snapshot
 from lore_library.network.entity_graph import _decisions, _key, _project
-from lore_library.network.entity_refresh import _pair, _status
+from lore_library.network.entity_refresh import _match, _pair, _status, read_entity_graph
 from lore_library.network.graph import CHUNK_MARK, _pieces
 from lore_library.network.rebuild import network_uuid
 from lore_library.network.record_binding import BOUND, digest, prefix
@@ -134,10 +135,15 @@ def current(index, network, build_id, documents):
 
 def current_materials(index, network, build_id, documents):
     """Recollect approved originals and every Wiki dependency independently of graph decisions."""
+    return _materials(index, network, build_id, documents)[:2]
+
+
+def _materials(index, network, build_id, documents, *, strict=False):
     if not any(BOUND.fullmatch(doc.get("file_source", "")) for doc in documents):
-        return None, None
-    items, _, expected = index._collect(network, bind=True, register=False)
+        return None, None, True, False, []
+    items, skipped, expected = index._collect(network, bind=True, register=False)
     originals = {item.item_key: item for item in items if item.kind == "raw"}
+    by_key = {item.item_key: item for item in items} if strict else {}
     status = index.status(network)
     if status["state"] != "ready" or status["latest_build"]["build_id"] != build_id:
         raise NetworkError("index-paused", "generation changed during read")
@@ -151,6 +157,15 @@ def current_materials(index, network, build_id, documents):
         key, name = doc["item_key"], doc["file_source"]
         if name not in remote or key not in expected:
             continue
+        if strict:
+            item = by_key[key]
+            if (
+                not BOUND.fullmatch(name)
+                or (item.kind, item.library_id, item.source_id, item.path)
+                != (doc["kind"], doc["library_id"], doc["source_id"], doc["path"])
+                or sha256(item.text.encode()).hexdigest() != doc["content_sha256"]
+            ):
+                continue
         if name.startswith(prefix(network, key, expected[key]) + "-g"):
             admitted.add(name)
             verified[name] = {
@@ -167,7 +182,47 @@ def current_materials(index, network, build_id, documents):
                 doc["path"],
             ) and sha256(item.text.encode()).hexdigest() == doc["content_sha256"]:
                 admitted.add(name)
-    return verified, admitted
+    incomplete = bool(skipped) or len(verified) != len(documents) or len(verified) != len(expected)
+    truncated = any(row.get("reason") == "candidate_limit" for row in skipped)
+    locations = (
+        _locations(index, network, documents, admitted, verified, expected, originals) if strict else []
+    )
+    return verified, admitted, incomplete, truncated, locations
+
+
+def _locations(index, network, documents, admitted, verified, expected, originals):
+    """Use freshly checked citations even when the old identity fingerprint no longer matches."""
+    wiki = {
+        (d["library_id"], d["path"])
+        for d in documents
+        if d["kind"] == "wiki" and d["file_source"] in verified
+    }
+    locations = []
+    for doc in documents:
+        if doc["kind"] != "raw" or doc["file_source"] not in admitted:
+            continue
+        item = originals[doc["item_key"]]
+        library = index.libraries.get(item.library_id)
+        version = library.source_versions().get(item.path)
+        lines = split_lines(item.text)
+        for record in expected[item.item_key]["records"]:
+            proof = record["proof"]
+            if (item.library_id, proof.get("article")) not in wiki:
+                continue
+            for cite in proof["evidence"]:
+                if cite["network_id"] != network or cite["version"] != version:
+                    continue
+                if any(cite[k] != doc[k] for k in ("library_id", "source_id", "path", "content_sha256")):
+                    continue
+                start, end, quote = cite["start_line"], cite["end_line"], cite["quote"]
+                if not (
+                    1 <= start <= end <= len(lines) and quote and quote in "\n".join(lines[start - 1 : end])
+                ):
+                    continue
+                location = {k: v for k, v in cite.items() if k not in ("network_id", "citation")}
+                if location not in locations:
+                    locations.append(location)
+    return locations
 
 
 def resolve(verified, sources, properties, *keys):
@@ -210,3 +265,105 @@ def entry_binding(verified, sources, section, entry):
         (entry.get("entity_name"),) if section == "entities" else (entry.get("src_id"), entry.get("tgt_id"))
     )
     return resolve(verified, sources, entry, *keys)
+
+
+def _published(index, network, build_id, generation):
+    status = index.status(network)
+    build = status["latest_build"] or {}
+    docs = status["documents"]
+    identity = (network, build_id, generation)
+    if (
+        not build_id
+        or type(generation) is not int
+        or generation < 1
+        or status["state"] != "ready"
+        or status["network_id"] != network
+        or status["generation"] != generation
+        or build.get("status") != "succeeded"
+        or build.get("documents_total") != len(docs)
+        or build.get("documents_succeeded") != len(docs)
+        or build.get("documents_failed") != 0
+        or any((row["network_id"], row["build_id"], row["generation"]) != identity for row in [build, *docs])
+        or any(
+            d["status"] != "processed" or d["deleted_at"] is not None or not d["document_id"] for d in docs
+        )
+        or any(
+            len({d[field] for d in docs}) != len(docs) for field in ("item_key", "file_source", "document_id")
+        )
+    ):
+        raise NetworkError("index-paused", "current build unavailable")
+    return status
+
+
+def _matches_endpoint(props, key, hit, doc):
+    members = props.get("mentions", [])
+    hits = {m["key"]: m["mention"] for m in members}
+    return (
+        hit is not None
+        and (hit["library_id"], hit["source_id"]) == (doc["library_id"], doc["source_id"])
+        and _match(hit, hits) is not None
+        and digest({m["key"]: m["admission"] for m in members}) == key
+    )
+
+
+def _bound_proofs(docs, verified):
+    """Pass only the original directional proofs and their published endpoint memberships."""
+    nodes, edges = {}, []
+    missing = False
+    wiki = {
+        (d["library_id"], d["path"]) for d in docs if d["kind"] == "wiki" and d["file_source"] in verified
+    }
+    for doc in docs:
+        records = verified.get(doc["file_source"], {}).get("records", [])
+        mentions = {r["keys"][0] for r in records if len(r["keys"]) == 1}
+        covered = set()
+        for record in records:
+            keys = record["keys"]
+            if len(keys) != 2:
+                continue
+            proof = record["proof"]
+            endpoints = proof.get("endpoints", [])
+            if (
+                len(endpoints) != 2
+                or not record["quotes"]
+                or (doc["library_id"], proof["article"]) not in wiki
+                or not set(keys) <= mentions
+                or not all(
+                    _matches_endpoint(props, key, proof[role]["mention"], doc)
+                    for role, key, props in zip(("subject", "object"), keys, endpoints, strict=True)
+                )
+            ):
+                missing = True
+                continue
+            for key, props in zip(keys, endpoints, strict=True):
+                nodes[key] = {"properties": props}
+            covered.update(keys)
+            edges.append({"properties": {k: v for k, v in proof.items() if k != "endpoints"}})
+        missing |= bool(mentions - covered)
+    return list(nodes.values()), edges, missing
+
+
+def read_bound_graph(index, network, build_id, generation, store):
+    """Read all current bindings, even when retrieval hit only one side of a comparison."""
+    network = str(network_uuid(network))
+    status = _published(index, network, build_id, generation)
+    docs = status["documents"]
+    materials = _materials(index, network, build_id, docs, strict=True)
+    verified, _, incomplete, truncated, locations = materials
+    nodes, edges, missing = _bound_proofs(docs, verified or {})
+    skipped = status["latest_build"]["skipped"]
+    truncated |= any(row.get("reason") == "candidate_limit" for row in skipped)
+    graph = {"nodes": nodes, "edges": edges, "truncated": truncated}
+    result = read_entity_graph(index, network, graph, store, generation=generation)
+    if materials != _materials(index, network, build_id, docs, strict=True) or status != _published(
+        index, network, build_id, generation
+    ):
+        raise NetworkError("index-paused", "bindings changed during read")
+    return {
+        **result,
+        "locations": locations,
+        "network_id": network,
+        "build_id": build_id,
+        "generation": generation,
+        "incomplete": incomplete or missing or bool(skipped) or len(result["edges"]) != len(edges),
+    }

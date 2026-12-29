@@ -124,6 +124,7 @@ def library_mentions(name, mappings, raw, articles, revision, day):
                 "article_sha256": digest,
                 "position": position,
                 "verb": row["verb"],
+                **{key: row[key] for key in ("qualifiers", "value", "unit", "note") if key in row},
                 "evidence": [
                     {
                         **ref,
