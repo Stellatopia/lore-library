@@ -25,13 +25,15 @@ from lore_library.citations import CitationError, check_citation, parse_article,
 from lore_library.clock import today
 from lore_library.files_api import invalid
 from lore_library.files_compile import _json_object, failed_usage, usage_of
-from lore_library.files_confirmation import attribution
+from lore_library.files_confirmation import attribution, independent_facts
 from lore_library.files_relations import relations_of
 from lore_library.files_search import LIBRARY_IDS_MOST, search_library
 from lore_library.frontmatter import FrontmatterError
 from lore_library.knowledge.llm import HttpModel, ModelError, ModelRequest
 from lore_library.library_disk import DiskLibrary
 from lore_library.library_git import LibraryError
+from lore_library.network.query_confirmation import CHOICES, PendingPairs, valid_selection
+from lore_library.network.query_intent import missing_facts, parse_attributions, requested_facts
 from lore_library.problems import Problem
 from lore_library.runs import new_run
 from lore_library.runtime_locks import try_acquire
@@ -139,13 +141,27 @@ def _question(values: dict) -> str:
     return question
 
 
+def pending_pairs(request):
+    # The home page creates a fresh query service for each request.
+    state = request.app.state
+    if not hasattr(state, "pending_pairs"):
+        state.pending_pairs = PendingPairs()
+    return state.pending_pairs
+
+
+def _selection(values):
+    if "selection" in values and not valid_selection(values["selection"]):
+        raise invalid()
+    return values.get("selection")
+
+
 async def ask_request(request: Request) -> dict:
-    values = await _object(request, {"question"})
-    return {"question": _question(values)}
+    values = await _object(request, {"question", "selection"})
+    return {"question": _question(values), "selection": _selection(values)}
 
 
 async def multi_ask_request(request: Request) -> dict:
-    values = await _object(request, {"question", "library_ids"})
+    values = await _object(request, {"question", "library_ids", "selection"})
     question = _question(values)
     ids = values.get("library_ids")
     if "library_ids" in values:
@@ -157,7 +173,7 @@ async def multi_ask_request(request: Request) -> dict:
             or len(set(ids)) != len(ids)
         ):
             raise invalid()
-    return {"question": question, "library_ids": ids}
+    return {"question": question, "library_ids": ids, "selection": _selection(values)}
 
 
 # -- the drafts of the materials ----------------------------------------------------------------
@@ -1031,13 +1047,29 @@ def _ask(
     qmd,
     home,
     run,
+    pending,
+    selection,
 ) -> dict:
     """The ask of one question, wrapped: once it has begun, every failure of the stores, of QMD or
     of a file is a 200 with a failed answer and a processing record (LL-188-3)."""
     started = time.monotonic()
     try:
-        return _ask_body(question, pairs, model, articles_limit, evidence_chars, qmd, home, run, started)
+        return _ask_body(
+            question,
+            pairs,
+            model,
+            articles_limit,
+            evidence_chars,
+            qmd,
+            home,
+            run,
+            started,
+            pending,
+            selection,
+        )
     except Exception as error:  # noqa: BLE001 - the catch-all is the point
+        if selection is not None:
+            return _invalid_selection(run, question, started)
         unavailable = isinstance(error, Problem) and error.kind == "runtime-unavailable"
         code = "runtime-unavailable" if unavailable else "internal-error"
         detail = f"{type(error).__name__}: {error}"
@@ -1062,6 +1094,102 @@ def _ask(
         return _store(run, response, _empty_retrieval(), [], [], [])
 
 
+def occurrence_reference(excerpt, hit, marker):
+    """Two mentions can share an excerpt. Cite only each verified context."""
+    return dict(
+        excerpt,
+        evidence_id=marker,
+        text=hit["context"],
+        start_line=hit["line"],
+        end_line=hit["line"],
+        file_line_start=excerpt["file_line_start"] + hit["line"] - excerpt["start_line"],
+    )
+
+
+def group_answer(groups, draft_for, facts, requests):
+    """Render independent comparisons with one citation sequence and no cross-group links."""
+    lines, refs, gaps, drafts = [], [], [], {}
+
+    def cite(hit):
+        marker = f"E{len(refs) + 1}"
+        draft = draft_for(hit)
+        drafts[len(refs) + 1] = draft
+        excerpt = draft.excerpt
+        if "source" in hit:
+            hit["evidence_id"] = marker
+            excerpt = dict(excerpt, version=hit["source"]["version"])
+        refs.append(occurrence_reference(excerpt, hit, marker))
+        lines.append(f"\n{_neutral_markers(hit['context'])} [{marker}]")
+
+    for group in groups:
+        state = group["status"]
+        if "comparison" in group:
+            lines.append(group["comparison"])
+        if state == "pending":
+            lines.append("请确认两处是否为同一对象。")
+            continue
+        if group.get("origin") == "query-user":
+            lines.append(CHOICES[state])
+        elif state in ("same", "different"):
+            lines.append("已有决定为同一对象。" if state == "same" else "已有决定为不同对象。")
+        elif state == "management":
+            lines.append("请到本网身份管理中确认。")
+        elif state in ("revoked", "blocked"):
+            lines.append("原决定已撤回或受限，不能合并归属。")
+        else:
+            lines.append("证据不足，无法确认双方身份。")
+        if state not in ("same", "different"):
+            gaps.append(group.get("comparison", "共同归属"))
+        if state in ("management", "revoked", "blocked"):
+            continue
+        hits = [group[side] for side in ("left", "right") if side in group]
+        for hit in hits or group.get("independent", []):
+            cite(hit)
+    first_pending = len(groups) == 1 and groups[0]["status"] == "pending"
+    if not first_pending:
+        if facts:
+            lines.append("独立事实")
+            for fact in facts:
+                cite(fact)
+        absent = missing_facts(requests, facts)
+        if absent:
+            gaps.extend(absent)
+            lines.append("证据不足：" + "、".join(absent))
+    status = "grounded" if refs else "insufficient_evidence"
+    if groups[-1]["status"] == "pending":
+        status = "pending_confirmation"
+        for number, side in enumerate(("left", "right"), len(refs) + 1):
+            if "evidence_id" in groups[-1][side]:
+                groups[-1][side]["evidence_id"] = f"E{number}"
+    missing = "证据不足：" + "、".join(gaps) if gaps else None
+    if gaps == ["共同归属"]:
+        missing = "共同归属证据不足"
+    return status, "\n".join(lines), refs, missing, _evidence_layer(drafts)
+
+
+def _invalid_selection(run, question, started):
+    response = _response(
+        question,
+        "failed",
+        "确认已失效，请重新提问。",
+        [],
+        [],
+        None,
+        None,
+        "invalid-selection",
+        None,
+        0,
+        _usage([]),
+        round(time.monotonic() - started, 1),
+        False,
+    )
+    return _store(run, response, _empty_retrieval(), [], [], [])
+
+
+def _library_heads(pairs):
+    return [(key, lib.wiki_id, lib.git.head()) for lib, key in pairs]
+
+
 def _ask_body(
     question: str,
     pairs: list[tuple[DiskLibrary, str]],
@@ -1072,7 +1200,11 @@ def _ask_body(
     home,
     run,
     started: float,
+    pending,
+    selection,
 ) -> dict:
+    intents = parse_attributions(question)
+    heads = _library_heads(pairs) if intents else None
     retrieval = _empty_retrieval()
     materials = _Materials()
     raw_e_list: list[EDraft] = []
@@ -1091,6 +1223,8 @@ def _ask_body(
         index_missing = index_missing or outcome.index_missing
         fallback = fallback or outcome.fallback
     if qmd_unavailable:
+        if selection is not None:
+            return _invalid_selection(run, question, started)
         response = _response(
             question,
             "failed",
@@ -1125,7 +1259,9 @@ def _ask_body(
     system, prompt, evidence, skipped, e_by_number, a_by_number = _lay_out(
         question, materials, raw_e_list, evidence_chars, len(pairs) > 1
     )
-    if not evidence:
+    if not evidence and len(intents) != 2:
+        if selection is not None:
+            return _invalid_selection(run, question, started)
         response = _response(
             question,
             "insufficient_evidence",
@@ -1145,8 +1281,22 @@ def _ask_body(
         )
         return _store(run, response, retrieval, [], skipped, [])
 
-    confirmation = attribution(question, e_by_number, run.run_id)
-    if confirmation:
+    if intents or selection is not None:
+        if not intents:
+            return _invalid_selection(run, question, started)
+        requests = requested_facts(question)
+        facts = independent_facts(requests, e_by_number)
+        scope = (question, articles_limit, evidence_chars, heads, facts)
+        groups = [attribution(intent, e_by_number, run.run_id) for intent in intents]
+        if heads != _library_heads(pairs):
+            return _invalid_selection(run, question, started)
+        if len(intents) == 2:
+            for group, intent in zip(groups, intents, strict=True):
+                group["comparison"] = intent.main
+        groups = pending.apply(selection, scope, groups)
+        if not groups:
+            return _invalid_selection(run, question, started)
+        confirmation = groups[-1]
         state = confirmation["status"]
         status = "insufficient_evidence"
         references = []
@@ -1158,7 +1308,12 @@ def _ask_body(
             "blocked": "依据已变化或决定受限，不能合并归属。",
             "insufficient": "缺少能核实双方归属的证据。",
         }.get(state)
-        if state == "pending":
+        if len(intents) == 2 or selection is not None:
+            status, answer, references, missing, layer = group_answer(
+                groups, lambda hit: e_by_number[int(hit["evidence_id"][1:])], facts, requests
+            )
+            evidence = references
+        elif state == "pending":
             status = "pending_confirmation"
         elif state in ("same", "different", "direct"):
             status = "grounded"
@@ -1173,14 +1328,17 @@ def _ask_body(
                 reference = dict(e_by_number[int(marker[1:])].excerpt, evidence_id=marker)
                 if reference not in references:
                     references.append(reference)
+        if len(intents) == 1 and selection is None:
+            layer = _evidence_layer(e_by_number)
+            missing = answer if status == "insufficient_evidence" else None
         response = _response(
             question,
             status,
             answer,
             references,
             [],
-            _evidence_layer(e_by_number),
-            answer if status == "insufficient_evidence" else None,
+            layer,
+            missing,
             None,
             None,
             0,
@@ -1190,6 +1348,8 @@ def _ask_body(
             fallback=fallback,
             index_missing=index_missing,
         )
+        if len(intents) == 2:
+            response["confirmations"] = groups
         if state != "direct":
             response["confirmation"] = confirmation
         return _store(run, response, retrieval, evidence, skipped, [])
@@ -1323,7 +1483,7 @@ def _ask_body(
 ask_router = APIRouter()
 
 
-async def _run_ask(request: Request, question: str, pairs: list[tuple[DiskLibrary, str]]) -> dict:
+async def _run_ask(request: Request, question: str, pairs: list[tuple[DiskLibrary, str]], selection) -> dict:
     # QMD not configured is answered before the lock and without a run record (LL-188-3, step 3).
     # A test injects its QMD as an object, not the module's factory function; a fake does not look
     # at the environment, so the check is skipped for it.
@@ -1337,7 +1497,7 @@ async def _run_ask(request: Request, question: str, pairs: list[tuple[DiskLibrar
         )  # the runs moved to runs.py (#144)
         try:
             model = request.app.state.model
-            if model is None:
+            if model is None and selection is None:
                 model = HttpModel.from_env()
                 request.app.state.model = model
         except ModelError as error:
@@ -1367,6 +1527,8 @@ async def _run_ask(request: Request, question: str, pairs: list[tuple[DiskLibrar
             request.app.state.qmd,
             request.app.state.qmd_home,
             run,
+            pending_pairs(request),
+            selection,
         )
 
 
@@ -1377,7 +1539,7 @@ async def ask_route(
     values: dict = Depends(ask_request),  # noqa: B008 - the body is checked before the library is opened
 ):
     library = request.app.state.libraries.get(library_id)
-    return await _run_ask(request, values["question"], [(library, library_id)])
+    return await _run_ask(request, values["question"], [(library, library_id)], values.get("selection"))
 
 
 @ask_router.post(MULTI_ASK, operation_id="askLibraries")
@@ -1391,4 +1553,4 @@ async def ask_libraries_route(
         ids = [record["id"] for record in records]
     libraries = [request.app.state.libraries.get(library_id) for library_id in ids]
     pairs = list(zip(libraries, ids, strict=True))
-    return await _run_ask(request, values["question"], pairs)
+    return await _run_ask(request, values["question"], pairs, values.get("selection"))

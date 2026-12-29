@@ -1,6 +1,7 @@
 """Question-only rules for one attribution. No retrieval, decisions or authorization."""
 
 import re
+from collections import defaultdict
 from dataclasses import dataclass
 
 _FACTS = (("项目", "金额|款项|经费|资金|预算|投资额"), ("收入", "支出"))
@@ -35,6 +36,65 @@ class AttributionIntent:
     main: str
     names: tuple[str, ...] = ()
     facts: tuple[FactRole, ...] = ()
+
+
+def requested_facts(question: str):
+    """Recognize separate, named questions that can be answered by a literal statement."""
+    fields = "|".join(field for pair in _FACTS for field in pair)
+    requests = defaultdict(list)
+    for part in re.split(r"[？?；;。]", question):
+        part = part.strip()
+        date = re.fullmatch(
+            r"([\w·-]{2,40}?)(?:(?:哪年|何时|什么时候)成立|的?成立(?:时间|年份)是(?:什么|哪年))", part
+        )
+        if date:
+            requests[date[1]].append(
+                (part, re.compile(r"成立于[0-9]{4}年(?:[0-9]{1,2}月(?:[0-9]{1,2}日)?)?[。.]?"))
+            )
+            continue
+        amount = re.fullmatch(rf"([\w·-]{{2,40}}?)的?({fields})是多少", part)
+        if amount and amount[2] != "项目":
+            requests[amount[1]].append(
+                (part, re.compile(rf"的?{amount[2]}(?:为|是|：|:)?[0-9]+(?:\.[0-9]+)?(?:万|亿)?元[。.]?"))
+            )
+    return requests
+
+
+def direct_statement(requests, name, text):
+    """Only a standalone statement of the requested field, never a join or an inference."""
+    return text.startswith(name) and any(
+        pattern.fullmatch(text[len(name) :]) for _, pattern in requests.get(name, ())
+    )
+
+
+def missing_facts(requests, facts):
+    """Identify the specific requested fields still lacking an admitted statement."""
+    texts = [fact["context"] for fact in facts]
+    return [
+        question
+        for name, fields in requests.items()
+        for question, pattern in fields
+        if not any(text.startswith(name) and pattern.fullmatch(text[len(name) :]) for text in texts)
+    ]
+
+
+def parse_attributions(question: str) -> tuple[AttributionIntent, ...]:
+    """Only two separate, explicit named comparisons can require a second choice."""
+    parts = re.split(r"[？?；;]", question.strip().rstrip("？?"))
+    parts = [part for part in parts if _COMPARISON.search(part) or not requested_facts(part)]
+    if len(parts) == 2:
+        first, second = map(parse_attribution, parts)
+        if (
+            first
+            and second
+            and first.names
+            and second.names
+            and not set(first.names).intersection(second.names)
+            and all(_COMPARISON.search(part) for part in parts)
+        ):
+            return first, second
+    single = parse_attribution(question)
+    return (single,) if single else ()
 
 
 def parse_attribution(question: str) -> AttributionIntent | None:

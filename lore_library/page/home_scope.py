@@ -261,6 +261,18 @@ def resolve_choice(value, libraries, networks):
     return _selection(wanted, hits)
 
 
+def resume_scope(values, libraries, networks):
+    """Resolve each original selection against the active scope, including a second library."""
+    choices = [resolve_choice(value, libraries, networks) for value in values]
+    if len(choices) == 1:
+        return choices[0]
+    if any(item.kind != "libraries" for item in choices):
+        raise ScopeError("scope-mixed", "只能选择一个知识网或两个个人库。")
+    return Selection(
+        "libraries", tuple(item.ids[0] for item in choices), tuple(item.labels[0] for item in choices)
+    )
+
+
 def hops_for_effort(effort, max_hops):
     """Retrieval hops for a Thinking Effort tier, capped by the validated service limit.
 

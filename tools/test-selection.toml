@@ -292,6 +292,7 @@
 "lore_library/files_confirmation.py" = ["tests/network/test_query_confirmation_2.py"]
 
 "lore_library/files_ask.py" = [
+  "tests/network/test_query_confirmation_4.py",
   "tests/network/test_query_confirmation_2.py",
   "tests/files/test_ask.py",
   "tests/files/test_contract.py",
@@ -386,6 +387,7 @@
 # -- pages ------------------------------------------------------------------------
 
 "lore_library/page/" = [
+  "tests/network/test_query_confirmation_4.py",
   "tests/files/test_pages.py",
   "tests/files/test_pages_actions.py",
   "tests/files/test_pages_history.py",
@@ -530,6 +532,7 @@
   "tests/network/test_query_confirmation_1.py",
   "tests/network/test_query_confirmation_2.py",
   "tests/network/test_query_confirmation_3.py",
+  "tests/network/test_query_confirmation_4.py",
   "tests/network/test_entity_mentions.py",
   "tests/network/test_entity_decision.py",
   "tests/network/test_entity_decisions_store.py",

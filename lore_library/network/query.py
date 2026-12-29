@@ -39,6 +39,7 @@ from lore_library.knowledge.llm import HttpModel, ModelError, ModelRequest
 from lore_library.library_disk import LibraryError
 from lore_library.network import network_confirmation
 from lore_library.network.lightrag import LightRAGError
+from lore_library.network.query_confirmation import PendingPairs
 from lore_library.network.rebuild import CHUNK_SEPARATOR, network_uuid, strip_index_header
 from lore_library.network.service import NetworkError, NetworkService
 from lore_library.source_view import read_lines
@@ -176,7 +177,8 @@ class NetworkQueryService:
     It is a non-negative integer; the service does not impose an upper cap of its own.
     """
 
-    def __init__(self, conninfo, libraries, lightrag, model=None, max_hops=None):
+    def __init__(self, conninfo, libraries, lightrag, model=None, max_hops=None, *, pending=None):
+        self.pending = pending if pending is not None else PendingPairs()
         self.conninfo = conninfo
         self.libraries = libraries
         self.lightrag = lightrag
@@ -688,7 +690,9 @@ class NetworkQueryService:
             raise NetworkError("index-changed", "the approved sources changed during candidate preparation")
         return result
 
-    def materials(self, network_id, query, *, mode="mix", top_k=None, max_hops=0, evidence_chars=None):
+    def materials(
+        self, network_id, query, *, mode="mix", top_k=None, max_hops=0, evidence_chars=None, selection=None
+    ):
         """Call LightRAG and return the verified evidence of the current build."""
         max_hops = self.validate_max_hops(max_hops)
         network = network_uuid(network_id)
@@ -750,7 +754,7 @@ class NetworkQueryService:
             "rejected": [item for item in items if item["status"] == "rejected"],
         }
 
-        confirmation = network_confirmation.confirmation(
+        groups = network_confirmation.confirmation(
             self,
             build,
             question,
@@ -758,8 +762,20 @@ class NetworkQueryService:
             max_hops,
             evidence_chars,
         )
-        if confirmation:
-            found["confirmation"] = confirmation
+        if groups or selection is not None:
+            scope = (
+                mode,
+                top_k,
+                sorted(build["selected"]),
+                [m for _, m in sorted(build["mappings"].items())],
+                found.get("independent_facts", []),
+            )
+            visible = self.pending.apply(selection, scope, groups)
+            if not visible:
+                raise NetworkError("invalid-selection", "确认已失效，请重新提问。")
+            found["confirmation"] = visible[-1]
+            if len(groups) == 2:
+                found["confirmations"] = visible
         return found
 
     # -- the answer -------------------------------------------------------------------------
@@ -775,50 +791,52 @@ class NetworkQueryService:
         model=None,
         evidence_chars=None,
         today=None,
+        selection=None,
     ):
         """Find materials, verify them, let the model answer and check every citation marker."""
         started = time.monotonic()
         question = _question(question)
         try:
             found = self.materials(
-                network_id, question, mode=mode, top_k=top_k, max_hops=max_hops, evidence_chars=evidence_chars
+                network_id,
+                question,
+                mode=mode,
+                top_k=top_k,
+                max_hops=max_hops,
+                evidence_chars=evidence_chars,
+                selection=selection,
             )
             if "confirmation" in found:
                 return network_confirmation.answer(self, found, started)
-        except NetworkError as error:
-            if error.reason != "index-paused":
+        except (NetworkError, LightRAGError, LibraryError) as error:
+            if selection is not None:
+                return self._response(
+                    network_id,
+                    question,
+                    "failed",
+                    "确认已失效，请重新提问。",
+                    [],
+                    [],
+                    started,
+                    failure=("invalid-selection", None),
+                )
+            if isinstance(error, LightRAGError):
+                failure = ("runtime-unavailable", str(error))
+            elif isinstance(error, LibraryError):
+                failure = ("library-error", error.reason)
+            elif error.reason == "index-paused":
+                failure = (error.reason, error.detail)
+            else:
                 raise
             return self._response(
                 network_id,
                 question,
                 "failed",
-                UNAVAILABLE_ANSWER,
+                FAILED_ANSWER if isinstance(error, LibraryError) else UNAVAILABLE_ANSWER,
                 [],
                 [],
                 started,
-                failure=(error.reason, error.detail),
-            )
-        except LightRAGError as error:
-            return self._response(
-                network_id,
-                question,
-                "failed",
-                UNAVAILABLE_ANSWER,
-                [],
-                [],
-                started,
-                failure=("runtime-unavailable", str(error)),
-            )
-        except LibraryError as error:
-            return self._response(
-                network_id,
-                question,
-                "failed",
-                FAILED_ANSWER,
-                [],
-                [],
-                started,
-                failure=("library-error", error.reason),
+                failure=failure,
             )
         if not found["evidence"]:
             return self._response(

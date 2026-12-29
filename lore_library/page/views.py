@@ -135,6 +135,39 @@ def _home_chooser(chooser):
     )
 
 
+def _confirmation_form(exchange, pair):
+    selected = exchange["selected"]
+    kind = "library" if selected.kind == "libraries" else "network"
+    fields = {
+        "question": exchange["question"],
+        "pair_ref": pair["pair_ref"],
+        "scope": f"{kind}:{selected.ids[0]}",
+    }
+    if len(selected.ids) == 2:
+        fields["second_scope"] = f"library:{selected.ids[1]}"
+    parts = ['<form method="post" action="/page/ask">']
+    for name, value in fields.items():
+        parts.append(f'<input type="hidden" name="{name}" value="{escape(value)}">')
+    for side in ("left", "right"):
+        hit = pair[side]
+        source = hit.get("source", hit)
+        library = exchange["titles"].get(source["library_id"], source["library_id"])
+        parts.append(
+            f"<p>{escape(library)} · {escape(source['path'])} · "
+            f"第 {hit['line']} 行，第 {hit['column']} 列</p>"
+            f"<blockquote>{escape(hit['context'])}</blockquote>"
+        )
+    parts.append(f"<p>共同线索：{escape('、'.join(pair['reasons']))}</p>")
+    for value, label in (
+        ("same", "同一"),
+        ("different", "不同"),
+        ("uncertain", "暂不确定"),
+        ("cancel", "取消"),
+    ):
+        parts.append(f'<button type="submit" name="choice" value="{value}">{label}</button>')
+    return "".join(parts) + "</form>"
+
+
 def _home_exchange(exchange):
     """One exchange of the home dialog: the question on the right, the answer on the left."""
     body = exchange["body"]
@@ -150,9 +183,11 @@ def _home_exchange(exchange):
         '<div class="chat-answer">',
         f'<p class="answer-status {escape(status)}">{escape(label)}</p>',
         f'<div class="answer markdown">{render.markdown_html(body.get("answer") or "")}</div>',
-        "<h2>出处</h2>",
-        _references_html(body.get("references") or [], exchange["titles"]),
     ]
+    if status == "pending_confirmation":
+        parts.append(_confirmation_form(exchange, body["confirmation"]))
+    else:
+        parts.extend(["<h2>出处</h2>", _references_html(body.get("references") or [], exchange["titles"])])
     articles = _articles_html(body.get("articles") or [], exchange["titles"], show_library=True)
     if articles:
         parts.append(articles)
@@ -1027,6 +1062,7 @@ def source_result_page(library_id, action, body):
 
 
 ANSWER_STATUS = {
+    "pending_confirmation": "待确认",
     "grounded": "有原文依据",
     "article_only": "只依据了 Wiki 文章，没有核到原文的行",
     "insufficient_evidence": "库里的材料不足以回答这个问题",
