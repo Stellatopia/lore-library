@@ -33,7 +33,7 @@ from lore_library.knowledge.llm import HttpModel, ModelError, ModelRequest
 from lore_library.library_disk import DiskLibrary
 from lore_library.library_git import LibraryError
 from lore_library.network.query_confirmation import CHOICES, PendingPairs, valid_selection
-from lore_library.network.query_intent import parse_attributions, requested_facts
+from lore_library.network.query_intent import missing_facts, parse_attributions, requested_facts
 from lore_library.problems import Problem
 from lore_library.runs import new_run
 from lore_library.runtime_locks import try_acquire
@@ -1106,7 +1106,7 @@ def occurrence_reference(excerpt, hit, marker):
     )
 
 
-def group_answer(groups, draft_for, facts):
+def group_answer(groups, draft_for, facts, requests):
     """Render independent comparisons with one citation sequence and no cross-group links."""
     lines, refs, gaps, drafts = [], [], [], {}
 
@@ -1137,7 +1137,7 @@ def group_answer(groups, draft_for, facts):
         elif state in ("revoked", "blocked"):
             lines.append("原决定已撤回或受限，不能合并归属。")
         else:
-            lines.append("缺少可确认双方身份的证据。")
+            lines.append("证据不足，无法确认双方身份。")
         if state not in ("same", "different"):
             gaps.append(group.get("comparison", "共同归属"))
         if state in ("management", "revoked", "blocked"):
@@ -1145,10 +1145,16 @@ def group_answer(groups, draft_for, facts):
         hits = [group[side] for side in ("left", "right") if side in group]
         for hit in hits or group.get("independent", []):
             cite(hit)
-    if facts:
-        lines.append("独立事实")
-        for fact in facts:
-            cite(fact)
+    first_pending = len(groups) == 1 and groups[0]["status"] == "pending"
+    if not first_pending:
+        if facts:
+            lines.append("独立事实")
+            for fact in facts:
+                cite(fact)
+        absent = missing_facts(requests, facts)
+        if absent:
+            gaps.extend(absent)
+            lines.append("证据不足：" + "、".join(absent))
     status = "grounded" if refs else "insufficient_evidence"
     if groups[-1]["status"] == "pending":
         status = "pending_confirmation"
@@ -1156,7 +1162,7 @@ def group_answer(groups, draft_for, facts):
             if "evidence_id" in groups[-1][side]:
                 groups[-1][side]["evidence_id"] = f"E{number}"
     missing = "证据不足：" + "、".join(gaps) if gaps else None
-    if gaps and "comparison" not in groups[0]:
+    if gaps == ["共同归属"]:
         missing = "共同归属证据不足"
     return status, "\n".join(lines), refs, missing, _evidence_layer(drafts)
 
@@ -1253,7 +1259,7 @@ def _ask_body(
     system, prompt, evidence, skipped, e_by_number, a_by_number = _lay_out(
         question, materials, raw_e_list, evidence_chars, len(pairs) > 1
     )
-    if not evidence:
+    if not evidence and len(intents) != 2:
         if selection is not None:
             return _invalid_selection(run, question, started)
         response = _response(
@@ -1278,7 +1284,8 @@ def _ask_body(
     if intents or selection is not None:
         if not intents:
             return _invalid_selection(run, question, started)
-        facts = independent_facts(requested_facts(question), e_by_number)
+        requests = requested_facts(question)
+        facts = independent_facts(requests, e_by_number)
         scope = (question, articles_limit, evidence_chars, heads, facts)
         groups = [attribution(intent, e_by_number, run.run_id) for intent in intents]
         if heads != _library_heads(pairs):
@@ -1303,7 +1310,7 @@ def _ask_body(
         }.get(state)
         if len(intents) == 2 or selection is not None:
             status, answer, references, missing, layer = group_answer(
-                groups, lambda hit: e_by_number[int(hit["evidence_id"][1:])], facts
+                groups, lambda hit: e_by_number[int(hit["evidence_id"][1:])], facts, requests
             )
             evidence = references
         elif state == "pending":

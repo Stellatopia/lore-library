@@ -1,5 +1,6 @@
 """#650. Repeat the real read paths with fixed local retrieval and no identity model."""
 
+import json
 import re
 from concurrent.futures import ThreadPoolExecutor
 from types import SimpleNamespace
@@ -301,6 +302,9 @@ def test_independent_fact_with_citation(files, case, choice, backend, monkeypatc
         "青松社与星河院同为一体，成立于1998年。",
         "青松社成立于1998年，和远山社为同一机构。",
         "青松社成立于1998年吗？",
+        "戊社声称：青松社成立于1998年。",
+        "戊社声称:青松社成立于1998年。",
+        "戊社声称：前文：青松社成立于1998年。",
         "青松社成立于1998年。",
     ],
 )
@@ -309,6 +313,7 @@ def test_no_unverified_independent_fact(files, case, text):
     lib.data["raw/notes/2.md"] = text.encode()
     lib.hits = Library("a", [LEFT, RIGHT, text]).hits
     case.add("c", text)
+    case.data["entities"][-1]["entity_name"] = "青松社"
     if text == "青松社成立于1998年。":
         lib.data["raw/notes/2.md"] = b"missing"
         case.sources["c"].fields["lore_valid_until"] = "2000-01-01"
@@ -389,6 +394,125 @@ def dual(request, files, case):
         return result
 
     return ask
+
+
+@pytest.mark.parametrize("adjacent", ["丙院编号B8，项目秘密。", "戊社成立于1999年。"])
+def test_dual_group_only_cites_its_sentence(dual, files, case, adjacent):
+    lib = files[0]
+    lines = [LINES[0] + adjacent, *LINES[1:]]
+    lib.data["raw/notes/0.md"] = lines[0].encode()
+    lib.hits = Library("a", lines).hits
+    case.sources["a"].body = "前文：" + lines[0] + "后文。"
+    case.data["chunks"][0]["content"] = lines[0]
+    first = dual()
+    hit = first["confirmation"]["left"]
+    assert adjacent not in str(first)
+    assert hit["context"].endswith(LINES[0])
+    assert hit["column"] == (4 if "network_id" in hit else 1)
+    if "context_offset" in hit:
+        assert hit["context"][hit["context_offset"] :].startswith(hit["name"])
+    stopped = dual(choose(first, "cancel"))
+    assert adjacent not in str(stopped)
+    assert stopped["references"][0]["text"] == hit["context"]
+    second = dual(choose(dual(), "same"))
+    assert adjacent not in str(second["references"]) and adjacent not in second["answer"]
+    final = dual(choose(second, "different"))
+    assert adjacent not in str(final["references"][:2])
+    assert adjacent not in str(final["confirmations"][0])
+    if adjacent.startswith("戊社"):
+        assert adjacent not in str(final)
+    assert [ref["start_line"] for ref in final["references"]] == [1] * 4
+
+
+@pytest.mark.parametrize("position", [0, 1, 2])
+def test_two_comparisons_and_one_independent_fact(dual, files, case, position):
+    fact = "青松社成立于1998年。"
+    lib = files[0]
+    lib.data["raw/notes/4.md"] = fact.encode()
+    lib.hits = Library("a", [*LINES, fact]).hits
+    case.add("e", fact)
+    parts = DUAL.rstrip("？").split("？")
+    parts.insert(position, "青松社哪年成立")
+    question = "？".join(parts) + "？"
+    first = dual(question=question)
+    assert first["confirmation"]["left"]["name"] == "甲院"
+    assert not first["references"] and "1998" not in str(first)
+    second = dual(choose(first, "different"), question)
+    assert second["confirmation"]["left"]["name"] == "丙院"
+    assert [g["status"] for g in second["confirmations"]] == ["different", "pending"]
+    assert len(second["references"]) == 3 and "1998" in second["answer"]
+    final = dual(choose(second), question)
+    assert [g["status"] for g in final["confirmations"]] == ["different", "same"]
+    assert [r["text"].removeprefix("前文：") for r in final["references"]] == [*LINES, fact]
+    assert "[E5]" in final["answer"] and not final["missing"] and not final["model_calls"]
+
+
+def test_combined_without_evidence_marks_all_gaps(dual, files, case):
+    files[0].hits.clear()
+    case.data["chunks"].clear()
+    result = dual(question=DUAL + "青松社哪年成立？")
+    assert result["grounding_status"] == "insufficient_evidence"
+    assert not result["references"] and not result["model_calls"]
+    assert all(name in result["missing"] for name in ("甲院", "丙院", "青松社"))
+    assert "pair_ref" not in str(result)
+
+
+def test_combined_missing_fact_is_explicit(dual):
+    question = DUAL + "青松社哪年成立？"
+    first = dual(question=question)
+    second = dual(choose(first, "different"), question)
+    final = dual(choose(second), question)
+    assert len(final["references"]) == 4 and "青松社" in final["missing"]
+    assert "证据不足" in final["answer"] and "青松社" in final["answer"]
+
+
+def test_combined_missing_second_side_keeps_fact(dual, files, case):
+    fact = "青松社成立于1998年。"
+    lib = files[0]
+    lib.data["raw/notes/3.md"] = fact.encode()
+    lib.hits = Library("a", [*LINES[:3], fact]).hits
+    case.data["chunks"].pop()
+    case.add("e", fact)
+    question = DUAL + "青松社哪年成立？"
+    final = dual(choose(dual(question=question), "different"), question)
+    assert [g["status"] for g in final["confirmations"]] == ["different", "insufficient"]
+    assert "丙院" in final["missing"] and "青松社" not in final["missing"]
+    assert "1998" in final["answer"] and "pair_ref" not in str(final)
+
+
+def test_combined_files_budget_marks_skipped_fact(files, monkeypatch):
+    lib, ask = files
+    fact = "青松社成立于1998年。" + "甲" * 6000
+    replacement = Library("a", [*LINES, fact])
+    lib.data, lib.hits = replacement.data, replacement.hits
+    monkeypatch.setattr(files_ask, "ask_settings", lambda: (5, 5000))
+    question = DUAL + "青松社哪年成立？"
+    second = ask(choose(ask(question=question), "different"), question)
+    final = ask(choose(second), question)
+    assert len(final["references"]) == 4 and "1998" not in str(final)
+    assert "青松社" in final["missing"] and "证据不足" in final["answer"]
+
+
+def test_combined_network_budget_preserves_only_admitted_sentences(case):
+    case.data["chunks"].clear()
+    case.data["entities"].clear()
+    for key, line in zip("abcd", LINES, strict=True):
+        case.add(key, line)
+        case.data["entities"][-1]["entity_name"] = line[:2]
+    fact = "青松社成立于1998年。"
+    case.add("e", fact)
+    case.data["chunks"].insert(0, case.data["chunks"].pop())
+    question = DUAL + "青松社哪年成立？"
+    material = case.service.materials(NET, question)
+    prepared = case.service.mention_candidates(
+        NET, question, material, expansion_budget=256, result_budget=16, evidence_chars=60000
+    )
+    budget = sum(len(json.dumps(item, ensure_ascii=False)) for item in prepared["model_inputs"][:2])
+    result = case.service.ask(NET, question, evidence_chars=budget)
+    assert [r["text"].removeprefix("前文：") for r in result["references"]] == [LINES[0], fact]
+    assert "甲院" in result["missing"] and "丙院" in result["missing"]
+    assert "青松社" not in result["missing"] and "pair_ref" not in str(result)
+    assert "证据不足" in result["answer"] and not result["model_calls"]
 
 
 def test_two_independent_questions(dual):

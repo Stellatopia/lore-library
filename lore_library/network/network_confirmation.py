@@ -105,7 +105,7 @@ def _verify_fragment(hit, original):
         raise NetworkError("index-changed", "retrieved context no longer matches the original")
 
 
-def _resolve(service, network, hits, left, right, *, named):
+def _resolve(service, network, hits, left, right, *, named, partial=False):
     index = NetworkIndexService(service.conninfo, service.libraries, service.lightrag)
     reader = store.EntityDecisionStore(index)
     decisions, rows, originals = {}, {}, {}
@@ -122,6 +122,12 @@ def _resolve(service, network, hits, left, right, *, named):
                 complete.add(key)
         left = [m for m in left if position(m) in complete]
         right = [m for m in right if position(m) in complete]
+        if partial:
+            # Incomplete screening can support separate citations, never a link or a question.
+            return dict(
+                status="insufficient",
+                independent=[_sentence(originals[key]) for key in originals if key in complete],
+            )
         if not left or not right:
             return dict(status="insufficient")
         right_positions = {position(n) for n in right}
@@ -192,6 +198,15 @@ def _select(hits, left, right, decisions, rows, originals):
     return dict(status="insufficient")
 
 
+def _sentence(original):
+    """Project the verified occurrence onto its sentence, preserving its source coordinates."""
+    context, offset = original["context"], original["context_offset"]
+    for match in re.finditer(r"[^。！？；;!?\n]+[。！？；;!?]?", context):
+        if match.start() <= offset < match.end():
+            return dict(original, context=match[0], context_offset=offset - match.start())
+    raise NetworkError("index-changed", "missing sentence for verified occurrence")
+
+
 def _independent_facts(service, network, requests, hits, found):
     """Recheck just the requested positions in this retrieval, without comparing identities."""
     facts = []
@@ -207,12 +222,15 @@ def _independent_facts(service, network, requests, hits, found):
                 continue
             original = _original(index, conn, snapshot, hit)
             _verify_fragment(hit, original)
-            offset = original["context_offset"]
-            before = original["context"][:offset].rstrip()
-            after = original["context"][offset:]
-            if before and not before.endswith(("。", "：", ":", "！", "？")):
+            sentence = _sentence(original)
+            offset = sentence["context_offset"]
+            before = sentence["context"][:offset].strip()
+            # A colon can introduce an attributed claim. Only a neutral section label is safe.
+            if before not in ("", "前文：", "前文:"):
                 continue
-            if not after.startswith(text) or not text.endswith("。") and len(after) != len(text):
+            if offset == original["context_offset"] and original["column"] - 1 > offset:
+                continue
+            if sentence["context"][offset:] != text:
                 continue
             if text in _draft(found, original).excerpt["text"]:
                 facts.append(dict(original, context=text, context_offset=0))
@@ -240,23 +258,28 @@ def confirmation(service, build, question, found, max_hops, budget):
     groups = []
     for intent in intents:
         left, right = _evidence_groups(intent, hits)
-        if prepared["truncated"] or not left or not right:
+        partial = prepared["truncated"] or not left or not right
+        if partial and (len(intents) == 1 or not (left or right)):
             result = dict(status="insufficient")
         else:
             try:
-                result = _resolve(service, network, hits, left, right, named=bool(intent.names))
+                result = _resolve(
+                    service, network, hits, left, right, named=bool(intent.names), partial=partial
+                )
             except (psycopg.Error, LibraryError, OSError) as exc:
                 raise NetworkError("index-paused", "identity decisions unavailable") from exc
         if len(intents) == 2:
+            for side in ("left", "right"):
+                if side in result:
+                    result[side] = _sentence(result[side])
             result["comparison"] = intent.main
         groups.append(result)
-    if not prepared["truncated"]:
-        try:
-            found["independent_facts"] = _independent_facts(
-                service, network, requested_facts(question), hits, found
-            )
-        except (psycopg.Error, LibraryError, OSError) as exc:
-            raise NetworkError("index-paused", "independent evidence unavailable") from exc
+    try:
+        found["independent_facts"] = _independent_facts(
+            service, network, requested_facts(question), hits, found
+        )
+    except (psycopg.Error, LibraryError, OSError) as exc:
+        raise NetworkError("index-paused", "independent evidence unavailable") from exc
     if service._build(network) != build:
         raise NetworkError("index-changed", "network changed during confirmation")
     return [
@@ -294,7 +317,10 @@ def answer(service, found, started):
     if "confirmations" in found or result.get("origin") == "query-user":
         groups = found.get("confirmations", [result])
         status, text, refs, missing, layer = files_ask.group_answer(
-            groups, lambda hit: _draft(found, hit), found.get("independent_facts", [])
+            groups,
+            lambda hit: _draft(found, hit),
+            found.get("independent_facts", []),
+            requested_facts(result["question"]),
         )
         response = service._response(
             result["network_id"],

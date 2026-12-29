@@ -48,12 +48,14 @@ def requested_facts(question: str):
             r"([\w·-]{2,40}?)(?:(?:哪年|何时|什么时候)成立|的?成立(?:时间|年份)是(?:什么|哪年))", part
         )
         if date:
-            requests[date[1]].append(re.compile(r"成立于[0-9]{4}年(?:[0-9]{1,2}月(?:[0-9]{1,2}日)?)?[。.]?"))
+            requests[date[1]].append(
+                (part, re.compile(r"成立于[0-9]{4}年(?:[0-9]{1,2}月(?:[0-9]{1,2}日)?)?[。.]?"))
+            )
             continue
         amount = re.fullmatch(rf"([\w·-]{{2,40}}?)的?({fields})是多少", part)
         if amount and amount[2] != "项目":
             requests[amount[1]].append(
-                re.compile(rf"的?{amount[2]}(?:为|是|：|:)?[0-9]+(?:\.[0-9]+)?(?:万|亿)?元[。.]?")
+                (part, re.compile(rf"的?{amount[2]}(?:为|是|：|:)?[0-9]+(?:\.[0-9]+)?(?:万|亿)?元[。.]?"))
             )
     return requests
 
@@ -61,13 +63,25 @@ def requested_facts(question: str):
 def direct_statement(requests, name, text):
     """Only a standalone statement of the requested field, never a join or an inference."""
     return text.startswith(name) and any(
-        pattern.fullmatch(text[len(name) :]) for pattern in requests.get(name, ())
+        pattern.fullmatch(text[len(name) :]) for _, pattern in requests.get(name, ())
     )
+
+
+def missing_facts(requests, facts):
+    """Identify the specific requested fields still lacking an admitted statement."""
+    texts = [fact["context"] for fact in facts]
+    return [
+        question
+        for name, fields in requests.items()
+        for question, pattern in fields
+        if not any(text.startswith(name) and pattern.fullmatch(text[len(name) :]) for text in texts)
+    ]
 
 
 def parse_attributions(question: str) -> tuple[AttributionIntent, ...]:
     """Only two separate, explicit named comparisons can require a second choice."""
     parts = re.split(r"[？?；;]", question.strip().rstrip("？?"))
+    parts = [part for part in parts if _COMPARISON.search(part) or not requested_facts(part)]
     if len(parts) == 2:
         first, second = map(parse_attribution, parts)
         if (
