@@ -13,6 +13,7 @@ import posixpath
 import re
 import time
 from contextlib import aclosing
+from dataclasses import dataclass
 from pathlib import Path
 from tempfile import SpooledTemporaryFile
 from typing import cast
@@ -72,7 +73,7 @@ from lore_library.network import graph as network_graph
 from lore_library.network.lightrag import LightRAGError
 from lore_library.network.page_runtime import NetworkRuntime
 from lore_library.network.query import NetworkQueryService
-from lore_library.network.query_confirmation import valid_selection
+from lore_library.network.query_confirmation import PendingPairs, valid_selection
 from lore_library.network.service import NetworkError
 from lore_library.page import home_scope, render, views
 from lore_library.problems import Problem
@@ -616,12 +617,14 @@ def _scope_violation(body, allowed):
     """
     if not isinstance(body, dict):
         return "回答格式不对"
-    confirmation = body.get("confirmation", {})
-    if not isinstance(confirmation, dict):
+    groups = body.get("confirmations", [])
+    if not isinstance(groups, list):
         return "确认格式不对"
-    for side in ("left", "right"):
-        if side in confirmation:
-            hit = confirmation[side]
+    for group in [body.get("confirmation", {}), *groups]:
+        if not isinstance(group, dict) or not isinstance(group.get("independent", []), list):
+            return "确认格式不对"
+        hits = [group[side] for side in ("left", "right") if side in group]
+        for hit in [*hits, *group.get("independent", [])]:
             source = hit.get("source", hit) if isinstance(hit, dict) else None
             if not isinstance(source, dict) or not isinstance(source.get("library_id"), str):
                 return "确认位置格式不对"
@@ -642,6 +645,17 @@ def _scope_violation(body, allowed):
     return None
 
 
+@dataclass(frozen=True)
+class _HomeNetworkPairs:
+    """Bind the selected tier even when two tiers map to the same service limit."""
+
+    pending: PendingPairs
+    effort: str
+
+    def apply(self, selection, scope, groups):
+        return self.pending.apply(selection, (self.effort, scope), groups)
+
+
 @pages.post("/page/ask")
 async def home_ask_page(request: Request):
     """The home dialog (issue #360): resolve @library, #network or a natural-language name, ask
@@ -651,14 +665,23 @@ async def home_ask_page(request: Request):
     state = request.app.state
     runtime = await run_in_threadpool(network_runtime, request)
     libraries, networks = await run_in_threadpool(home_scope_records, state.hub, runtime)
+    effort = form.get("effort", "low").strip().casefold()
+    if effort not in home_scope.EFFORT_HOPS:
+        return _scope_refusal(home_scope.ScopeError("effort-invalid", "请选择有效的检索深度。"))
     selection = None
     if {"pair_ref", "choice", "second_scope"} & form.keys():
+        if "scope" not in form or set(form) - {
+            "scope",
+            "second_scope",
+            "question",
+            "pair_ref",
+            "choice",
+            "effort",
+        }:
+            raise Problem("invalid-input")
+    if {"pair_ref", "choice"} & form.keys():
         selection = {"pair_ref": form.get("pair_ref"), "choice": form.get("choice")}
-        if (
-            "scope" not in form
-            or not valid_selection(selection)
-            or set(form) - {"scope", "second_scope", "question", "pair_ref", "choice"}
-        ):
+        if not valid_selection(selection):
             raise Problem("invalid-input")
     if "scope" in form:
         question = _home_question(form.get("question") or "")
@@ -686,6 +709,7 @@ async def home_ask_page(request: Request):
                 "message": outcome.message,
                 "candidates": outcome.candidates,
                 "question": question,
+                "effort": effort,
             }
             return await render_home(request, message=message, chooser=chooser)
         selected = outcome.selected
@@ -721,9 +745,11 @@ async def home_ask_page(request: Request):
             state.libraries,
             runtime.index.lightrag,
             model=state.model,
-            pending=pending_pairs(request),
+            max_hops=state.settings.network_max_hops,
+            pending=_HomeNetworkPairs(pending_pairs(request), effort),
         )
-        body = await run_in_threadpool(query.ask, network_id, question, selection=selection)
+        hops = home_scope.hops_for_effort(effort, query.max_hops)
+        body = await run_in_threadpool(query.ask, network_id, question, max_hops=hops, selection=selection)
         titles = await run_in_threadpool(library_labels, state.hub, allowed)
         scope_label = "知识网 " + selected.labels[0]
     leaked = _scope_violation(body, allowed)
@@ -738,6 +764,7 @@ async def home_ask_page(request: Request):
         "body": body,
         "titles": titles,
         "selected": selected,
+        "effort": effort,
     }
     return await render_home(request, message="", exchange=exchange)
 
