@@ -29,7 +29,7 @@ def select(index, name):
 
 @pytest.fixture
 def schema(network_db, tmp_path):
-    # This branch lacks 0003-0011. Exercise the staged SQL only in the disposable database.
+    # Exercise the staged SQL only in the disposable database, after the active migrations.
     plan = tmp_path / "plan"
     plan.mkdir()
     root = network_migrate.MIGRATIONS

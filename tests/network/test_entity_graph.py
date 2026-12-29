@@ -122,7 +122,7 @@ class FixtureIndex(NetworkIndexService):
 
 @pytest.fixture
 def graph(network_db, build, backend):
-    assert network_db.migrate() == ["0001_network", "0002_network_index"]
+    assert network_db.migrate() == ["0001_network", "0002_network_index", "0010_network_wiki_file_sha256"]
     client = LightRAGClient(backend.url, api_key=TEST_KEY, poll_interval=0.01, timeout=10)
     index = FixtureIndex(network_db.runtime_dsn, build.libraries, client)
     index.backend = backend

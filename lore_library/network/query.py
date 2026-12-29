@@ -18,17 +18,28 @@ reference points back to the library, source, version and line range it came fro
 import hashlib
 import posixpath
 import time
+from collections.abc import Mapping
 from dataclasses import dataclass, field
 from datetime import date
 
 from lore_library import files_ask, frontmatter
-from lore_library.citations import CitationError, check_citation, parse_article, verify_article
-from lore_library.config import connect_database
+from lore_library.citations import (
+    CitationError,
+    check_citation,
+    clean_quote,
+    parse_article,
+    verify_article,
+)
+from lore_library.config import connect_database, network_max_hops
 from lore_library.files_ask import ADraft, EDraft
+from lore_library.files_relations import TEXT_FIELDS as RELATION_TEXT_FIELDS
+from lore_library.files_relations import relations_of
 from lore_library.frontmatter import FrontmatterError
 from lore_library.knowledge.llm import HttpModel, ModelError, ModelRequest
 from lore_library.library_disk import LibraryError
+from lore_library.network import network_confirmation
 from lore_library.network.lightrag import LightRAGError
+from lore_library.network.query_confirmation import PendingPairs
 from lore_library.network.rebuild import CHUNK_SEPARATOR, network_uuid, strip_index_header
 from lore_library.network.service import NetworkError, NetworkService
 from lore_library.source_view import read_lines
@@ -68,6 +79,7 @@ class _Source:
     record: dict | None
     mapping: dict | None
     body: str
+    wiki_file_sha256: str | None = None
     article: object | None = None
     citations: list = field(default_factory=list)
 
@@ -160,15 +172,25 @@ class NetworkQueryService:
     """Query a knowledge network's index, verify every material at its source and answer.
 
     ``conninfo``, ``libraries`` and ``lightrag`` are those of ``NetworkIndexService``; ``model``
-    is an optional ``Model`` (``HttpModel.from_env()`` when omitted).
+    is an optional ``Model`` (``HttpModel.from_env()`` when omitted). ``max_hops`` is the service
+    limit a request may ask for: the configured ``LORE_LIBRARY_NETWORK_MAX_HOPS`` when omitted.
+    It is a non-negative integer; the service does not impose an upper cap of its own.
     """
 
-    def __init__(self, conninfo, libraries, lightrag, model=None):
+    def __init__(self, conninfo, libraries, lightrag, model=None, max_hops=None, *, pending=None):
+        self.pending = pending if pending is not None else PendingPairs()
         self.conninfo = conninfo
         self.libraries = libraries
         self.lightrag = lightrag
         self.model = model
+        self.max_hops = network_max_hops(max_hops)
         self.network = NetworkService(conninfo, libraries)
+
+    def validate_max_hops(self, max_hops=0):
+        """The requested query depth: 0 (the default, no hops) through this service's limit."""
+        if isinstance(max_hops, bool) or not isinstance(max_hops, int) or not 0 <= max_hops <= self.max_hops:
+            raise NetworkError("invalid-input", f"max_hops must be an integer from 0 to {self.max_hops}")
+        return max_hops
 
     # -- the trusted build of the current generation ----------------------------------------
 
@@ -194,10 +216,11 @@ class NetworkQueryService:
                     "path": one[4],
                     "content_sha256": one[5],
                     "file_source": one[6],
+                    "wiki_file_sha256": one[7],
                 }
                 for one in conn.execute(
-                    "SELECT item_key, kind, library_id, source_id, path, content_sha256, file_source "
-                    "FROM public.network_index_document "
+                    "SELECT item_key, kind, library_id, source_id, path, content_sha256, "
+                    "file_source, wiki_file_sha256 FROM public.network_index_document "
                     "WHERE build_id = %s AND status = 'processed' AND deleted_at IS NULL "
                     "ORDER BY item_key",
                     (row[0],),
@@ -206,6 +229,7 @@ class NetworkQueryService:
         selected = {entry["library_id"] for entry in self.network.list_libraries(str(network))}
         all_mappings = self.network.list_mappings(str(network))
         return {
+            "network_id": str(network),
             "build_id": row[0],
             "generation": row[1],
             "documents": {document["file_source"]: document for document in documents},
@@ -311,7 +335,8 @@ class NetworkQueryService:
     def _verify_wiki(self, document, library, name, title, build):
         path = document["path"]
         try:
-            full_text = library.read_bytes(path).decode("utf-8")
+            file_bytes = library.read_bytes(path)
+            full_text = file_bytes.decode("utf-8")
             head, _ = frontmatter.split(full_text)
             fields = frontmatter.load(head)
             article = parse_article(full_text, posixpath.dirname(path))
@@ -355,6 +380,7 @@ class NetworkQueryService:
             record=None,
             mapping=None,
             body=article.body,
+            wiki_file_sha256=hashlib.sha256(file_bytes).hexdigest(),
             article=article,
             citations=citations,
         )
@@ -481,10 +507,194 @@ class NetworkQueryService:
             materials.append(("E", draft))
         return materials
 
+    # -- one explicit relation's original evidence ------------------------------------------
+
+    def relation_evidence(self, network_id, library_id, relation):
+        """Return the original evidence of one ``concept-relation`` recorded in a verified Wiki.
+
+        ``relation`` is a ``concept-relation`` row of ``lore/relations.jsonl``, which carries no
+        library; ``library_id`` names the library of its article. Only a Wiki of the current
+        successful build of ``network_id`` and a relation recorded in its front matter are taken;
+        every citation key the relation claims is checked against the article's verified citation,
+        the live approved source mapping, the current raw source and its lines and quote, and any
+        failure rejects the whole relation. LightRAG descriptions and provenance of endpoints or
+        other relations are never used. An accepted relation returns each original evidence entry.
+        """
+        network = network_uuid(network_id)
+        build = self._build(str(network))
+        response = {
+            "network_id": str(network),
+            "build_id": build["build_id"],
+            "generation": build["generation"],
+            "library_id": library_id,
+        }
+        try:
+            evidence = self._relation_evidence(build, library_id, relation)
+        except _Rejection as rejection:
+            return {
+                **response,
+                "status": "rejected",
+                "evidence": [],
+                "reason": rejection.reason,
+                "detail": rejection.detail,
+            }
+        return {**response, "status": "accepted", "evidence": evidence, "reason": None, "detail": ""}
+
+    def _relation_evidence(self, build, library_id, relation):
+        if not isinstance(library_id, str) or not library_id:
+            raise _Rejection("library-not-selected", "library_id is required")
+        if library_id not in build["selected"]:
+            raise _Rejection("library-not-selected", library_id)
+        if not isinstance(relation, Mapping):
+            raise _Rejection("relation-invalid", "a relation is an object")
+        if relation.get("kind") != "concept-relation":
+            raise _Rejection("relation-invalid", "the relation is not a concept-relation")
+        article_path = relation.get("article")
+        if not isinstance(article_path, str) or not article_path:
+            raise _Rejection("relation-invalid", "article is required")
+        document = next(
+            (
+                one
+                for one in build["documents"].values()
+                if one["kind"] == "wiki" and one["library_id"] == library_id and one["path"] == article_path
+            ),
+            None,
+        )
+        if document is None:
+            raise _Rejection(
+                "article-outside-build",
+                f"{library_id}: {article_path} is not a verified Wiki of the current build",
+            )
+        source = self._verified_document(document["file_source"], build, {})
+        return self._evidence_for_article(source, relation)
+
+    def _evidence_for_article(self, source, relation):
+        """Verify the specified relation against its already verified article and originals."""
+        article_path = source.path
+        given = relation.get("evidence")
+        if not isinstance(given, list) or not given:
+            raise _Rejection("relation-without-evidence", f"{article_path}: the relation has no evidence")
+        entries = {}
+        for entry in given:
+            if not isinstance(entry, Mapping):
+                raise _Rejection("evidence-invalid", f"{article_path}: an evidence entry is not an object")
+            key = entry.get("key")
+            if not isinstance(key, str) or not key:
+                raise _Rejection("evidence-invalid", f"{article_path}: an evidence key is required")
+            if key in entries:
+                raise _Rejection("evidence-invalid", f"{article_path}: evidence key {key} is repeated")
+            entries[key] = entry
+        candidates = [one for one in relations_of(source.fields) if _same_relation(one, relation)]
+        if not candidates:
+            raise _Rejection(
+                "relation-not-recorded", f"{article_path}: the Wiki does not record this concept-relation"
+            )
+        recorded = next(
+            (
+                one
+                for one in candidates
+                if isinstance(one.get("evidence"), list) and set(one["evidence"]) == set(entries)
+            ),
+            None,
+        )
+        if recorded is None:
+            raise _Rejection(
+                "evidence-mismatch",
+                f"{article_path}: the evidence keys are not those recorded for this relation",
+            )
+        if not recorded["evidence"]:
+            raise _Rejection("relation-without-evidence", f"{article_path}: the relation has no evidence")
+        citations = {
+            citation.key: (citation, mapping, record, raw)
+            for citation, mapping, record, raw in source.citations
+        }
+        evidence = []
+        for key in recorded["evidence"]:
+            if key not in citations:
+                raise _Rejection(
+                    "citation-missing", f"{article_path}: citation {key} is not verified in the article"
+                )
+            citation, mapping, record, raw = citations[key]
+            check = check_citation(citation, raw)
+            if not check.ok:
+                raise _Rejection(
+                    "citation-verification-failed", f"{citation.path}: {check.code}: {check.detail}"
+                )
+            entry = entries[key]
+            if entry.get("path") != citation.path:
+                raise _Rejection(
+                    "evidence-mismatch",
+                    f"{key}: path {entry.get('path')!r} is not {citation.path}",
+                )
+            if entry.get("start_line") != citation.start_line or entry.get("end_line") != citation.end_line:
+                raise _Rejection(
+                    "evidence-mismatch",
+                    f"{key}: lines {entry.get('start_line')}-{entry.get('end_line')} are not "
+                    f"{citation.start_line}-{citation.end_line}",
+                )
+            if entry.get("source_id") != mapping["source_id"]:
+                raise _Rejection(
+                    "source-mismatch",
+                    f"{key}: source id {entry.get('source_id')!r} is not {mapping['source_id']}",
+                )
+            quote = entry.get("quote")
+            if not isinstance(quote, str) or clean_quote(quote) != citation.quote:
+                raise _Rejection(
+                    "quote-mismatch", f"{key}: the quote is not the cited original in {citation.path}"
+                )
+            lines = read_lines(raw, citation.start_line, citation.end_line)
+            evidence.append(
+                {
+                    "key": key,
+                    "library_id": source.library_id,
+                    "source_id": mapping["source_id"],
+                    "version": mapping["version"],
+                    "path": mapping["path"],
+                    "start_line": citation.start_line,
+                    "end_line": citation.end_line,
+                    "file_line_start": check.file_line_start,
+                    "file_line_end": check.file_line_end,
+                    "quote": citation.quote,
+                    "text": "\n".join(line.text for line in lines),
+                    "content_sha256": mapping["content_sha256"],
+                    "source_status": record["status"],
+                }
+            )
+        return evidence
+
     # -- query materials --------------------------------------------------------------------
 
-    def materials(self, network_id, query, *, mode="mix", top_k=None):
+    def mention_candidates(
+        self, network_id, query, materials, *, expansion_budget, result_budget, evidence_chars=None
+    ):
+        """Prepare mentions from a single materials() result, rechecking its build and live originals."""
+        from lore_library.network.candidates import prepare_mentions
+
+        network = str(network_uuid(network_id))
+        question = _question(query)
+        build = self._build(network)
+        if materials.get("network_id") != network or materials.get("build_id") != build["build_id"]:
+            raise NetworkError(
+                "index-changed", "the retrieved materials belong to a different network or build"
+            )
+        result = prepare_mentions(
+            self,
+            build,
+            materials["items"],
+            question,
+            expansion_budget,
+            result_budget,
+            files_ask.ask_settings()[1] if evidence_chars is None else evidence_chars,
+        )
+        if self._build(network) != build:
+            raise NetworkError("index-changed", "the approved sources changed during candidate preparation")
+        return result
+
+    def materials(
+        self, network_id, query, *, mode="mix", top_k=None, max_hops=0, evidence_chars=None, selection=None
+    ):
         """Call LightRAG and return the verified evidence of the current build."""
+        max_hops = self.validate_max_hops(max_hops)
         network = network_uuid(network_id)
         question = _question(query)
         build = self._build(str(network))
@@ -525,13 +735,15 @@ class NetworkQueryService:
                             if key not in seen:
                                 seen.add(key)
                                 evidence.append((kind, material))
+                    if section == "entities" and isinstance(entry.get("entity_name"), str):
+                        item["entity_name"] = entry["entity_name"]
                     item["status"] = "accepted"
                 except _Rejection as rejection:
                     item["status"] = "rejected"
                     item["reason"] = rejection.reason
                     item["detail"] = rejection.detail
                 items.append(item)
-        return {
+        found = {
             "network_id": str(network),
             "build_id": build["build_id"],
             "generation": build["generation"],
@@ -542,6 +754,30 @@ class NetworkQueryService:
             "rejected": [item for item in items if item["status"] == "rejected"],
         }
 
+        groups = network_confirmation.confirmation(
+            self,
+            build,
+            question,
+            found,
+            max_hops,
+            evidence_chars,
+        )
+        if groups or selection is not None:
+            scope = (
+                mode,
+                top_k,
+                sorted(build["selected"]),
+                [m for _, m in sorted(build["mappings"].items())],
+                found.get("independent_facts", []),
+            )
+            visible = self.pending.apply(selection, scope, groups)
+            if not visible:
+                raise NetworkError("invalid-selection", "确认已失效，请重新提问。")
+            found["confirmation"] = visible[-1]
+            if len(groups) == 2:
+                found["confirmations"] = visible
+        return found
+
     # -- the answer -------------------------------------------------------------------------
 
     def ask(
@@ -551,49 +787,56 @@ class NetworkQueryService:
         *,
         mode="mix",
         top_k=None,
+        max_hops=0,
         model=None,
         evidence_chars=None,
         today=None,
+        selection=None,
     ):
         """Find materials, verify them, let the model answer and check every citation marker."""
         started = time.monotonic()
         question = _question(question)
         try:
-            found = self.materials(network_id, question, mode=mode, top_k=top_k)
-        except NetworkError as error:
-            if error.reason != "index-paused":
+            found = self.materials(
+                network_id,
+                question,
+                mode=mode,
+                top_k=top_k,
+                max_hops=max_hops,
+                evidence_chars=evidence_chars,
+                selection=selection,
+            )
+            if "confirmation" in found:
+                return network_confirmation.answer(self, found, started)
+        except (NetworkError, LightRAGError, LibraryError) as error:
+            if selection is not None:
+                return self._response(
+                    network_id,
+                    question,
+                    "failed",
+                    "确认已失效，请重新提问。",
+                    [],
+                    [],
+                    started,
+                    failure=("invalid-selection", None),
+                )
+            if isinstance(error, LightRAGError):
+                failure = ("runtime-unavailable", str(error))
+            elif isinstance(error, LibraryError):
+                failure = ("library-error", error.reason)
+            elif error.reason == "index-paused":
+                failure = (error.reason, error.detail)
+            else:
                 raise
             return self._response(
                 network_id,
                 question,
                 "failed",
-                UNAVAILABLE_ANSWER,
+                FAILED_ANSWER if isinstance(error, LibraryError) else UNAVAILABLE_ANSWER,
                 [],
                 [],
                 started,
-                failure=(error.reason, error.detail),
-            )
-        except LightRAGError as error:
-            return self._response(
-                network_id,
-                question,
-                "failed",
-                UNAVAILABLE_ANSWER,
-                [],
-                [],
-                started,
-                failure=("runtime-unavailable", str(error)),
-            )
-        except LibraryError as error:
-            return self._response(
-                network_id,
-                question,
-                "failed",
-                FAILED_ANSWER,
-                [],
-                [],
-                started,
-                failure=("library-error", error.reason),
+                failure=failure,
             )
         if not found["evidence"]:
             return self._response(
@@ -825,6 +1068,14 @@ def _provenance(source):
         "version": source.version,
         "content_sha256": source.content_sha256,
     }
+
+
+def _same_relation(first, second):
+    """Whether two relations name the same relation fields and qualifiers."""
+    for name in RELATION_TEXT_FIELDS:
+        if (first.get(name) or None) != (second.get(name) or None):
+            return False
+    return (first.get("qualifiers") or None) == (second.get("qualifiers") or None)
 
 
 def _material_key(kind, material):
