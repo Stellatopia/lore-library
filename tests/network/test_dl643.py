@@ -53,6 +53,7 @@ def test_details(monkeypatch):
         return unescape(views.network_page(**data))
 
     detail = page()
+    detail_before = detail
     read.assert_called_once_with(index, NET, "b", 7, store)
     assert "different founding years" in detail
     for side in ("east", "west"):
@@ -77,3 +78,31 @@ def test_details(monkeypatch):
     index.status.return_value["state"] = "paused"
     assert "2002" not in page()
     assert read.call_count == 2
+
+    index.status.return_value["state"] = "ready"
+    source.body = "苹果成立于2002年"
+    west = dict(
+        edges[1]["properties"]["evidence"][0],
+        quote=source.body,
+        content_sha256=sha256(source.body.encode()).hexdigest(),
+    )
+    del west["network_id"]
+    result.update(generation=7, edges=[], locations=[west])
+    refreshed = page()
+    assert source.body in refreshed and "未能核全" in refreshed
+    assert all(text not in refreshed for text in ("east", "2001", "founded-in", "different founding years"))
+    request.query_params = dict(parse_qsl(urlsplit(refreshed.split("/west/view")[1].split('"')[0]).query))
+    routes._verify_location(*args)
+    for field in ("digest", "version", "generation", "build", "source_id", "quote"):
+        original = request.query_params[field]
+        request.query_params[field] = "wrong"
+        with pytest.raises(routes.Problem):
+            routes._verify_location(*args)
+        request.query_params[field] = original
+    with pytest.raises(routes.Problem):
+        routes._verify_location(*args[:-1], "2")
+    request.query_params = dict(parse_qsl(urlsplit(detail_before.split("/east/view")[1].split('"')[0]).query))
+    with pytest.raises(routes.Problem):
+        routes._verify_location(request, snapshot, "east", "raw/a.md", "1", "1")
+    result["locations"] = []
+    assert "2002" not in page()

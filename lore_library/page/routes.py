@@ -1180,23 +1180,30 @@ def _verify_location(request, snapshot, library_id, path, start, end):
         query.get("build"),
     ):
         raise Problem("path-not-found")
-    for edge in graph["edges"]:
-        for ref in edge["properties"]["evidence"]:
-            if (
-                ref["library_id"],
-                ref["path"],
-                str(ref["start_line"]),
-                str(ref["end_line"]),
-                str(ref["version"]),
-                ref["content_sha256"],
-            ) != (library_id, path, start, end, query.get("version"), query.get("digest")):
-                continue
-            source = raw_source_of(snapshot, path)
-            if (
-                source.status == "current"
-                and sha256(source.body.encode()).hexdigest() == ref["content_sha256"]
-            ):
-                return
+    independent = "source_id" in query
+    refs = (
+        graph.get("locations", [])
+        if independent
+        else (ref for edge in graph["edges"] for ref in edge["properties"]["evidence"])
+    )
+    for ref in refs:
+        if (
+            ref["library_id"],
+            ref["path"],
+            str(ref["start_line"]),
+            str(ref["end_line"]),
+            str(ref["version"]),
+            ref["content_sha256"],
+        ) != (library_id, path, start, end, query.get("version"), query.get("digest")):
+            continue
+        if independent and (
+            ref["source_id"] != query["source_id"]
+            or sha256(ref["quote"].encode()).hexdigest() != query.get("quote")
+        ):
+            continue
+        source = raw_source_of(snapshot, path)
+        if source.status == "current" and sha256(source.body.encode()).hexdigest() == ref["content_sha256"]:
+            return
     raise Problem("path-not-found")
 
 
@@ -1707,7 +1714,7 @@ def _detail_facts(index, network, status, store):
     if graph is None:
         return warning
 
-    def location(ref):
+    def location(ref, **extra):
         return views.view_url(
             ref["library_id"],
             ref["path"],
@@ -1718,10 +1725,24 @@ def _detail_facts(index, network, status, store):
             build=graph["build_id"],
             version=ref["version"],
             digest=ref["content_sha256"],
+            **extra,
         )
 
     notice = warning if graph["incomplete"] or graph["truncated"] else ""
-    return notice + fact_display(graph["edges"], graph["facts"], location=location)
+    locations = graph.get("locations", [])
+    if not locations:
+        return notice + fact_display(graph["edges"], graph["facts"], location=location)
+
+    from hashlib import sha256
+
+    links = []
+    for ref in locations:
+        href = location(ref, source_id=ref["source_id"], quote=sha256(ref["quote"].encode()).hexdigest())
+        links.append(f"<li>{views._link(ref['quote'], href)}</li>")
+    evidence = "<p>可核原文</p><ul>" + "".join(links) + "</ul>"
+    if not graph["edges"]:
+        return warning + evidence
+    return notice + fact_display(graph["edges"], graph["facts"], location=location) + evidence
 
 
 def network_page_data(runtime, hub, network_id):
