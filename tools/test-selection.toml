@@ -529,6 +529,7 @@
 # -- knowledge network (phase 2) ------------------------------------------------------
 
 "lore_library/network/" = [
+  "tests/network/test_scoped_alias_4.py",
   "tests/network/test_membership.py",
   "tests/network/test_admission.py",
   "tests/network/test_rebuild.py",

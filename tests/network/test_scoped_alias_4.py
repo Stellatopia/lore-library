@@ -207,3 +207,190 @@ def test_pair_and_single_share_conflict_checks(case):
     assert snapshot(a, b) == before
     assert find(ALIAS)[0]["source_refs"][0]["path"] == hit.source.path
     assert len(decisions.library_decisions(a)) == 2
+
+
+@pytest.fixture
+def completed(tmp_path, monkeypatch):
+    from unittest.mock import Mock
+
+    from network.test_query_confirmation_4 import choose
+
+    from lore_library import files_ask
+    from lore_library.files_search import SearchOutcome
+    from lore_library.library_disk import DiskLibrary
+    from lore_library.network.alias_saves import AliasSaves
+    from lore_library.runs import new_run
+
+    libraries, approvals, hits, offers = {}, {}, {}, []
+    names = (NAME, ALIAS, "第三方")
+    for index, name in enumerate(names):
+        lib = DiskLibrary.create(tmp_path / str(index), name=f"library-{index}")
+        libraries[lib.wiki_id] = lib
+        text = name + ("编号A7，项目：探月。" if index == 0 else "编号A7，金额十万元。")
+        upload(lib, "article.md", text)
+        (hit,) = library_mentions(lib, name)[0]
+        approvals[lib.wiki_id] = {hit.source}
+        excerpt = dict(
+            asdict(hit.source),
+            title="材料",
+            type="notes",
+            status="current",
+            text=text,
+            start_line=1,
+            end_line=1,
+            page=None,
+            file_line_start=1,
+        )
+        hits[lib.wiki_id] = [dict(layer="raw", source_refs=[excerpt])]
+    a, b, c = libraries.values()
+    allowed = set(libraries)
+    pending = AliasSaves(
+        libraries,
+        approved=approvals.get,
+        authorize=lambda key, pair: key in allowed and pair == names[:2],
+        offer=lambda ref, choices: offers.append((ref, choices)),
+    )
+    monkeypatch.setattr(
+        files_ask, "search_library", lambda lib, *_: SearchOutcome(hits[lib.wiki_id], {}, True, [])
+    )
+    model = Mock()
+
+    def ask(selection=None):
+        run = new_run(tmp_path, "ask", a.wiki_id)
+        return files_ask._ask(
+            "项目和金额能否归给同一家机构？",
+            [(a, a.wiki_id), (b, b.wiki_id)],
+            model,
+            8,
+            60000,
+            None,
+            None,
+            run,
+            pending,
+            selection,
+        )
+
+    before = snapshot(a, b, c)
+    selection = choose(ask())
+    assert not offers and pending.save(selection["pair_ref"], {a.wiki_id: ALIAS}) is None
+    assert ask(selection)["grounding_status"] == "grounded"
+    assert snapshot(a, b, c) == before
+    model.complete.assert_not_called()
+    ref, choices = offers.pop()
+    assert choices == {a.wiki_id: ALIAS, b.wiki_id: NAME}
+    yield pending, ref, choices, a, b, c, allowed, approvals
+    for lib in libraries.values():
+        lib.close()
+
+
+def test_explicit_targets_only(completed):
+    pending, ref, choices, a, b, c, _, _ = completed
+    before = snapshot(a, b, c)
+    assert pending.save(ref, {**choices, c.wiki_id: NAME}) is None
+    assert pending.save(ref, {**choices, b.wiki_id: "改名"}) is None
+    assert snapshot(a, b, c) == before
+    assert pending.save(ref, choices) == dict.fromkeys(choices, "saved")
+    assert snapshot(c) == before[2:]
+    assert decisions.alias_matches(a, ALIAS) and decisions.alias_matches(b, NAME)
+    assert not decisions.library_decisions(a) and not decisions.library_decisions(b)
+    saved = snapshot(a, b, c)
+    assert pending.save(ref, choices) == dict.fromkeys(choices, "saved")
+    assert snapshot(a, b, c) == saved
+
+
+@pytest.mark.parametrize("change", ["stale", "denied"])
+def test_partial_retry(completed, change):
+    pending, ref, choices, a, b, c, allowed, approvals = completed
+    before = snapshot(b, c)
+    original = approvals[b.wiki_id]
+    if change == "stale":
+        approvals[b.wiki_id] = set()
+    else:
+        allowed.remove(b.wiki_id)
+    assert pending.save(ref, choices) == {a.wiki_id: "saved", b.wiki_id: change}
+    assert snapshot(b, c) == before
+    first = snapshot(a)
+    approvals[b.wiki_id] = original
+    allowed.add(b.wiki_id)
+    assert pending.save(ref, {b.wiki_id: NAME}) == {b.wiki_id: "saved"}
+    assert snapshot(a) == first and snapshot(c) == before[1:]
+
+
+def test_expired_and_changed_scope(completed, monkeypatch):
+    pending, ref, choices, a, b, c, _, _ = completed
+    before = snapshot(a, b, c)
+    assert pending.save("forged", choices) is None
+    assert pending.save(ref, {}) is None
+    assert pending.save(ref, {a.wiki_id: True}) is None
+    monkeypatch.setattr(pending, "lifetime_seconds", 0)
+    assert pending.save(ref, choices) is None
+    assert snapshot(a, b, c) == before
+
+
+def test_single_target_and_changed_revision(completed):
+    pending, ref, choices, a, b, c, _, _ = completed
+    before = snapshot(b, c)
+    assert pending.save(ref, {a.wiki_id: ALIAS}) == {a.wiki_id: "saved"}
+    assert snapshot(b, c) == before
+    upload(b, "new.md", "新增文件。")
+    after = snapshot(a, b, c)
+    assert pending.save(ref, {b.wiki_id: NAME}) == {b.wiki_id: "stale"}
+    assert snapshot(a, b, c) == after
+
+
+@pytest.mark.parametrize("choice", ["different", "uncertain", "cancel"])
+def test_no_offer_for_other_choices(choice, monkeypatch):
+    from network.test_query_confirmation_3 import NET, QUESTION
+    from network.test_query_confirmation_4 import choose
+
+    from lore_library.network.alias_saves import AliasSaves
+
+    offers = []
+    pending = AliasSaves({}, approved=pytest.fail, authorize=pytest.fail, offer=offers.append)
+    groups = [dict(status="pending", pair_ref="one")]
+    assert pending.apply(None, (NET, QUESTION), groups)
+    selected = choose(dict(grounding_status="pending_confirmation", confirmation=groups[0]), choice)
+    result = pending.apply(selected, (NET, QUESTION), [dict(status="pending", pair_ref="two")])
+    pending._completed(dict(grounding_status="grounded", confirmation=result[0]))
+    assert not offers
+    assert pending.save("one", {"a": ALIAS}) is None
+
+
+def test_network_requires_existing_review(completed):
+    from unittest.mock import Mock
+
+    from network.test_query_confirmation_3 import NET
+
+    from lore_library.network.entity_decisions_store import pair_key, review_state
+
+    pending, _, _, a, b, c, allowed, _ = completed
+    store = Mock()
+    pending.networks[NET] = store
+    allowed.add(NET)
+    offers = []
+    pending.offer = lambda ref, choices: offers.append((ref, choices))
+    before = snapshot(a, b, c)
+    left, right = (library_mentions(lib, name)[0][0] for lib, name in ((a, NAME), (b, ALIAS)))
+    group = dict(status="same", origin="query-user", left=asdict(left), right=asdict(right))
+    answer = dict(grounding_status="grounded", confirmation=group)
+    store.get.return_value = None
+    pending._completed(answer)
+    assert NET not in offers.pop()[1]
+    _, first, second = store.get.call_args.args
+    row = dict(
+        left=dict(mention=first, alias=NAME, meaning=None, admission="a"),
+        right=dict(mention=second, alias=ALIAS, meaning=None, admission="b"),
+        decision="same",
+        source="user",
+        searchable=False,
+        alias_revision=0,
+    )
+    store.get.return_value = row
+    pending._completed(answer)
+    ref, choices = offers.pop()
+    assert choices[NET] == (NAME, ALIAS)
+    store.act.return_value = dict(row, searchable=True)
+    assert pending.save(ref, {NET: choices[NET]}) == {NET: "saved"}
+    store.act.assert_called_once_with(NET, pair_key(first, second), "save_alias", expected=review_state(row))
+    store.register.assert_not_called()
+    assert snapshot(a, b, c) == before

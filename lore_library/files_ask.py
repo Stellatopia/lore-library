@@ -1089,7 +1089,7 @@ def _ask(
     of a file is a 200 with a failed answer and a processing record (LL-188-3)."""
     started = time.monotonic()
     try:
-        return _ask_body(
+        answer = _ask_body(
             question,
             pairs,
             model,
@@ -1102,6 +1102,9 @@ def _ask(
             pending,
             selection,
         )
+        if selection is not None and answer["grounding_status"] == "grounded":
+            pending._completed(answer)
+        return answer
     except Exception as error:  # noqa: BLE001 - the catch-all is the point
         if selection is not None:
             return _invalid_selection(run, question, started)
