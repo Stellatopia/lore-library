@@ -1,5 +1,6 @@
 """Read the isolated #527 graph against current evidence. Never publish or infer a decision."""
 
+from lore_library.network.comparable_facts import compare_facts
 from lore_library.network.entity_decision import _verified
 from lore_library.network.entity_decisions_store import _snapshot
 from lore_library.network.entity_graph import _collect, _key, _project
@@ -88,20 +89,34 @@ def _current(index, conn, snapshot, graph, generation):
         if not _pair(row["subject"]["mention"], row["object"]["mention"], hits):
             continue
         candidates = previous.get((row["article_sha256"], row["position"]), ())
-        if any({**old, "article_version": row["article_version"]} == row for old in candidates):
+        # Older projections omitted optional fields. Recover them only from the
+        # verified article at the same digest and position, never from cached values.
+        if any(_matches_relation(old, row) for old in candidates):
             kept.append(row)
     return hits, kept, links, decided | links
+
+
+def _matches_relation(old, row):
+    expected = {**old, "article_version": row["article_version"]}
+    for key in ("qualifiers", "value", "unit", "note"):
+        if key in row:
+            expected.setdefault(key, row[key])
+    return expected == row
 
 
 def _decisions(store, network, hits, links):
     """Re-derive aliases from valid pairs only, including decisions that kept nodes separate."""
     scopes = {(h["library_id"], h["source_id"], h["version"]) for h in hits.values()}
-    decisions = {}
+    decisions, verdicts = {}, {}
     for scope in sorted(scopes):
         for row in store.affected(network, *scope):
             pair = _pair(row["left"]["mention"], row["right"]["mention"], hits)
             if pair:
+                verdicts.setdefault(pair, set()).add(row["decision"])
                 decisions[pair] = {**row, "may_link": pair in links and row["may_link"]}
+    for pair, states in verdicts.items():
+        if len(states) > 1:
+            decisions[pair].update(decision="pending", may_link=False)
     return decisions
 
 
@@ -129,7 +144,12 @@ def read_entity_graph(index, network_id, graph, store, *, generation, pairs=()):
         live = {
             frozenset((link["left"], link["right"])) for node in nodes for link in node["properties"]["links"]
         }
+        targets = (
+            (row["left"]["mention"], row["right"]["mention"], row["decision"]) for row in decisions.values()
+        )
+        facts = compare_facts(str(network), edges, target_decisions=targets)
         return {
+            "facts": [{**fact, "generation": generation} for fact in facts],
             "nodes": nodes,
             "edges": edges,
             "truncated": graph["truncated"],

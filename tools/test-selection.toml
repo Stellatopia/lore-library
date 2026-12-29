@@ -531,6 +531,7 @@
   "tests/network/test_network_consistency_1.py",
   "tests/network/test_network_consistency_2.py",
   "tests/network/test_network_consistency_3.py",
+  "tests/network/test_network_consistency_4.py",
 ]
 
 "lore_library/network_migrate.py" = [
