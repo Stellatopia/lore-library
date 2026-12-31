@@ -130,9 +130,7 @@ def test_a_segment_holding_the_original_digest_is_refused_and_the_original_stand
     assert refused["content_hash_verified"] is False
 
     body = receipt["content_sha256"]
-    other = resolve(
-        files_client, library["id"], ref_of(report["id"], 1, middle, digest=body)
-    )
+    other = resolve(files_client, library["id"], ref_of(report["id"], 1, middle, digest=body))
     assert other["status"] == "resolved"  # the segment with its own digest still reads
     original = files_client.get(CONTENT.format(library_id=library["id"], source_id=report["id"]))
     assert original.status_code == 200, original.text
